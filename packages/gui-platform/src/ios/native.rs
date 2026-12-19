@@ -122,7 +122,6 @@ pub(crate) fn capabilities() -> Capabilities {
         directory_picker: false,
         save_dialog: false,
         push: true,
-        qr_scan: true,
         share: true,
         photo_library: true,
         idle: false,
@@ -1175,36 +1174,6 @@ pub(crate) fn idle_milliseconds(_shared: &Arc<Shared>, done: Completion) {
         "idle_unsupported",
         "Mobile clients report app activity only.",
     ));
-}
-
-/// AVCaptureDevice video authorization (mobile_scanner/permission_handler).
-pub(crate) fn camera_permission(_shared: &Arc<Shared>, request: bool, done: Completion) {
-    unsafe {
-        let media = ns_string("vide"); // AVMediaTypeVideo
-        let status: isize =
-            msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: media];
-        // Restricted (1) and denied (2) never prompt again.
-        let state = match status {
-            3 => PermissionState::Granted,
-            1 | 2 => PermissionState::Blocked,
-            _ => PermissionState::NotDetermined,
-        };
-        if state != PermissionState::NotDetermined || !request {
-            done.ok(PlatformValue::Permission(state));
-            return;
-        }
-        let done = Mutex::new(Some(done));
-        let block = RcBlock::new(move |granted: Bool| {
-            if let Some(done) = done.lock().unwrap().take() {
-                done.ok(PlatformValue::Permission(if granted.as_bool() {
-                    PermissionState::Granted
-                } else {
-                    PermissionState::Blocked
-                }));
-            }
-        });
-        let _: () = msg_send![class!(AVCaptureDevice), requestAccessForMediaType: media, completionHandler: &*block];
-    }
 }
 
 pub(crate) fn system_prefers_dark() -> bool {

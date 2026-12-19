@@ -445,7 +445,7 @@ mod tests {
             .unwrap();
             let app = AppState::new(home, root.path().into(), root.path().join("psess"));
             app.config
-                .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+                .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
                 .await
                 .unwrap();
             app.transport.prepare().await.unwrap();

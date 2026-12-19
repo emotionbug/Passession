@@ -1,6 +1,6 @@
 ---
 title: Security
-description: "Security model for PSESS: architecture overview, connection methods, relay encryption, and best practices."
+description: Protect direct daemon connections, authenticate clients and limit access to files and agents.
 nav: Security
 order: 5
 category: Getting started
@@ -8,59 +8,21 @@ category: Getting started
 
 # Security
 
-PSESS follows a client-server architecture, similar to Docker. The daemon runs on your machine and manages your coding agents. Clients (the mobile app, CLI, or web interface) connect to the daemon to monitor and control those agents.
-
-Your code never leaves your machine. PSESS is a local-first tool that connects directly to your development environment.
+The daemon manages coding agents on your machine. A connected client can receive source files, agent messages and terminal output. Protect the network path as well as access to the daemon.
 
 ## Architecture
 
 The PSESS daemon can run anywhere you want to execute agents: your laptop, a Mac Mini, a VPS, or a Docker container. The daemon listens for connections and manages agent lifecycles.
 
-Clients connect to the daemon over WebSocket. There are two ways to establish this connection:
-
-- **Relay connection (recommended)**, The daemon connects outbound to our relay server, and clients meet it there. No open ports required.
-- **Direct connection**, The daemon listens on a network address and clients connect directly.
-
-## Relay connections (recommended)
-
-The relay is the simplest way to connect from your phone. It requires no VPN setup, no port forwarding, and no firewall configuration. The daemon can stay bound to localhost or a socket file, it connects _outbound_ to the relay, and your phone meets it there. The official relay server is the open-source Elixir service at [getpaseo/paseo-relay](https://github.com/getpaseo/paseo-relay).
-
-Relay is off on new installations. When you pair a device from `psess`, `psess daemon pair`, or PSESS Desktop, PSESS asks before enabling it. Choosing not to enable relay leaves the daemon available for direct TCP, Tailscale, or other VPN connections and does not create a pairing QR code. Use `--relay` with the CLI pairing or startup command to opt in without an interactive prompt.
-
-> **The relay is designed to be untrusted.** All traffic between your phone and daemon is end-to-end encrypted. The relay server cannot read your messages, see your code, or modify traffic without detection. Even if the relay is compromised, your data remains protected.
-
-### How it works
-
-1. The daemon generates a persistent ECDH keypair and stores it in `$PSESS_HOME/daemon-keypair.json`
-2. When you scan the QR code or click the pairing link, your phone receives the daemon's public key
-3. Your phone sends a handshake message with its own public key. The daemon will not accept any commands until this handshake completes.
-4. Each side combines its Curve25519 key with the peer public key, then uses the resulting NaCl
-   `box` channel for XSalsa20-Poly1305 protected payloads.
-
-The relay sees only: IP addresses, timing, message sizes, and session IDs. It cannot read message contents, forge messages, or derive encryption keys from observing the handshake.
-
-### Why the relay can't attack you
-
-The daemon requires a valid cryptographic handshake before processing any commands. A compromised relay cannot:
-
-- **Send commands**, Without your phone's private key, it cannot complete the handshake
-- **Read your traffic**, Only the paired endpoints can open the NaCl `box` payloads
-- **Forge messages**, The authenticated cipher rejects modified payloads
-- **Replay old messages**, Each session derives fresh encryption keys
-
-### Trust model
-
-The QR code or pairing link is the trust anchor. It contains the daemon's public key, which is required to establish the encrypted connection. Treat it like a password, don't share it publicly.
+Native clients connect directly over WebSocket. Desktop and CLI clients can use SSH to reach a remote daemon that listens only on loopback. For mobile access, use a trusted private network such as Tailscale, or a trusted `wss://` endpoint. See [Connectivity](/docs/connectivity).
 
 ## Direct connections
 
-By default, the daemon listens on `127.0.0.1:6767` (localhost only). This is safe for local CLI usage but not reachable from your phone or other devices.
+The default listener is `127.0.0.1:6767`. Other users and processes on that computer may be able to reach it. A phone cannot reach the computer's loopback address directly.
 
-For relay and Tailscale setup instructions, see [Connectivity](/docs/connectivity).
+### Local IPC
 
-### Socket file (CLI only)
-
-For maximum isolation, you can configure the daemon to listen on a Unix socket file instead of a TCP port. This prevents any network access entirely, only processes on the same machine can connect. The CLI supports this mode, but the mobile app and web interface require a network connection.
+The CLI and Rust SDK can connect locally through a Unix socket or Windows named pipe. Restrict access to the intended OS users.
 
 ### VPN access
 
@@ -84,18 +46,16 @@ Configure via `daemon.hostnames` in `config.json`:
 
 ## Password authentication
 
-By default, anyone who can reach the daemon's listening address can connect. On localhost this is fine, only local processes have access. But if you bind to a network interface (e.g. your LAN IP or `0.0.0.0`), or if you don't fully trust your local network, you can require a password.
+Without a password, anyone who can reach the daemon listener can control it. [Set a password](/docs/configuration#password-authentication) before making it reachable from other devices. The daemon stores the password as a bcrypt hash in `config.json`.
 
-When a password is configured, all HTTP requests must include an `Authorization: Bearer <password>` header, and every WebSocket client, including relay clients, must send the password when it connects. Relay clients send it inside the end-to-end encrypted channel, so the relay never sees it. Unauthenticated HTTP requests receive a `401 Unauthorized` response. Only the `/api/health` liveness endpoint is exempt, so that process supervisors and load balancers can probe without credentials.
+WebSocket clients send the password in `hello`. Protected HTTP API calls use `Authorization: Bearer <password>`. Health checks (`GET /api/health`) and CORS preflight requests do not require it. File downloads and agent MCP endpoints use separate capability tokens.
 
-The native daemon does not serve a bundled web product client. Native clients and the Rust CLI authenticate to its API; no public static login page is required.
-
-The password is stored as a bcrypt hash in `config.json`, the daemon never stores it in plaintext. See [Configuration](/docs/configuration#password-authentication) for setup instructions.
+On the daemon machine, local clients can authenticate to the exact endpoint published by the running daemon using its per-run local credential. Protect the daemon home and the client’s saved connection data. A password does not protect the daemon against processes running as the daemon user.
 
 ### What password auth does and does not do
 
 - **Does:** Prevents unauthorized clients from controlling your agents, even if they can reach the daemon over the network.
-- **Does not:** Encrypt traffic. Password auth protects access, not confidentiality. If you need encrypted connections over an untrusted network, use the relay (which provides end-to-end encryption) or a VPN like Tailscale.
+- **Does not:** Encrypt traffic. Use SSH, WSS or an encrypted VPN to protect credentials and session data.
 
 ### When to use it
 
@@ -103,7 +63,7 @@ The password is stored as a bcrypt hash in `config.json`, the daemon never store
 - You don't fully trust your local network (shared office, public Wi-Fi with a VPN, etc.).
 - You're exposing the daemon via a reverse proxy and want an additional authentication layer.
 
-We still recommend the relay for mobile access, it combines authentication with end-to-end encryption out of the box. Password auth is primarily useful for direct LAN or VPN connections where you want access control without the relay.
+If a proxy terminates TLS, it can read credentials and session data. Trust the proxy and secure the connection from it to the daemon.
 
 ## Docker self-hosting
 
@@ -111,7 +71,7 @@ The native Docker definition runs the Rust daemon, without a bundled web UI or N
 
 For Docker deployments:
 
-- Set `PSESS_PASSWORD` before publishing the port to a LAN, VPN, or public address.
+- Set `PSESS_PASSWORD` and publish only to loopback or a trusted private network.
 - Use HTTPS/WSS at your reverse proxy outside trusted local connections.
 - Set `PSESS_HOSTNAMES` for any DNS names you use to reach the container.
 - Keep `/workspace` mounts scoped to repositories the agents should be able to read and write.
@@ -139,24 +99,12 @@ PSESS wraps agent CLIs (Claude Code, Codex, OpenCode, Muse Code) but does not ma
 - **Codex**, uses your OpenAI API key or OAuth session
 - **OpenCode**, configured via provider-specific API keys
 
-Agents run in your user context with their existing credentials. Protect `config.json`, the daemon environment, and backups as sensitive state because they may contain provider credentials. These credentials are distinct from relay pairing and Hub enrollment.
-
-## Hub identities and credentials
-
-Hub CLI login and daemon enrollment are separate identities. `psess hub login [origin]` stores a durable organization-scoped human credential in a private file under `PSESS_HOME`, keyed by the normalized Hub origin. A stored credential is never sent to another origin. Protect `PSESS_HOME` as sensitive local state.
-
-Hub CLI credentials are bearer secrets. Remote Hub origins must use HTTPS; cleartext HTTP is accepted only for loopback development origins (`localhost`, `127.0.0.1`, and `[::1]`).
-
-`psess hub connect [origin]` uses that credential, or an explicit API key, only to request a short-lived one-time enrollment token. The daemon exchanges the token and retains its own independently generated relationship credential. Logging out of the CLI does not silently remove daemon authority. Interactive logout completes any accepted same-origin daemon disconnection before deleting the login. In JSON and noninteractive use, `logout` never prompts or disconnects; pass `--disconnect-daemon` only when automation intends to remove both identities.
-
-`--api-key` and `PSESS_HUB_API_KEY` override stored login without being persisted. Prefer environment or secret-manager injection for automation, and avoid command-line flags when local process listings or shell history are visible to other users.
+Agents run in your user context with their existing credentials. Protect `config.json`, the daemon environment, and backups as sensitive state because they may contain provider credentials.
 
 ## Recommendations
 
-- **Use the relay** for mobile access, it's the simplest option and all traffic is end-to-end encrypted
-- **Treat the QR code like a password**, anyone with the pairing offer can connect to your daemon unless you also set a password
+- **Keep the daemon private**. Use a trusted VPN for mobile access and restrict the listener and firewall to the clients that need access.
 - **Set a password** if you bind to a network address, it prevents unauthorized clients from controlling your agents
 - **Never bind to 0.0.0.0 without a password**, without one, any device on your network can connect
 - **Scope Docker mounts tightly**, agents can access mounted directories and provider credentials
 - **Keep your daemon updated**, security improvements are released regularly
-- **Protect the Hub configuration branch**, push access to the `.psess` bundle controls what that project can reach, see [How Hub works](/docs/hub/concepts)

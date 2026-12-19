@@ -309,9 +309,7 @@ pub(crate) fn notification_permission_status(_shared: &Arc<Shared>, done: Comple
 pub(crate) fn open_permission_settings(target: &PermissionSettings) -> Result<(), PlatformError> {
     match target {
         PermissionSettings::Notifications | PermissionSettings::NotificationChannel(_) => {}
-        PermissionSettings::Camera
-        | PermissionSettings::App
-        | PermissionSettings::BatteryOptimization => {
+        PermissionSettings::App | PermissionSettings::BatteryOptimization => {
             return Err(PlatformError::unsupported(
                 "macOS has no settings screen for this permission.",
             ));

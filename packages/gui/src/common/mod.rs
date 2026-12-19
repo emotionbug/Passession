@@ -634,9 +634,6 @@ pub enum UiEffect {
     OpenHostConnectionDialog {
         connection: serde_json::Value,
     },
-    OpenHostPairing {
-        host_id: String,
-    },
     CloseSettings,
     /// Flutter `removeHost`: closes the host's tabs through their close guards, revokes its push
     /// registration, then removes the saved host. Use this, never `CoreHandle::remove_host`.

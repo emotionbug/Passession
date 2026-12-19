@@ -299,8 +299,7 @@ impl ProjectService {
         Ok(())
     }
     async fn create_wire(&self, ctx: &RequestContext, m: &Value) -> Result<()> {
-        if m.get("agent").is_some() && !ctx.allows("workspace.write") && !ctx.allows("hub.execute")
-        {
+        if m.get("agent").is_some() && !ctx.allows("workspace.write") {
             bail!("Session is not authorized to create an agent")
         }
         let app = self.app()?;

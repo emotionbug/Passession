@@ -257,7 +257,7 @@ async fn paused_updates_allow_read_subscriptions_but_still_block_work() -> Resul
         assert!(drain::wire_admission(&app, &json!({"type":kind}))?.is_none());
     }
     assert_eq!(app.agents.update_admission.active()?, 0);
-    for kind in ["fs.file.write.request", "hub.execution.control.request"] {
+    for kind in ["fs.file.write.request", "fs.entry.delete.request"] {
         assert!(drain::wire_admission(&app, &json!({"type":kind})).is_err());
     }
     assert_eq!(

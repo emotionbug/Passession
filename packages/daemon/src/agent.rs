@@ -278,7 +278,6 @@ pub struct AgentManager {
     pub(super) storage: OnceCell<AgentStorage>,
     pub(super) receipts: OnceCell<MessageReceipts>,
     pub(super) creations: OnceCell<CreationReceipts>,
-    creation_state: creation::CreationState,
     pub directory_sync: crate::directory_sync::DirectorySyncService,
     pub notifications: FinishSubscriptions,
     pub message_delivery: AgentMessageDelivery,
@@ -319,7 +318,6 @@ impl AgentManager {
             storage: OnceCell::new(),
             receipts: OnceCell::new(),
             creations: OnceCell::new(),
-            creation_state: creation::CreationState::default(),
             directory_sync: crate::directory_sync::DirectorySyncService::new(),
             agents: RwLock::new(HashMap::new()),
             lifecycle: Mutex::new(HashMap::new()),
@@ -1498,7 +1496,7 @@ mod tests {
             std::env::current_exe()?,
         );
         app.config
-            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
             .await?;
         app.transport.prepare().await?;
         let path = app.home.join("finish-subscriptions.json");

@@ -1185,32 +1185,6 @@ impl CommandCenterPanel {
             false,
             "",
         ));
-        if !host::is_mobile()
-            && let Some(host_id) = &host_id
-        {
-            out.push(root(
-                "pair-device",
-                11,
-                t("openProject.tiles.pairDevice.title"),
-                "smartphone",
-                &[
-                    "pair",
-                    "device",
-                    "phone",
-                    "mobile",
-                    "qr",
-                    "페어링",
-                    "기기",
-                    "휴대폰",
-                    "모바일",
-                ],
-                Run::Effect(UiEffect::OpenHostPairing {
-                    host_id: host_id.clone(),
-                }),
-                false,
-                "",
-            ));
-        }
         if matches!(self.filter, Filter::All | Filter::Settings) {
             out.extend(settings_pages(host_id.as_deref()));
         }
@@ -2476,9 +2450,6 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
             "password",
             "listen",
             "direct",
-            "pair",
-            "qr",
-            "relay",
             "web",
             "restart",
             "logs",
@@ -2486,8 +2457,6 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
             "데몬",
             "비밀번호",
             "접속",
-            "페어링",
-            "릴레이",
             "재시작",
             "로그",
         ],
@@ -2496,7 +2465,7 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
         "host/connections",
         "settings.hostSections.connections",
         "cable",
-        &["connections", "app", "ssh", "relay", "direct", "연결", "앱"],
+        &["connections", "app", "ssh", "direct", "연결", "앱"],
     ),
     (
         "host/peers",
@@ -2507,12 +2476,10 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
             "peers",
             "connected",
             "link",
-            "hub",
             "delegate",
             "remote",
             "데몬",
             "연결",
-            "허브",
             "원격",
             "위임",
         ],

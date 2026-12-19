@@ -217,23 +217,7 @@ impl ProviderRegistry {
         if entry.definition["supportsExactMcpPreapproval"] != true {
             return Err(options::ToolPolicyUnsupportedError::new(provider, None).into());
         }
-        if provider == "hub-e2e" && entry.spec.family == "acp" {
-            let grants = policy["preapproved"]
-                .as_array()
-                .context("Tool policy preapproved must be an array")?;
-            for grant in grants {
-                let tool = grant["tool"].as_str().unwrap_or("");
-                let mut chars = tool.chars();
-                let valid = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-                    && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-                if grant["kind"] != "mcp" || grant["server"] != "hub" || !valid {
-                    return Err(options::ToolPolicyUnsupportedError::new(provider,Some(format!("Provider '{provider}' accepts only exact MCP tool grants for the injected 'hub' server"))).into());
-                }
-            }
-            object.insert("toolPolicy".into(), json!({"preapproved":grants}));
-        } else {
-            object.insert("toolPolicy".into(), policy.clone());
-        }
+        object.insert("toolPolicy".into(), policy.clone());
         Ok(config)
     }
 

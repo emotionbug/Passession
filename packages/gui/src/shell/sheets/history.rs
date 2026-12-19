@@ -728,7 +728,7 @@ pub fn click(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, id: &str) 
                 ui.core.connect_host(config);
             }
         }
-        "addhost" => crate::shell::sheets::host_dialog::open_flow(shell, cx, None, None, None),
+        "addhost" => crate::shell::sheets::host_dialog::open_flow(shell, cx, None, None),
         "more" => with_page(shell, |page| {
             if !page.cursors.is_empty() && !page.loading_more {
                 page.fetch = Some(true);

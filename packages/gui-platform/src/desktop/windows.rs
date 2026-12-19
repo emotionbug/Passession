@@ -567,11 +567,9 @@ pub(crate) fn open_permission_settings(target: &PermissionSettings) -> Result<()
         PermissionSettings::Notifications | PermissionSettings::NotificationChannel(_) => {
             open_uri("ms-settings:notifications")
         }
-        PermissionSettings::Camera
-        | PermissionSettings::App
-        | PermissionSettings::BatteryOptimization => Err(PlatformError::unsupported(
-            "Windows has no settings screen for this permission.",
-        )),
+        PermissionSettings::App | PermissionSettings::BatteryOptimization => Err(
+            PlatformError::unsupported("Windows has no settings screen for this permission."),
+        ),
     }
 }
 

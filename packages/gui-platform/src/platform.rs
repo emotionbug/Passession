@@ -32,7 +32,6 @@ pub struct Capabilities {
     pub directory_picker: bool,
     pub save_dialog: bool,
     pub push: bool,
-    pub qr_scan: bool,
     pub share: bool,
     /// Images can be saved straight into the device's photo library ([`PlatformHandle::save_image`]).
     pub photo_library: bool,
@@ -247,8 +246,6 @@ impl Platform {
     }
 
     pub fn finish_event(&mut self, cx: &mut Cx, event: &Event) {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        crate::mobile::finish_event(&self.shared, event);
         #[cfg(target_arch = "wasm32")]
         let _ = (cx, event);
         #[cfg(not(target_arch = "wasm32"))]
@@ -566,15 +563,6 @@ impl PlatformHandle {
 
     pub fn cancel_audio(&self) {
         self.0.on_main(|cx, state| state.audio.cancel(cx));
-    }
-
-    /// `request` shows the OS prompt when it still can; `false` only reads the
-    /// current state.
-    pub fn camera_permission(&self, request: bool) -> PlatformRequestId {
-        let done = self.0.completion();
-        let id = done.id();
-        native::camera_permission(self.shared(), request, done);
-        id
     }
 
     pub fn safe_insets(&self) -> SafeInsets {

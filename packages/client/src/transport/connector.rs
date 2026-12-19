@@ -155,6 +155,10 @@ impl Connection {
         parent: CancellationToken,
         proxy: Option<psess_tailnet::Proxy>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            minimum != SecurityMode::Protected || target.security.is_some(),
+            "Protected connections require a pinned server public key"
+        );
         let cancel = parent.child_token();
         let mut child = None;
         let result = tokio::select! { biased;
@@ -473,18 +477,10 @@ async fn open(
             proxy.is_valid(),
             "Embedded Tailscale connection invalidated"
         );
-        anyhow::ensure!(
-            target.security.is_none(),
-            "Embedded Tailscale does not support relay endpoints"
-        );
         let Endpoint::Socket { url, ipc: None } = &target.endpoint else {
             bail!("Embedded Tailscale requires a direct WebSocket endpoint");
         };
-        let authority = url::Url::parse(url)?;
-        anyhow::ensure!(
-            matches!(authority.scheme(), "ws" | "wss"),
-            "Embedded Tailscale requires ws:// or wss://"
-        );
+        let authority = psess_protocol::routing::parse_direct_websocket_url(url)?;
         let stream = super::network::connect(&authority, Some(proxy)).await?;
         let request = websocket_request(target, url)?;
         // The shared connector validates TLS against the original authority, not the proxy.
@@ -497,7 +493,10 @@ async fn open(
         return Ok(Box::new(socket));
     }
     let (url, stream): (String, Option<Box<dyn Stream>>) = match &target.endpoint {
-        Endpoint::Socket { url, ipc: None } => (url.clone(), None),
+        Endpoint::Socket { url, ipc: None } => {
+            psess_protocol::routing::parse_direct_websocket_url(url)?;
+            (url.clone(), None)
+        }
         Endpoint::Socket {
             url,
             ipc: Some(path),

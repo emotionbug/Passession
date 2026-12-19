@@ -1,4 +1,4 @@
-//! Index the checked-in schemas as data. Validators still compile offline at first use.
+//! Index the checked-in schemas as data. Compact clients need only terminal snapshots.
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -56,8 +56,74 @@ fn emit_catalog(out: &mut impl Write, name: &str, root: &Value) -> std::io::Resu
     writeln!(out, "];")
 }
 
+// The terminal schema uses a small, closed subset of JSON Schema. Reject
+// unsupported constraints at build time rather than silently ignoring them.
+fn terminal_shape(out: &mut impl Write, mut node: Value) -> std::io::Result<()> {
+    let fields = node.as_object_mut().expect("terminal schema node");
+    match fields.remove("type").as_ref().and_then(Value::as_str) {
+        Some("object") => {
+            let required = fields.remove("required").expect("required");
+            let properties = fields.remove("properties").expect("properties");
+            let required = required.as_array().expect("required list");
+            let Value::Object(properties) = properties else {
+                panic!("terminal properties must be an object");
+            };
+            assert!(
+                required
+                    .iter()
+                    .all(|name| properties.contains_key(name.as_str().unwrap()))
+            );
+            write!(out, "Shape::Object(&[")?;
+            for (name, child) in properties {
+                let mandatory = required.iter().any(|field| field == &name);
+                write!(out, "({name:?}, {mandatory}, ")?;
+                terminal_shape(out, child)?;
+                write!(out, "),")?;
+            }
+            write!(out, "])")?;
+        }
+        Some("array") => {
+            write!(out, "Shape::Array(&")?;
+            terminal_shape(out, fields.remove("items").expect("array items"))?;
+            write!(out, ")")?;
+        }
+        Some("string") => {
+            let values = match fields.remove("enum") {
+                Some(values) => {
+                    let choices = serde_json::from_value::<Vec<String>>(values).expect("strings");
+                    assert!(!choices.is_empty());
+                    choices
+                }
+                None => vec![],
+            };
+            write!(out, "Shape::Text(&{values:?})")?;
+        }
+        Some("number") => write!(out, "Shape::Number")?,
+        Some("boolean") => write!(out, "Shape::Boolean")?,
+        other => panic!("unsupported terminal field: {other:?}"),
+    }
+    assert!(
+        fields.is_empty(),
+        "unhandled terminal constraints: {fields:?}"
+    );
+    Ok(())
+}
 fn main() -> std::io::Result<()> {
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("schema_catalogs.rs");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let terminal = "schema/terminal-state.json";
+    println!("cargo:rerun-if-changed={terminal}");
+    let mut schema: Value = serde_json::from_slice(&fs::read(terminal)?)?;
+    assert_eq!(
+        schema.as_object_mut().unwrap().remove("$schema").unwrap(),
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    let mut shape = BufWriter::new(fs::File::create(output.join("terminal_shape.rs"))?);
+    terminal_shape(&mut shape, schema)?;
+    shape.flush()?;
+    if env::var_os("CARGO_FEATURE_SCHEMA_VALIDATION").is_none() {
+        return Ok(());
+    }
+    let path = output.join("schema_catalogs.rs");
     let mut out = BufWriter::new(fs::File::create(path)?);
     for (direction, session_name, ws_name) in [
         ("inbound", "INBOUND", "WS_IN"),

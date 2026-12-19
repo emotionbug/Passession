@@ -1,7 +1,6 @@
 mod daemon;
 mod hosts;
-mod hub;
-mod prompts;
+mod password;
 
 use super::{Context, option, output::Output, switch};
 use anyhow::{Result, ensure};
@@ -12,15 +11,12 @@ pub fn commands() -> Vec<Command> {
     vec![
         daemon::command(),
         hosts::command(),
-        hub::command(),
         // The original CLI offers config reload both here and as `daemon reload`.
         Command::new("reload").about("Reload config.json without restarting"),
         Command::new("onboard")
             .about("Configure and start the local daemon without terminal prompts")
             .arg(option("listen", "listen").conflicts_with("port"))
             .arg(option("port", "port"))
-            .arg(switch("relay", "relay").conflicts_with("no-relay"))
-            .arg(switch("no-relay", "no-relay"))
             .arg(switch("no-mcp", "no-mcp"))
             .arg(option("hostnames", "hostnames"))
             .arg(option("timeout", "timeout")),
@@ -34,7 +30,6 @@ pub async fn execute(
     let result = match path.first().copied() {
         Some("daemon") => daemon::execute(&path[1..], matches, context).await?,
         Some("host") => hosts::execute(&path[1..], matches, context).await?,
-        Some("hub") => hub::execute(&path[1..], matches, context).await?,
         Some("reload") => daemon::execute(&["reload"], matches, context).await?,
         Some("onboard") => daemon::onboard(matches, context).await?,
         _ => return Ok(None),

@@ -87,13 +87,6 @@ pub fn agent_deep_link_from_argv(argv: &[String]) -> Option<(String, String)> {
     argv.iter().find_map(|arg| parse_agent_deep_link(arg))
 }
 
-/// Original `pairingLinkFromScan`: only pairing links start an attempt.
-pub fn pairing_link_from_scan(data: &str) -> Option<String> {
-    let raw = data.trim();
-    (raw.contains("#offer=") || raw.contains("#connect=") || raw.starts_with("relay://"))
-        .then(|| raw.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,12 +104,5 @@ mod tests {
         assert_eq!(parse_agent_deep_link("psess://h:1/srv/agent/a"), None);
         assert_eq!(parse_agent_deep_link("psess://h/srv/session/a"), None);
         assert_eq!(parse_agent_deep_link("psess://h/srv/agent/%FF"), None);
-    }
-
-    #[test]
-    fn pairing_links_require_offer_connect_or_relay() {
-        assert!(pairing_link_from_scan(" https://x/#offer=abc ").is_some());
-        assert!(pairing_link_from_scan("relay://abc").is_some());
-        assert!(pairing_link_from_scan("https://example.com").is_none());
     }
 }

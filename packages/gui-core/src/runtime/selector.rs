@@ -566,7 +566,6 @@ impl Selector {
             expected_server_id: host.config.borrow()["expectedServerId"]
                 .as_str()
                 .map(str::to_owned),
-            protected_known: hosts::protected_known(core, connection),
             timeout: host_config::probe_connect_timeout(connection),
         };
         let selector_cancel = self.sockets.borrow().clone();

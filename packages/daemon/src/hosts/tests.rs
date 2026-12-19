@@ -73,7 +73,7 @@ async fn invalid_saved_connection_does_not_block_other_registrations() {
     let home = root.path().join("home");
     let app = AppState::new(home.clone(), root.path().into(), root.path().join("psess"));
     app.config
-        .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+        .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
         .await
         .unwrap();
     let row = |id: &str, connection: &str, enabled: bool| {
@@ -86,6 +86,7 @@ async fn invalid_saved_connection_does_not_block_other_registrations() {
         home.join("hosts.json"),
         serde_json::to_vec(&[
             row("broken", "127.0.0.1:0", true),
+            row("old", "relay://127.0.0.1:1/srv_one?key=secret", true),
             row("healthy", "127.0.0.1:6767", false),
         ])
         .unwrap(),
@@ -97,16 +98,26 @@ async fn invalid_saved_connection_does_not_block_other_registrations() {
     let service = &app.transport.hosts;
     let mut changes = service.inner.changes.subscribe();
     app.transport.start().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), changes.changed())
-        .await
-        .unwrap()
-        .unwrap();
-
-    let directory = service.list().await.unwrap();
-    assert_eq!(directory["hosts"][0]["status"], "error");
-    assert_eq!(directory["hosts"][0]["error"]["code"], "invalid_connection");
-    assert_eq!(directory["hosts"][1]["registrationId"], "healthy");
-    assert_eq!(directory["hosts"][1]["status"], "disabled");
+    let directory = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            changes.changed().await.unwrap();
+            let directory = service.list().await.unwrap();
+            let hosts = &directory["hosts"];
+            if hosts[0]["status"] == "error" && hosts[1]["status"] == "error" {
+                break directory;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for index in [0, 1] {
+        let host = &directory["hosts"][index];
+        assert_eq!(host["error"]["code"], "invalid_connection");
+        assert!(host["nextRetryAt"].is_null());
+        assert!(!host.to_string().contains("secret"));
+    }
+    assert_eq!(directory["hosts"][2]["registrationId"], "healthy");
+    assert_eq!(directory["hosts"][2]["status"], "disabled");
     app.transport.shutdown().await.unwrap();
 }
 
@@ -237,6 +248,10 @@ fn connection_grammar_hides_credentials_and_preserves_native_endpoints() {
         "host:0",
         "ws://user:secret@host/",
         "ssh://host?unknown=secret",
+        "relay://relay.example:443/srv_one?key=secret&ssl=true",
+        "wss://example.test/ws?role=client&serverId=srv_one&v=2",
+        "https://example.test/#connect=relay%3A%2F%2Fexample.test",
+        "https://example.test/#offer=secret",
     ] {
         let error = Target::parse(invalid).err().unwrap();
         assert_eq!(
@@ -253,22 +268,6 @@ fn connection_grammar_hides_credentials_and_preserves_native_endpoints() {
         Target::parse("pipe://\\\\.\\pipe\\psess").unwrap().endpoint,
         Endpoint::Socket { ipc: Some(_), .. }
     ));
-}
-#[test]
-fn relay_grammar_keeps_security_floor_and_defers_key_validation_to_connector() {
-    let target=Target::parse("relay://relay.example:443/srv_one?key=not-yet-a-key&security=protected&password=secret&ssl=true").unwrap();
-    assert_eq!(
-        target.security,
-        Some(("not-yet-a-key".into(), SecurityMode::Protected))
-    );
-    assert_eq!(target.password.as_deref(), Some("secret"));
-    assert_eq!(target.description, "relay://relay.example:443/srv_one");
-    let Endpoint::Socket { url, .. } = target.endpoint else {
-        panic!("socket expected")
-    };
-    assert!(url.starts_with("wss://"));
-    assert!(!url.contains("secret"));
-    assert!(!url.contains("key="));
     let ssh = Target::parse("ssh://host?daemonPort=6.767e3").unwrap();
     assert!(matches!(
         ssh.endpoint,
@@ -277,75 +276,4 @@ fn relay_grammar_keeps_security_floor_and_defers_key_validation_to_connector() {
             ..
         }
     ));
-}
-#[tokio::test]
-async fn protected_security_floor_is_durable_without_rewriting_registration_intent() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = isolated(directory.path());
-    let connection = "relay://relay.example:443/srv_remote?key=public-key&ssl=true";
-    let host = service
-        .add(
-            &json!({"connection":connection,"sourceKey":"persistent-intent"}),
-            "owner",
-        )
-        .await
-        .unwrap();
-    let id = host["registrationId"].as_str().unwrap();
-    service
-        .persist_protected_floor(id, &CancellationToken::new())
-        .await
-        .unwrap();
-    let saved: Value = serde_json::from_slice(
-        &tokio::fs::read(directory.path().join("hosts.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    validate_saved(&saved[0]).unwrap();
-    assert_eq!(saved[0]["connection"], connection);
-    assert_eq!(saved[0]["minimumSecurityMode"], "protected");
-    assert_eq!(
-        security_floor(&saved[0], &Target::parse(connection).unwrap()),
-        SecurityMode::Protected
-    );
-    service
-        .add(
-            &json!({"connection":connection,"sourceKey":"persistent-intent"}),
-            "owner",
-        )
-        .await
-        .unwrap();
-    let updated=service.update(id,&json!({"connection":"relay://relay.example:443/srv_new?key=new-key","replaceIdentity":true}),"owner",false).await.unwrap();
-    assert_eq!(updated["minimumSecurityMode"], "protected");
-    let target = Target::parse("relay://relay.example:443/srv_new?key=new-key").unwrap();
-    assert_eq!(security_floor(&updated, &target), SecurityMode::Protected);
-}
-#[tokio::test]
-async fn failed_security_floor_commit_is_not_published() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = isolated(directory.path());
-    let host = service
-        .add(&json!({"connection":"127.0.0.1:6767"}), "owner")
-        .await
-        .unwrap();
-    let id = host["registrationId"].as_str().unwrap();
-    tokio::fs::remove_file(directory.path().join("hosts.json"))
-        .await
-        .unwrap();
-    tokio::fs::create_dir(directory.path().join("hosts.json"))
-        .await
-        .unwrap();
-    let revision = *service.inner.changes.borrow();
-    assert!(
-        service
-            .persist_protected_floor(id, &CancellationToken::new())
-            .await
-            .is_err()
-    );
-    assert!(
-        service.inner.rows.read().unwrap()[0]
-            .get("minimumSecurityMode")
-            .is_none()
-    );
-    assert_eq!(*service.inner.changes.borrow(), revision);
 }

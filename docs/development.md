@@ -4,12 +4,12 @@
 
 - Python **3.11+**, standard library only, for `python3 xtask release` metadata, `cargo xtask release publish` and `python3 xtask maintenance acp-catalog`. Run `python3 xtask --help` for the available commands. No Python runtime is bundled with the app.
 
-- Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, `packages/makepad`), client/protocol/plugin/highlighting SDKs, relay and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
+- Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, `packages/makepad`), client/protocol/plugin/highlighting SDKs and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
 - Zig **0.15.2** on every target. `psess-terminal` links Ghostty's VT library, which the vendored `libghostty-vt-sys` build script compiles with `zig build` (`packages/terminal/vendor/VENDORED.md`). Put `zig` on `PATH` or set `ZIG` to the executable; `xtask` build commands stop before compiling when it is missing or outside Ghostty's accepted range (0.15.x, patch 2 or newer). A cold build `git clone`s Ghostty at the pinned commit into Cargo's `OUT_DIR` and lets Zig fetch Ghostty's package dependencies, so it needs network access. Offline, set `GHOSTTY_SOURCE_DIR` to a checkout of that commit and `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-populated Zig package directory (passed to `zig build --system`).
 - Go **1.27.5** for native GUI bundles' embedded libtailscale engine; daemon-only builds do not require Go. Put it on `PATH` or set `GO` to its executable. `packages/tailnet/native/go.mod`, `go.sum` and `UPSTREAM.json` pin the toolchain, dependency graph and maintained upstream source; builds reject another Go version and never rewrite the module graph.
 - Node, npm, Flutter/Dart and a TypeScript compiler are not PSESS build prerequisites. Separately installed agent CLIs retain their own runtime requirements.
 - Linux desktop: `pkg-config` and the X11, Xcursor, GLX/EGL, ALSA and PulseAudio development packages Makepad links (Ubuntu: `libx11-dev libxcursor-dev libglx-dev libgl-dev libegl-dev libasound2-dev libpulse-dev`), and `patchelf`: `build-gui` rewrites the RPATHs of the bundled daemon runtime. Wayland loads `libwayland-client0 libwayland-egl1 libxkbcommon0` at runtime. Native file dialogs use the XDG portal over D-Bus. Packaging adds `dpkg-dev`, `xdg-utils` and the runtime-loaded `libxss1 libsm6 libice6 libfontconfig1`.
-  - Wayland sessions prefer native windows, including when XWayland also supplies `DISPLAY`. If the Wayland connection or EGL setup fails before launch, the client can fall back to X11. Use `PSESS_LINUX_BACKEND=wayland` or `PSESS_LINUX_BACKEND=x11` to force one backend. X11 sessions and the Studio stdin loop keep X11.
+  - Wayland sessions prefer native windows, including when XWayland also supplies `DISPLAY`. If the Wayland connection or EGL setup fails before launch, the client can fall back to X11. Use `PSESS_LINUX_BACKEND=wayland` or `PSESS_LINUX_BACKEND=x11` to force one backend. X11 sessions and the Studio stdin loop keep X11. When the compositor does not supply window decorations, Winit’s basic client-side frame supplies window buttons and resizing, without an Adwaita theme or text title.
   - To see Hangul while composing, enable the desktop's input method (Wayland text-input-v3, or an XIM server with preedit callbacks on X11). On X11 start the input method before the client and set `XMODIFIERS` to its server, for example `@im=ibus`. Check `ㅎ → 하 → 한` before committing, then `한글` without duplicated syllables. In the desktop chat composer, press Shift+Enter while the last syllable is marked: it should stay on the first line. Type another syllable and press Enter once to send both lines. Native Wayland shows plain questions instead of embedded X11 WebKit forms.
 - macOS: Xcode command-line tools (`clang`, `codesign`, `iconutil`). iOS also needs full Xcode (`actool`, `devicectl`, `simctl`) and `rustup target add aarch64-apple-ios` (plus `aarch64-apple-ios-sim` for simulators). Simulator builds need an Apple-silicon Mac: Ghostty ships no x86_64 simulator library.
 - Windows: Visual Studio C++ tools (MSVC linker, `rc.exe`, CRT redistributable); NSIS for installers.
@@ -47,6 +47,14 @@ cargo xtask build-web                   # browser client bundle in .dev/build/we
 For direct Rust iteration, `cargo build --locked -p psess-daemon --bin psess` compiles the executable. Use `cargo xtask build-daemon` when the run also needs staged skills, native runtime assets or packaging provenance. Cargo-only compilation is not a complete distributable runtime.
 
 `cargo run -p psess-gui --bin psess-sessions` runs the client from the source tree: Makepad then loads fonts and icons from each crate's `resources/` directory through absolute build paths. `cargo xtask dev app` instead runs the staged bundle exactly as it is packaged (resources under `makepad/`, bundled daemon runtime), so packaging mistakes show up in development.
+
+`psess-gui` enables `highlight-full` by default. To compile just the Rust and Markdown grammars for a local GUI build, run:
+
+```sh
+cargo build -p psess-gui --no-default-features --features highlight-rust,highlight-markdown
+```
+
+Other packs are `highlight-javascript`, `highlight-web`, `highlight-native`, `highlight-data`, `highlight-apps`, `highlight-scripts` and `highlight-go`. Cargo combines features across dependencies, so select just the GUI package for a reduced build.
 
 `cargo xtask build-daemon` and `cargo xtask dev app` default to `dev-fast`: optimization level 1, incremental compilation, 256 codegen units and no LTO. Use `build-daemon --profile debug` or `dev app --profile debug` for unoptimized debugging. `build-gui` still defaults to `release`; `--profile dev-fast` selects the iterative profile explicitly. Dev and test builds retain line information for workspace code but omit dependency debug information, except for Ghostty to preserve Zig safety checks. Release keeps thin LTO with one codegen unit per crate, except four for the daemon and GUI crates. None of these profiles grants publication identity: `PSESS_NATIVE_RELEASE=1` remains a separate validated choice; see [release](release.md).
 
@@ -91,7 +99,7 @@ The desktop `--run` launcher fixes its development home to this checkout's `.dev
 
 `PSESS_NODE_ENV=development` is a retained configuration name used for development-only provider behavior; it does not switch the daemon implementation to Node.
 
-A mobile emulator's `localhost` is not the development machine. On an Android AVD use `10.0.2.2:6768` and a reachable daemon listen address, or an explicitly configured ADB reverse tunnel. Physical devices need a reachable LAN/VPN/relay endpoint and the matching password. See [Android](android.md).
+A mobile emulator's `localhost` is not the development machine. On an Android AVD use `10.0.2.2:6768` and a reachable daemon listen address, or an explicitly configured ADB reverse tunnel. Physical devices need a reachable LAN or VPN endpoint and the matching password. See [Android](android.md).
 
 ## Native builds
 
@@ -149,7 +157,7 @@ Completed discovery invalidates synchronous and asynchronous layouts, typography
 - Embedded Tailscale: `packages/tailnet` (Rust lifecycle, portable Go/C engine, maintained tsnet source and encrypted state), OS credential providers in `packages/gui-platform`, transport and host policy in `packages/client` and `packages/gui-core`.
 - Terminal emulation: `packages/terminal` (`psess-terminal`, Ghostty VT for daemon screens, terminal tabs and logs) and its vendored `libghostty-vt-sys` build-script patch under `vendor/`.
 - Native build, packaging and release: `xtask/src`; packaging resources and the Android Gradle project: `packaging/`.
-- Rust SDKs: `packages/client`, `packages/protocol`, `packages/plugin`, `packages/highlight`; relay: `packages/relay`.
+- Rust SDKs: `packages/client`, `packages/protocol`, `packages/plugin`, `packages/highlight`.
 
 Use Rust instrumentation for daemon and client work. Browser/CDP and React profilers do not profile the native client. A development mock provider can test controlled UI states but is not evidence of real provider interoperability.
 

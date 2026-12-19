@@ -64,7 +64,7 @@ nav: 常用工作流
 
 ## 在另一台机器上工作 {#work-on-another-machine}
 
-用 [`psess --host A host add …`](/docs/cli#connected-hosts) 把目标注册到运行主 Agent 的 daemon，然后[启用 PSESS 工具注入](/docs/orchestration#get-started)。应用中保存的主机只是客户端连接，不是 daemon 对等连接。[Hub](/docs/hub) 是独立的服务，这个工作流不需要 Hub。检出目录必须存在于目标端；新建会话所用的 Provider 和模型也必须在目标端可用。
+用 [`psess --host A host add …`](/docs/cli#connected-hosts) 把目标注册到运行主 Agent 的 daemon，然后[启用 PSESS 工具注入](/docs/orchestration#get-started)。应用中保存的主机只是客户端连接，不是 daemon 对等连接。检出目录必须存在于目标端；新建会话所用的 Provider 和模型也必须在目标端可用。
 
 > 在已连接的 build-box daemon 上继续调查 /srv/checkouts/parser 中的解析器构建问题。如果已有合适的会话就复用，否则用 codex/gpt-5.4 在该目录下创建新的子 Agent。调查失败原因，不要修改文件。
 

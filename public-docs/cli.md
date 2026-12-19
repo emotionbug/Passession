@@ -69,7 +69,7 @@ A completed query exits with status `0`, including when individual reports are u
 ## Connected hosts
 
 `--host` selects the daemon whose peer registrations you manage. It does not change the app's
-saved connections or enroll a daemon with Hub. Manage a registration by `registrationId`; agents
+saved connections. Manage a registration by `registrationId`; agents
 select the destination by its learned `serverId` through `list_connected_daemons`.
 
 ```sh
@@ -83,7 +83,7 @@ psess --host localhost:6767 host enable hst_123
 psess --host localhost:6767 host rm hst_123
 ```
 
-Add accepts TCP/host-and-port, `ws://`/`wss://`, local socket/pipe, SSH, and relay/pairing URLs.
+`add` accepts `host:port`, `tcp://`, `ws://`, `wss://`, a local socket or pipe, or an SSH URI.
 SSH connects to an already running daemon. Add `?password=...` to an SSH URI when that daemon requires a password (`&password=...` after `daemonPort`). Unreachable targets remain saved and retry automatically.
 `ls` includes disabled and failed hosts. `inspect` includes safe connection details and recovery guidance.
 JSON output never includes connection credentials.
@@ -344,7 +344,6 @@ Define an instance once, then start its saved configuration:
 
 ```bash
 psess daemon config set daemon.listen 127.0.0.1:6799 --home ~/psess-test
-psess daemon config set daemon.relay.enabled false --home ~/psess-test
 psess daemon start --home ~/psess-test
 psess project ls --home ~/psess-test
 psess daemon restart --home ~/psess-test
@@ -397,7 +396,7 @@ and restart the daemon to turn it off for that home.
 
 `reload` validates the file, applies runtime-safe changes, and reports `appliedPaths`, `restartRequiredPaths`, and `overrideControlledPaths`. It never implicitly restarts. Use `--json` or `--format yaml` for structured results. An older host lacking the capability reports that it needs an update.
 
-The root aliases `start`, `status`, `restart`, `reload`, and `pair` use the same commands as `daemon`. Root `run` and `stop` remain agent operations.
+The root aliases `start`, `status`, `restart`, and `reload` use the same commands as `daemon`. Root `run` and `stop` remain agent operations.
 
 ### Durable updates
 
@@ -487,7 +486,7 @@ It does not copy or restore the user's chat/receipt database.
 Use environment overrides with the foreground deployment command:
 
 ```bash
-PSESS_LISTEN=127.0.0.1:6799 PSESS_RELAY_ENABLED=false psess daemon run --home ~/psess-test
+PSESS_LISTEN=127.0.0.1:6799 psess daemon run --home ~/psess-test
 ```
 
 It stays attached until the supervisor exits or you cancel, without a readiness timeout. Worker restart retains these launch inputs. Stop and relaunch the deployment to change them. If the home already has a live supervisor, `run` returns `already_running` without owning or launching a foreground process.
@@ -495,7 +494,7 @@ It stays attached until the supervisor exits or you cancel, without a readiness 
 Add `--no-tray` to `daemon run` to disable the icon for that launch without
 changing the persisted `daemon.tray` setting.
 
-Managed `start` ignores inherited daemon-setting overrides, including `PORT`, `PSESS_LISTEN`, and relay settings. It preserves provider credentials and executable/runtime controls. `start --foreground` is removed; use `daemon run`. Former start/restart configuration flags such as `--port` and `--no-relay` fail before side effects; use the corresponding persisted setting. `--web-ui` is obsolete and has no native replacement. See [configuration edits](/docs/configuration#apply-changes).
+Managed `start` ignores inherited daemon-setting overrides, including `PORT` and `PSESS_LISTEN`. It preserves provider credentials and executable/runtime controls. `start --foreground` is removed; use `daemon run`. Former start/restart configuration flags such as `--port` fail before side effects; use the corresponding persisted setting. `--web-ui` is obsolete and has no native replacement. See [configuration edits](/docs/configuration#apply-changes).
 
 ### Select one daemon
 
@@ -510,64 +509,18 @@ Every daemon-connected CLI command accepts global `--home` or `--host`, before o
 | Both environment selectors, without a flag | `TARGET_AMBIGUOUS`                                     |
 | Neither                                    | Default local home, `~/.psess`                         |
 
-Local-only `start`, `daemon run`, `config`, `onboard`, and `set-password` reject explicit `--host` and ignore `PSESS_HOST`. Endpoint operations retain TCP, Unix socket, Windows pipe, SSH, and pairing-offer transports. A host-side CLI controlling a container needs `--host` or `PSESS_HOST`.
-
-## Hub
-
-```bash
-psess hub login [url]          # Approve and store organization-scoped CLI access
-psess hub init                 # Create and optionally deploy a starter trigger here
-psess hub connect [url]        # Enroll this daemon using CLI access
-psess hub projects             # List legacy projects in the authenticated organization
-psess hub status               # Show the current Hub relationship
-psess hub permissions list     # Show what this Hub may do on this daemon
-psess hub permissions grant hub.execute    # Let Hub automations run agents here
-psess hub permissions revoke hub.execute   # Take it back
-psess hub disconnect           # End it
-psess hub deploy               # Validate and install .psess/triggers/*.yml
-psess hub deploy --dry-run     # Validate without installing
-psess hub deploy -p <project>   # Deploy an existing legacy project bundle
-psess hub logout               # Remove the active stored CLI login
-```
-
-Run deploy from the repository root. By default it reads every direct `.psess/triggers/*.yml` file in deterministic path order. It validates all triggers before installing them one at a time. If an installation fails after earlier ones succeeded, the error lists the installed files. `--dry-run` only validates; it does not create or activate revisions.
-
-Pass `-p, --project <slug>` for an existing legacy bundle: `.psess/hub.yml`, direct `.psess/workflows/*.yml` files, and referenced workflow partials. See [Deploy from the CLI](/docs/hub/configuration#deploy-from-the-cli).
-
-`login` opens the Hub approval page and stores a durable organization-scoped CLI credential under `PSESS_HOME`. In an interactive terminal it offers to connect this daemon, then separately asks whether to allow Hub automations to run agents. Connection defaults to yes; execution permission defaults to no. It then links to Hub's **Triggers** page and prints `psess hub init` for setup as code. `--json` and non-TTY login remain login-only and never prompt. The stored login is separate from the daemon relationship created by `connect`.
-
-`init` requires a TTY. It signs in and connects the daemon as needed, then lists the organization's app connections that can back a starter trigger. One usable connection is selected automatically; with several, you choose a **Trigger connection**. If none is ready, setup sends you to **Hub → Apps** and stops before selecting an agent or writing files.
-
-Setup asks which agent provider, model, and mode to run. Providers must be enabled and expose both a selectable model and an execution mode. Suggested model and mode entries are the daemon's defaults; a mode is still selected explicitly when there is no default. Hub validates the choice against the daemon before deploying, and accepts only Claude, Codex, and OpenCode for its unattended runs. `deploy` applies the same checks, so it needs the named daemon connected. Setup then asks for the identity allowed to trigger the bot: a GitHub username, Slack member ID, or Discord user ID. It validates the trigger, writes `.psess/triggers/<provider>-help.yml`, and asks whether to deploy. Replacing that file requires confirmation; existing legacy bundles and other trigger files are preserved. See the [generated starter trigger](/docs/hub/configuration#generated-starter-trigger).
-
-Interactive logout checks the same-origin daemon relationship and asks whether to disconnect before deleting the login. Declining removes only the login. JSON and noninteractive logout never prompt or disconnect implicitly; `--disconnect-daemon` is the explicit automation path, and `--force` applies to that daemon disconnection. If a requested disconnection fails, the login is preserved.
-
-Every command resolves and normalizes its destination before Hub or daemon work. Origin precedence is an explicit command origin or `--hub`, then `PSESS_HUB_URL`, then the active stored login origin, then the hosted default `https://hub.paseo.sh`. The hosted default never overrides an active login. Credential precedence is `--api-key <secret>`, then `PSESS_HUB_API_KEY`, then a stored login for the exact resolved origin. A stored credential is never sent to a different origin. API keys passed through flags or the environment are not stored.
-
-Human output reports the resolved destination before each action. JSON output keeps stdout machine-readable and includes the normalized Hub origin. Bundle diagnostics identify paths without printing configuration contents or credentials.
-
-See [Daemons in Hub](/docs/hub/daemons), [Hub configuration](/docs/hub/configuration), and the [Hub public API](/docs/hub/api).
+Local-only `start`, `daemon run`, `config`, `onboard`, and `set-password` reject explicit `--host` and ignore `PSESS_HOST`. Endpoint operations retain TCP, WebSocket, Unix socket, Windows pipe, and SSH transports. A host-side CLI controlling a container needs `--host` or `PSESS_HOST`.
 
 ## Connecting to a remote daemon
 
-The global `--host` option accepts either a local target (`host:port`, a unix socket, or a Windows pipe) or a pairing offer URL, the same `https://app.paseo.sh/#offer=...` link the mobile app uses for QR pairing. With an offer URL the CLI connects through the PSESS relay with end-to-end encryption, so you can drive a daemon on another machine without exposing it to the network.
-
-Get an offer URL from the daemon you want to control:
+Use `--host` to connect to a running daemon. For remote access, use SSH from a machine with a working OpenSSH key or agent, `wss://` through a trusted TLS endpoint, or a private VPN such as Tailscale. Set a daemon password before enabling remote access and supply it with `PSESS_PASSWORD` when required. For setup, see [Connectivity](/docs/connectivity).
 
 ```bash
-psess daemon pair          # prints the QR and link when relay is enabled
-psess daemon pair --relay  # enables relay without prompting
-psess daemon pair --json   # structured output; never prompts
+psess --host ssh://user@workstation ls
+psess --host wss://daemon.example/ws run --cwd /srv/project "fix the failing tests"
 ```
 
-Relay is off for new installations. A disabled relay returns a `RELAY_DISABLED` error; pass `--relay` to provide explicit consent. For a stopped home, pairing is labelled offline; `--relay` saves relay enablement and the offer includes a start instruction. A live but unreachable home never falls back to an offline identity. Relay pairing is end-to-end encrypted. See [Security](/docs/security).
-
-Use it from anywhere:
-
-```bash
-psess --host 'https://app.paseo.sh/#offer=eyJ2IjoyLC...' ls
-psess --host "$OFFER_URL" run "fix the failing tests"
-```
+`host:port`, `tcp://` and `ws://` do not provide encryption by default. Keep plain connections on loopback or a trusted private network. Local clients can also use a Unix socket or Windows named pipe.
 
 You can also set it once via `PSESS_HOST` instead of passing `--host` on every command. An explicit flag overrides the environment variable.
 
@@ -610,7 +563,7 @@ psess ls -q                    # IDs only (quiet)
 
 ## Global options
 
-- `--host <target>`, connect to a different daemon (`host:port`, unix socket, or `https://app.paseo.sh/#offer=...` for relay). See [Connecting to a remote daemon](#connecting-to-a-remote-daemon).
+- `--host <target>`, select a daemon by `host:port`, `tcp://`, `ws://`, `wss://`, SSH, Unix socket or Windows named pipe. See [Connecting to a remote daemon](#connecting-to-a-remote-daemon).
 - `--json`, JSON output
 - `-q, --quiet`, minimal output
 - `--no-color`, disable colors

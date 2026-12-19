@@ -258,7 +258,7 @@ impl AgentManager {
         } else {
             None
         };
-        let operator = matches!(text(actor, "kind"), Some("owner" | "hub"))
+        let operator = actor["kind"] == "owner"
             && input.get("source").is_none()
             && text(&input, "sourceAgentId").is_none();
         let message_id = text(&input, "messageId")
@@ -2468,7 +2468,7 @@ pub(super) mod tests {
             std::env::current_exe()?,
         );
         app.config
-            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
             .await?;
         app.transport.prepare().await?;
         let manager = &app.agents;
@@ -3525,7 +3525,7 @@ pub(super) mod tests {
             std::env::current_exe()?,
         );
         app.config
-            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
             .await?;
         app.transport.prepare().await?;
         let manager = &app.agents;
@@ -3886,7 +3886,7 @@ pub(super) mod tests {
             let cancel = cancel.clone();
             async move {
                 app.transport
-                    .run_channel(inbound, outbound, cancel, Some(Admission::owner()))
+                    .run_channel(inbound, outbound, cancel, Admission::owner())
                     .await
             }
         });

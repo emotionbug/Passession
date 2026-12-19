@@ -9,11 +9,13 @@ pub mod helpers;
 pub mod plugin_ui;
 pub mod providers;
 pub mod routing;
+mod terminal_state;
 pub mod timeline;
+#[cfg(feature = "schema-validation")]
 pub mod wire;
 pub mod workflows;
 
-/// Direct daemon WebSocket message limit; relay encryption has its own limit.
+/// Direct daemon WebSocket message limit; encrypted records have their own limit.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 /// Per file, across all binary frames. This is not a per-message allowance.
 pub const FILE_UPLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;

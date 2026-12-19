@@ -11,9 +11,7 @@ principal -> grants
     `-- opens a session with equal or narrower authority
 ```
 
-A principal is the durable identity the daemon authorizes. A credential proves that a device or service represents it. Keep them separate so you can rotate credentials, attach more than one device, and revoke a Hub user without inventing daemon user accounts.
-
-A pairing invitation is neither. It is an expiring, single-use exchange that creates a principal and credential with the permissions selected by its issuer.
+A principal is the durable identity the daemon authorizes. A credential proves that a device or service represents it. Keeping the two separate lets you rotate credentials without changing grants.
 
 ## Permissions
 
@@ -21,13 +19,12 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 | ------------------- | -------------------------------------------------------------------------- |
 | `daemon.read`       | Daemon status, diagnostics, configuration, and provider information        |
 | `daemon.manage`     | Restart, update, configuration changes, providers, skills, and plugins     |
-| `tunnel.manage`     | Relay, Hub, service tunnel, and public endpoint relationships              |
-| `access.manage`     | Pairing invitations, principals, credentials, grants, and revocation       |
+| `tunnel.manage`     | Connected hosts, service tunnels, and public endpoints                    |
+| `access.manage`     | Principals, credentials, grants, and revocation                           |
 | `workspace.read`    | Projects, workspaces, agents, timelines, files, diffs, and terminal output |
 | `workspace.write`   | Prompts, agent control, files, terminals, git operations, and scripts      |
 | `workspace.manage`  | Create, rename, archive, and remove projects and workspaces                |
 | `automation.manage` | Schedules, heartbeats, and loops                                           |
-| `hub.execute`       | Agent lifecycle, workspace titling, observation, and recovery              |
 
 Agents and terminals use workspace authority. Both can execute code and mutate the workspace, so separate write permissions would claim an isolation boundary the daemon cannot enforce.
 
@@ -62,11 +59,3 @@ type Grant = {
 A delegating principal can grant only authority it already possesses. A session may attenuate its principal's grants but cannot widen them.
 
 Workspace-scoped grants require every resource-bearing operation and outbound observation to enforce the same workspace boundary. File operations currently accept paths outside `cwd`, so they must gain resource enforcement before workspace-specific access ships.
-
-## Hub
-
-The Hub authenticates as a service principal. Its locally selected grants decide whether it may execute agents, manage the daemon, manage tunnels, or manage access.
-
-Hub user and role identifiers remain opaque external subjects. The Hub may create and revoke linked daemon principals when granted `access.manage`; the daemon does not interpret accounts, organizations, or roles.
-
-Hub enrollment and permission updates exchange these semantic permissions directly. Relationships never persist or emit transport scopes as authority; a stored relationship record without semantic permissions is quarantined at load and grants nothing.

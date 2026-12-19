@@ -13,7 +13,7 @@ rust-version = "1.100"
 
 [dependencies]
 psess-client = { path = "../psess/packages/client" }
-psess-protocol = { path = "../psess/packages/protocol" }
+psess-protocol = { path = "../psess/packages/protocol", default-features = false }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
@@ -80,4 +80,4 @@ Run your application with `cargo run`; this may create real provider work and in
 - [Agents](agents.md): follow-ups, labels, parentage, structured output.
 - [Sessions and directories](workspaces.md): local placement, internal ownership and terminals.
 - [Events](events.md): owned subscriptions and history repair.
-- [Reference](reference.md): authentication, relay, SSH and protocol APIs.
+- [Reference](reference.md): authentication, SSH and protocol APIs.

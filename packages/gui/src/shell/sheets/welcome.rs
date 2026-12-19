@@ -30,40 +30,23 @@ struct Action {
     primary: bool,
 }
 
-/// Mobile: Scan QR code (primary, when the camera scanner exists), Direct connection, Paste
-/// pairing link. Desktop: Direct connection (primary), Remote SSH, Paste pairing link.
 fn actions() -> Vec<Action> {
-    let scan = MOBILE && psess_gui_platform::platform().is_some_and(|h| h.capabilities().qr_scan);
     let desktop = !cfg!(target_arch = "wasm32") && (platform::desktop_host() || !MOBILE);
     let mut actions = Vec::new();
-    if scan {
-        actions.push(Action {
-            id: "scan",
-            label: tr("pairing.connectionMethods.scanQr.title"),
-            icon: "qr-code",
-            primary: true,
-        });
-    }
     actions.push(Action {
         id: "direct",
-        label: tr("pairing.connectionMethods.direct.title"),
+        label: tr("hostConnection.connectionMethods.direct.title"),
         icon: "link-2",
-        primary: !scan,
+        primary: true,
     });
     if desktop {
         actions.push(Action {
             id: "ssh",
-            label: tr("pairing.connectionMethods.remoteSsh.title"),
+            label: tr("hostConnection.connectionMethods.remoteSsh.title"),
             icon: "terminal",
             primary: false,
         });
     }
-    actions.push(Action {
-        id: "link",
-        label: tr("pairing.connectionMethods.pasteLink.title"),
-        icon: "clipboard-paste",
-        primary: false,
-    });
     actions
 }
 
@@ -499,10 +482,10 @@ pub fn click(shell: &mut PsessShell, cx: &mut Cx, _ui: &mut UiContext, id: &str)
         "daemonconnect" => _ui.core.connect_local_daemon(),
         #[cfg(not(target_arch = "wasm32"))]
         "daemonsettings" => crate::shell::commands::open_settings(shell, cx, None, "local-daemon"),
-        "scan" | "direct" | "ssh" | "link" => {
+        "direct" | "ssh" => {
             // One connection flow at a time (Flutter `_busy`).
             if shell.data.overlays.stack.is_empty() {
-                crate::shell::sheets::host_dialog::open_flow(shell, cx, Some(id), None, None);
+                crate::shell::sheets::host_dialog::open_flow(shell, cx, Some(id), None);
             }
         }
         _ => {}

@@ -1,20 +1,32 @@
 ---
 title: 连接
-description: 通过 SSH、中继或 Tailscale 把 PSESS 客户端连接到你的 daemon。
+description: 在本机或通过 SSH、私有网络或 Tailscale 将 PSESS 客户端直接连接到 daemon。
 nav: 连接
 ---
 
 # 连接 {#connectivity}
 
-原生客户端连接桌面电脑或服务器上的 Rust daemon。Linux、macOS、Windows 客户端可使用本地 daemon 或远程主机；Android、iOS 仅作为远程客户端。桌面端和 Rust CLI 可通过 SSH 隧道连接；移动端可使用加密中继或 Tailscale 直连。daemon 不提供 Web 产品客户端。
+原生客户端直接连接桌面电脑或服务器上的 Rust daemon。Linux、macOS、Windows 客户端可使用本地 daemon 或远程主机；Android、iOS 仅作为远程客户端。桌面端和 CLI 还可通过 SSH 隧道连接。
 
 在 daemon 主机使用 `psess onboard` 显式设置，然后运行 `psess daemon start` 和 `psess daemon status`。直接运行 `psess` 打开聊天。普通运行端口为 `6767`；仓库开发默认使用 `.dev/psess-home` 和 `6768`。此次原生迁移尚未发布，本地构建说明见[更新](/docs/updates)。
 
-应用保存的连接用于让客户端访问 daemon，不会为[跨 daemon 委派](/docs/cli#connected-hosts)注册对等连接。通过 GitHub、Slack 和 Discord 事件启动 Agent 的 [Hub](/docs/hub) 是另一项独立的服务。
+应用保存的连接用于让客户端访问 daemon，不会为[跨 daemon 委派](/docs/cli#connected-hosts)注册对等连接。
 
+- [直接连接](#direct-connection)
 - [SSH](#ssh)
-- [PSESS 中继](#psess-relay)
 - [Tailscale](#tailscale)
+
+## 直接连接 {#direct-connection}
+
+在同一台电脑上，保留默认监听地址 `127.0.0.1:6767` 即可。CLI 和 Rust SDK 还支持本地 Unix 套接字和 Windows 命名管道。
+
+要从另一台设备连接：
+
+1. 在 daemon 所在的电脑上[设置密码](/docs/configuration#password-authentication)，把 `daemon.listen` 设为该电脑的局域网或 VPN 地址及端口，重启 daemon。用防火墙限制访问。手机无法访问只绑定到电脑回环地址的服务。
+2. 在应用中打开 **设置 → 添加主机 → 直接连接**。普通局域网或系统 VPN 选择 **普通**；使用应用内置的网络节点时，见下文 [Tailscale](#tailscale)。
+3. 输入 daemon 的可达地址、端口和密码。仅在端点支持 TLS 时（例如通过可信反向代理转发 WebSocket 升级请求）启用 TLS，然后选择 **连接**。
+
+CLI 接受 `host:port`、`tcp://`、`ws://` 和 `wss://` 端点，例如 `psess --host wss://daemon.example/ws ls`。密码只控制访问，不会加密流量。在不可信网络上请使用 SSH、WSS 或加密 VPN。不要将明文监听端口暴露到公网。
 
 ## SSH {#ssh}
 
@@ -49,31 +61,9 @@ psess --host 'ssh://user@host?daemonPort=7777' ls -a
 
 如果远程 daemon 设置了密码，请在 **守护进程密码** 中输入；它会随主机一起保存，并在每次连接时发送，与直连的密码一样。SSH 登录本身仍然基于密钥，PSESS 从不提示输入 SSH 密码。
 
-## PSESS 中继 {#psess-relay}
-
-中继无需 Tailscale、端口转发或网络配置即可工作。流量是端到端加密的。
-
-在你启用之前，中继是关闭的。
-
-### 在 PSESS 桌面端启用中继 {#enable-relay-from-psess-desktop}
-
-1. 打开 **设置 → 你的主机 → Daemon 服务器**，在 **配对与中继** 下选择 **显示二维码**。
-2. 选择 **启用中继**。
-3. 用手机上的 PSESS 扫描二维码，或者复制配对链接并粘贴到手机应用中。
-
-### 在 CLI 中启用中继 {#enable-relay-from-the-cli}
-
-运行：
-
-```bash
-psess daemon pair
-```
-
-在提示时确认。PSESS 会打印二维码和配对链接。用手机上的 PSESS 扫描二维码，或在手机应用中选择 **粘贴配对链接**。
-
 ## Tailscale {#tailscale}
 
-在 daemon 所在的机器和你的手机上安装 [Tailscale](https://tailscale.com/download)，并在两台设备上登录同一个 tailnet。
+在 daemon 所在的电脑上安装 [Tailscale](https://tailscale.com/download)，并登录你的 tailnet。手机可使用应用内置的 Tailscale 节点，不会改变系统路由或其他应用的网络连接。
 
 ### 1. 找到 daemon 机器的 Tailscale IP {#1-find-the-daemon-machines-tailscale-ip}
 
@@ -101,7 +91,7 @@ tailscale ip -4
 
 保留文件中已有的其他设置。如果文件中已有 `daemon` 对象，请把 `listen` 加到该对象中。
 
-如需用密码限制访问，请参见[密码认证](/docs/configuration#password-authentication)。
+重启前请[设置 daemon 密码](/docs/configuration#password-authentication)。
 
 重启 daemon：
 
@@ -113,13 +103,11 @@ psess daemon restart
 
 ### 3. 连接手机应用 {#3-connect-the-phone-app}
 
-1. 在手机上连接 Tailscale。
-2. 打开 PSESS，进入 **设置 → 添加主机 → 直接连接**。
-3. 在 **Host** 中输入 Tailscale IP。
-4. 在 **端口** 中输入 `6767`。
-5. 保持 **使用 SSL** 关闭，然后选择 **连接**。
+1. 在 **设置 → Tailscale** 启用内置 Tailscale，选择浏览器登录，批准设备并返回应用刷新状态。
+2. 打开 **设置 → 添加主机 → 直接连接**，将连接网络设为 **内置 Tailscale**。
+3. 输入 daemon 的 Tailscale IP 或 MagicDNS 名称、端口 `6767` 和密码。仅在端点支持 TLS 时启用 TLS，然后选择 **连接**。确保 tailnet 访问规则和主机防火墙允许该节点访问此端口。
 
-如果该主机已经通过中继配对过，PSESS 会把直连添加到同一个主机上。
+内置模式仅用于选定主机的 `ws://` 和 `wss://` 直连，不支持 SSH 或本地 IPC。连接失败时不会退回普通网络。如使用系统安装的 Tailscale，请选择 **普通** 模式。
 
 ## 故障排查 {#troubleshooting}
 

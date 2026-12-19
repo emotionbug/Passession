@@ -29,7 +29,7 @@ Establish two facts:
    - **Docker:** the daemon, its home, provider CLIs, credentials, and code mounts live in the container runtime.
 2. **How the affected client reaches it**
    - same-machine local connection
-   - relay connection
+   - SSH tunnel from the desktop app or CLI
    - direct LAN, VPN, or Tailscale connection
    - daemon-served web UI
 
@@ -73,7 +73,7 @@ Use these defaults on the machine where the daemon or Desktop app actually runs.
 - Linux desktop log: `~/.config/PSESS/logs/main.log`
 - Windows desktop log: `%APPDATA%\PSESS\logs\main.log`
 
-Substitute the status-reported `PSESS_HOME` for `~/.psess`. In the official Docker image, the default is `/home/psess/.psess`; its host path depends on the volume mount, and container stdout is available through Docker. Desktop app logs describe the Desktop process; daemon logs describe the selected daemon. Read the narrowest useful slice and redact credentials, pairing offers, tokens, passwords, and user code before sharing logs.
+Substitute the status-reported `PSESS_HOME` for `~/.psess`. In the official Docker image, the default is `/home/psess/.psess`; its host path depends on the volume mount, and container stdout is available through Docker. Desktop app logs describe the Desktop process; daemon logs describe the selected daemon. Read the narrowest useful slice and redact credentials, connection URLs, tokens, passwords, and user code before sharing logs.
 
 If diagnosing the bundled daemon on a computer with PSESS Desktop installed, but `psess` is not on `PATH`, the bundled CLI is at:
 

@@ -46,7 +46,7 @@ final class PsessNotifications {
      * Reopens the one MainActivity to navigate. NEW_TASK brings the package task
      * forward; CLEAR_TOP with SINGLE_TOP finishes whatever sits above MainActivity
      * and delivers to the existing instance through onNewIntent. Unlike the
-     * launcher, it therefore closes an open picker, chooser or camera.
+     * launcher, it therefore closes an open picker or chooser.
      */
     static Intent openApp(Context context) {
         return launcher(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK

@@ -67,7 +67,7 @@ async fn start_daemon(name: &str) -> Result<Arc<AppState>> {
     let app = AppState::new(root.join("daemon"), root, std::env::current_exe()?);
     app.config
         .initialize_with_overrides(&json!({
-            "listen":"127.0.0.1:0", "relayEnabled":false,
+            "listen":"127.0.0.1:0",
             "mcpEnabled":true, "mcpInjectIntoAgents":true
         }))
         .await?;

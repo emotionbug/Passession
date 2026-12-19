@@ -8,8 +8,8 @@
 //! Reuse [`Highlighter`] to cache parsers. [`highlight_code_in_steps`] delivers a
 //! preview and bounded line batches. Parsing runs on a native worker or on the
 //! caller's thread on WebAssembly. It does not parse each line in isolation.
-//! Unknown extensions are plain text; a supported parser failure is an error,
-//! never a silent plain-text fallback.
+//! Unknown extensions and languages omitted at build time are plain text.
+//! A failure in an enabled parser is an error, never a plain-text fallback.
 //!
 //! Grammars and injection queries are compiled from published native sources by
 //! Cargo. There is no JavaScript runtime, grammar generator, or network access at
@@ -18,9 +18,14 @@
 mod highlighter;
 mod languages;
 mod themes;
+#[cfg(feature = "web")]
 mod vue;
 
+#[cfg(feature = "parser")]
 pub use arborium::advanced::CompiledGrammar as Parser;
+#[cfg(not(feature = "parser"))]
+/// No grammar can be returned when all parsers are disabled.
+pub type Parser = std::convert::Infallible;
 pub use highlighter::{
     Error, HighlightStep, HighlightSteps, HighlightStepsOptions, Highlighter, OwnedHighlightToken,
     StyledRange, byte_to_utf16, get_parser_for_file, highlight_code, highlight_code_in_steps,
@@ -114,6 +119,7 @@ impl HighlightStyle {
         Self::ALL.into_iter().find(|role| role.as_str() == name)
     }
 
+    #[cfg(feature = "parser")]
     pub(crate) fn from_capture(capture: &str) -> Option<Self> {
         use HighlightStyle::*;
         if capture.starts_with('_') {

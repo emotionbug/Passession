@@ -1,5 +1,4 @@
 //! Native checkout workflows. Child-only environment overrides never mutate the caller.
-mod probes;
 mod titles;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,30 +15,47 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 pub fn run(command: &str, args: &[String]) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
-        let cancel = CancellationToken::new();
-        let signal_cancel = cancel.clone();
-        tokio::spawn(async move {
-            #[cfg(unix)] {
-                if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-                } else { let _ = tokio::signal::ctrl_c().await; }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                {
+                    if let Ok(mut term) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+                    } else {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                signal_cancel.cancel();
+            });
+            match command {
+                "dev" => development(args, &cancel).await,
+                "maintenance" => match args.first().map(String::as_str) {
+                    Some("seed-dev-state") => {
+                        ensure!(
+                            args.len() == 1,
+                            "seed-dev-state takes environment configuration only"
+                        );
+                        seed_worktree()
+                    }
+                    Some("codex-titles") => titles::run(&args[1..], &cancel).await,
+                    _ => bail!(
+                        "Usage: cargo xtask maintenance <seed-dev-state|codex-titles> [options]"
+                    ),
+                },
+                _ => bail!("Unknown developer command {command}"),
             }
-            #[cfg(not(unix))] { let _ = tokio::signal::ctrl_c().await; }
-            signal_cancel.cancel();
-        });
-        match command {
-            "dev" => development(args, &cancel).await,
-            "maintenance" => match args.first().map(String::as_str) {
-                Some("seed-dev-state") => { ensure!(args.len() == 1, "seed-dev-state takes environment configuration only"); seed_worktree() },
-                Some("codex-titles") => titles::run(&args[1..], &cancel).await,
-                Some("relay-latency") => probes::run(false, &args[1..], &cancel).await,
-                Some("relay-prod") => probes::run(true, &args[1..], &cancel).await,
-                _ => bail!("Usage: cargo xtask maintenance <seed-dev-state|codex-titles|relay-latency|relay-prod> [options]"),
-            },
-            _ => bail!("Unknown developer command {command}"),
-        }
-    })
+        })
 }
 
 fn variable(name: &str) -> Option<String> {

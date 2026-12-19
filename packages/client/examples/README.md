@@ -17,7 +17,7 @@ Further examples are embedded in the repository SDK guides, with checkout path d
 - [Events](../../../public-docs/sdk/events.md): owned observations, timeline history, permission responses and reconnect gaps.
 - [Recipes](../../../public-docs/sdk/recipes.md): issue integration, parallel review, resident roles and cleanup after partial failure.
 - [Provider options](../../../public-docs/sdk/provider-options.md): daemon defaults and per-agent overrides.
-- [Reference](../../../public-docs/sdk/reference.md): remote/relay/SSH authentication, errors, binary transport and highlighting.
+- [Reference](../../../public-docs/sdk/reference.md): direct and SSH authentication, errors, binary transport and highlighting.
 
 Each guide has a linked Chinese translation. Async function snippets are intended to be called inside the quickstart's connected-client lifetime, not run as standalone scripts. Paths are on the daemon host, and model IDs come from discovery. Examples that create agents or execute terminal commands perform real work and may incur provider usage; use an isolated development daemon and archive only resources you own.
 

@@ -628,21 +628,42 @@ fn local_offset(utc: i64) -> Option<i64> {
 }
 #[cfg(not(unix))]
 fn local_to_utc(wall: i64) -> anyhow::Result<Option<i64>> {
-    let zone = jiff::tz::TimeZone::try_system()
-        .map_err(|error| anyhow::anyhow!("Unable to resolve system timezone: {error}"))?;
-    Ok(resolve_local(wall, |utc| {
-        let timestamp = jiff::Timestamp::from_millisecond(utc)
-            .or_else(|_| {
-                // Beyond Jiff's civil range, POSIX continuation rules repeat every
-                // Gregorian 400 years. The prehistory mapping remains before the
-                // IANA database's first transition and keeps its historical offset.
-                let cycle = 146097 * DAY_MS;
-                let start = civil_days(if utc >= 0 { 2400 } else { -400 }, 1, 1) * DAY_MS;
-                jiff::Timestamp::from_millisecond(start + (utc - start).rem_euclid(cycle))
-            })
-            .ok()?;
-        Some(zone.to_offset(timestamp).seconds() as i64 * 1000)
-    }))
+    let name = match std::env::var("TZ") {
+        Ok(name) if !name.is_empty() => name,
+        _ => iana_time_zone::get_timezone()?,
+    };
+    let zone = name.trim_start_matches(':').parse::<chrono_tz::Tz>()?;
+    Ok(resolve_local(wall, |utc| zone_offset(zone, utc)))
+}
+
+#[cfg(any(not(unix), test))]
+fn zone_offset(zone: chrono_tz::Tz, utc: i64) -> Option<i64> {
+    use chrono::{DateTime, Datelike, Offset, TimeZone, Utc};
+
+    // chrono-tz tabulates transitions through 2099. Before its first transition
+    // use the historical local mean time. For extended future years project
+    // onto a recent calendar with the same leap days and weekdays.
+    let date = if utc < civil_days(2100, 1, 1) * DAY_MS {
+        DateTime::<Utc>::from_timestamp_millis(utc.max(civil_days(1, 1, 1) * DAY_MS))?
+    } else {
+        let start = civil_days(2000, 1, 1) * DAY_MS;
+        let equivalent = DateTime::<Utc>::from_timestamp_millis(
+            start + (utc - start).rem_euclid(146097 * DAY_MS),
+        )?;
+        (2072..2100)
+            .filter_map(|year| equivalent.with_year(year))
+            .find(|date| {
+                date.weekday() == equivalent.weekday()
+                    && date.date_naive().leap_year() == equivalent.date_naive().leap_year()
+            })?
+    };
+    Some(
+        i64::from(
+            zone.offset_from_utc_datetime(&date.naive_utc())
+                .fix()
+                .local_minus_utc(),
+        ) * 1000,
+    )
 }
 
 #[cfg(test)]
@@ -700,6 +721,16 @@ mod tests {
         assert_eq!(parse("1970-01-01").unwrap().offset_ms, Some(0));
         assert_eq!(parse("1970-01-01 ").unwrap().offset_ms, None);
         assert_eq!(parse("1970-01-01T00:00").unwrap().offset_ms, None);
+    }
+    #[test]
+    fn named_zone_keeps_dst_historical_seconds_and_extended_years() {
+        let zone = chrono_tz::America::New_York;
+        let local = |text| resolve_local(utc(text).unwrap(), |ms| zone_offset(zone, ms));
+        assert_eq!(local("2025-11-02T01:30Z"), utc("2025-11-02T05:30Z"));
+        assert_eq!(local("2025-03-09T02:30Z"), utc("2025-03-09T07:30Z"));
+        assert_eq!(zone_offset(zone, -TIME_CLIP), Some(-17_762_000));
+        assert_eq!(zone_offset(zone, TIME_CLIP), Some(-14_400_000));
+        assert_eq!(local("2400-02-29T12:00Z"), utc("2400-02-29T17:00Z"));
     }
     #[test]
     fn local_gap_fold_historical_seconds_and_clipping() {

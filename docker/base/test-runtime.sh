@@ -71,7 +71,7 @@ test "$status" = 37
 docker create --name "$name" --network none \
   --mount "type=volume,src=$volume,dst=/home/psess" \
   -e PSESS_LISTEN=0.0.0.0:6779 -e PSESS_PASSWORD=isolated-smoke-only \
-  -e PSESS_RELAY_ENABLED=false "$image" >/dev/null
+  "$image" >/dev/null
 created_container=true
 docker start "$name" >/dev/null
 healthy=false

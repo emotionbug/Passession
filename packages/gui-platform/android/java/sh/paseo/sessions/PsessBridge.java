@@ -19,8 +19,6 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Rect;
-import android.hardware.camera2.CameraCharacteristics;
-import android.hardware.camera2.CameraManager;
 import android.net.Uri;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -48,7 +46,6 @@ import android.view.WindowInsets;
 import android.view.Window;
 
 import androidx.core.app.NotificationManagerCompat;
-import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -107,7 +104,7 @@ final class PsessBridge {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Map<Integer, Long> activityRequests = new HashMap<>();
-    private final Map<Integer, PermissionRequest> permissionRequests = new HashMap<>();
+    private final Map<Integer, Long> permissionRequests = new HashMap<>();
     // Do not reuse a destroyed activity's codes: Android may still deliver its
     // outstanding result to the replacement activity.
     private static int nextRequestCode = 0x5000;
@@ -468,8 +465,8 @@ final class PsessBridge {
         // streams close, even if this activity is destroyed in the meantime.
         // The replacement activity cannot complete requests owned by this bridge.
         // Otherwise Rust's serialized permission check stalls every later push sync.
-        for (PermissionRequest request : permissionRequests.values()) {
-            nativeResult(request.id, error("permission_interrupted", "The permission request was interrupted. Try again."));
+        for (long id : permissionRequests.values()) {
+            nativeResult(id, error("permission_interrupted", "The permission request was interrupted. Try again."));
         }
         permissionRequests.clear();
         if (current == this) current = null;
@@ -641,26 +638,6 @@ final class PsessBridge {
                 case "setBadge":
                     PsessNotifications.setBadge(activity, args.optInt("count"));
                     return ok(null);
-                case "cameraGeometry": {
-                    // Lens facing and sensor orientation per camera id for the QR
-                    // preview transform (mobile_scanner's CameraX preview applied the
-                    // same rotation and front mirroring).
-                    CameraManager cameras = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
-                    JSONArray list = new JSONArray();
-                    for (String cameraId : cameras.getCameraIdList()) {
-                        CameraCharacteristics characteristics = cameras.getCameraCharacteristics(cameraId);
-                        Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
-                        Integer sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                        if (facing == null) continue;
-                        list.put(new JSONObject()
-                                .put("id", cameraId)
-                                .put("front", facing == CameraCharacteristics.LENS_FACING_FRONT)
-                                .put("sensor", sensor == null ? 0 : sensor));
-                    }
-                    return ok(list);
-                }
-                case "displayRotation":
-                    return ok(ContextCompat.getDisplayOrDefault(activity).getRotation() * 90);
                 case "appearance": {
                     int night = activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
                     DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
@@ -899,7 +876,7 @@ final class PsessBridge {
                         break;
                     case "permission":
                         try {
-                            permission(id, args.getString("permission"), args.optBoolean("request"));
+                            notificationPermission(id, args.optBoolean("request"));
                         } catch (RuntimeException failure) {
                             nativeResult(id, error("permission", "Could not check permission. Check Android settings."));
                         }
@@ -1215,23 +1192,19 @@ final class PsessBridge {
      * show), {@code "denied"} (asking again still prompts) or {@code "blocked"}
      * (only system settings can change it).
      */
-    private void permission(long id, String kind, boolean request) {
+    private void notificationPermission(long id, boolean request) {
         if (destroyed) {
             nativeResult(id, error("permission_interrupted", "The permission request was interrupted. Try again."));
             return;
         }
-        String permission;
-        if ("camera".equals(kind)) {
-            permission = Manifest.permission.CAMERA;
-        } else if (Build.VERSION.SDK_INT >= 33) {
-            permission = Manifest.permission.POST_NOTIFICATIONS;
-        } else {
+        if (Build.VERSION.SDK_INT < 33) {
             // Below API 33 notifications need no runtime permission; only system
             // settings can turn them back on.
             boolean enabled = NotificationManagerCompat.from(activity).areNotificationsEnabled();
             nativeResult(id, ok(enabled ? "granted" : "blocked"));
             return;
         }
+        String permission = Manifest.permission.POST_NOTIFICATIONS;
         if (activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
             nativeResult(id, ok("granted"));
             return;
@@ -1244,7 +1217,7 @@ final class PsessBridge {
         // A blocked permission is still requested: Android answers at once without
         // a prompt, and a reset in system settings ("Ask every time") prompts again.
         int code = requestCode();
-        permissionRequests.put(code, new PermissionRequest(id, permission));
+        permissionRequests.put(code, id);
         try {
             activity.requestPermissions(new String[]{permission}, code);
         } catch (RuntimeException error) {
@@ -1261,33 +1234,32 @@ final class PsessBridge {
     }
 
     void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        PermissionRequest request = permissionRequests.remove(requestCode);
-        if (request == null) return;
+        Long id = permissionRequests.remove(requestCode);
+        if (id == null) return;
         if (grantResults.length == 0) {
             // Interrupted before a choice: preserve any earlier refusal.
-            permission(request.id, request.permission.equals(Manifest.permission.CAMERA) ? "camera" : "notifications", false);
+            notificationPermission(id, false);
             return;
         }
         boolean granted = grantResults[0] == PackageManager.PERMISSION_GRANTED;
         SharedPreferences preferences = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
-        String key = askedKey(request.permission);
+        String permission = Manifest.permission.POST_NOTIFICATIONS;
+        String key = askedKey(permission);
         // Back on Android 15 can return a nonempty DENIED result with no
         // decision. A first explicit refusal allows a rationale; dismissing
         // the prompt must not permanently replace Allow with Open settings.
-        boolean notifications = Manifest.permission.POST_NOTIFICATIONS.equals(request.permission);
-        String state = granted ? "granted" : deniedState(request.permission,
-                !notifications || preferences.getBoolean(key, false));
+        String state = granted ? "granted" : deniedState(permission, preferences.getBoolean(key, false));
         if (!"notDetermined".equals(state)) {
             preferences.edit().putBoolean(key, true).apply();
         }
         if (granted) PsessTailnetService.refresh();
-        nativeResult(request.id, ok(state));
+        nativeResult(id, ok(state));
     }
 
     /**
      * Opens the system settings screen for {@code target}: {@code notifications}
-     * (one {@code channel} when given and created), {@code app} (app details,
-     * where camera access lives) or {@code batteryOptimization}.
+     * (one {@code channel} when given and created), {@code app} (app details)
+     * or {@code batteryOptimization}.
      */
     private void openPermissionSettings(long id, String target, String channel) {
         String packageName = activity.getPackageName();
@@ -1329,15 +1301,5 @@ final class PsessBridge {
         return new JSONObject()
                 .put("batteryOptimized", !power.isIgnoringBatteryOptimizations(activity.getPackageName()))
                 .put("backgroundRestricted", restricted);
-    }
-
-    private static final class PermissionRequest {
-        final long id;
-        final String permission;
-
-        PermissionRequest(long id, String permission) {
-            this.id = id;
-            this.permission = permission;
-        }
     }
 }

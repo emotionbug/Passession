@@ -64,7 +64,7 @@ cargo xtask build-gui ios
 
 `cargo xtask build-daemon`은 디버그 빌드와 자산을 생성합니다. `cargo xtask build-daemon --release`는 `target/release/`에 최적화된 **로컬 빌드**와 자산을 생성할 뿐 출시 검증을 의미하지 않습니다. `psess onboard`는 명시적인 초기 설정 명령입니다. 인수 없이 `psess`를 실행하면 CLI 채팅이 열리며 설치나 초기 설정을 수행하지 않습니다.
 
-일반 데이터 디렉터리는 `~/.psess`이며 `PSESS_HOME` 또는 `--home`으로 변경할 수 있습니다. `config.json`, 에이전트 기록, 프로젝트/워크스페이스 메타데이터와 연결 자격 증명은 기존 영속성 규약을 유지합니다. 원격 데몬에는 `--host`로 연결하고 필요한 경우 `PSESS_PASSWORD`를 설정합니다. SSH 전송은 이미 있는 데몬에 연결할 뿐 설치하지 않습니다. [Docker 가이드](docs/docker.md)는 네이티브 데몬 전용 컨테이너를 빌드하며 HTTP 루트에서 앱을 제공하지 않습니다.
+일반 데이터 디렉터리는 `~/.psess`이며 `PSESS_HOME` 또는 `--home`으로 변경할 수 있습니다. `config.json`, 에이전트 기록, 프로젝트/워크스페이스 메타데이터와 연결 자격 증명은 기존 영속성 규약을 유지합니다. 원격 데몬에는 `--host`로 연결하고 필요한 경우 `PSESS_PASSWORD`를 설정합니다. SSH 전송은 이미 있는 데몬에 연결할 뿐 설치하지 않습니다. [Docker 가이드](docs/docker.md)는 네이티브 데몬 전용 컨테이너를 빌드하며 HTTP 루트에서 앱을 제공하지 않습니다. 휴대폰에서는 신뢰할 수 있는 네트워크나 Tailscale을 통해 [호스트에 직접 연결](public-docs/connectivity.md)하세요.
 
 PSESS는 지정된 [데이터 디렉터리](docs/data-model.md#directory-layout)만 사용합니다. 새로 설치해도 다른 프로필을 자동으로 가져오지 않습니다.
 
@@ -80,10 +80,10 @@ psess ls
 psess attach <session-id>
 psess send <session-id> "also add tests"
 psess import --provider pi <native-session-id>
-psess run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
+psess --host ssh://user@workstation run --cwd /workspace --provider codex "review the diff"
 ```
 
-외부 통합용 Rust SDK `psess-client`는 `packages/client`, 공유 통신 규약과 릴레이 암호화 구현 `psess-protocol`은 `packages/protocol`에 있습니다. 데몬과 네이티브 클라이언트가 같은 크레이트를 사용합니다. 기존 TypeScript SDK를 감싸서 실행하지 않고 Rust SDK로 교체합니다.
+외부 통합용 Rust SDK `psess-client`는 `packages/client`, 공유 통신 규약과 SDK용 암호화 구현 `psess-protocol`은 `packages/protocol`에 있습니다. 데몬과 네이티브 클라이언트가 같은 크레이트를 사용합니다. 기존 TypeScript SDK를 감싸서 실행하지 않고 Rust SDK로 교체합니다.
 
 ## 소스 구성과 검증 범위
 
@@ -96,7 +96,7 @@ psess run --host workstation.local:6767 --cwd /workspace --provider codex "revie
 | 패키징 리소스와 설치 프로그램                                   | `packaging`                                             |
 | Rust SDK 및 공유 프로토콜                                      | `packages/client`, `packages/protocol`                  |
 | 네이티브 백엔드 플러그인 SDK                                   | `packages/plugin`                                      |
-| Rust 릴레이 및 구문 강조                                       | `packages/relay`, `packages/highlight`                  |
+| Rust 구문 강조                                                  | `packages/highlight`                                    |
 | Rust 빌드 및 배포 도구                                         | `xtask`                                                |
 
 런타임 경계를 변경하기 전에 [아키텍처](docs/architecture.md), [개발](docs/development.md), [테스트](docs/testing.md), [출시](docs/release.md) 문서를 읽으세요. Linux에는 데몬과 데스크톱 호스트 수명 주기의 실제 실행 증거가 있으며, 네이티브 Rust 클라이언트 자체의 실행 증거는 별도로 관리합니다. 이번 전환에서 Windows, macOS, Android, iOS의 실제 실행은 없습니다. 플랫폼별 CI 정의는 실행 증거가 아닙니다. 최신 증거와 제한은 테스트 문서에서 관리합니다.
@@ -109,6 +109,5 @@ PSESS 소스는 Apache-2.0이며 의존성에는 각각의 라이선스가 적�
 
 [Discord](https://discord.gg/jz8T2uahpH) · [Reddit](https://www.reddit.com/r/PsessAI/) · [GitHub Sponsors](https://github.com/sponsors/boudra) · [후원](https://paseo.sh/sponsor)
 
-- [getpaseo/paseo-relay](https://github.com/getpaseo/paseo-relay): 독립적인 Elixir 분산 릴레이 프로젝트.
 - [psess-vscode](https://marketplace.visualstudio.com/items?itemName=hinnes.psess-vscode): VS Code 확장 프로그램. 이번 네이티브 전환에서의 호환성 검증을 의미하지 않습니다.
 - [psess-skins](https://github.com/huangguang1999/paseo-skins): 기존 커뮤니티 테마 프로젝트 링크입니다. 현재 네이티브 클라이언트와의 호환성이나 실행 가능한 UI 플러그인 지원을 의미하지 않습니다.

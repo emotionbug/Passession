@@ -11,7 +11,7 @@ Use your provider's own subagent tools for same-daemon work. Use its native wait
 
 ## Connected hosts
 
-When work should run on another daemon, call `list_connected_daemons`. Select a destination `serverId` from `hosts`, never `self.serverId`, a label, or a `registrationId`. A host saved in the app is a client connection; it is not a daemon peer registration. Hub runs externally triggered workflows and is not required for peer delegation.
+When work should run on another daemon, call `list_connected_daemons`. Select a destination `serverId` from `hosts`, never `self.serverId`, a label, or a `registrationId`. A host saved in the app is a client connection; it is not a daemon peer registration.
 
 Check that destination's `hosts[].os` when choosing shell syntax or paths (`linux`, `macos`, `windows`, etc.). `self.os` describes the calling daemon only. An offline peer shows the last verified connection's observation; `null` means the peer did not report an OS. If unknown, confirm it rather than assuming it matches the caller.
 

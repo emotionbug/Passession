@@ -118,7 +118,7 @@ impl DaemonTarget {
             });
         }
         if let Some(host) = host {
-            return Ok(Self::Endpoint { host: host.into() });
+            return Self::endpoint(host);
         }
         if env_home.is_some_and(|s| !s.is_empty()) && env_host.is_some_and(|s| !s.is_empty()) {
             return Err(ClientError::new(
@@ -128,11 +128,18 @@ impl DaemonTarget {
             .into());
         }
         if let Some(host) = env_host.filter(|s| !s.is_empty()) {
-            return Ok(Self::Endpoint { host: host.into() });
+            return Self::endpoint(host);
         }
         Ok(Self::Instance {
             home: resolve_home(env_home)?,
         })
+    }
+    fn endpoint(host: &str) -> Result<Self> {
+        if !is_registration(host) {
+            Target::parse(host)
+                .map_err(|error| ClientError::new("TARGET_INVALID", error.to_string()))?;
+        }
+        Ok(Self::Endpoint { host: host.into() })
     }
     pub fn description(&self) -> String {
         match self {
@@ -202,7 +209,8 @@ pub fn resolve_home(_value: Option<&str>) -> Result<PathBuf> {
     .into())
 }
 fn is_registration(host: &str) -> bool {
-    host.starts_with("hst_") || host.starts_with("srv_")
+    (host.starts_with("hst_") || host.starts_with("srv_"))
+        && !host.contains([':', '/', '?', '#', '\\'])
 }
 
 #[derive(Clone)]
@@ -214,7 +222,7 @@ pub struct ConnectOptions {
     pub password: Option<String>,
     /// Explicit credential for an authenticated in-process or local connection.
     pub local_credential: Option<String>,
-    /// Pins an encrypted direct WebSocket endpoint (relay URLs already carry the pin).
+    /// Pins an encrypted direct WebSocket endpoint to this daemon public key.
     pub server_public_key: Option<String>,
     pub client_id: Option<String>,
     pub minimum_security: SecurityMode,
@@ -367,6 +375,11 @@ impl DaemonClient {
         if let DaemonTarget::Endpoint { host } = &options.target
             && is_registration(host)
         {
+            ensure!(
+                options.server_public_key.is_none()
+                    && options.minimum_security == SecurityMode::Legacy,
+                "Pinned endpoint encryption requires a direct connection"
+            );
             return Self::connect_registration(options, cancel).await;
         }
         Self::connect_direct(options, cancel, protected_key).await
@@ -536,13 +549,14 @@ impl DaemonClient {
                     };
                     if message["type"]=="status" && message["payload"]["status"]=="server_info" {
                         ensure!(message["payload"]["protocolVersion"].as_u64().is_none_or(|v|v==1),"Incompatible protocol version");
+                        // Older peers signal protected-channel support under this wire name.
                         if ready.is_some()
                             && security == Some(SecurityMode::Legacy)
                             && message["payload"]["features"]["relayProtectedSecurity"] == true
                         {
                             return Err(ClientError::new(
-                                "RELAY_SECURITY_DOWNGRADE",
-                                "Relay protection downgrade detected",
+                                "SECURITY_DOWNGRADE",
+                                "Endpoint protection downgrade detected",
                             ).into());
                         }
                         *state.info.write().unwrap()=message["payload"].clone();if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
@@ -1038,9 +1052,6 @@ fn normalized_local_target(host: &str) -> Option<String> {
         return None;
     }
     let target = Target::parse(host).ok()?;
-    if target.security.is_some() {
-        return None;
-    }
     match target.endpoint {
         Endpoint::Socket { url, ipc: None } => {
             let url = url::Url::parse(&url).ok()?;
@@ -1077,7 +1088,20 @@ mod tests {
         );
     }
     #[test]
-    fn credentials_are_never_selected_for_ssh_or_relay() {
+    fn selectors_reject_obsolete_hosts_before_discovery() {
+        for host in [
+            "ReLaY://host:443/id?key=secret",
+            "srv_old#offer=secret",
+            "wss://host/ws?%73erverId=secret",
+        ] {
+            assert!(DaemonTarget::select_with_env(None, Some(host), false, None, None).is_err());
+            assert!(DaemonTarget::select_with_env(None, None, false, None, Some(host)).is_err());
+        }
+    }
+
+    #[test]
+    fn credentials_are_never_selected_for_ssh_or_websockets() {
+        assert!(normalized_local_target("ws://localhost:6767/ws").is_none());
         assert!(normalized_local_target("ssh://localhost?daemonPort=6767").is_none());
         assert_eq!(
             normalized_local_target("tcp://127.0.0.1:6767?password=private"),

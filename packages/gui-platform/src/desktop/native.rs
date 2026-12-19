@@ -27,7 +27,6 @@ pub(crate) fn capabilities() -> Capabilities {
         directory_picker: true,
         save_dialog: true,
         push: false,
-        qr_scan: false,
         share: true,
         photo_library: false,
         idle: os::idle_supported(),
@@ -389,10 +388,4 @@ pub(crate) fn idle_milliseconds(shared: &Arc<Shared>, done: Completion) {
     shared.complete_blocking(done, || {
         os::idle_milliseconds().map(PlatformValue::IdleMilliseconds)
     });
-}
-
-pub(crate) fn camera_permission(_shared: &Arc<Shared>, _request: bool, done: Completion) {
-    done.fail(PlatformError::unsupported(
-        "Pairing QR scanning is a mobile feature; desktop pairs by link.",
-    ));
 }

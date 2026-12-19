@@ -30,7 +30,7 @@ PSESS runs the coding agents you already use, with your subscriptions, credentia
 
 The daemon owns running sessions. Native desktop/mobile clients and the Rust CLI connect to the same environment. Existing IDs, history, configuration and host-side files are preserved.
 
-Use PSESS on your laptop or connect to another machine. Android and iOS provide remote chat, files, diffs, terminals and read-only script logs, without running a daemon; a mobile **Terminal** tab drives the host's shell, not a local one. [Connect your devices](/docs/connectivity) directly or through the optional end-to-end encrypted relay. There is no product web client or embedded browser/automation; use your own external browser when needed.
+Use PSESS on your laptop or connect to another machine. Android and iOS provide remote chat, files, diffs, terminals and read-only script logs, without running a daemon; a mobile **Terminal** tab drives the host's shell, not a local one. [Connect your devices](/docs/connectivity) directly over a trusted network or Tailscale.
 
 ## Automate and extend your workflow
 
@@ -38,6 +38,6 @@ Use provider-native subagents for local work. Give agents [PSESS tools](orchestr
 sessions or launch new children on connected daemons. Use the [CLI](cli.md) or [Rust SDK](sdk/index.md)
 to automate session and script operations.
 
-[Backend plugins](plugins/index.md) add providers, RPCs, lifecycle behavior and usage integrations through native executables and the Rust SDK. Built-ins run in Rust; executable React UI plugins are not supported. PSESS runtime/build tools require no Node, Electron or Chromium. [Hub](hub/index.md) connects external events to agents running on your machines.
+[Backend plugins](plugins/index.md) add providers, RPCs, lifecycle behavior and usage integrations through native executables and the Rust SDK. Built-ins run in Rust; executable React UI plugins are not supported. PSESS runtime/build tools require no Node, Electron or Chromium.
 
 PSESS source is Apache-2.0, with no telemetry, tracking or required PSESS account. Dependency licenses remain their own. Preserve generated third-party notices and consult the checkout's `docs/release.md` before distributing binaries.

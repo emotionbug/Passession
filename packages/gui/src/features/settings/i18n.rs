@@ -2,8 +2,8 @@
 //!
 //! Catalog keys (`settings.*`, `providerUsage.*`, …) come from the shared
 //! `packages/gui/resources/locales/{en,ko}.json` catalogs through `crate::common`.
-//! The Flutter port hardcoded a few English labels (host configuration, hub
-//! access, daemon errors); those live in [`LOCAL`] with their Korean text under
+//! The Flutter port hardcoded a few English labels (host configuration,
+//! daemon errors); those live in [`LOCAL`] with their Korean text under
 //! the `settingsNative.` prefix so both locales stay complete.
 
 /// The resolved catalog language (`preferences.language`, `system` through the OS locale).
@@ -41,7 +41,7 @@ pub fn with_detail(message: &str, raw: &str) -> String {
     } else {
         format!(
             "{message}\n{}",
-            crate::common::tr_args("pairing.direct.errors.details", &[("detail", raw)])
+            crate::common::tr_args("hostConnection.direct.errors.details", &[("detail", raw)])
         )
     }
 }
@@ -92,56 +92,6 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "Host diagnostics",
         "호스트 진단",
     ),
-    (
-        "settingsNative.relayEnabled",
-        "Relay enabled",
-        "릴레이 사용",
-    ),
-    (
-        "settingsNative.relayEnabledHint",
-        "Relay lets paired devices connect from anywhere. Pairing traffic is end-to-end encrypted.",
-        "릴레이를 사용하면 페어링한 기기가 어디에서나 연결할 수 있습니다. 페어링 트래픽은 종단 간 암호화됩니다.",
-    ),
-    (
-        "settingsNative.relayOffTitle",
-        "Turn off relay?",
-        "릴레이를 끌까요?",
-    ),
-    (
-        "settingsNative.relayOffMessage",
-        "Paired devices and relay connections will disconnect, including this app if it connects through the relay.",
-        "페어링한 기기와 릴레이 연결이 끊어집니다. 이 앱이 릴레이로 연결되어 있다면 이 앱도 끊어집니다.",
-    ),
-    (
-        "settingsNative.relayOffAction",
-        "Turn off relay",
-        "릴레이 끄기",
-    ),
-    (
-        "settingsNative.requireProtectedRelay",
-        "Require protected relay security",
-        "보호된 릴레이 보안 필수",
-    ),
-    (
-        "settingsNative.requireProtectedRelayHint",
-        "Refuse relay clients that do not use protected security.",
-        "보호된 보안을 사용하지 않는 릴레이 클라이언트를 거부합니다.",
-    ),
-    (
-        "settingsNative.requireProtectedTitle",
-        "Require protected relay security?",
-        "보호된 릴레이 보안을 필수로 할까요?",
-    ),
-    (
-        "settingsNative.requireProtectedMessage",
-        "Relay clients without protected security will disconnect and cannot reconnect until they are updated.",
-        "보호된 보안을 지원하지 않는 릴레이 클라이언트는 연결이 끊어지며 업데이트하기 전까지 다시 연결할 수 없습니다.",
-    ),
-    (
-        "settingsNative.requireProtectedAction",
-        "Require",
-        "필수로 설정",
-    ),
     ("settingsNative.useConnection", "Use", "사용"),
     (
         "settingsNative.editConnection",
@@ -161,10 +111,9 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.addConnectionHint",
-        "Reach this host another way: direct, relay or SSH.",
-        "직접 연결, 릴레이 또는 SSH 등 다른 방법으로 이 호스트에 연결합니다.",
+        "Reach this host another way: directly or over SSH.",
+        "직접 연결 또는 SSH 등 다른 방법으로 이 호스트에 연결합니다.",
     ),
-    ("settingsNative.showQrCode", "Show QR code", "QR 코드 표시"),
     (
         "settingsNative.scrollbackLines",
         "{{count}} lines",
@@ -264,13 +213,13 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.overview.serverLocal",
-        "Whether the daemon runs, who may connect and with which password, relay, restart",
-        "데몬 실행, 다른 기기의 접속 허용과 비밀번호, 릴레이, 재시작",
+        "Whether the daemon runs, who may connect and with which password, restart",
+        "데몬 실행, 다른 기기의 접속 허용과 비밀번호, 재시작",
     ),
     (
         "settingsNative.overview.serverRemote",
-        "Pairing and relay, limits, restart, diagnostics",
-        "페어링과 릴레이, 제한, 재시작, 진단",
+        "Limits, restart, diagnostics",
+        "제한, 재시작, 진단",
     ),
     (
         "settingsNative.overview.connections",
@@ -313,11 +262,6 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "이 호스트에 연결되면 나머지 서버 설정을 바꿀 수 있습니다.",
     ),
     (
-        "settingsNative.server.pairing",
-        "Pairing and relay",
-        "페어링 및 릴레이",
-    ),
-    (
         "settingsNative.server.advanced",
         "Configuration and restart",
         "설정 및 재시작",
@@ -334,8 +278,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.related.server",
-        "Let phones and other devices connect: pairing QR, direct address and password",
-        "휴대폰이나 다른 기기에서 접속: 페어링 QR, 직접 연결 주소와 비밀번호",
+        "Let phones and other devices connect: direct address and password",
+        "휴대폰이나 다른 기기에서 접속: 직접 연결 주소와 비밀번호",
     ),
     (
         "settingsNative.related.peers",
@@ -365,8 +309,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ("settingsNative.peers.add", "Connect a daemon", "데몬 연결"),
     (
         "settingsNative.peers.empty",
-        "No daemon connected yet. You need the other daemon's pairing link, or its address and password.",
-        "아직 연결한 데몬이 없습니다. 상대 데몬의 페어링 링크, 또는 주소와 비밀번호가 필요합니다.",
+        "No daemon connected yet. You need the other daemon's address and password.",
+        "아직 연결한 데몬이 없습니다. 상대 데몬의 주소와 비밀번호가 필요합니다.",
     ),
     (
         "settingsNative.peers.loadFailed",
@@ -399,15 +343,14 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.peers.inboundTitle",
-        "This daemon's pairing link",
-        "이 데몬의 페어링 링크",
+        "This daemon's direct address",
+        "이 데몬의 직접 연결 주소",
     ),
     (
         "settingsNative.peers.inboundHint",
-        "In the other daemon's settings, open Connected daemons → Connect a daemon and paste this link. The direct address and password from Daemon server work too.",
-        "상대 데몬의 설정에서 데몬 간 연결 → 데몬 연결을 열고 이 링크를 붙여 넣습니다. 데몬 서버의 직접 연결 주소와 비밀번호를 써도 됩니다.",
+        "In the other daemon's settings, open Connected daemons → Connect a daemon and enter this daemon's address and password from Daemon server.",
+        "상대 데몬의 설정에서 데몬 간 연결 → 데몬 연결을 열고 이 컴퓨터의 데몬 서버 설정에 있는 주소와 비밀번호를 입력하세요.",
     ),
-    ("settingsNative.peers.showLink", "Show link", "링크 표시"),
     (
         "settingsNative.peers.addTitle",
         "Connect a daemon",
@@ -420,35 +363,14 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.peers.sheetIntro",
-        "Enter how {{name}} reaches the other daemon. On that computer, copy the pairing link from Settings → Daemon server → Pairing and relay (in a terminal: psess daemon pair), or use its direct address and password.",
-        "{{name}}에서 상대 데몬에 접속할 정보를 입력하세요. 상대 컴퓨터의 Passession에서 설정 → 데몬 서버 → 페어링 및 릴레이의 링크를 복사하거나(터미널에서는 psess daemon pair), 직접 연결 주소와 비밀번호를 사용합니다.",
+        "Enter the address and password that {{name}} should use to connect. Find them in Settings → Daemon server on the other computer.",
+        "{{name}}에서 상대 데몬에 접속할 주소와 비밀번호를 입력하세요. 상대 컴퓨터의 설정 → 데몬 서버에서 확인할 수 있습니다.",
     ),
     ("settingsNative.peers.name", "Name", "이름"),
     (
         "settingsNative.peers.namePlaceholder",
         "Optional. Shown in this list and to agents.",
         "선택 사항. 이 목록과 에이전트에게 표시됩니다.",
-    ),
-    (
-        "settingsNative.peers.methodLink",
-        "Pairing link",
-        "페어링 링크",
-    ),
-    (
-        "settingsNative.peers.methodAddress",
-        "Address and password",
-        "주소와 비밀번호",
-    ),
-    ("settingsNative.peers.link", "Pairing link", "페어링 링크"),
-    (
-        "settingsNative.peers.linkHint",
-        "Treat the link like a password: anyone who has it can connect to that daemon.",
-        "링크는 비밀번호처럼 다루세요. 링크를 가진 사람은 그 데몬에 접속할 수 있습니다.",
-    ),
-    (
-        "settingsNative.peers.linkRequired",
-        "Paste the other daemon's pairing link.",
-        "상대 데몬의 페어링 링크를 붙여 넣으세요.",
     ),
     ("settingsNative.peers.address", "Address", "주소"),
     (
@@ -528,8 +450,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ("settingsNative.peers.connect", "Connect", "연결"),
     (
         "settingsNative.peers.invalidConnection",
-        "These details could not be read. Paste the whole pairing link, or check the address and port.",
-        "연결 정보를 읽을 수 없습니다. 페어링 링크 전체를 붙여 넣었는지, 주소와 포트가 맞는지 확인하세요.",
+        "These details could not be read. Check the address and port.",
+        "연결 정보를 읽을 수 없습니다. 주소와 포트가 맞는지 확인하세요.",
     ),
     (
         "settingsNative.peers.duplicate",
@@ -663,55 +585,6 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "Another job is using this tool's program. Try again shortly.",
         "같은 실행 파일을 쓰는 다른 작업이 진행 중입니다. 잠시 후 다시 시도하세요.",
     ),
-    ("settingsNative.hubAccess", "Hub", "허브"),
-    (
-        "settingsNative.hubAbout",
-        "A hub is a separate service for workflows started from outside. Daemon connections do not need one.",
-        "허브는 외부에서 시작되는 워크플로를 위한 별도 서비스입니다. 데몬 간 연결에는 필요하지 않습니다.",
-    ),
-    (
-        "settingsNative.relationship",
-        "Hub connection",
-        "허브 연결 상태",
-    ),
-    (
-        "settingsNative.hubStateNotConnected",
-        "Not connected",
-        "연결되지 않음",
-    ),
-    ("settingsNative.hubStatePending", "Pending", "대기 중"),
-    ("settingsNative.hubStateConnecting", "Connecting", "연결 중"),
-    ("settingsNative.hubStateConnected", "Connected", "연결됨"),
-    (
-        "settingsNative.hubStateReconnecting",
-        "Reconnecting",
-        "다시 연결 중",
-    ),
-    (
-        "settingsNative.hubStateDisconnecting",
-        "Disconnecting",
-        "연결 해제 중",
-    ),
-    ("settingsNative.hubStateActive", "Active", "활성"),
-    ("settingsNative.hubStateRevoked", "Revoked", "해지됨"),
-    ("settingsNative.connectHub", "Connect hub", "허브 연결"),
-    ("settingsNative.hubUrl", "Hub URL", "허브 URL"),
-    (
-        "settingsNative.registrationToken",
-        "Registration token",
-        "등록 토큰",
-    ),
-    ("settingsNative.disconnect", "Disconnect", "연결 해제"),
-    (
-        "settingsNative.disconnectHubTitle",
-        "Disconnect hub?",
-        "허브 연결을 해제할까요?",
-    ),
-    (
-        "settingsNative.disconnectHubMessage",
-        "Revoke this hub relationship?",
-        "이 허브 관계를 취소할까요?",
-    ),
     (
         "settingsNative.updateDiagnostics",
         "Update diagnostics",
@@ -782,11 +655,6 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "settingsNative.usageIncomplete",
         "Some usage sources or sessions are unavailable. Received reports remain visible.",
         "일부 사용량 소스나 세션을 사용할 수 없습니다. 받은 보고서는 계속 표시됩니다.",
-    ),
-    (
-        "settingsNative.invalidEndpoint",
-        "Invalid endpoint — edit this connection",
-        "잘못된 엔드포인트 — 이 연결을 편집하세요",
     ),
     (
         "settingsNative.maintenance",

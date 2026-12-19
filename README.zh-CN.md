@@ -64,7 +64,7 @@ cargo xtask build-gui ios
 
 `cargo xtask build-daemon` 生成调试构建及资源；`cargo xtask build-daemon --release` 生成 `target/release/` 下的优化**本地构建**及资源，不代表经过发布验证的产物。`psess onboard` 执行显式设置；直接运行 `psess` 打开 CLI 聊天，不执行安装或引导。
 
-正常数据目录为 `~/.psess`，可通过 `PSESS_HOME` 或 `--home` 覆盖。`config.json`、智能体历史、项目/工作区元数据与连接凭据沿用原有持久化约定。用 `--host` 连接远程守护进程，需要时设置 `PSESS_PASSWORD`。SSH 传输连接已存在的守护进程，不会代为安装。[Docker 指南](docs/docker.md)构建的是原生守护进程容器，不在 HTTP 根路径提供应用。
+正常数据目录为 `~/.psess`，可通过 `PSESS_HOME` 或 `--home` 覆盖。`config.json`、智能体历史、项目/工作区元数据与连接凭据沿用原有持久化约定。用 `--host` 连接远程守护进程，需要时设置 `PSESS_PASSWORD`。SSH 传输连接已存在的守护进程，不会代为安装。[Docker 指南](docs/docker.md)构建的是原生守护进程容器，不在 HTTP 根路径提供应用。手机可通过受信任的网络或 Tailscale [直连主机](public-docs/connectivity.zh-CN.md)。
 
 PSESS 仅使用指定的[数据目录](docs/data-model.md#directory-layout)。全新安装时不会自动导入其他配置文件。
 
@@ -80,10 +80,10 @@ psess ls
 psess attach <session-id>
 psess send <session-id> "also add tests"
 psess import --provider pi <native-session-id>
-psess run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
+psess --host ssh://user@workstation run --cwd /workspace --provider codex "review the diff"
 ```
 
-外部集成使用 Rust SDK `psess-client`，位于 `packages/client`；共享通信类型与中继加密库 `psess-protocol` 位于 `packages/protocol`。守护进程和原生客户端使用相同的 crate。原有 TypeScript SDK 已由 Rust SDK 取代，而非通过包装层运行。
+外部集成使用 Rust SDK `psess-client`，位于 `packages/client`；共享通信类型与SDK 连接加密库 `psess-protocol` 位于 `packages/protocol`。守护进程和原生客户端使用相同的 crate。原有 TypeScript SDK 已由 Rust SDK 取代，而非通过包装层运行。
 
 ## 源码与验证范围
 
@@ -96,7 +96,7 @@ psess run --host workstation.local:6767 --cwd /workspace --provider codex "revie
 | 打包资源与安装程序                                         | `packaging`                                             |
 | Rust SDK 与共享协议                                        | `packages/client`、`packages/protocol`                  |
 | 原生后端插件 SDK                                           | `packages/plugin`                                      |
-| Rust 中继与语法高亮                                        | `packages/relay`、`packages/highlight`                  |
+| Rust 语法高亮                                               | `packages/highlight`                                    |
 | Rust 构建与发布工具                                        | `xtask`                                                |
 
 修改运行时边界前请阅读[架构](docs/architecture.md)、[开发](docs/development.md)、[测试](docs/testing.md)和[发布](docs/release.md)文档。Linux 已有守护进程和桌面主机生命周期的实际执行证据，原生 Rust 客户端本身的执行证据单独记录。此次迁移未在 Windows、macOS、Android 或 iOS 实际运行。跨平台 CI 定义不等于执行证据，完整限制以测试文档为准。
@@ -109,5 +109,4 @@ PSESS 源码采用 Apache-2.0，依赖保留各自许可证。打包生成 Cargo
 
 [Discord](https://discord.gg/jz8T2uahpH) · [Reddit](https://www.reddit.com/r/PsessAI/) · [GitHub Sponsors](https://github.com/sponsors/boudra) · [赞助](https://paseo.sh/zh-CN/sponsor)
 
-- [getpaseo/paseo-relay](https://github.com/getpaseo/paseo-relay)：独立的 Elixir 分布式 relay 项目。
 - [psess-vscode](https://marketplace.visualstudio.com/items?itemName=hinnes.psess-vscode)：VS Code 扩展；其兼容性不代表本次原生迁移已验证。

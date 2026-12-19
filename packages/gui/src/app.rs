@@ -231,7 +231,6 @@ impl LiveRegister for App {
         // Re-link `link::theme` to the PSESS copy (Hangul font fallback in every stock widget).
         crate::theme_makepad::live_design(cx);
         cx.link(live_id!(theme), live_id!(psess_makepad_theme));
-        psess_gui_platform::live_design(cx);
         theme::live_design(cx);
         fonts::live_design(cx);
         common::live_design(cx);
@@ -308,7 +307,11 @@ impl App {
             tailnet_presence: None,
             published: Arc::new(psess_gui_core::CoreState::default()),
         });
-        prepare_window(cx, &self.ui.widget(id!(main_window)), common::MAIN_WINDOW_ID);
+        prepare_window(
+            cx,
+            &self.ui.widget(id!(main_window)),
+            common::MAIN_WINDOW_ID,
+        );
         shell::register_window(common::MAIN_WINDOW_ID);
         #[cfg(feature = "desktop-smoke")]
         crate::smoke::start(cx);

@@ -8,7 +8,7 @@ description = "Non-UI runtime of the PSESS GUI: host connections, directory sync
 
 [dependencies]
 psess-client = { path = "../client" }
-psess-protocol = { path = "../protocol" }
+psess-protocol = { path = "../protocol", default-features = false }
 anyhow = "1"
 base64 = "0.23"
 bytes = "1"

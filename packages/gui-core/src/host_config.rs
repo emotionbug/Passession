@@ -3,10 +3,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_arch = "wasm32"))]
-use base64::{Engine, engine::general_purpose::STANDARD};
-#[cfg(not(target_arch = "wasm32"))]
-use psess_client::crypto::SecurityMode;
 use psess_client::transport::target::{Endpoint, Target};
 use serde_json::{Value, json};
 
@@ -14,20 +10,10 @@ use crate::CoreError;
 
 pub(crate) struct ResolvedHost {
     pub target: Target,
-    /// `expectedServerId`, else the relay server id named by a pairing URL.
     pub expected_server_id: Option<String>,
-    /// Daemon public key of a relay endpoint.
-    pub relay_key: Option<String>,
-    pub require_protected: bool,
     pub ssh: bool,
     /// The config password, else the endpoint password.
     pub password: Option<String>,
-}
-
-impl ResolvedHost {
-    pub fn is_relay(&self) -> bool {
-        self.relay_key.is_some()
-    }
 }
 
 pub(crate) fn text<'a>(config: &'a Value, key: &str) -> Option<&'a str> {
@@ -55,9 +41,6 @@ pub(crate) fn http_route(config: &Value, resource: &str) -> Result<(bool, bool),
         ));
     }
     let resolved = resolve(config)?;
-    if resolved.is_relay() {
-        return Ok((false, false));
-    }
     let Endpoint::Socket { url, ipc: None } = resolved.target.endpoint else {
         return Ok((false, false));
     };
@@ -76,7 +59,7 @@ fn invalid() -> CoreError {
     // Parser errors can contain the endpoint, which can contain a password.
     CoreError::new(
         "invalid_connection",
-        "Invalid host connection. Use host:port, ws(s)://, tcp://, unix://, pipe://, ssh:// or a pairing URL.",
+        "Invalid host connection. Use host:port, ws(s)://, tcp://, unix://, pipe:// or ssh://.",
         false,
     )
 }
@@ -93,78 +76,23 @@ pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
         ));
     }
     let endpoint = text(config, "endpoint").unwrap_or_default().trim();
-    let pairing = endpoint.starts_with("relay://")
-        || endpoint.contains("#connect=")
-        || endpoint.contains("#offer=");
-    if !pairing
-        && (endpoint.starts_with("ws://")
-            || endpoint.starts_with("wss://")
-            || endpoint.starts_with("tcp://"))
-        && let Ok(url) = url::Url::parse(endpoint)
-        && url
-            .query_pairs()
-            .any(|(key, value)| (key == "role" && value == "client") || key == "serverId")
-    {
-        return Err(CoreError::new(
-            "invalid_connection",
-            "A relay pairing offer with its daemon public key is required",
-            false,
-        ));
-    }
     let mut target = Target::parse(endpoint).map_err(|_| invalid())?;
-    if uses_tailnet(config)
-        && (target.security.is_some()
-            || !matches!(&target.endpoint, Endpoint::Socket { ipc: None, .. }))
-    {
+    if uses_tailnet(config) && !matches!(&target.endpoint, Endpoint::Socket { ipc: None, .. }) {
         return Err(CoreError::new(
             "invalid_connection",
-            "Embedded Tailscale requires a direct ws:// or wss:// host; IPC, SSH and relay connections are not supported.",
+            "Embedded Tailscale requires a direct ws:// or wss:// host; IPC and SSH are not supported.",
             false,
         ));
     }
     let ssh = matches!(target.endpoint, Endpoint::Ssh { .. });
-    let mut relay_key = None;
-    let mut require_protected = false;
-    let mut relay_server = None;
-    if let Some((key, mode)) = target.security.take() {
-        // Original relayConnectionFromOffer stores `daemonPublicKeyB64.trim()`; the key must be
-        // canonical base64 of 32 bytes.
-        let key = key.trim().to_owned();
-        let canonical = STANDARD
-            .decode(&key)
-            .ok()
-            .is_some_and(|bytes| bytes.len() == 32 && STANDARD.encode(&bytes) == key);
-        if !canonical {
-            return Err(CoreError::new(
-                "invalid_connection",
-                "Noncanonical daemon public key",
-                false,
-            ));
-        }
-        require_protected = mode == SecurityMode::Protected;
-        if let Endpoint::Socket { url, .. } = &target.endpoint {
-            relay_server = url::Url::parse(url).ok().and_then(|url| {
-                url.query_pairs()
-                    .find(|(key, _)| key == "serverId")
-                    .map(|(_, value)| value.into_owned())
-            });
-        }
-        target.security = Some((key.clone(), mode));
-        relay_key = Some(key);
-    }
     let password = match config.get("password") {
         Some(Value::String(password)) => Some(password.clone()),
-        _ => target.password.clone(),
+        _ => target.password.take(),
     }
     .filter(|password| !password.is_empty());
-    let expected_server_id = text(config, "expectedServerId")
-        .map(str::to_owned)
-        .or(relay_server);
     Ok(ResolvedHost {
         target,
-        expected_server_id,
-        relay_key,
-        require_protected,
+        expected_server_id: text(config, "expectedServerId").map(str::to_owned),
         ssh,
         password,
     })
@@ -222,8 +150,6 @@ pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
     Ok(ResolvedHost {
         target,
         expected_server_id: text(config, "expectedServerId").map(str::to_owned),
-        relay_key: None,
-        require_protected: false,
         ssh: false,
         password,
     })
@@ -240,13 +166,10 @@ fn expand_home(path: &str) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Flutter `identity(uri)`: the socket a non-relay, non-SSH endpoint listens on. Loopback
+/// Flutter `identity(uri)`: the socket a non-SSH endpoint listens on. Loopback
 /// hosts compare equal, Unix sockets and pipes by path.
 pub(crate) fn socket_identity(endpoint: &str) -> Option<String> {
     let target = Target::parse(endpoint).ok()?;
-    if target.security.is_some() {
-        return None;
-    }
     match &target.endpoint {
         Endpoint::Ssh { .. } => None,
         Endpoint::Socket {
@@ -296,7 +219,6 @@ pub(crate) async fn authentication(config: &Value, resolved: &ResolvedHost) -> O
     }
     let mut token = text(config, "localCredential").map(str::to_owned);
     if let Some(path) = text(config, "localCredentialPath")
-        && !resolved.is_relay()
         && !resolved.ssh
         && let Some(found) = credential_for(Path::new(path), config).await
     {
@@ -333,15 +255,11 @@ async fn credential_for(path: &Path, config: &Value) -> Option<String> {
     valid_credential(found).then(|| found.to_owned())
 }
 
-/// What the host dialog shows about a connection before saving it (pairing confirmation, the
-/// `sameRelay` check). Never contains the password.
+/// What the host dialog shows before saving a connection. Never contains the password.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostConfigInfo {
-    pub is_relay: bool,
     pub expected_server_id: Option<String>,
-    pub daemon_public_key: Option<String>,
-    pub require_protected: bool,
-    /// `ws`/`wss` (direct and relay), `unix`, `pipe` or `ssh`.
+    /// `ws`, `wss`, `unix`, `pipe` or `ssh`.
     pub scheme: String,
     /// Host name, IPC path, or `user@host` for SSH.
     pub host: String,
@@ -374,10 +292,7 @@ pub fn inspect_host_config(config: &Value) -> Result<HostConfigInfo, CoreError> 
         }
     };
     Ok(HostConfigInfo {
-        is_relay: resolved.is_relay(),
         expected_server_id: resolved.expected_server_id,
-        daemon_public_key: resolved.relay_key,
-        require_protected: resolved.require_protected,
         scheme,
         host,
         port,
@@ -387,7 +302,6 @@ pub fn inspect_host_config(config: &Value) -> Result<HostConfigInfo, CoreError> 
 /// Flutter `probeConnectTimeout`.
 pub(crate) fn probe_connect_timeout(config: &Value) -> std::time::Duration {
     match resolve(config) {
-        Ok(resolved) if resolved.is_relay() => std::time::Duration::from_secs(10),
         Ok(resolved) if resolved.ssh => std::time::Duration::from_secs(15),
         _ => std::time::Duration::from_secs(6),
     }
@@ -411,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_sockets_share_an_identity_and_relays_have_none() {
+    fn loopback_sockets_share_an_identity_but_ssh_has_none() {
         assert_eq!(
             socket_identity("127.0.0.1:6767"),
             socket_identity("ws://localhost:6767/ws")
@@ -437,11 +351,27 @@ mod tests {
     }
 
     #[test]
-    fn relay_ids_without_a_key_are_rejected() {
-        assert!(
-            resolve(&json!({"endpoint":"ws://relay:443/ws?serverId=srv&role=client"})).is_err()
-        );
-        assert!(resolve(&json!({"endpoint":"not a host"})).is_err());
+    fn unsupported_endpoints_never_select_local_credentials_or_http_authority() {
+        for endpoint in [
+            "relay://host/srv?key=old",
+            "https://host/#offer=old",
+            "ws://host/ws#connect=old",
+            "wss://host/ws?serverId=srv&role=client",
+            "ws://host/ws?serverId=srv",
+            "wss://host/ws?password=secret&server%49d=srv",
+            "ws://host/ws?role=client",
+            "wss://host/ws?r%6fle=serv%65r",
+            "tcp://host:443?serverId=srv",
+            "not a host",
+        ] {
+            let config = json!({"endpoint": endpoint});
+            assert_eq!(
+                inspect_host_config(&config).unwrap_err().code,
+                "invalid_connection"
+            );
+            assert_eq!(socket_identity(endpoint), None);
+            assert!(http_route(&config, "https://host/image").is_err());
+        }
     }
 
     #[test]

@@ -18,14 +18,14 @@ docker build -f docker/base/Dockerfile -t psess-native:local .
 
 ```bash
 docker run -d --name psess \
-  -p 6767:6767 \
+  -p 127.0.0.1:6767:6767 \
   -e PSESS_PASSWORD=change-me \
   -v "$PWD/psess-home:/home/psess" \
   -v "$PWD:/workspace" \
   psess-native:local
 ```
 
-在原生客户端中添加 `127.0.0.1:6767` 直连，使用配置的密码。从另一台机器连接时，请使用 daemon 主机的可达地址，而非回环地址。
+在 Docker 宿主机上添加 `127.0.0.1:6767` 直连，输入配置的密码。示例仅将端口发布到回环地址。从其他电脑连接时，使用 SSH、将端口发布到可信 VPN 地址或配置 TLS 反向代理。不要将明文端口发布到公网。
 
 ## 镜像包含什么 {#what-the-image-includes}
 
@@ -50,7 +50,7 @@ services:
     container_name: psess
     restart: unless-stopped
     ports:
-      - "6767:6767"
+      - "127.0.0.1:6767:6767"
     environment:
       PSESS_PASSWORD: "change-me"
       # PSESS_HOSTNAMES: "psess.example.com,.lan"

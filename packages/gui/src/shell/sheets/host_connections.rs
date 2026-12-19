@@ -17,8 +17,7 @@ use crate::shell::ui::{Ui, Variant};
 use crate::shell::{PsessShell, sidebar};
 use crate::theme::{ControlSize, with_alpha};
 
-/// Original `formatHostConnectionLabel`: "TCP (endpoint)", "Relay (…)", "Local (path)",
-/// "Remote SSH (host)".
+/// Show the network mode and transport without exposing credentials.
 pub fn connection_label(config: &Value) -> String {
     let label = match inspect_host_config(config) {
         Ok(info) => {
@@ -31,9 +30,7 @@ pub fn connection_label(config: &Value) -> String {
                 }
                 _ => info.host.clone(),
             };
-            if info.is_relay {
-                format!("{} ({endpoint})", tr("settings.host.badges.relay"))
-            } else if info.scheme == "unix" || info.scheme == "pipe" {
+            if info.scheme == "unix" || info.scheme == "pipe" {
                 format!("{} ({})", tr("settings.host.badges.local"), info.host)
             } else if info.scheme == "ssh" {
                 format!("{} ({})", tr("settings.host.badges.remoteSsh"), info.host)
@@ -41,7 +38,7 @@ pub fn connection_label(config: &Value) -> String {
                 format!("TCP ({endpoint})")
             }
         }
-        Err(_) => tr("pairing.hosts.invalidEndpoint"),
+        Err(_) => tr("hostConnection.hosts.invalidEndpoint"),
     };
     let mode = tr(if j::text(config, "networkMode") == "tailnet" {
         "tailnet.embedded"
@@ -101,7 +98,7 @@ impl ChooserSheet {
             ids,
             purpose: Some(purpose),
             mode: Mode::Chooser,
-            search: Field::new("", &tr("pairing.hosts.search")).autofocus(),
+            search: Field::new("", &tr("hostConnection.hosts.search")).autofocus(),
             query: String::new(),
             active: 0,
             state: std::sync::Arc::new(psess_gui_core::CoreState::default()),
@@ -115,7 +112,7 @@ impl ChooserSheet {
             ids,
             purpose: None,
             mode: Mode::Picker,
-            search: Field::new("", &tr("pairing.hosts.search")),
+            search: Field::new("", &tr("hostConnection.hosts.search")),
             query: String::new(),
             active: 0,
             state: std::sync::Arc::new(psess_gui_core::CoreState::default()),
@@ -217,7 +214,7 @@ impl Sheet for ChooserSheet {
                 cx,
                 rect(x + 16.0 - 24.0 + 12.0, y + 12.0, w, 20.0),
                 spec,
-                &tr("pairing.hosts.noMatches"),
+                &tr("hostConnection.hosts.noMatches"),
             );
             y += 44.0;
         }
@@ -313,7 +310,7 @@ impl Sheet for ChooserSheet {
                             AccessibilityState::default(),
                         );
                     }
-                    let tip = tr_args("pairing.hosts.openSettings", &[("name", &label)]);
+                    let tip = tr_args("hostConnection.hosts.openSettings", &[("name", &label)]);
                     let gear_id = if interactive {
                         format!("gear:{index}")
                     } else {
@@ -517,7 +514,7 @@ impl Sheet for ConnectionsSheet {
             let rw = ui.measure(cx, remove_spec, &remove_label) + 16.0;
             let remove = rect(r.pos.x + r.size.x - 8.0 - rw, r.pos.y + 12.0, rw, 32.0);
             let mut right = remove.pos.x - 8.0;
-            let use_label = tr("pairing.hosts.use");
+            let use_label = tr("hostConnection.hosts.use");
             let use_rect = if !is_active {
                 let spec = ui.spec(Font::Medium, 14.0, p.accent_bright);
                 let uw = ui.measure(cx, spec, &use_label) + 16.0;
@@ -563,7 +560,7 @@ impl Sheet for ConnectionsSheet {
                     cx,
                     rect(r.pos.x + 16.0, r.pos.y + 30.0, tw, 16.0),
                     spec,
-                    &tr("pairing.hosts.active"),
+                    &tr("hostConnection.hosts.active"),
                 );
             } else {
                 ui.text(
@@ -626,7 +623,7 @@ impl Sheet for ConnectionsSheet {
             y += 2.0 + 16.0;
         }
         if host.is_some() {
-            let label = tr("pairing.connectionMethods.title");
+            let label = tr("hostConnection.connectionMethods.title");
             let bw = ui.button_width(cx, &label, Some("plus"), ControlSize::Sm);
             ui.button(
                 cx,
@@ -661,11 +658,9 @@ impl Sheet for ConnectionsSheet {
                 "expectedServerId": host.server_id(),
                 "color": host.config().get("color").cloned().unwrap_or(Value::Null),
             });
-            ops.run(move |shell, cx, _| host_dialog::open_flow(shell, cx, None, Some(seed), None));
+            ops.run(move |shell, cx, _| host_dialog::open_flow(shell, cx, None, Some(seed)));
         } else if let Some(connection) = at("edit:") {
-            ops.run(move |shell, cx, _| {
-                host_dialog::open_flow(shell, cx, None, Some(connection), None)
-            });
+            ops.run(move |shell, cx, _| host_dialog::open_flow(shell, cx, None, Some(connection)));
         } else if let Some(connection) = at("use:") {
             // `updateHost` with that connection makes it active.
             ops.core.connect_host(connection);

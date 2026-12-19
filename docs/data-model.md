@@ -38,7 +38,6 @@ Existing linked Git checkouts stay where Git registered them. Imported project r
 $PSESS_HOME/
 ├── config.json                          # Daemon configuration
 ├── server-id                            # Stable daemon identifier (plain text, "srv_<base64url>")
-├── daemon-keypair.json                  # E2EE keypair for relay (mode 0600)
 ├── psess.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
 ├── daemon.log                           # Default log file (path configurable)
@@ -209,7 +208,7 @@ same owner, so no request sees a half-reconciled directory.
 
 `psess reload` reads and validates this file once inside the daemon. That snapshot drives resolution,
 classification, application, and reload bookkeeping. `DaemonConfigStore` owns applying runtime-safe
-fields and their removal/default semantics; session handlers and the CLI only relay the structured
+fields and their removal/default semantics; session handlers and the CLI only forward the structured
 result. Normal config patches persist only the requested fields, so launch overrides and resolved
 defaults never leak into the file. Startup-only fields remain compared with the daemon's launch
 snapshot so a mixed edit can apply its live subset and still name the paths that require restart.
@@ -227,11 +226,7 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
     agentProfiles: AgentProfile[],        // named agent launch bundles; omitted means none
     cors: { allowedOrigins: string[] },
-    relay: { enabled: boolean, endpoint: string, publicEndpoint: string, useTls: boolean, publicUseTls: boolean }, // new homes materialize enabled: false
     auth: { password: string }    // bcrypt hash, optional
-  },
-  app: {
-    baseUrl: string
   },
   worktrees?: {
     root?: string            // historical managed-checkout identification only; never a creation destination
@@ -533,7 +528,6 @@ These small files are persisted under `$PSESS_HOME` for native daemon identity a
 | Path                  | Format                                                         | Notes                                                                             |
 | --------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$PSESS_HOME` daemon ID. Overridable via `PSESS_SERVER_ID` env.        |
-| `daemon-keypair.json` | `{ v: 2, publicKeyB64, secretKeyB64 }` (libsodium box keypair) | E2EE relay identity. Written with mode `0600`. Regenerated if file is unreadable. |
 | `psess.pid`           | JSON `{ pid, startedAt, ... }`                                 | PID lock; prevents two daemons sharing one `$PSESS_HOME`.                         |
 | `local-credential`    | 32 random bytes encoded as base64url text                      | Rotated before each listen and deleted on shutdown; mode `0600`.                  |
 | `daemon.log`          | Native daemon log output                                       | Default location; selected-home logging configuration applies.                    |
@@ -551,7 +545,7 @@ Under `psess-native/`:
 - `layout-<window>.json` holds a window's saved tab and pane layout.
 - `replica-<base64url-server-id>.json` stores a host's project/workspace/agent snapshot and cache timestamp. It is scoped to the saved server identity and reconciled with the live daemon. Each published host record carries `directoryRevision`; equal values mean its projects, workspaces, agents and `cachedAt` are unchanged, and the replica file is rewritten only when that revision changes.
 
-Next to it, `shared_preferences.json` keeps keyed values (client id, relay protection floors `paseo.relayProtected.<key>`, update-operation records) in the Flutter Linux/Windows format, including the `flutter.` key prefix, on every platform. Foreign keys survive writes. Preferences left by the retired Flutter app in other stores (NSUserDefaults, `FlutterSharedPreferences.xml`) are not read.
+Next to it, `shared_preferences.json` keeps keyed values (client id and update-operation records) in the Flutter Linux/Windows format, including the `flutter.` key prefix, on every platform. Foreign keys survive writes. Preferences left by the retired Flutter app in other stores (NSUserDefaults, `FlutterSharedPreferences.xml`) are not read.
 
 Composer drafts, queues and creation intents live in its `paseo.chat.drafts.v1` value, keyed by `[serverId, workspaceId, targetId]`, not in the general `preferences` object. The composer owns this data; retained image bytes live in immutable content-addressed blob files rather than repeated inline draft copies. A late acknowledgement may clear only the submitted editor generation, never newer input. Ordinary edits are saved after 500 ms without typing, and at least every 2 s while typing continues; delivery changes, send, creation, window close, app backgrounding or focus loss save at once.
 

@@ -13,7 +13,7 @@ use crate::features::settings::state::Settings;
 
 #[derive(Clone, Debug)]
 pub enum Kind {
-    Text { multiline: bool, secret: bool },
+    Text { multiline: bool },
     Bool,
 }
 
@@ -44,10 +44,7 @@ impl SettingField {
             key: key.into(),
             label,
             hint: None,
-            kind: Kind::Text {
-                multiline: false,
-                secret: false,
-            },
+            kind: Kind::Text { multiline: false },
             value: Value::String(value.into()),
             required: false,
             parse: Parse::Raw,
@@ -58,20 +55,8 @@ impl SettingField {
         self
     }
     pub fn multiline(mut self) -> Self {
-        if let Kind::Text { secret, .. } = self.kind {
-            self.kind = Kind::Text {
-                multiline: true,
-                secret,
-            };
-        }
-        self
-    }
-    pub fn secret(mut self) -> Self {
-        if let Kind::Text { multiline, .. } = self.kind {
-            self.kind = Kind::Text {
-                multiline,
-                secret: true,
-            };
+        if let Kind::Text { multiline } = &mut self.kind {
+            *multiline = true;
         }
         self
     }

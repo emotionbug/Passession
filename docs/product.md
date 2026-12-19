@@ -18,7 +18,7 @@ This is the basis for product decisions. A familiar feature from another develop
 
 The default experience should be lean, polished, and understandable to someone who has never run a server or configured a VPN.
 
-With a supported coding agent installed and authenticated, you can open the desktop app and start working. The app manages its local daemon. To connect your phone through the optional PSESS relay, enable pairing and scan a QR code. You do not need to configure a VPN or understand the networking behind it.
+With a supported coding agent installed and authenticated, you can open the desktop app and start working. The app manages its local daemon.
 
 You should not need to know that plugins exist to get a useful, complete experience. Extra capability should become discoverable when it helps with something you want to do.
 
@@ -30,11 +30,11 @@ The same product should also work for someone running agents on a home server, u
 
 The daemon can run independently of the desktop app. Clients connect to it locally or remotely, and multiple clients can use the same daemon. This separation lets you choose where the work runs and how you interact with it.
 
-For example, someone can use the relay to connect their phone with minimal setup. Someone else can run a daemon on their own infrastructure and connect through SSH or a VPN. Both use the same underlying system.
+For example, you can use SSH to reach your workstation from a laptop, or add the same workstation as a direct host on your phone over Tailscale.
 
 PSESS should provide useful defaults while keeping these choices available. You should not have to adopt every part of the system to benefit from the parts you want.
 
-See the [connectivity guide](https://paseo.sh/docs/connectivity) for supported connection methods and [architecture](architecture.md) for the system design.
+See the [connectivity guide](../public-docs/connectivity.md) for supported connection methods and [architecture](architecture.md) for the system design.
 
 ## Freedom, ownership, and privacy
 
@@ -43,7 +43,7 @@ PSESS's flexibility depends on keeping control with the user:
 - **Self-hosted:** Run agents on your own machines, with your own environment, files, and credentials.
 - **Provider choice:** Use supported agent harnesses and extend provider support through plugins. Your workflow should be able to evolve as your choice of provider changes.
 - **Cross-device:** Use native desktop/mobile clients, the CLI, or the same client in a browser when a daemon enables its web UI, according to the situation.
-- **Privacy:** No PSESS telemetry, tracking, or forced account. The relay is optional and end-to-end encrypted.
+- **Privacy:** No PSESS telemetry, tracking, or forced account.
 - **Open source:** PSESS source is Apache-2.0 licensed. Dependency licenses remain their own; unresolved binary distribution requirements are recorded in [release](release.md#distribution-requirements).
 
 Convenience and ownership should work together. Offering a straightforward way to connect should preserve the option to operate your own setup.

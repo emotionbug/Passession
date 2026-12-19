@@ -13,7 +13,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.23"
 psess-client = { version = "0.13.1", path = "../client" }
-psess-protocol = { version = "0.13.1", path = "../protocol" }
+psess-protocol = { version = "0.13.1", path = "../protocol", default-features = false }
 node-semver = "2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

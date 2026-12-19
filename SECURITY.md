@@ -1,22 +1,20 @@
 # Security
 
-PSESS follows a client-server architecture, similar to Docker. The daemon runs on your machine and manages your coding agents. Clients (the mobile app, CLI, or web interface) connect to the daemon to monitor and control those agents.
-
-Your code never leaves your machine. PSESS is a local-first tool that connects directly to your development environment.
+The daemon runs on your machine and manages your coding agents. Desktop and mobile clients, the CLI, the Rust SDK and the optional browser UI connect directly to it. A client can receive source files, terminal output and agent messages, so protect the transport as well as access to the daemon.
 
 ## Architecture
 
 The PSESS daemon can run anywhere you want to execute agents: your laptop, a Mac Mini, a VPS, or a Docker container. The daemon listens for connections and manages agent lifecycles.
 
-Native clients connect to the daemon over WebSocket through these network paths:
+For [connection setup](public-docs/connectivity.md), choose a path that limits who can reach the daemon:
 
-- **Relay connection** — The daemon connects outbound to our relay server, and clients meet it there. No open ports required.
-- **Direct connection** — The daemon listens on a network address and clients connect directly.
+- **Same machine** — Keep the listener on loopback, or use a Unix socket or Windows named pipe with the CLI or SDK.
+- **Remote host** — Use SSH from a desktop or CLI, a trusted VPN, or `wss://` through a trusted TLS endpoint. Plain `ws://` and `tcp://` do not encrypt credentials or traffic.
 - **Embedded Tailscale connection** — A private userspace node carries selected native-client hosts through the tailnet without installing a device-wide VPN, changing OS routes/DNS or taking over another Tailscale app.
 
 ### Embedded Tailscale boundary
 
-Normal hosts and unrelated public web requests remain available while embedded Tailscale is enabled. Only hosts explicitly selected as Embedded Tailscale are fail-closed: their daemon traffic must use authenticated tailnet peers/routes, with MagicDNS resolved inside the node and no ordinary-network or relay fallback. HTTPS/WSS retain the destination's certificate and SNI checks. Host HTTP images share that transport; daemon credentials stay on the exact admitted origin and are never attached to external redirect/icon chains.
+Normal hosts and unrelated public web requests remain available while embedded Tailscale is enabled. Only hosts explicitly selected as Embedded Tailscale are fail-closed: their daemon traffic must use authenticated tailnet peers/routes, with MagicDNS resolved inside the node and no ordinary-network fallback. HTTPS/WSS retain the destination's certificate and SNI checks. Host HTTP images share that transport; daemon credentials stay on the exact admitted origin and are never attached to external redirect/icon chains.
 
 The app packages a pinned libtailscale/tsnet adaptation and authenticates its private loopback SOCKS proxy with process-only credentials. It disables remote diagnostic logs, plaintext backend/logging side files, ambient authentication keys and implicit browser login. Control-plane and DERP connectivity still use the underlying internet; Tailscale encryption protects the peer traffic.
 
@@ -24,44 +22,13 @@ Node state is AES-256-GCM encrypted. Its key is stored through Linux Secret Serv
 
 Login opens a validated authorization URL only after an explicit request. Disconnect retains the login. Logout requests remote node-key expiry before clearing local identity; a failed request preserves encrypted state for retry. It does not delete the device from the tailnet admin console. The daemon machine still needs its own tailnet connectivity, reachable listener, ACL/firewall policy and daemon authentication.
 
-## Relay threat model
-
-The relay is designed to be untrusted. All traffic between your phone and daemon is end-to-end encrypted. The relay server cannot read your messages, see your code, or modify traffic without detection. Even if the relay is compromised, your data remains protected.
-
-### How it works
-
-1. The daemon generates a persistent Curve25519 keypair on first run and stores it at `$PSESS_HOME/daemon-keypair.json` with mode `0600`
-2. The pairing URL (rendered as a QR code or opened directly) carries the daemon's public key in its URL fragment (`https://app.paseo.sh/#offer=...`). Fragments are not sent to the web server, so `app.paseo.sh` never sees the key.
-3. When the phone connects via the relay, it generates fresh ephemeral keys and sends an `e2ee_hello` message. The daemon will not process any application messages until this handshake completes.
-4. Updated peers run a Noise `NK` handshake (`Noise_NK_25519_ChaChaPoly_SHA256`) keyed to the daemon's static key: the `e2ee_hello` carries the first Noise message and the daemon's `e2ee_ready` carries the second. Every later frame is a counter-nonced ChaCha20-Poly1305 record. When either side predates this, the session falls back to the legacy construction: a Curve25519 ECDH shared key with XSalsa20-Poly1305 (NaCl `box`) and a random `[24-byte nonce][ciphertext]` bundle. Both modes negotiate `binaryCiphertext`: negotiated application text is carried as a base64 WebSocket text frame, while application binary is carried as a raw WebSocket binary frame. A peer that does not negotiate the capability uses base64 text frames for both kinds. [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md) has the exact mapping.
-
-The WebSocket opcode is preserved end to end after negotiation; the receiver never guesses whether authenticated plaintext is text or binary from its byte contents. The plaintext handshake remains WebSocket text and contains only public keys and capability declarations.
-
-The relay sees only: IP addresses, timing, message sizes, session IDs, and the plaintext `e2ee_hello` / `e2ee_ready` handshake frames (which contain only public keys). It cannot read message contents, forge messages, or derive encryption keys from observing the handshake.
-
-### Why the relay can't attack you
-
-The daemon requires a valid cryptographic handshake before processing any commands. A compromised relay cannot:
-
-- **Impersonate the daemon to your phone** — Without the daemon's secret key, it cannot derive the shared key, so any traffic it injects fails authenticated decryption on the phone
-- **Send commands as you** — The daemon only accepts traffic that decrypts and authenticates under a shared key derived with its own secret key. The phone's keypair is ephemeral per connection, so there is no persistent phone-side secret to steal; protection comes from the daemon's secret key never leaving the daemon.
-- **Read your traffic** — After the handshake every message is encrypted: ChaCha20-Poly1305 in protected mode, XSalsa20-Poly1305 (NaCl box) in legacy mode
-- **Forge messages** — Both constructions are authenticated encryption; a tampered message is rejected in either mode
-- **Replay old messages** — In protected mode the daemon contributes a fresh ephemeral key to every session and every record carries a strictly increasing counter, so a recorded session cannot be replayed into a new one and a duplicated, reordered, or reflected record closes the session. Legacy mode has neither property: it uses random nonces, and a daemon that still admits legacy clients accepts a recorded legacy transcript (hello, credentials, commands) as a new session. Set `daemon.relay.requireProtectedSecurity: true` to refuse legacy clients once every client you use has updated.
-
-### Trust model
-
-The QR code or pairing link is the trust anchor. It contains the daemon's public key, which is required to establish the encrypted connection. Treat it like a password — don't share it publicly.
-
-When a daemon password is configured, relay clients send it in the encrypted `hello` message, so the relay never sees it. The daemon rejects a relay client that sends a wrong password or none, so a leaked pairing link alone does not grant access to a password-protected daemon.
-
 ## Local daemon trust boundary
 
 By default, the daemon binds to `127.0.0.1`. With no password configured, anything that can reach the daemon socket can control the daemon. Loopback is reachable by other users on the machine and by some forwarding tools.
 
-The daemon supports an optional shared-secret password (set via `auth.password` in `config.json` or the `PSESS_PASSWORD` env var; stored bcrypt-hashed). WebSocket clients send the password in `hello`; the daemon sends no session data before admission. Direct connections still accept bearer headers and WebSocket bearer subprotocols for older clients. HTTP stays bearer-header based. Health (`GET /api/health`) and CORS preflight (`OPTIONS`) are exempt; `/api/files/download` and `/mcp/agents` use their own capability tokens.
+The daemon supports an optional shared-secret password (set via `daemon.auth.password` in `config.json` or the `PSESS_PASSWORD` env var; stored bcrypt-hashed). WebSocket clients send the password in `hello`; the daemon sends no session data before admission. Direct connections still accept bearer headers and WebSocket bearer subprotocols for older clients. HTTP stays bearer-header based. Health (`GET /api/health`) and CORS preflight (`OPTIONS`) are exempt; `/api/files/download` and `/mcp/agents` use their own capability tokens.
 
-The daemon writes a new `$PSESS_HOME/local-credential` on every run with mode `0600` and removes it on shutdown. The CLI and desktop main process read it only for the daemon whose PID lock `listen` matches their connection target. A same-user process can read this credential, so the password protects against network clients and other OS users, not processes running as the daemon user. Protect `$PSESS_HOME` accordingly. Relay traffic remains end-to-end encrypted independently of password admission.
+The daemon writes a new `$PSESS_HOME/local-credential` on every run with mode `0600` and removes it on shutdown. The CLI and desktop main process read it only for the daemon whose PID lock `listen` matches their connection target. A same-user process can read this credential, so the password protects against network clients and other OS users, not processes running as the daemon user. Protect `$PSESS_HOME` accordingly.
 
 Connected clients are trusted operators of the daemon user. File RPCs still require their existing `workspace.read` or `workspace.write` grants, but the chosen cwd is a path anchor, not a filesystem sandbox. Absolute paths, parent-relative paths and symlinks can reach locations outside it when the daemon user's OS permissions allow the operation. These grants currently apply daemon-wide; see [permissions](docs/permissions.md).
 
@@ -69,13 +36,11 @@ The file service retains file-type and read-size checks, revision-checked atomic
 
 When PSESS checks out a change request from a different repository, it does not run that workspace's `psess.json` setup, automatic terminals, named scripts, or teardown until you explicitly run setup for that workspace. The decision lasts for the workspace and does not re-prompt after new commits. Same-repository changes, ordinary branches, local workspaces, agent launches, terminals, explicit shell commands, and metadata-generation instructions are outside this gate.
 
-If you expose the daemon beyond loopback, such as by binding to `0.0.0.0`, forwarding it through a tunnel or reverse proxy, or publishing it from a Docker container, you are responsible for restricting and securing that access. Setting a password is strongly recommended in that case.
+Set a daemon password before allowing remote access. Restrict the listener and firewall to the interfaces and clients that need it. A password does not encrypt traffic. If a reverse proxy terminates TLS, it can read credentials and session data; protect the hop from the proxy to the daemon as well.
 
 In Docker, the official image runs the daemon and agents as the non-root
 `psess` user by default. Mounted workspaces and credentials are still fully
 available to anything the agents run inside the container.
-
-For remote access, use the encrypted relay or a properly configured Tailscale connection. The relay adds pairing and end-to-end encryption before commands are accepted; Tailscale relies on tailnet identity and network policy in addition to the daemon's authentication.
 
 Host header validation and CORS origin checks are defense-in-depth controls for localhost exposure. They help block DNS rebinding and browser-based attacks, but they do not replace network isolation.
 

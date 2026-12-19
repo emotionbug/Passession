@@ -81,11 +81,11 @@ pub fn encode_terminal_resize(value: &TerminalResize) -> Result<Vec<u8>, Protoco
 }
 pub fn decode_terminal_snapshot(bytes: &[u8]) -> Result<serde_json::Value, ProtocolError> {
     let value = serde_json::from_slice(bytes).map_err(|_| ProtocolError::Json)?;
-    crate::wire::validate_terminal_snapshot(&value)?;
+    crate::terminal_state::validate_terminal_snapshot(&value)?;
     Ok(value)
 }
 pub fn encode_terminal_snapshot(value: &serde_json::Value) -> Result<Vec<u8>, ProtocolError> {
-    crate::wire::validate_terminal_snapshot(value)?;
+    crate::terminal_state::validate_terminal_snapshot(value)?;
     serde_json::to_vec(value).map_err(|_| ProtocolError::Json)
 }
 

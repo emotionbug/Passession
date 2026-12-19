@@ -7,11 +7,9 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
 use super::View;
-use crate::common::UiEffect;
 use crate::features::settings::host::HostView;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{arr, get, obj, pairs_text, parse_pairs, str_of, str_or};
-use crate::features::settings::platform::MOBILE;
 use crate::features::settings::rpc::{Env, ReqError, handler};
 use crate::features::settings::state::{Settings, SheetKind};
 use crate::features::settings::ui::draw::Icon;
@@ -164,8 +162,7 @@ pub fn draw_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
         ui.empty_card(&pt("unsupported"), None, false);
         ui.gap(24.0);
     }
-    draw_inbound(ui, host);
-    super::daemon::draw_hub(ui, s, host);
+    draw_inbound(ui);
 }
 
 fn draw_links(ui: &mut Ui, s: &Settings, host: &HostView) {
@@ -303,43 +300,18 @@ fn draw_link(ui: &mut Ui, host: &HostView, index: usize, entry: &Value) {
 }
 
 /// What the owner of another daemon needs to add this one: nothing is stored here for it.
-fn draw_inbound(ui: &mut Ui, host: &HostView) {
+fn draw_inbound(ui: &mut Ui) {
     ui.section_title(&pt("inbound"), None, None);
     ui.card_begin();
-    let mut line = row(pt("inboundTitle")).hint(pt("inboundHint"));
-    if !MOBILE {
-        let id = host.server_id.clone();
-        let show = handler(move |_, env| {
-            env.ctx.effects.push(UiEffect::OpenHostPairing {
-                host_id: id.clone(),
-            })
-        });
-        line = line.control(
-            button(
-                format!("peers.{}.pairing", host.server_id),
-                pt("showLink"),
-                Some(show),
-            )
-            .ctl(),
-        );
-    }
-    ui.row(line);
+    ui.row(row(pt("inboundTitle")).hint(pt("inboundHint")));
     ui.card_end();
     ui.gap(24.0);
 }
 
 // ------------------------------------------------------------ link sheet
 
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
-enum Method {
-    #[default]
-    Link,
-    Address,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Field {
-    Link,
     Address,
     Metadata,
 }
@@ -349,7 +321,6 @@ pub struct PeerSheet {
     host: String,
     host_label: String,
     existing: Option<Value>,
-    method: Method,
     /// Editing keeps the saved connection details unless this is on.
     replace: bool,
     tls: bool,
@@ -385,7 +356,6 @@ fn open(s: &mut Settings, host: &str, host_label: &str, existing: Option<Value>)
             .as_ref()
             .is_none_or(|entry| entry["enabled"] != false),
         existing,
-        method: Method::default(),
         tls: false,
         reveal: false,
         accept_identity: false,
@@ -473,26 +443,12 @@ fn address_of(text: &str) -> Result<(&str, u16), &'static str> {
 
 /// The connection text for what was entered, or the field to fix and why.
 fn connection_of(
-    method: Method,
-    link: &str,
     address: &str,
     password: &str,
     tls: bool,
 ) -> Result<String, (Field, &'static str)> {
-    match method {
-        Method::Link => {
-            let link = link.trim();
-            if link.is_empty() {
-                Err((Field::Link, "linkRequired"))
-            } else {
-                Ok(link.to_string())
-            }
-        }
-        Method::Address => {
-            let (host, port) = address_of(address).map_err(|problem| (Field::Address, problem))?;
-            Ok(direct_connection(host, port, password, tls))
-        }
-    }
+    let (host, port) = address_of(address).map_err(|problem| (Field::Address, problem))?;
+    Ok(direct_connection(host, port, password, tls))
 }
 
 /// Daemon refusals with a stable code get the app's wording; the rest are shown as sent.
@@ -601,117 +557,81 @@ pub fn body(ui: &mut Ui, id: u64, p: &PeerSheet) {
     }
 
     if p.replace {
-        let segment = |method: Method, key: &str| {
-            let act = (enabled && p.method != method).then(|| {
-                handler(move |s, _| {
-                    if let Some(p) = peer(s, id) {
-                        p.method = method;
-                        p.error = None;
-                    }
-                })
-            });
-            (pt(key), p.method == method, act)
+        let password_id = field_id(id, "password");
+        let to_password = {
+            let password_id = password_id.clone();
+            handler(move |_, env| env.fields.focus(&password_id))
         };
-        ui.place(Ctl::Segmented {
-            key: format!("sheet.{id}.method"),
-            items: vec![
-                segment(Method::Link, "methodLink"),
-                segment(Method::Address, "methodAddress"),
-            ],
-        });
-        ui.gap(16.0);
-        match p.method {
-            Method::Link => {
-                let mut link = FieldSpec::new(field_id(id, "link"), "")
-                    .placeholder("https://…#offer=…")
-                    .enabled(enabled)
-                    .on_submit(submit.clone());
-                if p.existing.is_none() {
-                    link = link.autofocus();
-                }
-                ui.form_field(
-                    Some(&pt("link")),
-                    Some(&pt("linkHint")),
-                    p.field_error(Field::Link),
-                    link,
-                    40.0,
-                );
-            }
-            Method::Address => {
-                let password_id = field_id(id, "password");
-                let to_password = {
-                    let password_id = password_id.clone();
-                    handler(move |_, env| env.fields.focus(&password_id))
-                };
-                let address = FieldSpec::new(field_id(id, "address"), "")
-                    .placeholder(pt("addressPlaceholder"))
-                    .enabled(enabled)
-                    .on_submit(to_password);
-                ui.form_field(
-                    Some(&pt("address")),
-                    Some(&ta(
-                        "settingsNative.peers.addressHint",
-                        &[("port", &DEFAULT_PORT.to_string())],
-                    )),
-                    p.field_error(Field::Address),
-                    address,
-                    40.0,
-                );
-                ui.gap(16.0);
-                let password = FieldSpec::new(password_id.clone(), "")
-                    .password(!p.reveal)
-                    .enabled(enabled)
-                    .on_submit(submit.clone());
-                ui.form_field(
-                    Some(&pt("password")),
-                    Some(&pt("passwordHint")),
-                    None,
-                    password,
-                    40.0,
-                );
-                ui.gap(8.0);
-                let (icon, label) = if p.reveal {
-                    (Icon::EyeOff, "hide")
-                } else {
-                    (Icon::Eye, "show")
-                };
-                let reveal = handler(move |s, env| {
-                    if let Some(p) = peer(s, id) {
-                        p.reveal = !p.reveal;
-                        env.fields.set_password(env.cx, &password_id, !p.reveal);
-                    }
-                });
-                ui.place(
-                    button(
-                        format!("sheet.{id}.reveal"),
-                        t(&format!("pairing.direct.passwordVisibility.{label}")),
-                        Some(reveal),
-                    )
-                    .variant(Variant::Ghost)
-                    .icon(icon)
-                    .ctl(),
-                );
-                ui.gap(8.0);
-                let tls = p.tls;
-                let flip = enabled.then(|| {
-                    handler(move |s, _| {
-                        if let Some(p) = peer(s, id) {
-                            p.tls = !tls;
-                        }
-                    })
-                });
-                ui.card_begin();
-                super::daemon::checkbox_row(
-                    ui,
-                    &format!("sheet.{id}.tls"),
-                    &pt("tls"),
-                    Some(pt("tlsHint")),
-                    tls,
-                    flip,
-                );
-                ui.card_end();
-            }
+        let mut address = FieldSpec::new(field_id(id, "address"), "")
+            .placeholder(pt("addressPlaceholder"))
+            .enabled(enabled)
+            .on_submit(to_password);
+        if p.existing.is_none() {
+            address = address.autofocus();
         }
+        ui.form_field(
+            Some(&pt("address")),
+            Some(&ta(
+                "settingsNative.peers.addressHint",
+                &[("port", &DEFAULT_PORT.to_string())],
+            )),
+            p.field_error(Field::Address),
+            address,
+            40.0,
+        );
+        ui.gap(16.0);
+        let password = FieldSpec::new(password_id.clone(), "")
+            .password(!p.reveal)
+            .enabled(enabled)
+            .on_submit(submit.clone());
+        ui.form_field(
+            Some(&pt("password")),
+            Some(&pt("passwordHint")),
+            None,
+            password,
+            40.0,
+        );
+        ui.gap(8.0);
+        let (icon, label) = if p.reveal {
+            (Icon::EyeOff, "hide")
+        } else {
+            (Icon::Eye, "show")
+        };
+        let reveal = handler(move |s, env| {
+            if let Some(p) = peer(s, id) {
+                p.reveal = !p.reveal;
+                env.fields.set_password(env.cx, &password_id, !p.reveal);
+            }
+        });
+        ui.place(
+            button(
+                format!("sheet.{id}.reveal"),
+                t(&format!("hostConnection.direct.passwordVisibility.{label}")),
+                Some(reveal),
+            )
+            .variant(Variant::Ghost)
+            .icon(icon)
+            .ctl(),
+        );
+        ui.gap(8.0);
+        let tls = p.tls;
+        let flip = enabled.then(|| {
+            handler(move |s, _| {
+                if let Some(p) = peer(s, id) {
+                    p.tls = !tls;
+                }
+            })
+        });
+        ui.card_begin();
+        super::daemon::checkbox_row(
+            ui,
+            &format!("sheet.{id}.tls"),
+            &pt("tls"),
+            Some(pt("tlsHint")),
+            tls,
+            flip,
+        );
+        ui.card_end();
         ui.gap(16.0);
     }
     if p.existing.is_none() {
@@ -807,9 +727,8 @@ fn save(s: &mut Settings, env: &mut Env, id: u64) {
     // The metadata field exists once "Advanced" was opened; metadata never shown is kept.
     let metadata_shown = env.fields.exists(&field_id(id, "metadata"));
     let text = |name: &str| env.fields.text(&field_id(id, name));
-    let (label, link, address, password, metadata_text) = (
+    let (label, address, password, metadata_text) = (
         text("label"),
-        text("link"),
         text("address"),
         text("password"),
         text("metadata"),
@@ -823,18 +742,11 @@ fn save(s: &mut Settings, env: &mut Env, id: u64) {
     p.submit_error = None;
     p.error = None;
     let connection = if p.replace {
-        match connection_of(p.method, &link, &address, &password, p.tls) {
+        match connection_of(&address, &password, p.tls) {
             Ok(connection) => Some(connection),
             Err((field, problem)) => {
                 p.error = Some((field, pt(problem)));
-                env.fields.focus(&field_id(
-                    id,
-                    match field {
-                        Field::Link => "link",
-                        Field::Address => "address",
-                        Field::Metadata => "metadata",
-                    },
-                ));
+                env.fields.focus(&field_id(id, "address"));
                 return;
             }
         }
@@ -944,13 +856,7 @@ mod tests {
 
     #[test]
     fn entered_details_name_the_field_to_fix() {
-        let link = |text| connection_of(Method::Link, text, "", "", false);
-        assert_eq!(link("  "), Err((Field::Link, "linkRequired")));
-        assert_eq!(
-            link(" https://app.example/#offer=abc "),
-            Ok("https://app.example/#offer=abc".into())
-        );
-        let address = |address| connection_of(Method::Address, "", address, "", false);
+        let address = |address| connection_of(address, "", false);
         assert_eq!(address(" "), Err((Field::Address, "addressRequired")));
         for wrong in [
             "ws://host",

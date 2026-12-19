@@ -8,7 +8,8 @@ fn web_ui_defaults_off_and_resolves_persisted_and_environment_settings() {
 
     assert_eq!(schema::defaults()["daemon"]["web"]["enabled"], false);
     let home = Path::new("/unused");
-    let resolve = |persisted: &_, env: &_| resolve::resolve(home, home, persisted, env).unwrap();
+    let resolve =
+        |persisted: &_, env: &_| resolve::resolve(home, home, persisted, env, &json!({})).unwrap();
     let defaults = resolve(&json!({}), &BTreeMap::new());
     assert_eq!(resolve::mutable(&defaults)["web"], json!({"enabled":false}));
 
@@ -124,6 +125,71 @@ async fn startup_and_reload_run_without_an_unusable_setting_and_name_it() {
     assert_eq!(report["restartRequiredPaths"], json!([]));
 }
 
+#[tokio::test]
+async fn legacy_relay_settings_are_ignored_on_read_and_rejected_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("daemon");
+    std::fs::create_dir(&home).unwrap();
+    let path = home.join("config.json");
+    let original = json!({
+        "version": 1,
+        "daemon": {
+            "listen": "127.0.0.1:17849",
+            "hostnames": ["direct.example"],
+            "relay": {"enabled": true, "endpoint": "obsolete.example"}
+        },
+        "app": {"baseUrl": "https://obsolete.example"},
+        "agents": {"providers": {"claude": {"enabled": false}}}
+    });
+    std::fs::write(&path, original.to_string()).unwrap();
+    let app = crate::state::AppState::new(
+        home.clone(),
+        dir.path().join("user"),
+        dir.path().join("bin").join("psess"),
+    );
+    app.config.initialize().await.unwrap();
+    let ignored = ["daemon.relay: Relay is no longer supported"];
+    assert_eq!(app.config.take_startup_ignored(), ignored);
+    assert_eq!(
+        app.config.reload().await.unwrap()["ignoredSettings"],
+        json!(ignored)
+    );
+    let config = app.config.mutable_snapshot();
+    assert!(config.get("relay").is_none());
+    assert!(config.get("app").is_none());
+    assert_eq!(config["providers"], original["agents"]["providers"]);
+    assert_eq!(
+        super::configured_listen(&home).await.unwrap(),
+        "127.0.0.1:17849"
+    );
+
+    let patch = json!({"relay":{"enabled":true}, "appendSystemPrompt":"must not apply"});
+    assert!(app.config.patch(patch).await.is_err());
+    assert_eq!(app.config.mutable_snapshot(), config);
+    assert!(
+        super::edit_persisted(&home, "daemon", Some(original["daemon"].clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original.to_string()
+    );
+
+    super::edit_persisted(&home, "daemon.tray", Some(json!(false)))
+        .await
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["daemon"],
+        json!({
+            "listen": "127.0.0.1:17849", "hostnames": ["direct.example"], "tray": false
+        })
+    );
+    assert_eq!(saved["agents"], original["agents"]);
+    assert!(saved.get("app").is_none());
+}
+
 #[test]
 fn unknown_persisted_settings_do_not_block_loading_or_change_current_settings() {
     let home = tempfile::tempdir().unwrap();
@@ -156,6 +222,7 @@ fn unknown_persisted_settings_do_not_block_loading_or_change_current_settings() 
         home.path(),
         &loaded,
         &std::collections::BTreeMap::new(),
+        &json!({}),
     )
     .unwrap();
     assert_eq!(resolved["providerOverrides"], loaded["agents"]["providers"]);
@@ -198,7 +265,14 @@ fn plugin_opt_out_survives_config_updates_and_reload() {
     let initial =
         json!({"plugins":{"held":{"source":"directory","path":"/plugins/held","enabled":false}}});
     let resolve = |persisted: &serde_json::Value| {
-        super::resolve::resolve(home.path(), home.path(), persisted, &environment).unwrap()
+        super::resolve::resolve(
+            home.path(),
+            home.path(),
+            persisted,
+            &environment,
+            &json!({}),
+        )
+        .unwrap()
     };
     assert_eq!(resolve(&initial)["pluginsEnabled"], true);
     let disabled =
@@ -263,45 +337,26 @@ fn atomic_configuration_write_preserves_symlink_and_private_mode() {
 #[test]
 fn launch_overrides_survive_reload_without_erasing_hostname_sources() {
     let home = tempfile::tempdir().unwrap();
-    let environment = std::collections::BTreeMap::from([
-        ("PSESS_HOSTNAMES".to_owned(), "env.example".to_owned()),
-        ("PSESS_RELAY_USE_TLS".to_owned(), "false".to_owned()),
-    ]);
-    let cli = json!({"relayEnabled":false,"relayUseTls":true,"mcpEnabled":false,"hostnames":["cli.example"]});
-    let persisted = json!({"daemon":{"hostnames":["disk.example"],"relay":{"enabled":true}}});
-    let initial = super::resolve::resolve_with_options(
-        home.path(),
-        home.path(),
-        &persisted,
-        &environment,
-        None,
-        &cli,
-    )
-    .unwrap();
+    let environment = std::collections::BTreeMap::from([(
+        "PSESS_HOSTNAMES".to_owned(),
+        "env.example".to_owned(),
+    )]);
+    let cli = json!({"mcpEnabled":false,"hostnames":["cli.example"]});
+    let persisted = json!({"daemon":{"hostnames":["disk.example"]}});
+    let initial =
+        super::resolve::resolve(home.path(), home.path(), &persisted, &environment, &cli).unwrap();
     assert_eq!(
         initial["hostnames"],
         json!(["disk.example", "env.example", "cli.example"])
     );
-    assert_eq!(initial["relayEnabled"], false);
-    assert_eq!(initial["relayEnabledMutable"], false);
-    assert_eq!(initial["relayUseTls"], true);
-    assert_eq!(initial["relayPublicUseTls"], true);
     assert_eq!(initial["mcpEnabled"], false);
     let changed = json!({"daemon":{"hostnames":["changed.example"]}});
-    let reloaded = super::resolve::resolve_with_options(
-        home.path(),
-        home.path(),
-        &changed,
-        &environment,
-        Some(false),
-        &cli,
-    )
-    .unwrap();
+    let reloaded =
+        super::resolve::resolve(home.path(), home.path(), &changed, &environment, &cli).unwrap();
     assert_eq!(
         reloaded["hostnames"],
         json!(["changed.example", "env.example", "cli.example"])
     );
-    assert_eq!(reloaded["relayEnabled"], false);
     assert_eq!(reloaded["mcpEnabled"], false);
 }
 
@@ -309,12 +364,11 @@ fn launch_overrides_survive_reload_without_erasing_hostname_sources() {
 fn tray_setting_resolves_persisted_and_foreground_opt_out() {
     let home = tempfile::tempdir().unwrap();
     let resolve = |persisted, cli| {
-        super::resolve::resolve_with_options(
+        super::resolve::resolve(
             home.path(),
             home.path(),
             &persisted,
             &Default::default(),
-            None,
             &cli,
         )
         .unwrap()
@@ -376,6 +430,8 @@ fn editable_configuration_paths_stop_at_dynamic_boundaries() {
         "daemon.agentProfiles.0",
         "agents.skills.selection.mode",
         "daemon.browserTools",
+        "daemon.relay.enabled",
+        "app.baseUrl",
         "features.webUi",
         "providers",
         "features.dictation",

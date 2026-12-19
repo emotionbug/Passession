@@ -177,31 +177,6 @@
           },
           "additionalProperties": false
         },
-        "relay": {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "requireProtectedSecurity": {
-              "description": "Admit only relay clients that negotiate protected endpoint security (replay protection). Defaults to false; older clients still connect while it is off.",
-              "type": "boolean"
-            },
-            "endpoint": {
-              "type": "string"
-            },
-            "publicEndpoint": {
-              "type": "string"
-            },
-            "useTls": {
-              "type": "boolean"
-            },
-            "publicUseTls": {
-              "type": "boolean"
-            }
-          },
-          "additionalProperties": false
-        },
         "serviceProxy": {
           "type": "object",
           "properties": {
@@ -230,15 +205,6 @@
             }
           },
           "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
-    },
-    "app": {
-      "type": "object",
-      "properties": {
-        "baseUrl": {
-          "type": "string"
         }
       },
       "additionalProperties": false

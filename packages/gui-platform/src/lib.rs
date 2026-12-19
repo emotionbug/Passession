@@ -13,7 +13,6 @@ pub mod paths;
 mod platform;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) mod prefs;
-pub mod qr;
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
@@ -109,10 +108,4 @@ pub fn bootstrap_process(argv: &[String]) -> Bootstrap {
         let _ = argv;
         Bootstrap::Unavailable
     }
-}
-
-/// Registers the platform widgets (`QrScanView`). Call from the shell's
-/// `live_register` before the widgets that use them.
-pub fn live_design(cx: &mut makepad_widgets::Cx) {
-    qr::live_design(cx);
 }

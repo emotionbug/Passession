@@ -1,5 +1,6 @@
 //! Lossless message objects validated against the complete native JSON Schemas.
 //! Validation is separate from normalization: unknown extension fields survive.
+pub use crate::terminal_state::validate_terminal_snapshot;
 use crate::{MAX_WEBSOCKET_MESSAGE_BYTES, ProtocolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -62,8 +63,6 @@ fn session_catalog(direction: Direction) -> &'static [SchemaEntry] {
     }
 }
 
-static TERMINAL: LazyLock<jsonschema::Validator> =
-    LazyLock::new(|| compile(&serde_json::from_str(TERMINAL_STATE_SCHEMA).unwrap()));
 static CONFIG: LazyLock<jsonschema::Validator> =
     LazyLock::new(|| compile(&serde_json::from_str(PSESS_CONFIG_SCHEMA).unwrap()));
 
@@ -80,11 +79,6 @@ fn validate_structure(catalog: &[SchemaEntry], value: &Value) -> Result<(), Prot
 pub fn validate_session(value: &Value, direction: Direction) -> Result<(), ProtocolError> {
     validate_structure(session_catalog(direction), value)?;
     validate_semantics(value)
-}
-pub fn validate_terminal_snapshot(value: &Value) -> Result<(), ProtocolError> {
-    TERMINAL
-        .validate(value)
-        .map_err(|e| ProtocolError::Schema(e.instance_path().to_string()))
 }
 /// Validates the public configuration document without loading filesystem state.
 pub fn validate_config(value: &Value) -> Result<(), ProtocolError> {

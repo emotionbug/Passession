@@ -28,12 +28,12 @@ PSESS 运行你已经在用的编程 Agent，沿用你的订阅、凭据、配�
 
 daemon 持有正在运行的会话。原生桌面/移动客户端与 Rust CLI 连接同一个环境。现有 ID、历史、配置和主机侧文件保持不变。
 
-可以在笔记本电脑上使用，也可连接另一台机器。Android 和 iOS 提供远程聊天、文件、diff、终端和只读脚本日志，不运行 daemon；移动端的 **Terminal** 标签页操作的是主机上的 shell，而非本机 shell。通过直连或可选端到端加密中继[连接设备](/docs/connectivity)。产品没有网页客户端或内嵌浏览器/自动化；需要时使用自己的外部浏览器。
+可以在笔记本电脑上使用，也可连接另一台机器。Android 和 iOS 提供远程聊天、文件、diff、终端和只读脚本日志，不运行 daemon；移动端的 **Terminal** 标签页操作的是主机上的 shell，而非本机 shell。通过可信网络或 Tailscale [直接连接设备](/docs/connectivity)。
 
 ## 自动化并扩展你的工作流 {#automate-and-extend-your-workflow}
 
 本地委派使用 Provider 原生子 Agent。[PSESS 工具](orchestration.zh-CN.md)让 Agent 在已连接的 daemon 上复用会话或启动新的子 Agent。使用 [CLI](cli.zh-CN.md) 或 [Rust SDK](sdk/index.zh-CN.md) 自动化会话和脚本操作。
 
-[后端插件](plugins/index.zh-CN.md)通过原生可执行文件与 Rust SDK 添加 Provider、RPC、生命周期行为和用量集成。内置集成使用 Rust，不支持可执行 React UI 插件。PSESS 运行时与构建工具不需要 Node、Electron 或 Chromium。[Hub](hub/index.zh-CN.md)将外部事件连接到你机器上的 Agent。
+[后端插件](plugins/index.zh-CN.md)通过原生可执行文件与 Rust SDK 添加 Provider、RPC、生命周期行为和用量集成。内置集成使用 Rust，不支持可执行 React UI 插件。PSESS 运行时与构建工具不需要 Node、Electron 或 Chromium。
 
 PSESS 源码采用 Apache-2.0，没有遥测和跟踪，也不要求 PSESS 账号。依赖项遵循各自许可证。请保留生成的第三方声明，分发二进制文件前阅读仓库 `docs/release.md`。

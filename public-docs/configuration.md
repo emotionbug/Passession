@@ -70,11 +70,9 @@ The daemon applies runtime-safe changes and lists any settings that still need a
 psess daemon restart
 ```
 
-Runtime-safe settings include relay enablement, MCP settings, hostnames, CORS origins, trusted proxies, Git process limits, agent and script terminal profiles, provider definitions, metadata generation, the app base URL, provider catalog timeout, and the global plugin switch. Removing one of these settings applies its omitted-field behavior; removing a provider removes it from future launches.
+Runtime-safe settings include MCP settings, hostnames, CORS origins, trusted proxies, Git process limits, agent and script terminal profiles, provider definitions, metadata generation, provider catalog timeout, and the global plugin switch. Removing one of these settings applies its omitted-field behavior; removing a provider removes it from future launches.
 
-New homes keep relay disabled when you remove `daemon.relay.enabled`. A daemon whose config already omitted this field when it started keeps the legacy relay-enabled behavior for compatibility. Set `daemon.relay.enabled` explicitly when editing an older config.
-
-Listen addresses, authentication, relay endpoints and TLS, service-proxy addresses, and logging require a restart. Reload applies other valid edits in the same file before reporting those paths.
+Listen addresses, authentication, service-proxy addresses, and logging require a restart. Reload applies other valid edits in the same file before reporting those paths.
 
 Deployment environment variables remain authoritative. Reload reports a changed file setting under `overrideControlledPaths` when a launch override prevents it from taking effect. List settings such as hostnames and CORS origins still append across sources. Stop and relaunch the deployment without the override to make the file value authoritative.
 
@@ -88,7 +86,7 @@ One setting the daemon does not recognize or cannot accept does not stop it from
 
 The file itself is not changed. The next change saved by the app or the CLI writes the configuration the daemon is running with, after copying the previous file to `config.json.invalid` next to it.
 
-Settings that decide who can reach the daemon or what code it loads are never replaced by a default. A problem in `version`, `daemon.listen`, `daemon.hostnames`, `daemon.trustedProxies`, `daemon.cors`, `daemon.auth`, `daemon.relay`, `daemon.mcp`, `daemon.web`, `daemon.serviceProxy`, `plugins`, `pluginsEnabled`, or `pluginRegistries` is an error: the daemon does not start, and a reload changes nothing. The same holds for a file that is not valid JSON.
+Settings that decide who can reach the daemon or what code it loads are never replaced by a default. A problem in `version`, `daemon.listen`, `daemon.hostnames`, `daemon.trustedProxies`, `daemon.cors`, `daemon.auth`, `daemon.mcp`, `daemon.web`, `daemon.serviceProxy`, `plugins`, `pluginsEnabled`, or `pluginRegistries` is an error: the daemon does not start, and a reload changes nothing. The same holds for a file that is not valid JSON.
 
 ## Agent providers
 
@@ -136,7 +134,7 @@ The daemon writes one log to a file. A foreground daemon also prints it to the c
 
 ## Password authentication
 
-You can require a password to connect to the daemon. When set, all HTTP and WebSocket clients must authenticate. Only the `/api/health` liveness endpoint is exempt, so that process supervisors and load balancers can probe without credentials.
+Set a daemon password before enabling [remote connections](/docs/connectivity). This controls access to the daemon API and WebSocket sessions; it does not encrypt traffic. The `/api/health` liveness endpoint remains available without credentials.
 
 On the daemon computer, open **Settings → local host → Daemon server → Direct connections from other devices**. With no local host connected, open **Settings → Local daemon** instead. Leave **Allow connections from other devices** off to listen only on this computer. Turning it on selects all IPv4 interfaces on the existing port; if no password is set, the app asks for one first. **Password** sets or changes the password on its own. A running daemon keeps its previous settings until it restarts: the page shows **Restart to apply** until then. Turning the setting off again keeps the password. On another device, choose **Add host → Direct connection** and enter the address shown under **Address to connect to**, or the daemon computer’s VPN address and port, with the password. Use a trusted network or TLS; the password does not encrypt the connection.
 
@@ -172,42 +170,16 @@ After setting a password, restart the daemon for the change to take effect.
 
 ### Connecting with a password
 
-The CLI picks up a password from, in order:
+Supply the password through `PSESS_PASSWORD` using a secret manager or a private environment. For example, with that variable already set:
 
-1. The `password` query parameter on a `tcp://` host URI:
-
-   ```bash
-   psess --host "tcp://192.168.1.10:6767?password=my-secret" ls
-   ```
-
-2. The `PSESS_PASSWORD` environment variable, used as a fallback when the host carries no embedded password (works for `localhost:6767`, bare `host:port`, or `tcp://` hosts without a `password=` query):
-
-   ```bash
-   PSESS_PASSWORD=my-secret psess ls
-   PSESS_PASSWORD=my-secret psess --host 192.168.1.10:6767 ls
-   ```
-
-A `password=` in the URI always wins over the env var, so you can keep `PSESS_PASSWORD` set globally and still target a different daemon by spelling its password into the URI.
-
-In the mobile app, enter the password in the direct connection setup screen.
-
-## Relay
-
-New homes write `daemon.relay.enabled: false`. PSESS asks before enabling relay when you pair a device; existing homes keep their saved value. See [Connectivity](/docs/connectivity) to choose and configure a connection method, and [Security](/docs/security) for the relay encryption model.
-
-Set the persisted value in `config.json`:
-
-```json
-{
-  "daemon": {
-    "relay": {
-      "enabled": true
-    }
-  }
-}
+```bash
+psess --host ssh://user@workstation ls
+psess --host wss://daemon.example/ws ls
 ```
 
-`PSESS_RELAY_ENABLED=true|false` overrides the file for a foreground deployment. Managed `start` uses the file. End and relaunch a deployment to remove its override before changing relay from the app or `psess daemon pair --relay`.
+A `password` query parameter in a supported endpoint URI takes precedence over `PSESS_PASSWORD`. Avoid putting passwords in command lines, shell history or logs. Do not send credentials over untrusted plaintext connections.
+
+In the mobile app, enter the password in the direct connection setup screen.
 
 ## Common env vars
 
@@ -215,7 +187,6 @@ Set the persisted value in `config.json`:
 - `PSESS_HOST`, set the daemon target for CLI commands
 - `PSESS_PASSWORD`, on the daemon, the password to require (plaintext, hashed at startup); on the CLI, the password used to connect when the host URI doesn't include one
 - `PSESS_LISTEN`, override `daemon.listen`
-- `PSESS_RELAY_ENABLED`, enable or disable the outbound relay for this daemon launch
 - `PSESS_HOSTNAMES`, override/extend `daemon.hostnames`
 - `PSESS_TRUSTED_PROXIES`, configure trusted reverse proxy ranges for `X-Forwarded-*` headers
 - `PSESS_LOG_LEVEL`, `PSESS_LOG_FORMAT`, override `log.level` and `log.format`

@@ -1,11 +1,10 @@
 use serde_json::{Value, json};
 
-pub fn features(config: &Value, hoplite: bool) -> Value {
+pub fn features(hoplite: bool) -> Value {
     let mut result = serde_json::Map::new();
     for name in [
         "connectedHosts",
         "hostMultiplexing",
-        "relayProtectedSecurity",
         "usageSources",
         "usageAnalytics",
         "ownedSubscriptions",
@@ -13,7 +12,6 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "agentMessageReceipts",
         "workspaceRequestReceipts",
         "creationLifecycle",
-        "hubAgentRpc",
         "backgroundWorkspaces",
         "directorySync",
         "workspaceSetupRun",
@@ -79,7 +77,6 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "providerJobHistory",
         "workspacePinning",
         "workspaceMarkUnread",
-        "hubRelationship",
         "projectGithubClone",
         "workspaceGithubRepositorySearch",
         "projectCreateDirectory",
@@ -120,9 +117,6 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         result.insert(name.to_owned(), Value::Bool(true));
     }
     result.insert("hopliteProvider".into(), json!(hoplite));
-    if config["relayEnabledMutable"].as_bool().unwrap_or(true) {
-        result.insert("relayConfig".into(), Value::Bool(true));
-    }
     Value::Object(result)
 }
 
@@ -130,17 +124,11 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
 mod tests {
     #[test]
     fn selected_commit_capability_is_advertised() {
-        assert_eq!(
-            super::features(&serde_json::json!({}), false)["gitSelectedCommit"],
-            true
-        );
+        assert_eq!(super::features(false)["gitSelectedCommit"], true);
     }
 
     #[test]
     fn peer_terminal_review_capability_is_advertised() {
-        assert_eq!(
-            super::features(&serde_json::json!({}), false)["peerTerminalReview"],
-            true
-        );
+        assert_eq!(super::features(false)["peerTerminalReview"], true);
     }
 }

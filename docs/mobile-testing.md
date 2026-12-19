@@ -8,7 +8,7 @@ Use `cargo xtask dev app android --device <adb-serial>` or, on macOS/Xcode, `car
 
 For sharing tests on a physical iPhone or iPad, include the [Share extension profile](release.md). Use the system Share sheet from a browser, Photos and Files, both with Passession closed and with a draft already open. On iOS choose **Save for review**, then open Passession. Check a link, a caption with images and multiple documents. Verify that switching hosts or canceling never changes another session’s text, that documents require confirmation naming the destination before upload, and that drafts remain unsent. Background and reopen the app after canceling or importing; the selection must not reappear.
 
-Start a disposable Rust daemon with `cargo xtask dev daemon` or an explicitly isolated home/listen address. A standard Android AVD reaches the host through `10.0.2.2`, not its own loopback. Physical devices require reachable LAN/VPN/relay addresses and matching credentials. Do not expose a passwordless daemon for convenience.
+Start a disposable Rust daemon with `cargo xtask dev daemon` or an explicitly isolated home/listen address. A standard Android AVD reaches the host through `10.0.2.2`, not its own loopback. Physical devices require reachable LAN or VPN addresses and matching credentials. Do not expose a passwordless daemon for convenience.
 
 ## Behavioral matrix
 
@@ -30,7 +30,7 @@ Exercise compact and wide layouts, keyboard visible/hidden, rotation/resize, for
 - Open nested pickers over forms; one Back/Escape must close only the top layer. Close a focused search, then open and activate a context menu. Closed or never-drawn inputs must not retain keyboard ownership.
 - Type while a composer is covered by a sheet, then return to it: its draft must be unchanged. Keep a synthetic stream running behind another panel and verify its completion when returning.
 - Commit selected files through the real daemon, verify unrelated staging and working files remain unchanged, and exercise failure → explicit refresh → retry with a retained multiline message. Verify the new commit in Git Log and its historical patch.
-- Effect-sound playback, audio interruptions and recovery, notification permissions/taps, and QR pairing on the actual mobile platform.
+- Effect-sound playback, audio interruptions and recovery, notification permissions/taps, and direct host setup on the actual mobile platform.
 
 Use current native semantic controls and fresh screenshots/observations. Former React test IDs, Maestro flows, Agent Device scripts, Flutter integration tests and native-module patches from retired clients are not executable acceptance instructions. A source-only change cannot demonstrate an OS permission sheet, app lifecycle callback or device audio path.
 
@@ -55,7 +55,7 @@ Local screenshots are under `/home/emotionbug/.cache/psess-android-qa-xkwu3602/`
 
 The SwiftShader debug run sometimes spent roughly two seconds rendering a frame. The emulator process also exited during the run (exit 134, later 139); one test build exhausted host disk space. Only test-owned x86_64 incremental caches were removed, the existing AVD was recovered, and final tab/lifecycle verification used the supported `swangle` backend. These environment failures are retained, not counted as passing runs or evidence of hardware performance.
 
-Unverified: older Android versions, other keyboard implementations, physical-device behavior/performance of these fixes, iOS, camera/QR pairing, notification delivery/taps, audio interruptions, paid live providers, session import and destructive/external Git actions. The physical phone was restored to its original Flutter APK; it was not used for this emulator acceptance pass. See [testing](testing.md) for test and earlier build boundaries.
+Unverified: older Android versions, other keyboard implementations, physical-device behavior/performance of these fixes, iOS, notification delivery/taps, audio interruptions, paid live providers, session import and destructive/external Git actions. The physical phone was restored to its original Flutter APK; it was not used for this emulator acceptance pass. See [testing](testing.md) for test and earlier build boundaries.
 
 ### Input ownership follow-up
 
@@ -320,9 +320,8 @@ A disposable Android 15/API 35 x86_64 emulator (1080×2400, 420 dpi) ran the
 `4e1f5cc724daffe68c4a58a422ba1727bf4c5fd14a1fbb64cb990b5a22daaebd`). No daemon,
 account login or physical device was involved.
 
-- Launcher, explicit `FLAG_ACTIVITY_NEW_TASK`, a `psess://` VIEW sent while
-  Settings was in front, and a second launcher start all kept exactly one
-  `MainActivity` in one task with the package affinity.
+- Launcher, explicit `FLAG_ACTIVITY_NEW_TASK` and a second launcher start all
+  kept exactly one `MainActivity` in one task with the package affinity.
 - Enabling Embedded Tailscale (the node reached `NeedsLogin`) started
   `PsessTailnetService` in the foreground (`specialUse`, channel `tailnet`)
   with Pause and Stop actions. Pause showed Paused with Resume, and the app's
@@ -352,17 +351,12 @@ from a cleared app state.
   showed "Open settings", which opened the app's notification settings.
   Allowing there and returning showed Granted without restarting the app.
 - A test notification tap and the Embedded Tailscale notification tap returned
-  to the one `MainActivity` in its task. A `psess://` VIEW sent while Settings
-  was in front went through `PsessLinkActivity` (nothing left behind), reached
-  the same instance and opened the pairing sheet with the link.
+  to the one `MainActivity` in its task.
 - Turning on Embedded Tailscale showed the in-app explanation before the
   system prompt. Cancelling left the service running with its notification
   hidden, and the Tailscale page showed "Notifications are off" and "Battery
   limits". Allowing from that row made the service notification appear at
   once; Open settings opened the battery screen.
-- Scan QR showed the camera explanation, then the prompt. A first refusal
-  offered Allow camera again, a second offered Open settings. Allowing in the
-  app details and returning started the camera preview.
 
 Not covered: a logged-in tailnet and real host traffic, Android 12–14 and
 API 24–28, refused background starts, and a picker opened by the app itself.

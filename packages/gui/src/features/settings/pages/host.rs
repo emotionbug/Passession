@@ -12,13 +12,12 @@ use super::app::{Pick, select_ctl_lead};
 use crate::common::{Route, UiEffect};
 use crate::features::settings::host::{
     self, HostView, Status, active_connection_label, config_with, connection_badge,
-    connection_label,
 };
 use crate::features::settings::i18n::{t, ta, with_detail};
 use crate::features::settings::json::{get, str_of};
 use crate::features::settings::model::daemon_update::{self as du, Outcome};
 use crate::features::settings::model::forms::{FormSave, FormSheet, SettingField};
-use crate::features::settings::platform::{self, DESKTOP, MOBILE};
+use crate::features::settings::platform::{self, DESKTOP};
 use crate::features::settings::rpc::{Env, ReqError, handler};
 use crate::features::settings::state::{Settings, SheetKind};
 use crate::features::settings::ui::draw::{Font, Icon};
@@ -26,8 +25,8 @@ use crate::features::settings::ui::kit::{
     BSize, Ctl, Lead, Ui, Variant, button, icon_button, row, switch,
 };
 use crate::features::settings::ui::theme::{IDENTITY_COLORS, identity_fill};
-
-// ------------------------------------------------------------ no host / pairing
+use crate::shell::sheets::host_connections::connection_label;
+// ------------------------------------------------------------ no host
 
 pub fn draw_no_host(ui: &mut Ui) {
     ui.section_title(&t("settings.groups.host"), None, None);
@@ -37,39 +36,6 @@ pub fn draw_no_host(ui: &mut Ui) {
         row(t("settings.host.notFound"))
             .control(button("nohost.add", t("settings.addHost"), Some(add)).ctl()),
     );
-    ui.card_end();
-    ui.gap(24.0);
-}
-
-/// Pairing a phone or another daemon, and the relay a pairing link travels through. The QR
-/// row is desktop only (a phone shows the QR to nobody); `relay` adds the daemon's relay
-/// switches once its configuration is loaded.
-fn draw_pairing(ui: &mut Ui, s: &Settings, host: &HostView, relay: bool) {
-    if MOBILE && !relay {
-        return;
-    }
-    ui.section_title(&t("settingsNative.server.pairing"), None, None);
-    ui.card_begin();
-    if !MOBILE {
-        let id = host.server_id.clone();
-        let pair = handler(move |_, env| {
-            env.ctx.effects.push(UiEffect::OpenHostPairing {
-                host_id: id.clone(),
-            })
-        });
-        ui.row(
-            row(t("settings.host.pairDevices.rowTitle"))
-                .hint(t("settings.host.pairDevices.rowHint"))
-                .control(
-                    button("pair.open", t("settingsNative.showQrCode"), Some(pair))
-                        .icon(Icon::Smartphone)
-                        .ctl(),
-                ),
-        );
-    }
-    if relay {
-        super::daemon::draw_relay_rows(ui, s, host);
-    }
     ui.card_end();
     ui.gap(24.0);
 }
@@ -259,7 +225,7 @@ pub fn draw_connection_error(ui: &mut Ui, host: &HostView) {
     {
         ui.alert(
             false,
-            &t("pairing.direct.errors.failedTitle"),
+            &t("hostConnection.direct.errors.failedTitle"),
             Some(message),
             None,
         );
@@ -474,7 +440,6 @@ pub fn draw_server_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
     if !super::daemon::config_ready(ui, s, host) {
         return;
     }
-    draw_pairing(ui, s, host, true);
     ui.section_title(&t("settingsNative.server.advanced"), None, None);
     ui.card_begin();
     super::daemon::draw_advanced_rows(ui, s, host);

@@ -50,7 +50,7 @@ rustix = { version = "1", features = ["event", "fs", "pipe"] }
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 napi-derive-ohos = "1.2"

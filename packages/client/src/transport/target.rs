@@ -1,10 +1,8 @@
 use super::HostError;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use psess_protocol::crypto::SecurityMode;
-#[cfg(not(target_arch = "wasm32"))]
-use serde_json::Value;
+use anyhow::ensure;
+use psess_protocol::{crypto::SecurityMode, routing::parse_direct_websocket_url};
 use url::Url;
 
 #[derive(Clone)]
@@ -30,7 +28,7 @@ impl Target {
     #[cfg(target_arch = "wasm32")]
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
-        if !input.starts_with("ws://") && !input.starts_with("wss://") {
+        if !is_websocket(input) {
             return Err(HostError::new(
                 "BROWSER_UNSUPPORTED",
                 "Only ws:// and wss:// endpoints are available in the browser",
@@ -43,71 +41,17 @@ impl Target {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn parse(input: &str) -> Result<Self> {
-        Self::parse_inner(input.trim()).map_err(|_| HostError::new("invalid_connection", "Invalid host connection. Use host:port, ws(s)://, tcp://, unix://, pipe://, ssh:// or a pairing URL.").into())
+        Self::parse_inner(input.trim()).map_err(|_| {
+            HostError::new(
+                "invalid_connection",
+                "Invalid host connection. Use host:port, ws(s)://, tcp://, unix://, pipe:// or ssh://.",
+            )
+            .into()
+        })
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn parse_inner(input: &str) -> Result<Self> {
         ensure!(!input.is_empty(), "empty connection");
-        if input.starts_with("relay://") || input.contains("#connect=") {
-            let decoded;
-            let text = if let Some((_, fragment)) = input.split_once("#connect=") {
-                decoded = percent_encoding::percent_decode_str(fragment)
-                    .decode_utf8()?
-                    .into_owned();
-                &decoded
-            } else {
-                input
-            };
-            let url = Url::parse(text)?;
-            ensure!(
-                url.scheme() == "relay" && url.username().is_empty() && url.password().is_none(),
-                "invalid relay"
-            );
-            let server = percent_encoding::percent_decode_str(url.path().trim_start_matches('/'))
-                .decode_utf8()?;
-            ensure!(
-                !server.is_empty() && !server.contains('/'),
-                "invalid server id"
-            );
-            let endpoint = authority(&url, true)?;
-            let key = query(&url, "key").ok_or_else(|| anyhow::anyhow!("missing key"))?;
-            let security = query(&url, "security");
-            ensure!(
-                security.as_deref().is_none_or(|s| s == "protected"),
-                "invalid security"
-            );
-            return Self::relay(
-                &endpoint,
-                &server,
-                &key,
-                query(&url, "ssl").as_deref() == Some("true"),
-                security.is_some(),
-                query(&url, "password").filter(|s| !s.is_empty()),
-            );
-        }
-        if let Some((_, fragment)) = input.split_once("#offer=") {
-            let offer: Value = serde_json::from_slice(
-                &URL_SAFE_NO_PAD.decode(fragment.trim().trim_end_matches('='))?,
-            )?;
-            ensure!(offer["v"] == 2, "invalid offer");
-            let endpoint = required(&offer["relay"], "endpoint")?;
-            let endpoint_url = valid_endpoint(endpoint)?;
-            let protected = match offer.get("minimumSecurityMode") {
-                None => false,
-                Some(v) if v == "protected" => true,
-                _ => anyhow::bail!("invalid security"),
-            };
-            return Self::relay(
-                endpoint,
-                required(&offer, "serverId")?,
-                required(&offer, "daemonPublicKeyB64")?,
-                offer["relay"]["useTls"]
-                    .as_bool()
-                    .unwrap_or(endpoint_url.port() == Some(443)),
-                protected,
-                None,
-            );
-        }
         if input.starts_with("unix://")
             || input.starts_with("pipe://")
             || input.starts_with('/')
@@ -120,6 +64,14 @@ impl Target {
                 .or_else(|| input.strip_prefix("pipe://"))
                 .unwrap_or(input);
             ensure!(!path.is_empty() && path != "~", "empty socket");
+            ensure!(
+                !path.split('#').skip(1).any(|fragment| {
+                    fragment.split_once('=').is_some_and(|(name, _)| {
+                        name.eq_ignore_ascii_case("offer") || name.eq_ignore_ascii_case("connect")
+                    })
+                }),
+                "invalid socket path"
+            );
             return Ok(Self {
                 endpoint: Endpoint::Socket {
                     url: "ws://localhost/ws".into(),
@@ -186,23 +138,12 @@ impl Target {
                 ),
             });
         }
-        if input.starts_with("ws://") || input.starts_with("wss://") {
+        if is_websocket(input) {
             return Self::websocket(input);
         }
         let (endpoint, tls, password) = if input.starts_with("tcp://") {
-            let url = Url::parse(input)?;
-            ensure!(
-                matches!(url.path(), "" | "/")
-                    && url.fragment().is_none()
-                    && url.username().is_empty()
-                    && url.password().is_none(),
-                "invalid tcp"
-            );
-            (
-                authority(&url, true)?,
-                query(&url, "ssl").as_deref() == Some("true"),
-                query(&url, "password").filter(|s| !s.is_empty()),
-            )
+            let uri = psess_protocol::routing::parse_connection_uri(input)?;
+            (uri.endpoint.authority(), uri.use_tls, uri.password)
         } else {
             (
                 if input.bytes().all(|b| b.is_ascii_digit()) {
@@ -226,23 +167,18 @@ impl Target {
         })
     }
     fn websocket(input: &str) -> Result<Self> {
-        let mut url = Url::parse(input)?;
-        ensure!(
-            url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none(),
-            "invalid websocket"
-        );
+        let mut url = parse_direct_websocket_url(input)?;
         let password = query(&url, "password");
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .filter(|(k, _)| k != "password")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        url.set_query(None);
-        if !pairs.is_empty() {
-            url.query_pairs_mut().extend_pairs(pairs);
+        if password.is_some() {
+            let pairs: Vec<_> = url
+                .query_pairs()
+                .filter(|(k, _)| k != "password")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            url.set_query(None);
+            if !pairs.is_empty() {
+                url.query_pairs_mut().extend_pairs(pairs);
+            }
         }
         if url.path() == "/" {
             url.set_path("/ws");
@@ -257,44 +193,11 @@ impl Target {
             security: None,
         })
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn relay(
-        endpoint: &str,
-        server: &str,
-        key: &str,
-        tls: bool,
-        protected: bool,
-        password: Option<String>,
-    ) -> Result<Self> {
-        valid_endpoint(endpoint)?;
-        let mut url = Url::parse(&format!(
-            "{}://{endpoint}/ws",
-            if tls { "wss" } else { "ws" }
-        ))?;
-        url.query_pairs_mut()
-            .append_pair("serverId", server)
-            .append_pair("role", "client")
-            .append_pair("v", "2");
-        let encoded: String = url::form_urlencoded::byte_serialize(server.as_bytes()).collect();
-        ensure!(!key.is_empty(), "missing key");
-        Ok(Self {
-            endpoint: Endpoint::Socket {
-                url: url.into(),
-                ipc: None,
-            },
-            password,
-            security: Some((
-                key.into(),
-                if protected {
-                    SecurityMode::Protected
-                } else {
-                    SecurityMode::Legacy
-                },
-            )),
-            description: format!("relay://{endpoint}/{encoded}"),
-        })
-    }
+}
+fn is_websocket(input: &str) -> bool {
+    input.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+    })
 }
 fn query(url: &Url, key: &str) -> Option<String> {
     url.query_pairs()
@@ -302,32 +205,7 @@ fn query(url: &Url, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value[key]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing field"))
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn authority(url: &Url, required_port: bool) -> Result<String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("missing host"))?;
-    let port = url
-        .port()
-        .or_else(|| {
-            if required_port {
-                None
-            } else {
-                url.port_or_known_default()
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("missing port"))?;
-    ensure!(port > 0, "invalid port");
-    Ok(format!("{host}:{port}"))
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn valid_endpoint(input: &str) -> Result<Url> {
+fn valid_endpoint(input: &str) -> Result<()> {
     let (host, port) = input
         .rsplit_once(':')
         .ok_or_else(|| anyhow::anyhow!("missing port"))?;
@@ -358,7 +236,8 @@ fn valid_endpoint(input: &str) -> Result<Url> {
             "invalid host"
         );
     }
-    Ok(Url::parse(&format!("http://{input}"))?)
+    Url::parse(&format!("http://{input}"))?;
+    Ok(())
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn ssh_args(host: &str, port: Option<u16>, daemon_port: u16) -> Vec<String> {
@@ -408,4 +287,52 @@ fn parse_daemon_port(value: &str) -> Result<u16> {
         "invalid daemon port"
     );
     Ok(number as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_removed_connection_formats_and_reserved_query_pairs() {
+        for input in [
+            "ReLaY://host:443/id?key=secret",
+            "https://host/#oFfEr=secret",
+            "https://host/#Connect=secret",
+            "ws://host/ws#OFFER=secret",
+            "wss://host/ws#connect=secret",
+            "ws://host/ws?serverId=secret",
+            "wSs://host/ws?%73erver%49D=secret",
+            "ws://host/ws?role=client",
+            "WSS://host/ws?role=viewer&r%6fle=%53erVer",
+            "tcp://host:6767?%73erverId=secret",
+            "unix:///tmp/daemon#offer=secret",
+            "pipe://psess#CONNECT=secret",
+        ] {
+            let error = Target::parse(input).err().expect("invalid endpoint");
+            assert!(!error.to_string().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn direct_websockets_keep_custom_paths_and_unrelated_queries() {
+        let target = Target::parse("WSS://host/daemon?role=viewer&mode=preview").unwrap();
+        assert!(matches!(
+            target.endpoint,
+            Endpoint::Socket { url, ipc: None }
+                if url == "wss://host/daemon?role=viewer&mode=preview"
+        ));
+        assert!(target.security.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_tcp_preserves_tls_ipv6_and_password() {
+        let target = Target::parse("tcp://[::1]:6767?ssl=true&password=abc%2B123").unwrap();
+        assert_eq!(target.password.as_deref(), Some("abc+123"));
+        assert!(matches!(
+            target.endpoint,
+            Endpoint::Socket { url, ipc: None } if url == "wss://[::1]:6767/ws"
+        ));
+    }
 }

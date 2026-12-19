@@ -1,6 +1,6 @@
 ---
 title: Connectivity
-description: Connect a PSESS client to your daemon through SSH, the relay, or Tailscale.
+description: Connect a PSESS client directly to a daemon on your computer or over SSH, a private network, or Tailscale.
 nav: Connectivity
 order: 4
 category: Getting started
@@ -8,17 +8,28 @@ category: Getting started
 
 # Connectivity
 
-The native client connects to the Rust daemon on your desktop computer or server. Linux, macOS, and Windows clients can use a local daemon or remote hosts; Android and iOS are remote-only clients. Desktop and the Rust CLI can tunnel through SSH; mobile can use the encrypted relay or a direct connection over Tailscale. There is no daemon-served web product client.
+The native client connects directly to a Rust daemon on your desktop computer or server. Linux, macOS and Windows clients can use a local daemon or remote hosts. Android and iOS are remote-only clients. Desktop and the CLI can also use SSH.
 
 On the daemon host, use `psess onboard` for explicit setup, then `psess daemon start` and `psess daemon status`. Bare `psess` opens chat. Normal operation uses port `6767`; repository development defaults to `.dev/psess-home` and `6768`. This native migration is unpublished; see [Updates](/docs/updates) for local build availability.
 
 An app's saved connection lets that client reach a daemon. It does not register a peer for
-[daemon-to-daemon delegation](/docs/cli#connected-hosts). [Hub](/docs/hub), the service that
-starts agents from GitHub, Slack, and Discord events, is separate from both.
+[daemon-to-daemon delegation](/docs/cli#connected-hosts).
 
+- [Direct connection](#direct-connection)
 - [SSH](#ssh)
-- [PSESS relay](#psess-relay)
 - [Tailscale](#tailscale)
+
+## Direct connection
+
+On the same computer, keep the default `127.0.0.1:6767` listener. The CLI and Rust SDK also support local Unix sockets and Windows named pipes.
+
+To connect another device:
+
+1. On the daemon computer, [set a password](/docs/configuration#password-authentication). Bind `daemon.listen` to the computer's private LAN or VPN address and port, then restart the daemon. Restrict access with the firewall. A phone cannot reach a listener bound only to the computer’s loopback address.
+2. In the app, choose **Settings → Add host → Direct connection**. For an ordinary LAN or system VPN, use **Normal**. For an app-owned tailnet connection, follow [Tailscale](#tailscale) below.
+3. Enter the daemon's reachable address, port and password. Enable TLS only for a TLS endpoint, such as a trusted reverse proxy forwarding WebSocket upgrades. Select **Connect**.
+
+The CLI accepts `host:port`, `tcp://`, `ws://` and `wss://` endpoints, for example `psess --host wss://daemon.example/ws ls`. A password controls access but does not encrypt traffic. Use SSH, WSS or an encrypted VPN outside a trusted network. Do not expose a plain daemon listener to the internet.
 
 ## SSH
 
@@ -53,28 +64,6 @@ In PSESS Desktop, open **Settings → Add host → Remote SSH** and enter the sa
 
 If the remote daemon has a password, enter it in **Daemon password**; it is stored with the host and sent on every connection, the same as a direct connection's password. SSH login itself stays key-based — PSESS never prompts for an SSH password.
 
-## PSESS relay
-
-The relay works without Tailscale, port forwarding, or network configuration. Traffic is end-to-end encrypted.
-
-Relay is disabled until you enable it.
-
-### Enable relay from PSESS Desktop
-
-1. Open **Settings → your host → Daemon server** and select **Show QR code** under **Pairing and relay**.
-2. Select **Enable relay**.
-3. Scan the QR code with PSESS on your phone, or copy the pairing link and paste it into the phone app.
-
-### Enable relay from the CLI
-
-Run:
-
-```bash
-psess daemon pair
-```
-
-Confirm when prompted. PSESS prints a QR code and pairing link. Scan the QR code with PSESS on your phone, or choose **Paste pairing link** in the phone app.
-
 ## Tailscale
 
 The native app can join your tailnet itself using embedded libtailscale. This does **not** enable a phone-wide VPN or change other apps' network access. Normal Passession hosts and external internet connections still work while it is enabled.
@@ -107,7 +96,7 @@ Open `~/.psess/config.json` and set `daemon.listen` to the Tailscale IP:
 
 Keep the other settings already in the file. If it has a `daemon` object, add `listen` inside that object.
 
-To restrict access with a password, see [Password authentication](/docs/configuration#password-authentication).
+Before restarting, [set a daemon password](/docs/configuration#password-authentication).
 
 Restart the daemon:
 
@@ -122,10 +111,10 @@ If PSESS Desktop manages the daemon, use **Settings → your host → Daemon ser
 1. In Passession, open **Settings → Tailscale** and enable **Enable embedded Tailscale**.
 2. Select **Log in with browser**, approve the app's node in your Tailscale account, then return and refresh status. Complete device approval in the tailnet admin console if required.
 3. Open **Settings → Add host → Direct connection** and select **Embedded Tailscale** under **Connection network**.
-4. Enter the daemon's Tailscale IP or MagicDNS name and port `6767`. Use TLS only if that daemon endpoint is configured for it.
+4. Enter the daemon's Tailscale IP or MagicDNS name and port `6767`, then enter the daemon password. Use TLS only if that daemon endpoint is configured for it.
 5. Connect. Tailnet ACLs and the daemon machine's firewall must permit the app node to reach that port.
 
-Only hosts selected as **Embedded Tailscale** use this app-owned node. Their failures do not silently switch to Normal or relay connections. Other hosts can remain **Normal** and use the ordinary network, including a separately installed system Tailscale app if desired. Embedded mode accepts direct `ws://` and `wss://` endpoints, not SSH, relay/pairing links or local IPC.
+Only hosts selected as **Embedded Tailscale** use this app-owned node. Their failures do not silently switch to Normal connections. Other hosts can remain **Normal** and use the ordinary network, including a separately installed system Tailscale app if desired. Embedded mode accepts direct `ws://` and `wss://` endpoints, not SSH or local IPC.
 
 ### Account and connection controls
 

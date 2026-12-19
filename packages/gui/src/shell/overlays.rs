@@ -261,9 +261,7 @@ impl Modal {
             Self::Menu(menu) if compact && menu.sheet => ModalKind::Sheet,
             Self::Select(_) if compact => ModalKind::Sheet,
             Self::Menu(_) | Self::Select(_) => ModalKind::Popover,
-            Self::Sheet { sheet, .. } if compact || sheet.style() == SheetStyle::FullScreen => {
-                ModalKind::Sheet
-            }
+            Self::Sheet { .. } if compact => ModalKind::Sheet,
             _ => ModalKind::Dialog,
         }
     }
@@ -273,7 +271,6 @@ impl Modal {
             Self::Menu(menu) if compact && menu.sheet => theme::current_palette().scrim,
             Self::Select(_) if compact => theme::current_palette().scrim,
             Self::Menu(_) | Self::Select(_) => Vec4::default(),
-            Self::Sheet { sheet, .. } if sheet.style() == SheetStyle::FullScreen => Vec4::default(),
             _ => argb_scrim(compact),
         }
     }
@@ -2447,29 +2444,24 @@ fn draw_sheet(
 ) -> Rect {
     let compact = shell.data.compact;
     let title = sheet.title();
-    match sheet.style() {
-        SheetStyle::FullScreen => {
-            draw_full_screen_sheet(shell, cx, scope, window, sheet, &title, viewport, top);
-            return window;
-        }
-        SheetStyle::Draggable { material_handle } if compact => {
-            return draw_draggable_sheet(
-                shell,
-                cx,
-                scope,
-                window,
-                sheet,
-                &title,
-                material_handle,
-                scroll,
-                content_height,
-                viewport,
-                drag,
-                extent,
-                top,
-            );
-        }
-        _ => {}
+    if let SheetStyle::Draggable { material_handle } = sheet.style()
+        && compact
+    {
+        return draw_draggable_sheet(
+            shell,
+            cx,
+            scope,
+            window,
+            sheet,
+            &title,
+            material_handle,
+            scroll,
+            content_height,
+            viewport,
+            drag,
+            extent,
+            top,
+        );
     }
     let width = sheet.max_width();
     let back = sheet.can_go_back();
@@ -2692,87 +2684,6 @@ fn draw_draggable_sheet(
         *content_height = height;
     }
     frame
-}
-
-/// A pushed full-screen route (`Scaffold(backgroundColor: surface0)`): the original
-/// `BackHeader` (safe area + 8px, 12px sides, 56px row, 32px round back island with a 16px
-/// muted arrow, lg medium title 8px after it), then the body with 24px sides and bottom.
-#[allow(clippy::too_many_arguments)]
-fn draw_full_screen_sheet(
-    shell: &mut PsessShell,
-    cx: &mut Cx2d,
-    scope: &mut Scope,
-    window: Rect,
-    sheet: &mut dyn Sheet,
-    title: &str,
-    viewport: &mut Rect,
-    top: bool,
-) {
-    let insets = crate::shell::platform::safe_insets();
-    let body = {
-        let mut ui = overlay_ui(shell);
-        let p = ui.p;
-        ui.fill(cx, window, p.surface0, 0.0);
-        if p.surface0.w >= 1.0 {
-            crate::common::clock::occlude(cx, window);
-        }
-        if top {
-            ui.hit(window, "dialog:surface");
-        }
-        let row_y = window.pos.y + insets.top + 8.0;
-        let row_h = 32.0 + super::chrome::text_line_height(24.0, 16.0);
-        let island = rect(
-            window.pos.x + 12.0 + insets.left,
-            row_y + (row_h - 32.0) * 0.5,
-            32.0,
-            32.0,
-        );
-        let id = if top { "sheet:close" } else { "" };
-        if top && (ui.is_hover(id) || ui.is_pressed(id)) {
-            ui.fill(cx, island, p.interaction_highlight, 16.0);
-        }
-        ui.icon(cx, island, "arrow-left", 16.0, p.muted);
-        if top {
-            ui.hit(rect(island.pos.x, row_y + 4.0, 32.0, row_h - 8.0), id);
-        }
-        let spec = ui.spec(Font::Medium, 16.0, p.foreground);
-        let tx = island.pos.x + 32.0 + 8.0;
-        ui.text(
-            cx,
-            rect(
-                tx,
-                row_y,
-                window.pos.x + window.size.x - 12.0 - insets.right - tx,
-                row_h,
-            ),
-            spec,
-            title,
-        );
-        let top_y = row_y + row_h;
-        rect(
-            window.pos.x + 24.0,
-            top_y,
-            window.size.x - 48.0,
-            (window.pos.y + window.size.y - insets.bottom - 24.0 - top_y).max(0.0),
-        )
-    };
-    *viewport = body;
-    sheet.set_body_height(body.size.y);
-    cx.begin_turtle(
-        Walk::abs_rect(body),
-        Layout {
-            clip_x: true,
-            clip_y: true,
-            ..Layout::default()
-        },
-    );
-    {
-        let mut ui = overlay_ui(shell);
-        ui.hits.set_clip(Some(body));
-        sheet.draw(cx, &mut ui, scope, body.pos.x, body.pos.y, body.size.x, top);
-        ui.hits.set_clip(None);
-    }
-    cx.end_turtle();
 }
 
 fn draw_toast(shell: &mut PsessShell, cx: &mut Cx2d, window: Rect) {
@@ -3545,7 +3456,7 @@ fn click(shell: &mut PsessShell, cx: &mut Cx, scope: &mut Scope, id: &str) {
         }
         return;
     };
-    if id == "overlay:backdrop" || id == "dialog:close" || id == "sheet:close" {
+    if id == "overlay:backdrop" || id == "dialog:close" {
         dismiss_top(shell, cx, scope);
         return;
     }
@@ -3713,10 +3624,10 @@ pub fn body_spec(ui: &Ui) -> TextSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::shell::sheets::host_connections::ChooserSheet;
     #[cfg(target_os = "linux")]
     #[test]
-    fn full_screen_sheet_transition_reuses_actual_draw_list() {
+    fn compact_sheet_transition_reuses_actual_draw_list() {
         use makepad_widgets::makepad_draw::CxDraw;
         use std::time::{Duration, Instant};
 
@@ -3727,7 +3638,6 @@ mod tests {
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
         let mut shell = PsessShell::new_local(&mut cx);
-        crate::shell::sheets::register_qr_ptr(shell.qr_scan);
         let pass = Pass::new(&mut cx);
         let window = rect(0.0, 0.0, 960.0, 640.0);
         pass.set_size(&mut cx, window.size);
@@ -3747,13 +3657,15 @@ mod tests {
             root.end(&mut cx);
             cx.end_pass(&pass);
         };
+        shell.data.compact = true;
         shell
             .data
             .overlays
-            .open_sheet(Box::new(crate::shell::sheets::host_dialog::ScanSheet::new()));
+            .open_sheet(Box::new(ChooserSheet::picker(Vec::new())));
         paint(&mut cx, &mut shell);
         let layer = &shell.data.overlays.layers[0];
-        assert_eq!(layer.bounds, window);
+        assert_eq!(layer.bounds.size.x, window.size.x);
+        assert_eq!(layer.bounds.size.y, window.size.y * DRAG_SNAPS[1]);
         assert!(layer.texture.is_none());
         let list = layer.list.as_ref().unwrap().id();
         let original_transform = cx.draw_lists[list].draw_list_uniforms.view_transform;
@@ -3797,7 +3709,7 @@ mod tests {
             assert!(frames > 1);
             if trace {
                 eprintln!(
-                    "PSESS_FRAME_TRACE headless ScanSheet {}: {frames} sampled frames, {:.4} ms/composition",
+                    "PSESS_FRAME_TRACE headless ChooserSheet {}: {frames} sampled frames, {:.4} ms/composition",
                     if opening { "open" } else { "close" },
                     compose.as_secs_f64() * 1000.0 / f64::from(frames),
                 );
@@ -3814,7 +3726,10 @@ mod tests {
         assert!(shell.data.overlays.layers.is_empty());
     }
 
-    fn modal_transition_lifecycle(mut open: impl FnMut(&mut Overlays, &mut Cx) -> u64) {
+    fn modal_transition_lifecycle(
+        compact: bool,
+        mut open: impl FnMut(&mut Overlays, &mut Cx) -> u64,
+    ) {
         fn tick(overlays: &mut Overlays, cx: &mut Cx, time: f64) {
             let token = overlays.layers[0]
                 .visibility
@@ -3832,7 +3747,7 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut overlays = Overlays::default();
         open(&mut overlays, &mut cx);
-        overlays.sync_motion(&mut cx, false);
+        overlays.sync_motion(&mut cx, compact);
         assert!(overlays.top_waits_for_paint());
         // Stand in for the retained layer attached on first paint. Cx can drive
         // the registered transition events without a native rendering backend.
@@ -3862,7 +3777,7 @@ mod tests {
         assert!(closing > 0.0 && closing < 1.0);
 
         let incoming = open(&mut overlays, &mut cx);
-        overlays.sync_motion(&mut cx, false);
+        overlays.sync_motion(&mut cx, compact);
         let layer = overlays.top_layer().expect("reopened owner");
         assert_eq!(overlays.layers.len(), 1);
         assert_eq!(layer.id, incoming);
@@ -3883,19 +3798,18 @@ mod tests {
 
     #[test]
     fn opening_a_tool_at_the_same_depth_does_not_inherit_a_previous_close() {
-        use crate::shell::sheets::host_dialog::ScanSheet;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut overlays = Overlays::default();
-        let previous = overlays.open_sheet(Box::new(ScanSheet::new()));
+        let previous = overlays.open_sheet(Box::new(ChooserSheet::picker(Vec::new())));
         overlays.pop(&mut cx);
-        let tool = overlays.open_sheet(Box::new(ScanSheet::new()));
+        let tool = overlays.open_sheet(Box::new(ChooserSheet::picker(Vec::new())));
 
         overlays.apply_flow(&mut cx, previous, SheetFlow::Close);
         assert_eq!(overlays.stack.last().map(Modal::id), Some(tool));
         overlays.apply_flow(
             &mut cx,
             previous,
-            SheetFlow::Push(Box::new(ScanSheet::new())),
+            SheetFlow::Push(Box::new(ChooserSheet::picker(Vec::new()))),
         );
         assert_eq!(overlays.stack.last().map(Modal::id), Some(tool));
         overlays.apply_flow(&mut cx, tool, SheetFlow::Close);
@@ -3903,16 +3817,16 @@ mod tests {
     }
 
     #[test]
-    fn full_screen_sheet_transition_reverses_and_releases_input() {
-        modal_transition_lifecycle(|overlays, _| {
-            overlays.open_sheet(Box::new(crate::shell::sheets::host_dialog::ScanSheet::new()))
+    fn compact_sheet_transition_reverses_and_releases_input() {
+        modal_transition_lifecycle(true, |overlays, _| {
+            overlays.open_sheet(Box::new(ChooserSheet::picker(Vec::new())))
         });
     }
 
     #[test]
     fn small_dialog_transition_reverses_and_releases_input() {
         let mut id = 0;
-        modal_transition_lifecycle(|overlays, cx| {
+        modal_transition_lifecycle(false, |overlays, cx| {
             id += 1;
             overlays.open(
                 cx,

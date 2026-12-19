@@ -7,9 +7,7 @@ Management uses the stable `registrationId` created before B is reachable; deleg
 B's learned `serverId`.
 
 A direct host saved in the app lets that client connect to a daemon; it does not enroll a peer
-for the daemon that runs the agent. [Hub](hub.md) is a separate service for externally triggered
-workflows, with its own enrollment and grants. Neither an app connection nor Hub enrollment is
-required for a daemon peer or substitutes for registering one.
+for the daemon that runs the agent. Register the peer on that daemon separately.
 
 ## Ownership and authority
 
@@ -140,8 +138,7 @@ RPC codes pass through unchanged, and connection/recovery behavior matches direc
 Text session envelopes carry a channel identifier. Binary routing adds an opcode, a bounded UTF-8
 channel identifier, and the original terminal or file-transfer bytes. It never converts those bytes to
 base64 JSON. The existing direct binary opcodes and 100 MiB message limit remain unchanged; routed
-payloads reserve space for the routing header inside that limit. Relay encryption retains its own
-existing frame limit.
+payloads reserve space for the routing header inside that limit.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, frames, physical
 output, and aggregate queued bytes. Capacity checks use the actual escaped outer JSON or binary

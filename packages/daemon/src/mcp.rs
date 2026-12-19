@@ -590,7 +590,7 @@ mod tests {
         );
         app.config
             .initialize_with_overrides(&json!({
-                "listen":socket, "relayEnabled":false,
+                "listen":socket,
                 "mcpEnabled":true, "mcpInjectIntoAgents":true,
             }))
             .await

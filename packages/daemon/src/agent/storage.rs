@@ -89,8 +89,6 @@ struct Records {
     current_paths: HashMap<String, PathBuf>,
     paths: HashMap<String, HashSet<PathBuf>>,
     deleting: HashSet<String>,
-    execution_owners: HashMap<(String, String), String>,
-    owner_keys: HashMap<String, (String, String)>,
     dirty_activity: HashSet<String>,
     activity_timers: HashSet<String>,
     workspaces: HashMap<String, HashSet<String>>,
@@ -111,11 +109,6 @@ impl Records {
                     .insert(id.clone());
             }
         }
-        self.remove_execution_owner(&id);
-        if let Some(key) = execution_key(&value["owner"]) {
-            self.execution_owners.insert(key.clone(), id.clone());
-            self.owner_keys.insert(id.clone(), key);
-        }
         if !self.values.contains_key(&id) {
             self.order.push(id.clone());
         }
@@ -125,16 +118,6 @@ impl Records {
             .or_default()
             .insert(path.clone());
         self.current_paths.insert(id, path);
-    }
-    fn remove_execution_owner(&mut self, id: &str) {
-        if let Some(key) = self.owner_keys.remove(id)
-            && self
-                .execution_owners
-                .get(&key)
-                .is_some_and(|owner| owner == id)
-        {
-            self.execution_owners.remove(&key);
-        }
     }
     fn remove_workspace_member(&mut self, id: &str) {
         if let Some(workspace) = self
@@ -288,13 +271,6 @@ impl AgentStorage {
             })
             .cloned()
             .collect())
-    }
-    pub async fn find_by_daemon_execution(&self, owner: &Value) -> Result<Option<Value>> {
-        let records = self.records().await?.read().await;
-        Ok(execution_key(owner)
-            .and_then(|key| records.execution_owners.get(&key))
-            .and_then(|id| records.values.get(id))
-            .cloned())
     }
     pub async fn upsert(&self, record: Value) -> Result<()> {
         let id = record["id"]
@@ -489,21 +465,11 @@ impl AgentStorage {
         records.order.retain(|value| value != id);
         records.current_paths.remove(id);
         records.paths.remove(id);
-        records.remove_execution_owner(id);
         records.dirty_activity.remove(id);
         Ok(())
     }
 }
 
-fn execution_key(owner: &Value) -> Option<(String, String)> {
-    if owner["kind"].as_str()? != "daemon" {
-        return None;
-    }
-    Some((
-        owner["daemonId"].as_str()?.to_owned(),
-        owner["executionId"].as_str()?.to_owned(),
-    ))
-}
 fn validate_record(record: &mut Value) -> Result<()> {
     let object = record
         .as_object_mut()
@@ -640,7 +606,9 @@ fn validate_record(record: &mut Value) -> Result<()> {
         }
     }
     if let Some(owner) = object.get("owner")
-        && execution_key(owner).is_none()
+        && (owner["kind"] != "daemon"
+            || !owner["daemonId"].is_string()
+            || !owner["executionId"].is_string())
     {
         bail!("Invalid daemon agent owner");
     }
@@ -896,7 +864,7 @@ mod tests {
         value
     }
     #[test]
-    fn record_indexes_preserve_duplicate_owner_and_moved_path_semantics() {
+    fn record_indexes_preserve_moved_paths_and_ownership() {
         let mut records = Records::default();
         for index in 0..1_000 {
             let id = format!("agent-{index}");
@@ -910,8 +878,6 @@ mod tests {
             );
         }
         assert_eq!(records.values.len(), 1_000);
-        assert_eq!(records.owner_keys.len(), 1_000);
-        assert_eq!(records.execution_owners.len(), 1_000);
         let mut replacement = record("agent-0");
         replacement["owner"] = json!({"kind":"daemon","daemonId":"d","executionId":"new"});
         replacement["workspaceId"] = json!("moved");
@@ -929,32 +895,8 @@ mod tests {
             records.current_paths["agent-0"],
             PathBuf::from("moved/agent-0.json")
         );
-        assert!(
-            !records
-                .execution_owners
-                .contains_key(&("d".into(), "agent-0".into()))
-        );
-        assert_eq!(
-            records.execution_owners[&("d".into(), "new".into())],
-            "agent-0"
-        );
         assert!(!records.workspaces["original"].contains("agent-0"));
         assert!(records.workspaces["moved"].contains("agent-0"));
-        // A later record may take an execution key; updating its former owner
-        // must not remove that later record's index entry.
-        let mut shared = record("other");
-        shared["owner"] = replacement["owner"].clone();
-        records.insert("other".into(), shared, PathBuf::from("other.json"));
-        replacement["owner"]["executionId"] = json!("newer");
-        records.insert(
-            "agent-0".into(),
-            replacement,
-            PathBuf::from("moved/agent-0.json"),
-        );
-        assert_eq!(
-            records.execution_owners[&("d".into(), "new".into())],
-            "other"
-        );
     }
     #[tokio::test]
     async fn provider_session_lookup_preserves_first_match_across_handle_aliases() -> Result<()> {

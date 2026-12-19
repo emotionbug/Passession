@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "PSESS wire contracts, shared metadata, binary frames and endpoint cryptography"
 
+[features]
+default = ["schema-validation"]
+schema-validation = ["dep:jsonschema"]
+
 [dependencies]
 base64 = "0.23"
 # Keys/nonces come from crypto::keys; encryption uses detached in-place APIs.
@@ -14,7 +18,7 @@ crypto_secretbox = { version = "0.1", default-features = false, features = ["sal
 curve25519-dalek = "5"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
-jsonschema = { version = "0.66.1", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
@@ -28,3 +32,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 hex = "0.4"
+
+[[test]]
+name = "boundaries"
+required-features = ["schema-validation"]

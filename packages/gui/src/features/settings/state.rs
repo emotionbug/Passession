@@ -84,7 +84,6 @@ pub struct Settings {
 
     pub daemon: HashMap<String, daemon::DaemonData>,
     pub skills: HashMap<String, daemon::SkillsState>,
-    pub hub: HashMap<String, daemon::HubState>,
     pub connected_hosts: HashMap<String, peers::ConnectedHostsState>,
     pub tool_updates: provider_update::ToolUpdates,
     pub providers_ui: HashMap<String, providers::ProvidersUi>,

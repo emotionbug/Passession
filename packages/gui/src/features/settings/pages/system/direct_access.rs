@@ -437,7 +437,7 @@ pub fn password_body(ui: &mut Ui, id: u64, p: &PasswordSheet) {
     });
     let reveal = button(
         format!("sheet.{id}.reveal"),
-        t(&format!("pairing.direct.passwordVisibility.{label}")),
+        t(&format!("hostConnection.direct.passwordVisibility.{label}")),
         Some(reveal),
     )
     .variant(Variant::Ghost)

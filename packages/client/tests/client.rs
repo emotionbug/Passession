@@ -392,7 +392,7 @@ async fn pagination_and_owned_updates_retain_bootstrap_races() -> Result<()> {
     Ok(())
 }
 
-async fn relay_greeting(
+async fn encrypted_greeting(
     listener: &TcpListener,
     key: Arc<KeyPair>,
     mode: SecurityMode,
@@ -433,33 +433,46 @@ async fn relay_greeting(
 }
 
 #[tokio::test]
-async fn reconnect_pins_protected_relay_before_sending_credentials() -> Result<()> {
+async fn reconnect_pins_protected_direct_endpoint_before_sending_credentials() -> Result<()> {
     let (listener, mut options, _home) = fixture().await?;
     let key = Arc::new(KeyPair::generate()?);
-    let mut url = url::Url::parse(&format!("relay://{}/daemon", listener.local_addr()?))?;
-    url.query_pairs_mut()
-        .append_pair("key", &key.export_public_key());
-    options.target = DaemonTarget::Endpoint { host: url.into() };
+    options.server_public_key = Some(key.export_public_key());
     let cancel = CancellationToken::new();
     let (mut client, mut old) = tokio::try_join!(
         ReconnectingClient::connect(options, cancel.clone()),
-        relay_greeting(&listener, key.clone(), SecurityMode::Legacy, json!({}))
+        encrypted_greeting(&listener, key.clone(), SecurityMode::Legacy, json!({}))
     )?;
     old.close(None).await?;
-    let mut protected = relay_greeting(
+    let mut protected = encrypted_greeting(
         &listener,
         key,
         SecurityMode::Protected,
-        json!({"relayProtectedSecurity":true}),
+        json!({"ownedSubscriptions":true}),
     )
     .await?;
     let active = tokio::time::timeout(DEADLINE, client.connection(&cancel)).await??;
-    assert_eq!(
-        active.server_info()["features"]["relayProtectedSecurity"],
-        true
-    );
+    assert_eq!(active.server_info()["features"]["ownedSubscriptions"], true);
     protected.close(None).await?;
+    reject_legacy_handshake(&listener).await?;
+    client.close().await;
+    Ok(())
+}
 
+#[tokio::test]
+async fn protected_direct_endpoint_rejects_legacy_before_first_greeting() -> Result<()> {
+    let (listener, mut options, _home) = fixture().await?;
+    options.server_public_key = Some(KeyPair::generate()?.export_public_key());
+    options.minimum_security = SecurityMode::Protected;
+    let (client, peer) = tokio::join!(
+        DaemonClient::connect(options, CancellationToken::new()),
+        reject_legacy_handshake(&listener)
+    );
+    peer?;
+    assert!(client.is_err());
+    Ok(())
+}
+
+async fn reject_legacy_handshake(listener: &TcpListener) -> Result<()> {
     let (tcp, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
     let mut downgraded = accept_async(tcp).await?;
     assert_eq!(receive(&mut downgraded).await?["type"], "e2ee_hello");
@@ -473,18 +486,17 @@ async fn reconnect_pins_protected_relay_before_sending_credentials() -> Result<(
         ),
         "a pinned client must close before sending its application hello"
     );
-    client.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn relay_rejects_legacy_when_daemon_advertises_protection() -> Result<()> {
+async fn direct_endpoint_rejects_legacy_when_daemon_advertises_protection() -> Result<()> {
     let (listener, mut options, _home) = fixture().await?;
     let key = Arc::new(KeyPair::generate()?);
     options.server_public_key = Some(key.export_public_key());
     let (client, peer) = tokio::join!(
         DaemonClient::connect(options, CancellationToken::new()),
-        relay_greeting(
+        encrypted_greeting(
             &listener,
             key,
             SecurityMode::Legacy,
@@ -495,7 +507,7 @@ async fn relay_rejects_legacy_when_daemon_advertises_protection() -> Result<()> 
     let Err(error) = client else {
         panic!("legacy session admitted despite downgrade");
     };
-    assert_eq!(code(&error), "RELAY_SECURITY_DOWNGRADE");
+    assert_eq!(code(&error), "SECURITY_DOWNGRADE");
     Ok(())
 }
 

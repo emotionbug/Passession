@@ -20,14 +20,14 @@ This is a local build, not a signed or verified release artifact.
 
 ```bash
 docker run -d --name psess \
-  -p 6767:6767 \
+  -p 127.0.0.1:6767:6767 \
   -e PSESS_PASSWORD=change-me \
   -v "$PWD/psess-home:/home/psess" \
   -v "$PWD:/workspace" \
   psess-native:local
 ```
 
-Add a direct connection to `127.0.0.1:6767` in the native client, using the configured password. On another machine, use the daemon host's reachable address instead of loopback.
+Add a direct connection to `127.0.0.1:6767` on the Docker host and enter the configured password. These examples publish only on loopback. To connect from another machine, use SSH, publish on a trusted VPN address, or configure a TLS reverse proxy. Never publish the plain daemon port to the internet.
 
 ## What the image includes
 
@@ -52,7 +52,7 @@ services:
     container_name: psess
     restart: unless-stopped
     ports:
-      - "6767:6767"
+      - "127.0.0.1:6767:6767"
     environment:
       PSESS_PASSWORD: "change-me"
       # PSESS_HOSTNAMES: "psess.example.com,.lan"

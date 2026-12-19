@@ -9,7 +9,6 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "workspace.write",
     "workspace.manage",
     "automation.manage",
-    "hub.execute",
 ];
 
 pub fn known_permission(permission: &str) -> bool {
@@ -39,7 +38,7 @@ pub fn allows_outbound(message: &Value, allows: impl Fn(&str) -> bool) -> bool {
             Some("agent_created" | "agent_create_failed")
         )
     {
-        return allows("workspace.write") || allows("hub.execute");
+        return allows("workspace.write");
     }
     if message["type"] == "provider_update_response"
         && message["payload"].get("update") == Some(&Value::Null)
@@ -76,12 +75,9 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "provider.usage.list.request"
         | "usage.list_reports.request"
         | "provider_diagnostic_request" => Some(&["daemon.read"]),
-        "hosts.add.request"
-        | "hosts.update.request"
-        | "hosts.remove.request"
-        | "hub.management.daemon.connect.request"
-        | "hub.management.daemon.disconnect.request"
-        | "hub.management.daemon.get_status.request" => Some(&["tunnel.manage"]),
+        "hosts.add.request" | "hosts.update.request" | "hosts.remove.request" => {
+            Some(&["tunnel.manage"])
+        }
         "hosts.link.open.request"
         | "hosts.route.open.request"
         | "hosts.route.frame.request"
@@ -143,15 +139,15 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "workspace.setup.run.request"
         | "agent.team.save_config.request"
         | "agent.team.assign_role.request"
-        | "write_project_config_request" => Some(&["workspace.write"]),
-        "agent.config.apply.request"
+        | "write_project_config_request"
+        | "agent.config.apply.request"
         | "archive_agent_request"
         | "cancel_agent_request"
         | "create_agent_request"
         | "agent.create.request"
         | "agent.message_receipt.get.request"
         | "agent.message_receipt.dismiss.request"
-        | "send_agent_message_request" => Some(&["workspace.write", "hub.execute"]),
+        | "send_agent_message_request" => Some(&["workspace.write"]),
         "agent.fork_context.request"
         | "agent.provider_subagents.list.request"
         | "agent.provider_subagents.timeline.get.request"
@@ -212,7 +208,13 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "workspace.label.list.request"
         | "workspace.script.list.request"
         | "workspace_setup_status_request"
-        | "workspace.setup.subscribe.request" => Some(&["workspace.read"]),
+        | "workspace.setup.subscribe.request"
+        | "agent.timeline.set_subscription.request"
+        | "fetch_agent_request"
+        | "fetch_agent_timeline_request"
+        | "fetch_agents_request"
+        | "fetch_workspaces_request"
+        | "workspace.recovery.inspect.request" => Some(&["workspace.read"]),
         "agent.skills.reconcile.request"
         | "agent.skills.save_selection.request"
         | "agent.skills.uninstall.request"
@@ -242,19 +244,11 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "restart_server_request"
         | "set_daemon_config_request"
         | "shutdown_server_request" => Some(&["daemon.manage"]),
-        "session.events.set_subscription.request" => {
-            Some(&["workspace.read", "daemon.read", "hub.execute"])
-        }
-        "agent.timeline.set_subscription.request"
-        | "fetch_agent_request"
-        | "fetch_agent_timeline_request"
-        | "fetch_agents_request"
-        | "fetch_workspaces_request"
-        | "workspace.recovery.inspect.request" => Some(&["workspace.read", "hub.execute"]),
+        "session.events.set_subscription.request" => Some(&["workspace.read", "daemon.read"]),
         "archive_workspace_request"
         | "workspace.recovery.restore.request"
-        | "workspace.title.set.request" => Some(&["workspace.manage", "hub.execute"]),
-        "close_items_request"
+        | "workspace.title.set.request"
+        | "close_items_request"
         | "create_paseo_worktree_request"
         | "open_project_request"
         | "paseo_worktree_archive_request"
@@ -269,16 +263,13 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "workspace.label.delete.request"
         | "workspace.label.update.request"
         | "workspace.pin.set.request" => Some(&["workspace.manage"]),
-        "daemon.get_pairing_offer.request"
-        | "hub.management.daemon.permissions.update.request"
-        | "terminal.peer.review.request" => Some(&["access.manage"]),
+        "daemon.get_pairing_offer.request" | "terminal.peer.review.request" => {
+            Some(&["access.manage"])
+        }
         "get_providers_snapshot_request" | "refresh_providers_snapshot_request" => {
-            Some(&["daemon.read", "hub.execute"])
+            Some(&["daemon.read"])
         }
         "provider_setup_request" | "provider_update_request" => Some(&["daemon.manage"]),
-        "hub.execution.agent.create.request"
-        | "hub.execution.agent.validate.request"
-        | "hub.execution.control.request" => Some(&["hub.execute"]),
         "automation.workflow.list.request"
         | "automation.workflow.save.request"
         | "automation.workflow.control.request" => Some(&["automation.manage"]),
@@ -313,12 +304,9 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "usage.list_reports.response"
         | "provider_diagnostic_response"
         | "status" => Some(&["daemon.read"]),
-        "hosts.add.response"
-        | "hosts.update.response"
-        | "hosts.remove.response"
-        | "hub.management.daemon.connect.response"
-        | "hub.management.daemon.disconnect.response"
-        | "hub.management.daemon.get_status.response" => Some(&["tunnel.manage"]),
+        "hosts.add.response" | "hosts.update.response" | "hosts.remove.response" => {
+            Some(&["tunnel.manage"])
+        }
         "hosts.link.open.response"
         | "hosts.route.open.response"
         | "hosts.route.frame"
@@ -333,7 +321,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "agent.message_receipt.update"
         | "agent_permission_resolved"
         | "cancel_agent_response"
-        | "send_agent_message_response" => Some(&["workspace.write", "hub.execute"]),
+        | "send_agent_message_response" => Some(&["workspace.write"]),
         "workspace.create.update"
         | "close_items_response"
         | "create_paseo_worktree_response"
@@ -514,26 +502,21 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "fetch_agents_response"
         | "fetch_workspaces_response"
         | "workspace.recovery.inspect.response"
-        | "workspace_update" => Some(&["workspace.read", "hub.execute"]),
+        | "workspace_update" => Some(&["workspace.read"]),
         // Every UI that can read workspaces or daemon status must see a paused-admission notice.
         "session.events.set_subscription.response" | "daemon.update.maintenance" => {
-            Some(&["workspace.read", "daemon.read", "hub.execute"])
+            Some(&["workspace.read", "daemon.read"])
         }
         "archive_workspace_response"
         | "workspace.recovery.restore.response"
-        | "workspace.title.set.response" => Some(&["workspace.manage", "hub.execute"]),
-        "daemon.get_pairing_offer.response"
-        | "hub.management.daemon.permissions.update.response"
-        | "terminal.peer.review.response" => Some(&["access.manage"]),
+        | "workspace.title.set.response" => Some(&["workspace.manage"]),
+        "daemon.get_pairing_offer.response" | "terminal.peer.review.response" => {
+            Some(&["access.manage"])
+        }
         "get_providers_snapshot_response"
         | "providers_snapshot_update"
-        | "refresh_providers_snapshot_response" => Some(&["daemon.read", "hub.execute"]),
+        | "refresh_providers_snapshot_response" => Some(&["daemon.read"]),
         "provider_setup_response" | "provider_update_response" => Some(&["daemon.manage"]),
-        "hub.execution.agent.create.response"
-        | "hub.execution.agent.stream"
-        | "hub.execution.agent.update"
-        | "hub.execution.agent.validate.response"
-        | "hub.execution.control.response" => Some(&["hub.execute"]),
         "automation.workflow.list.response"
         | "automation.workflow.save.response"
         | "automation.workflow.control.response" => Some(&["automation.manage"]),

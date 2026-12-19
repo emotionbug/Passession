@@ -16,21 +16,21 @@ flate2 = "1"
 getrandom = "0.4"
 hex = "0.4"
 psess-client = { path = "../packages/client" }
-psess-protocol = { path = "../packages/protocol" }
+psess-protocol = { path = "../packages/protocol", default-features = false }
 regex = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tar = "0.4"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 walkdir = "3"
 which = "8"
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

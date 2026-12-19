@@ -3,11 +3,8 @@ mod features;
 #[path = "hosts/mod.rs"]
 pub mod hosts;
 mod http;
-#[path = "hub/mod.rs"]
-pub mod hub;
 mod identity;
 pub mod permissions;
-mod relay;
 pub mod storage;
 
 pub(crate) use context::SourceConfig;
@@ -16,8 +13,8 @@ pub use context::{
     RequestContext, has_capability, message_type, request_id,
 };
 pub(crate) use http::direct_access_tcp;
+pub use identity::hash_daemon_password;
 pub(crate) use identity::{ensure_server_id, stored_server_id};
-pub use identity::{generate_local_pairing_offer, hash_daemon_password, offline_pairing_offer};
 
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,7 +22,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use context::SourceProvenance;
 use futures_util::{SinkExt, StreamExt};
-use psess_protocol::crypto::KeyPair;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -64,7 +60,7 @@ impl Admission {
 
 enum ChannelAdmission {
     Direct,
-    Ordinary(Option<Admission>),
+    Ordinary(Admission),
     HostChannel(Admission),
 }
 
@@ -111,13 +107,11 @@ struct Session {
     sources: HashMap<String, Weak<context::Source>>,
     retained_until: Option<Instant>,
     ephemeral: bool,
-    permission_ceiling: Option<HashSet<String>>,
 }
 #[derive(Default)]
 struct Sessions {
     sessions: HashMap<String, Session>,
     expirations: BTreeSet<(Instant, String)>,
-    principal_grants: HashMap<String, Vec<String>>,
 }
 
 impl Sessions {
@@ -159,10 +153,7 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 pub struct TransportService {
     app: Weak<AppState>,
     pub hosts: Arc<hosts::HostsService>,
-    pub hub: Arc<hub::HubService>,
-    relay: Arc<relay::RelayService>,
     identity: RwLock<Value>,
-    keypair: RwLock<Option<Arc<KeyPair>>>,
     local_credential: RwLock<Option<String>>,
     config: RwLock<Value>,
     listen: RwLock<Value>,
@@ -207,11 +198,8 @@ impl TransportService {
     pub fn new(app: Weak<AppState>) -> Self {
         Self {
             hosts: Arc::new(hosts::HostsService::new(app.clone())),
-            hub: Arc::new(hub::HubService::new(app.clone())),
-            relay: Arc::new(relay::RelayService::new(app.clone())),
             app,
             identity: RwLock::new(Value::Null),
-            keypair: RwLock::new(None),
             local_credential: RwLock::new(None),
             config: RwLock::new(Value::Null),
             listen: RwLock::new(Value::Null),
@@ -227,13 +215,6 @@ impl TransportService {
     }
     pub fn identity(&self) -> Value {
         self.identity.read().unwrap().clone()
-    }
-    pub fn daemon_keypair(&self) -> Result<Arc<KeyPair>> {
-        self.keypair
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow!("Transport identity is not initialized"))
     }
     pub fn config_snapshot(&self) -> Value {
         self.config.read().unwrap().clone()
@@ -265,9 +246,10 @@ impl TransportService {
         let transport = app.transport.clone();
         drop(app);
         tokio::fs::create_dir_all(&home).await?;
-        let (identity, keypair) = identity::load(&home, &env).await?;
-        *self.identity.write().unwrap() = identity;
-        *self.keypair.write().unwrap() = Some(keypair);
+        let server_id =
+            ensure_server_id(&home, env.get("PSESS_SERVER_ID").map(String::as_str)).await?;
+        *self.identity.write().unwrap() =
+            json!({"serverId":server_id,"label":hostname::get()?.to_string_lossy()});
         *self.config.write().unwrap() = config;
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).expect("OS randomness unavailable");
@@ -291,11 +273,6 @@ impl TransportService {
             bail!("Transport prepare must precede start");
         }
         self.hosts.initialize().await?;
-        self.hub.initialize().await?;
-        if let Err(error) = self.relay.initialize().await {
-            tracing::warn!(%error, "Relay startup failed; direct access remains available");
-            self.config.write().unwrap()["relayEnabled"] = Value::Bool(false);
-        }
         let listener = self
             .listener
             .lock()
@@ -344,16 +321,13 @@ impl TransportService {
         self.prepare().await?;
         self.start().await
     }
-    pub async fn apply_config(&self, next: &Value, previous: &Value) -> Result<()> {
-        self.relay.apply_config(next, previous).await?;
+    pub fn apply_config(&self, next: &Value) {
         let mut config = self.config.write().unwrap();
         for key in [
             "hostnames",
             "corsAllowedOrigins",
             "trustedProxies",
             "webEnabled",
-            "relayEnabled",
-            "relayRequireProtectedSecurity",
         ] {
             if let Some(value) = next.get(key) {
                 config[key] = value.clone();
@@ -361,7 +335,6 @@ impl TransportService {
                 map.remove(key);
             }
         }
-        Ok(())
     }
     pub async fn publish_daemon_config_changed(&self, config: Value) -> Result<()> {
         self.publish_event(
@@ -409,10 +382,9 @@ impl TransportService {
         hello: &Value,
         channel: ChannelAdmission,
     ) -> std::result::Result<(Admission, SourceProvenance), &'static str> {
-        let direct = match channel {
-            ChannelAdmission::Direct => true,
-            ChannelAdmission::Ordinary(None) => false,
-            ChannelAdmission::Ordinary(Some(admission)) => {
+        match channel {
+            ChannelAdmission::Direct => {}
+            ChannelAdmission::Ordinary(admission) => {
                 return Ok((admission, SourceProvenance::Ordinary));
             }
             ChannelAdmission::HostChannel(admission) => {
@@ -424,17 +396,15 @@ impl TransportService {
             .as_str()
             .filter(|hash| !hash.is_empty());
         let auth = hello.get("auth");
-        let local_credential = (direct || hash.is_some())
-            && auth.is_some_and(|auth| {
-                auth["kind"] == "localCredential"
-                    && auth["token"]
-                        .as_str()
-                        .is_some_and(|token| self.matches_local_credential(token))
-            });
-        let interactive = direct
-            && hello["routed"] != true
+        let local_credential = auth.is_some_and(|auth| {
+            auth["kind"] == "localCredential"
+                && auth["token"]
+                    .as_str()
+                    .is_some_and(|token| self.matches_local_credential(token))
+        });
+        let interactive = hello["routed"] != true
             && matches!(hello["clientType"].as_str(), Some("browser" | "mobile"));
-        let provenance = if direct && local_credential && hello["routed"] != true {
+        let provenance = if local_credential && hello["routed"] != true {
             if interactive {
                 SourceProvenance::InteractiveLocalOwner
             } else {
@@ -511,12 +481,7 @@ impl TransportService {
                 }
             }
         };
-        // Only a direct WebSocket admits an owner using its own hello. Relay
-        // ingress also checks hello credentials, but has no owner provenance.
-        let channel = match admission {
-            None => ChannelAdmission::Direct,
-            Some(admission) => ChannelAdmission::Ordinary(Some(admission)),
-        };
+        let channel = admission.map_or(ChannelAdmission::Direct, ChannelAdmission::Ordinary);
         let (session, io) = tokio::join!(
             self.run_channel_with_admission(inbound, outbound, session_cancel.clone(), channel),
             socket_io
@@ -529,7 +494,7 @@ impl TransportService {
         inbound: mpsc::Receiver<OutboundFrame>,
         outbound: mpsc::Sender<OutboundFrame>,
         cancel: CancellationToken,
-        admission: Option<Admission>,
+        admission: Admission,
     ) -> futures_util::future::BoxFuture<'_, Result<()>> {
         self.run_channel_with_admission(
             inbound,
@@ -613,7 +578,6 @@ impl TransportService {
         hello: Value,
         provenance: SourceProvenance,
     ) -> Result<()> {
-        let legacy_hub = provenance == SourceProvenance::LegacyHub;
         let client_id = hello["clientId"].as_str().unwrap().trim().to_owned();
         let routed = hello["routed"].as_bool() == Some(true);
         let principal_id = admission.principal["id"]
@@ -621,7 +585,7 @@ impl TransportService {
             .ok_or_else(|| anyhow!("Admission principal lacks identity"))?
             .to_owned();
         let plugin_id = admission.principal["pluginId"].as_str().map(str::to_owned);
-        let ephemeral = routed || legacy_hub || plugin_id.is_some();
+        let ephemeral = routed || plugin_id.is_some();
         let session_client_key = if plugin_id.is_some() {
             uuid::Uuid::new_v4().to_string()
         } else {
@@ -638,7 +602,7 @@ impl TransportService {
                 encode_component(hello["producer"]["sourceId"].as_str().unwrap())
             ))
         } else {
-            Value::String(principal_id.clone())
+            Value::String(principal_id)
         };
         let old_sources: Vec<_> = self
             .sessions
@@ -656,9 +620,6 @@ impl TransportService {
             let mut registry = self.sessions.lock().unwrap();
             registry.expire(Instant::now());
             registry.clear_expiration(&key);
-            if let Some(current) = registry.principal_grants.get(&principal_id) {
-                admission.permissions.retain(|p| current.contains(p));
-            }
             let session = registry
                 .sessions
                 .entry(key.clone())
@@ -668,15 +629,7 @@ impl TransportService {
                     sources: HashMap::new(),
                     retained_until: None,
                     ephemeral,
-                    permission_ceiling: None,
                 });
-            session.permission_ceiling = hello["sessionPermissions"].as_array().map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            });
             {
                 let mut permissions = session.permissions.write().unwrap();
                 let had_checkout_read = permissions.contains("workspace.read");
@@ -766,7 +719,6 @@ impl TransportService {
         });
         let result = async {
             context.send(self.server_info(&context).await?).await?;
-            if context.principal()["kind"] == "hub" { self.hub.observe(&context).await?; }
             let mut lease = None; let mut check = tokio::time::interval(Duration::from_secs(10)); let mut requests = JoinSet::new();
             let mut input_order = InputOrder::default();
             loop { tokio::select! { biased;
@@ -781,14 +733,14 @@ impl TransportService {
                     match frame {
                         OutboundFrame::Text(text) => {
                             if text.len() > MAX_FRAME_BYTES { send_close(&outbound,1009,"Message too large").await; break; }
-                            let envelope: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => { context.protocol_failure(&Value::Null,"invalid_message","Invalid JSON").await?; continue; } };
-                            let message = if legacy_hub { envelope } else { match envelope["type"].as_str() {
+                            let mut envelope: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => { context.protocol_failure(&Value::Null,"invalid_message","Invalid JSON").await?; continue; } };
+                            let message = match envelope["type"].as_str() {
                                 Some("ping") => { if plugin_id.is_none() { lease = Some(Instant::now()+Duration::from_secs(45)); } context.queue(OutboundFrame::Text("{\"type\":\"pong\"}".to_owned())).await?; continue; },
                                 Some("recording_state") if envelope["isRecording"].is_boolean() => continue,
-                                Some("session") => envelope["message"].clone(),
+                                Some("session") => envelope["message"].take(),
                                 Some("hello") => { send_close(&outbound,4002,"Unexpected hello").await; break; },
                                 _ => { context.protocol_failure(&envelope,"unknown_schema","Unknown WebSocket envelope").await?; continue; }
-                            } };
+                            };
                             let kind = match message_type(&message) { Ok(kind) => kind, Err(_) => { context.protocol_failure(&message,"invalid_message","Message type is required").await?; continue; } };
                             if permissions::inbound(kind).is_none() { context.protocol_failure(&message,"unknown_schema","Unknown session message").await?; continue; }
                             if let Err(error) = validate_control_message(&message) { context.protocol_failure(&message,"invalid_message",&error.to_string()).await?; continue; }
@@ -886,108 +838,7 @@ impl TransportService {
         let mut admission = Admission::owner();
         admission.principal["kind"] = json!("plugin");
         admission.principal["pluginId"] = json!(plugin_id);
-        self.run_channel(inbound, outbound, cancel, Some(admission))
-            .await
-    }
-    pub async fn attach_hub(
-        &self,
-        principal_id: &str,
-        grants: &[String],
-        session_v1: bool,
-        inbound: mpsc::Receiver<OutboundFrame>,
-        outbound: mpsc::Sender<OutboundFrame>,
-        cancel: CancellationToken,
-    ) -> Result<()> {
-        let current = self.hub.permissions_for(principal_id).await?;
-        let permissions = grants
-            .iter()
-            .filter(|p| current.contains(p))
-            .cloned()
-            .collect();
-        let admission = Admission {
-            principal: json!({"id":principal_id,"kind":"hub"}),
-            permissions,
-        };
-        if session_v1 {
-            self.run_channel(inbound, outbound, cancel, Some(admission))
-                .await
-        } else {
-            self.run_admitted(
-                inbound,
-                outbound,
-                cancel,
-                admission,
-                json!({"clientId":principal_id,"clientType":"hub","protocolVersion":1}),
-                SourceProvenance::LegacyHub,
-            )
-            .await
-        }
-    }
-    pub async fn update_hub_permissions(
-        &self,
-        principal_id: &str,
-        grants: &[String],
-    ) -> Result<()> {
-        if grants.iter().any(|p| !permissions::known_permission(p)) {
-            bail!("Invalid daemon permission");
-        }
-        let (sources, replay) = {
-            let mut registry = self.sessions.lock().unwrap();
-            registry
-                .principal_grants
-                .insert(principal_id.to_owned(), grants.to_vec());
-            let mut sources = Vec::new();
-            let mut replay = Vec::new();
-            for (key, session) in &mut registry.sessions {
-                let pair: (String, String) = serde_json::from_str(key)?;
-                if pair.0 != principal_id {
-                    continue;
-                }
-                let mut permissions = session.permissions.write().unwrap();
-                let previous_execute = permissions.contains("hub.execute");
-                let previous_checkout_read = permissions.contains("workspace.read");
-                let effective: HashSet<_> = grants
-                    .iter()
-                    .filter(|p| {
-                        session
-                            .permission_ceiling
-                            .as_ref()
-                            .is_none_or(|ceiling| ceiling.contains(*p))
-                    })
-                    .cloned()
-                    .collect();
-                let now_execute = effective.contains("hub.execute");
-                let checkout_read_changed =
-                    previous_checkout_read != effective.contains("workspace.read");
-                *permissions = effective;
-                drop(permissions);
-                if checkout_read_changed && !session.sources.is_empty() {
-                    self.checkout_permission_changed.send_replace(());
-                }
-                sources.extend(session.sources.keys().cloned());
-                if !previous_execute && now_execute {
-                    replay.extend(
-                        session
-                            .sources
-                            .values()
-                            .filter_map(Weak::upgrade)
-                            .map(RequestContext::from_source),
-                    );
-                }
-            }
-            (sources, replay)
-        };
-        for source in sources {
-            self.hosts.revoke_source(&source).await;
-        }
-        for source in replay {
-            if source.wants_event("hub.execution.agent.update")
-                || source.wants_event("hub.execution.agent.stream")
-            {
-                self.hub.replay(&source).await?;
-            }
-        }
-        Ok(())
+        self.run_channel(inbound, outbound, cancel, admission).await
     }
     pub async fn handle(&self, context: &RequestContext, message: &Value) -> Result<bool> {
         validate_control_message(message)?;
@@ -1011,8 +862,6 @@ impl TransportService {
                             .ok_or_else(|| anyhow!("Unknown session event"))
                     })
                     .collect::<Result<HashSet<_>>>()?;
-                let previous_hub_demand = context.wants_event("hub.execution.agent.update")
-                    || context.wants_event("hub.execution.agent.stream");
                 let subscription = context.begin_subscription("events", None, None)?;
                 context.register_events(
                     &subscription,
@@ -1021,15 +870,6 @@ impl TransportService {
                 );
                 context.send(json!({"type":"session.events.set_subscription.response","payload":{"requestId":request_id(message),"subscriptionId":subscription.response_id()}})).await?;
                 subscription.activate().await?;
-                if context.principal()["kind"] == "hub"
-                    && !previous_hub_demand
-                    && (context.wants_event("hub.execution.agent.update")
-                        || context.wants_event("hub.execution.agent.stream"))
-                {
-                    self.hub
-                        .replay(&RequestContext::from_source(context.source.clone()))
-                        .await?;
-                }
             }
             "ping" => {
                 let now = chrono::Utc::now().timestamp_millis();
@@ -1059,17 +899,17 @@ impl TransportService {
             "daemon.get_status.request" => {
                 context.send(json!({"type":"daemon.get_status.response","payload":self.status_payload(message).await?})).await?;
             }
+            // COMPAT(pairingOffer): added in v0.13.81, remove after 2027-06-19 once old clients retire.
+            // The disabled response still requires a string URL.
             "daemon.get_pairing_offer.request" => {
-                context.send(json!({"type":"daemon.get_pairing_offer.response","payload":self.pairing_payload(message)?})).await?;
+                context
+                    .send(json!({
+                        "type":"daemon.get_pairing_offer.response",
+                        "payload":{"requestId":request_id(message),"relayEnabled":false,"url":"","qr":null}
+                    }))
+                    .await?;
             }
-            _ => {
-                if self.hosts.handle(context, message).await?
-                    || self.hub.handle(context, message).await?
-                {
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
+            _ => return self.hosts.handle(context, message).await,
         }
         Ok(true)
     }
@@ -1235,9 +1075,7 @@ impl TransportService {
             source.detach();
         }
         self.listener.lock().await.take();
-        let relay = self.relay.shutdown().await;
         let hosts = self.hosts.shutdown().await;
-        let hub = self.hub.shutdown().await;
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
         for task in tasks {
             let _ = task.await;
@@ -1253,21 +1091,17 @@ impl TransportService {
                 tokio::fs::remove_file(path).await?;
             }
         }
-        relay?;
-        hosts?;
-        hub?;
-        Ok(())
+        hosts
     }
     async fn server_info(&self, context: &RequestContext) -> Result<Value> {
         let identity = self.identity();
-        let config = self.config_snapshot();
         let app = self
             .app
             .upgrade()
             .ok_or_else(|| anyhow!("Daemon is shutting down"))?;
         let hoplite = app.providers.definition("hoplite").is_some();
         let maintenance = app.agents.update_admission.operation()?;
-        let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"os":std::env::consts::OS,"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(&config,hoplite),"capabilities":{}}});
+        let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"os":std::env::consts::OS,"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(hoplite),"capabilities":{}}});
         if context.allows_provider_setup() {
             message["payload"]["capabilities"]["provider_setup"] = json!(true);
         }
@@ -1289,10 +1123,8 @@ impl TransportService {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
             Err(_) => None,
         };
-        let config = self.config_snapshot();
-        let relay = relay_config(&config);
         Ok(
-            json!({"requestId":request_id(request),"serverId":self.identity()["serverId"],"version":crate::VERSION,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),"componentIdentity":crate::component_identity(),"pid":std::process::id(),"nodePath":app.executable,"startedAt":pid.and_then(|p|p.get("startedAt").cloned()),"listen":self.listen_string(),"relay":relay,"providers":providers,"providersCached":true}),
+            json!({"requestId":request_id(request),"serverId":self.identity()["serverId"],"version":crate::VERSION,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),"componentIdentity":crate::component_identity(),"pid":std::process::id(),"nodePath":app.executable,"startedAt":pid.and_then(|p|p.get("startedAt").cloned()),"listen":self.listen_string(),"providers":providers,"providersCached":true}),
         )
     }
     pub fn listen_string(&self) -> Option<String> {
@@ -1313,14 +1145,6 @@ impl TransportService {
             Some("socket") | Some("pipe") => listen["path"].as_str().map(str::to_owned),
             _ => None,
         }
-    }
-    fn pairing_payload(&self, request: &Value) -> Result<Value> {
-        let mut payload = identity::pairing_offer(&self.identity(), &self.config_snapshot(), true)?;
-        payload["requestId"] = request_id(request).map(Value::from).unwrap_or(Value::Null);
-        if payload["url"].is_null() {
-            payload["url"] = json!("");
-        }
-        Ok(payload)
     }
 }
 
@@ -1355,10 +1179,6 @@ pub fn extract_http_bearer_token(value: &str) -> Option<&str> {
         return None;
     }
     Some(token)
-}
-
-fn relay_config(config: &Value) -> Value {
-    json!({"enabled":config["relayEnabled"],"endpoint":config["relayEndpoint"],"publicEndpoint":config["relayPublicEndpoint"],"useTls":config["relayUseTls"],"publicUseTls":config["relayPublicUseTls"],"requireProtectedSecurity":config["relayRequireProtectedSecurity"]})
 }
 
 enum SocketReadEnd {
@@ -1579,7 +1399,7 @@ fn validate_hello(hello: &Value) -> std::result::Result<(), &'static str> {
             .is_none_or(|v| !v.is_finite() || v.fract() != 0.0)
         || !matches!(
             hello["clientType"].as_str(),
-            Some("mobile" | "browser" | "cli" | "mcp" | "hub")
+            Some("mobile" | "browser" | "cli" | "mcp")
         )
     {
         return Err("Invalid hello");
@@ -1615,10 +1435,14 @@ fn validate_hello(hello: &Value) -> std::result::Result<(), &'static str> {
             return Err("Invalid hello capability");
         }
     }
+    // COMPAT(routedCeiling): added in v0.13.81, remove after 2027-06-19 once older hosts retire.
+    // Older hosts forward this retired name in the owner's ceiling. It grants no authority.
     if let Some(values) = hello.get("sessionPermissions")
         && values.as_array().is_none_or(|a| {
-            a.iter()
-                .any(|v| v.as_str().is_none_or(|p| !permissions::known_permission(p)))
+            a.iter().any(|v| {
+                v.as_str()
+                    .is_none_or(|p| p != "hub.execute" && !permissions::known_permission(p))
+            })
         })
     {
         return Err("Invalid session permissions");
@@ -1700,36 +1524,6 @@ pub fn encode_host_frame(route: &str, payload: &[u8]) -> Result<Bytes> {
     bytes.extend_from_slice(route.as_bytes());
     bytes.extend_from_slice(payload);
     Ok(Bytes::from(bytes))
-}
-fn render_qr(url: &str) -> Result<String> {
-    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)?;
-    let width = code.width();
-    let margin = 4;
-    let total = width + margin * 2;
-    let mut output = String::new();
-    let dark = |x: usize, y: usize| {
-        x >= margin
-            && y >= margin
-            && x < width + margin
-            && y < width + margin
-            && code[(x - margin, y - margin)] == qrcode::Color::Dark
-    };
-    for y in (0..total).step_by(2) {
-        output.push_str("\u{1b}[47m\u{1b}[30m");
-        for x in 0..total {
-            output.push(match (dark(x, y), dark(x, y + 1)) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            });
-        }
-        output.push_str("\u{1b}[0m");
-        if y + 2 < total {
-            output.push('\n');
-        }
-    }
-    Ok(output)
 }
 
 #[cfg(test)]

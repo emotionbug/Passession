@@ -104,7 +104,7 @@ For a headless host, the native build produces `target/debug/psess` (`psess.exe`
 ./target/debug/psess daemon status
 ```
 
-`psess onboard` is explicit setup. Bare `psess` opens CLI chat; it is not an installer or onboarding command. The normal runtime home is `~/.psess`, overridable with `PSESS_HOME` or `--home`; `config.json`, agent history, project/workspace metadata, and connection credentials keep their existing persistence contracts. Use `--host` for a remote daemon and `PSESS_PASSWORD` when required. SSH transport connects to an existing daemon; it does not install one.
+`psess onboard` is explicit setup. Bare `psess` opens CLI chat; it is not an installer or onboarding command. The normal runtime home is `~/.psess`, overridable with `PSESS_HOME` or `--home`; `config.json`, agent history, project/workspace metadata, and connection credentials keep their existing persistence contracts. Use `--host` for a remote daemon and `PSESS_PASSWORD` when required. SSH transport connects to an existing daemon; it does not install one. For mobile access, [add a direct host](public-docs/connectivity.md) over a trusted network or Tailscale.
 
 PSESS uses only the selected [data directory](docs/data-model.md#directory-layout). A fresh installation does not import other profiles.
 
@@ -122,10 +122,10 @@ psess ls
 psess attach <session-id>
 psess send <session-id> "also add tests"
 psess import --provider pi <native-session-id>
-psess run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
+psess --host ssh://user@workstation run --cwd /workspace --provider codex "review the diff"
 ```
 
-The Rust `psess-client` SDK lives in `packages/client`. Shared wire types and relay cryptography live in `packages/protocol` (`psess-protocol`); the daemon and the native client use the same crates. The former TypeScript SDK is replaced rather than wrapped.
+The Rust `psess-client` SDK lives in `packages/client`. Shared wire types and cryptography for encrypted SDK connections live in `packages/protocol` (`psess-protocol`); the daemon and the native client use the same crates. The former TypeScript SDK is replaced rather than wrapped.
 
 ## Development map
 
@@ -138,7 +138,7 @@ The Rust `psess-client` SDK lives in `packages/client`. Shared wire types and re
 | Packaging resources and installers                            | `packaging`                            |
 | Rust client SDK and shared protocol                           | `packages/client`, `packages/protocol` |
 | Native plugin SDK                                             | `packages/plugin`                      |
-| Rust relay and syntax highlighting                            | `packages/relay`, `packages/highlight` |
+| Rust syntax highlighting                                      | `packages/highlight`                   |
 | Rust build and release tooling                                | `xtask`                                |
 
 Read [architecture](docs/architecture.md), [development](docs/development.md), [testing](docs/testing.md), and [release](docs/release.md) before changing runtime boundaries.

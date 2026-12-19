@@ -1,7 +1,6 @@
 //! Host pages backed by the daemon config (`daemon_settings.dart`): config +
 //! provider snapshot loading, agents (MCP tools, system prompt, skills),
-//! workspaces, host configuration, terminals, daemon-connected hosts and Hub
-//! access.
+//! workspaces, host configuration, terminals and daemon-connected hosts.
 
 use serde_json::{Map, Value, json};
 
@@ -48,7 +47,6 @@ pub fn reset(s: &mut Settings, host: &str) {
         d.loaded_for = None;
     }
     s.skills.remove(host);
-    s.hub.remove(host);
     s.connected_hosts.remove(host);
 }
 
@@ -303,16 +301,6 @@ struct ConfigSwitch {
     key: &'static str,
     /// Shown when the config has no value.
     fallback: bool,
-    /// Confirms before switching to this value (it can cut connections).
-    confirm: Option<SwitchConfirm>,
-}
-
-/// A destructive confirmation for one direction of a [`ConfigSwitch`].
-struct SwitchConfirm {
-    when: bool,
-    title: String,
-    message: String,
-    action: String,
 }
 
 /// Flutter `toggle`: a switch row writing `{group: {key: v}}` or `{key: v}`.
@@ -328,34 +316,20 @@ fn toggle(
         group,
         key,
         fallback,
-        confirm,
     } = switch_of;
     let d = data(s, &host.server_id);
-    let config = d.map(|d| &d.config).cloned().unwrap_or(Value::Null);
-    let values = match group {
-        Some(g) => get(&config, g).clone(),
-        None => config,
-    };
+    let config = d.map_or(&Value::Null, |d| &d.config);
+    let values = group.map_or(config, |g| get(config, g));
     let on = values.get(key).and_then(Value::as_bool).unwrap_or(fallback);
     let enabled = !d.map(|d| d.busy).unwrap_or(false) && host.can_manage();
     let id = host.server_id.clone();
-    let confirm = confirm
-        .filter(|c| c.when != on)
-        .map(|c| (c.title, c.message, c.action));
     let act = enabled.then(|| {
         handler(move |s, env| {
             let value = match group {
                 Some(g) => json!({ g: { key: !on } }),
                 None => json!({ key: !on }),
             };
-            match &confirm {
-                Some((title, message, action)) => {
-                    let id = id.clone();
-                    let go = handler(move |s, env| run_patch(s, env, &id, value.clone()));
-                    s.confirm(title.clone(), message.clone(), action.clone(), true, go);
-                }
-                None => run_patch(s, env, &id, value),
-            }
+            run_patch(s, env, &id, value);
         })
     });
     ui.row(row(label).hint_opt(hint).control(switch(
@@ -445,7 +419,6 @@ pub fn draw_agents(ui: &mut Ui, s: &Settings, v: &super::View, host: &HostView) 
                 group: Some("mcp"),
                 key: "injectIntoAgents",
                 fallback: true,
-                confirm: None,
             },
             t("settings.host.orchestration.enableTools.title"),
             Some(t("settings.host.orchestration.enableTools.hint")),
@@ -536,51 +509,6 @@ fn report_request(
 /// loading or failed state is drawn in their place (nothing for a host that is not connected).
 pub fn config_ready(ui: &mut Ui, s: &Settings, host: &HostView) -> bool {
     host.connected() && !draw_state(ui, s, host)
-}
-
-/// Relay rows of the open card: pairing links only work while the relay is on.
-pub fn draw_relay_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
-    let d = data(s, &host.server_id).expect("drawn after load");
-    let relay_off = SwitchConfirm {
-        when: false,
-        title: t("settingsNative.relayOffTitle"),
-        message: t("settingsNative.relayOffMessage"),
-        action: t("settingsNative.relayOffAction"),
-    };
-    toggle(
-        ui,
-        s,
-        host,
-        ConfigSwitch {
-            group: Some("relay"),
-            key: "enabled",
-            fallback: false,
-            confirm: Some(relay_off),
-        },
-        t("settingsNative.relayEnabled"),
-        Some(t("settingsNative.relayEnabledHint")),
-    );
-    if obj(&d.config, "relay").contains_key("requireProtectedSecurity") {
-        let protect_on = SwitchConfirm {
-            when: true,
-            title: t("settingsNative.requireProtectedTitle"),
-            message: t("settingsNative.requireProtectedMessage"),
-            action: t("settingsNative.requireProtectedAction"),
-        };
-        toggle(
-            ui,
-            s,
-            host,
-            ConfigSwitch {
-                group: Some("relay"),
-                key: "requireProtectedSecurity",
-                fallback: false,
-                confirm: Some(protect_on),
-            },
-            t("settingsNative.requireProtectedRelay"),
-            Some(t("settingsNative.requireProtectedRelayHint")),
-        );
-    }
 }
 
 pub fn draw_advanced_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
@@ -1093,7 +1021,6 @@ pub fn draw_terminals(ui: &mut Ui, s: &Settings, host: &HostView) {
                 group: None,
                 key: "enableTerminalAgentHooks",
                 fallback: false,
-                confirm: None,
             },
             t("settingsNative.terminalHooks"),
             Some(t("settingsNative.terminalHooksHint")),
@@ -1422,213 +1349,6 @@ pub fn terminal_profile_body(ui: &mut Ui, id: u64, p: &TerminalProfileSheet) {
         ui.para(error, 14.0, color);
     }
     ui.gap(8.0);
-}
-
-// ------------------------------------------------------------ hub access
-
-#[derive(Default)]
-pub struct HubState {
-    pub status: Value,
-    pub error: Option<String>,
-    pub loaded: bool,
-}
-
-pub const DAEMON_PERMISSIONS: [&str; 9] = [
-    "daemon.read",
-    "daemon.manage",
-    "tunnel.manage",
-    "access.manage",
-    "workspace.read",
-    "workspace.write",
-    "workspace.manage",
-    "automation.manage",
-    "hub.execute",
-];
-
-pub fn ensure_hub(s: &mut Settings, env: &mut Env, host: &HostView) {
-    if !host.connected()
-        || s.hub
-            .get(&host.server_id)
-            .map(|h| h.loaded)
-            .unwrap_or(false)
-    {
-        return;
-    }
-    s.hub.entry(host.server_id.clone()).or_default().loaded = true;
-    hub_request(s, env, &host.server_id, "get_status", json!({}), None);
-}
-
-fn hub_request(
-    s: &mut Settings,
-    env: &mut Env,
-    host: &str,
-    action: &str,
-    fields: Value,
-    sheet: Option<u64>,
-) {
-    let host_id = host.to_string();
-    s.request(
-        env,
-        host,
-        &format!("hub.management.daemon.{action}.request"),
-        fields,
-        &format!("hub.management.daemon.{action}.response"),
-        move |s, env, result| {
-            let outcome = match result {
-                Ok(r) => {
-                    let state = s.hub.entry(host_id).or_default();
-                    state.status = get(&r, "status").clone();
-                    state.error = None;
-                    Ok(())
-                }
-                Err(error) => {
-                    s.hub.entry(host_id).or_default().error = Some(error.text());
-                    Err(error)
-                }
-            };
-            if let Some(sheet) = sheet {
-                s.form_done(env, sheet, outcome);
-            }
-        },
-    );
-}
-
-/// The hub relationship state as text. A state this build does not know shows as sent.
-fn hub_state(state: &str) -> String {
-    t(match state {
-        "not_connected" => "settingsNative.hubStateNotConnected",
-        "pending" => "settingsNative.hubStatePending",
-        "connecting" => "settingsNative.hubStateConnecting",
-        "connected" => "settingsNative.hubStateConnected",
-        "reconnecting" => "settingsNative.hubStateReconnecting",
-        "disconnecting" => "settingsNative.hubStateDisconnecting",
-        "active" => "settingsNative.hubStateActive",
-        "revoked" => "settingsNative.hubStateRevoked",
-        other => return other.to_string(),
-    })
-}
-
-pub fn draw_hub(ui: &mut Ui, s: &Settings, host: &HostView) {
-    let id = host.server_id.clone();
-    let state = s.hub.get(&id);
-    let status = state.map(|h| h.status.clone()).unwrap_or(Value::Null);
-    let editable = status.as_object().map(|m| !m.is_empty()).unwrap_or(false)
-        && str_of(&status, "state") != "not_connected";
-    let problem = state.and_then(|h| h.error.clone()).or_else(|| {
-        status
-            .get("lastError")
-            .filter(|e| !e.is_null())
-            .map(scalar_text)
-    });
-    let refresh_id = id.clone();
-    let refresh =
-        handler(move |s, env| hub_request(s, env, &refresh_id, "get_status", json!({}), None));
-    ui.section_title(
-        &t("settingsNative.hubAccess"),
-        Some((format!("hub.{id}.about"), t("settingsNative.hubAbout"))),
-        Some(
-            icon_button(format!("hub.{id}.refresh"), Icon::RotateCw, Some(refresh))
-                .tipped(t("usage.refresh")),
-        ),
-    );
-    ui.card_begin();
-    let mut hint = vec![match str_of(&status, "state") {
-        "" => t("settings.providers.loading"),
-        state => hub_state(state),
-    }];
-    if let Some(origin) = status.get("hubOrigin").filter(|o| !o.is_null()) {
-        hint.push(scalar_text(origin));
-    }
-    let connect_id = id.clone();
-    let connect = handler(move |s, _| {
-        let fields = vec![
-            SettingField::text("hubUrl", t("settingsNative.hubUrl"), "").required(),
-            SettingField::text("token", t("settingsNative.registrationToken"), "")
-                .required()
-                .secret(),
-        ];
-        let host = connect_id.clone();
-        let save: FormSave = Rc::new(move |s, env, sheet, v| {
-            let mut fields = v;
-            fields.insert("permissions".into(), json!([]));
-            hub_request(s, env, &host, "connect", Value::Object(fields), Some(sheet));
-        });
-        let sheet = s.next_id();
-        let form = FormSheet::new(sheet, t("settingsNative.connectHub"), fields, save);
-        s.push_sheet(sheet, SheetKind::Form(form), 600.0);
-    });
-    let disconnect_id = id.clone();
-    let disconnect = editable.then(|| {
-        handler(move |s, _| {
-            let host = disconnect_id.clone();
-            let go =
-                handler(move |s, env| hub_request(s, env, &host, "disconnect", json!({}), None));
-            s.confirm(
-                t("settingsNative.disconnectHubTitle"),
-                t("settingsNative.disconnectHubMessage"),
-                t("settingsNative.disconnect"),
-                true,
-                go,
-            );
-        })
-    });
-    // A live relationship is ended before another hub is connected.
-    let live = matches!(
-        str_of(&status, "state"),
-        "pending" | "connecting" | "connected" | "reconnecting" | "active"
-    );
-    let mut controls = Vec::new();
-    if !live {
-        controls.push(
-            button(
-                format!("hub.{id}.connect"),
-                t("settingsNative.connectHub"),
-                Some(connect),
-            )
-            .ctl(),
-        );
-    }
-    if editable {
-        controls.push(
-            button(
-                format!("hub.{id}.disconnect"),
-                t("settingsNative.disconnect"),
-                disconnect,
-            )
-            .ctl(),
-        );
-    }
-    let controls = Ctl::Row(controls, 8.0);
-    ui.row(
-        row(t("settingsNative.relationship"))
-            .hint(hint.join("\n"))
-            .error(problem)
-            .control(controls),
-    );
-    // Grants only exist for a hub relationship: without one there is nothing to tick.
-    let granted = arr(&status, "permissions").to_vec();
-    for permission in DAEMON_PERMISSIONS.iter().copied().filter(|_| editable) {
-        let on = granted.iter().any(|p| p.as_str() == Some(permission));
-        let perm_id = id.clone();
-        let act = Some(handler(move |s, env| {
-            let fields = if on {
-                json!({"revoke": [permission]})
-            } else {
-                json!({"grant": [permission]})
-            };
-            hub_request(s, env, &perm_id, "permissions.update", fields, None);
-        }));
-        checkbox_row(
-            ui,
-            &format!("hub.{id}.{permission}"),
-            permission,
-            None,
-            on,
-            act,
-        );
-    }
-    ui.card_end();
-    ui.gap(24.0);
 }
 
 /// Flutter `SettingsCheckboxRow`.

@@ -1,6 +1,6 @@
 # psess-client
 
-Native asynchronous Rust SDK for an existing PSESS daemon. It provides direct/local/relay/SSH connections, authentication, correlated JSON RPCs, agent/workspace operations, owned observations, reconnection, pagination, and bounded binary file/terminal transport.
+Native asynchronous Rust SDK for an existing PSESS daemon. It provides direct WebSocket, local IPC and SSH connections, authentication, correlated JSON RPCs, agent/workspace operations, owned observations, reconnection, pagination, and bounded binary file/terminal transport.
 
 Use Rust 1.100 or newer and edition 2024. In an application beside a checkout:
 
@@ -35,7 +35,11 @@ async fn connect_remote() -> Result<DaemonClient> {
 }
 ```
 
-`PSESS_HOST` may be a direct WebSocket endpoint, supported socket/pipe target, SSH target, daemon-generated relay/pairing URL, or registered host ID. `DaemonTarget::select(None, None, false)` instead selects from environment/local discovery. Authentication and encryption are separate: use TLS or a trusted encrypted transport for remote credentials, and preserve the daemon's key pin for relay/encrypted direct access. SSH needs a configured local SSH client and trusted host keys; it never starts the remote daemon.
+`PSESS_HOST` accepts `host:port`, `tcp://`, `ws://`, `wss://`, local socket or pipe targets, SSH targets and registered host IDs. `DaemonTarget::select(None, None, false)` selects from the environment or local discovery. Use WSS, SSH or an encrypted VPN for remote credentials. SSH requires a configured local SSH client and trusted host keys; it never starts the remote daemon.
+
+For a direct endpoint supporting encrypted records, supply its independently verified key pin in `ConnectOptions.server_public_key`. Reuse that pin on reconnect. Password authentication and TLS are distinct from record encryption.
+
+`psess-client` does not enable the general JSON Schema engine. A direct `psess-protocol` dependency enables `schema-validation` by default. Set `default-features = false` on that dependency to omit the `wire` module and configuration validator; add `features = ["schema-validation"]` if you need those APIs. Binary terminal snapshot validation stays available either way.
 
 ## API conventions
 

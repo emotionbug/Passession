@@ -364,7 +364,6 @@ def seed(home, project, compact):
         "version": 1,
         "daemon": {
             "listen": "127.0.0.1:0",
-            "relay": {"enabled": False},
             "mcp": {"enabled": False},
             "pluginsEnabled": False,
             "enableTerminalAgentHooks": False,

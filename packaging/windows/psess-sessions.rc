@@ -1,5 +1,5 @@
 // Executable resources of psess-sessions.exe, compiled by packages/gui/build.rs
-// with embed-resource. The build passes the include directories
+// for native and cross builds. The build passes the include directories
 // packaging/desktop and packaging/windows, the unquoted PSESS_VERSION
 // ("x.y.z[-beta.n]") and the numeric PSESS_VERSION_MAJOR/MINOR/PATCH/BUILD macros.
 #pragma code_page(65001)

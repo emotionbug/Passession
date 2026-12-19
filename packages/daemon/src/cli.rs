@@ -265,12 +265,7 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
             return Ok(0);
         }
     }
-    if args
-        .first()
-        .is_some_and(|s| s == "--relay" || s == "--no-relay")
-    {
-        args.insert(0, "onboard".into());
-    } else if args.is_empty() {
+    if args.is_empty() {
         args.push("chat".into());
     } else if args.first().is_some_and(|s| s.starts_with('-'))
         && !args.iter().any(|s| {

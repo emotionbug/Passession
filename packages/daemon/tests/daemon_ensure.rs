@@ -77,7 +77,7 @@ impl Fixture {
         fs::write(
             home.join("config.json"),
             serde_json::to_vec(&json!({"daemon":{
-                "listen":"127.0.0.1:0", "relay":{"enabled":false}, "mcp":{"enabled":false},
+                "listen":"127.0.0.1:0", "mcp":{"enabled":false},
                 "serviceProxy":{"enabled":false}, "tray":false
             }}))
             .unwrap(),
@@ -629,13 +629,8 @@ fn running_desktop_supervisor_is_observed_without_adopting_or_interrupting_it() 
     lock["desktopManaged"] = Value::Bool(true);
     // Leave the inode intact so the running supervisor retains its lease.
     fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
-    let profile = [
-        "local-credential",
-        "daemon-keypair.json",
-        "server-id",
-        "config.json",
-    ]
-    .map(|name| (name, fs::read(fixture.home.join(name)).unwrap()));
+    let profile = ["local-credential", "server-id", "config.json"]
+        .map(|name| (name, fs::read(fixture.home.join(name)).unwrap()));
     let observe = |bootstrap| {
         let seen = success(fixture.ensure(bootstrap).output().unwrap());
         assert_eq!(seen["state"], "running");
@@ -704,7 +699,6 @@ fn default_install_ignores_a_previous_home_and_rejects_a_changed_identity() {
         .args(["daemon", "ensure", "--json", "--runtime"])
         .arg(&fixture.runtime)
         .env("PSESS_LISTEN", "127.0.0.1:0")
-        .env("PSESS_RELAY_ENABLED", "false")
         .env("PSESS_SERVICE_PROXY_ENABLED", "false");
     let started = success(ensure.output().unwrap());
     assert_eq!(started["state"], "installed");

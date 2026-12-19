@@ -396,24 +396,6 @@ fn write_rows<'a>(
 // ---------------------------------------------------------------------------------------------
 // Connection lifecycle
 
-fn relay_key(config: &Value) -> Option<String> {
-    host_config::resolve(config)
-        .ok()
-        .and_then(|resolved| resolved.relay_key)
-}
-
-fn protected_pref(key: &str) -> String {
-    format!("paseo.relayProtected.{key}")
-}
-
-pub(crate) fn protected_known(core: &Core, config: &Value) -> bool {
-    let Some(key) = relay_key(config) else {
-        return false;
-    };
-    core.protected_keys.borrow().contains(&key)
-        || core.store.borrow().prefs.values.get(&protected_pref(&key)) == Some(&Value::Bool(true))
-}
-
 /// Waits for an admitted connection, starting an attempt when none runs (Flutter `connect`).
 pub(crate) async fn connect(core: &Rc<Core>, host: &Rc<Host>) -> Result<Rc<Conn>, CoreError> {
     if core.closing.get() || !host.reconnect_enabled() {
@@ -465,7 +447,7 @@ pub(crate) fn start_attempt(core: &Rc<Core>, host: &Rc<Host>) {
         let result = open(&core, &host, &socket_cancel).await;
         let current = host.link.borrow().generation == generation && !core.closing.get();
         match result {
-            Ok(opened) if current => admit(&core, &host, opened, generation).await,
+            Ok(opened) if current => admit(&core, &host, opened, generation),
             Ok(opened) => {
                 let client = opened.client.clone();
                 tokio::task::spawn_local(async move { client.close().await });
@@ -484,8 +466,7 @@ async fn open(
     let config = host.config.borrow().clone();
     let request = OpenRequest {
         client_id: core.client_id.borrow().clone(),
-        expected_server_id: config["expectedServerId"].as_str().map(str::to_owned),
-        protected_known: protected_known(core, &config),
+        expected_server_id: None,
         timeout: CONNECT_TIMEOUT,
     };
     #[cfg(target_arch = "wasm32")]
@@ -589,42 +570,7 @@ async fn open_route(
     .await
 }
 
-async fn admit(core: &Rc<Core>, host: &Rc<Host>, opened: Opened, generation: u64) {
-    let config = host.config.borrow().clone();
-    if opened.security == Some(psess_client::crypto::SecurityMode::Protected)
-        && let Some(key) = relay_key(&config)
-    {
-        core.protected_keys.borrow_mut().insert(key.clone());
-        let pref = protected_pref(&key);
-        let known = core.store.borrow().prefs.values.get(&pref) == Some(&Value::Bool(true));
-        if !known {
-            {
-                let mut store = core.store.borrow_mut();
-                store.prefs.values.insert(pref.clone(), Value::Bool(true));
-                store.bump_pref(&pref);
-            }
-            if let Err(error) = store::write_prefs(core).await {
-                let client = opened.client.clone();
-                tokio::task::spawn_local(async move { client.close().await });
-                lost(
-                    core,
-                    host,
-                    generation,
-                    CoreError::new(
-                        "RELAY_SECURITY",
-                        format!("Unable to persist relay security policy: {}", error.message),
-                        false,
-                    ),
-                );
-                return;
-            }
-        }
-    }
-    if host.link.borrow().generation != generation || core.closing.get() {
-        let client = opened.client.clone();
-        tokio::task::spawn_local(async move { client.close().await });
-        return;
-    }
+fn admit(core: &Rc<Core>, host: &Rc<Host>, opened: Opened, generation: u64) {
     let conn = Conn::new(generation, &opened);
     let info = conn.server_info.borrow().clone();
     let waiters = {
@@ -1148,11 +1094,11 @@ pub(crate) async fn connect_host(core: &Rc<Core>, value: Value) {
     let (config, extra, server_hint) = if value["config"].is_object() {
         (
             value["config"].clone(),
-            value["connections"].as_array().cloned().unwrap_or_default(),
+            value.get("connections"),
             value["serverId"].as_str().map(str::to_owned),
         )
     } else {
-        (value, Vec::new(), None)
+        (value, None, None)
     };
     if !storage::valid_config(&config) {
         core.error(
@@ -1184,14 +1130,7 @@ pub(crate) async fn connect_host(core: &Rc<Core>, value: Value) {
     let server_id = server_hint
         .or_else(|| config["expectedServerId"].as_str().map(str::to_owned))
         .unwrap_or_else(|| config_id.clone());
-    let mut connections = vec![config.clone()];
-    for candidate in extra {
-        if storage::valid_config(&candidate)
-            && !connections.iter().any(|c| c["id"] == candidate["id"])
-        {
-            connections.push(candidate);
-        }
-    }
+    let connections = storage::connections(&config, extra);
     let host = Host::new(core.next_key(), config, server_id, None, connections, None);
     add_to_core(core, &host);
     save(core).await;
@@ -1289,21 +1228,22 @@ pub(crate) async fn remove_connection(core: &Rc<Core>, id: &str, connection_id: 
     let Some(host) = core.host_for(id) else {
         return;
     };
+    let Some(index) = host
+        .connections
+        .borrow()
+        .iter()
+        .position(|connection| connection["id"] == connection_id)
+    else {
+        // The selected row may already have been discarded during restore.
+        return;
+    };
     if host.connections.borrow().len() == 1 {
         remove_host(core, id).await;
         return;
     }
-    if host
-        .connections
-        .borrow()
-        .iter()
-        .any(|connection| connection["id"] == connection_id && is_local_connection(connection))
-    {
+    if is_local_connection(&host.connections.borrow_mut().remove(index)) {
         suppress_local_daemon(core);
     }
-    host.connections
-        .borrow_mut()
-        .retain(|c| c["id"] != connection_id);
     if host.config_id() == connection_id {
         let first = host.connections.borrow()[0].clone();
         update_host(core, &host, first).await;
@@ -1600,6 +1540,9 @@ pub(crate) async fn discover_local_daemon(core: &Rc<Core>, explicit: bool) {
     if listen.is_empty() || lock["pid"].as_f64().unwrap_or(0.0) <= 0.0 {
         return;
     }
+    let Some(listening) = host_config::socket_identity(&listen) else {
+        return;
+    };
     let credential = home.join("local-credential");
     let credential_path = match tokio::fs::read_to_string(&credential).await {
         Ok(token) if host_config::valid_credential(token.trim()) => {
@@ -1607,14 +1550,12 @@ pub(crate) async fn discover_local_daemon(core: &Rc<Core>, explicit: bool) {
         }
         _ => None,
     };
-    let listening = host_config::socket_identity(&listen);
     let local = |c: &Value| {
         if host_config::uses_tailnet(c) {
             return false;
         }
         let endpoint = c["endpoint"].as_str().unwrap_or_default();
-        endpoint == listen
-            || (listening.is_some() && host_config::socket_identity(endpoint) == listening)
+        endpoint == listen || host_config::socket_identity(endpoint).as_ref() == Some(&listening)
     };
     let server_id = lock["serverId"].as_str().unwrap_or_default().to_owned();
     let existing = core
@@ -1759,6 +1700,10 @@ async fn ensure_default_endpoint(core: &Rc<Core>) {
     }
     let id = new_host_id();
     let config = json!({"id": id, "label": endpoint, "endpoint": endpoint});
+    if let Err(error) = host_config::resolve(&config) {
+        core.error(None, error);
+        return;
+    }
     let host = Host::new(
         core.next_key(),
         config.clone(),
@@ -1781,8 +1726,7 @@ pub(crate) fn probe_host(core: &Rc<Core>, request_id: RequestId, config: Value) 
             }
             let request = OpenRequest {
                 client_id: core.client_id.borrow().clone(),
-                expected_server_id: config["expectedServerId"].as_str().map(str::to_owned),
-                protected_known: protected_known(&core, &config),
+                expected_server_id: None,
                 timeout: host_config::probe_connect_timeout(&config),
             };
             #[cfg(not(target_arch = "wasm32"))]
@@ -1854,7 +1798,7 @@ pub(crate) async fn initialize(core: &Rc<Core>) {
     #[cfg(target_arch = "wasm32")]
     let hosts = hosts
         .into_iter()
-        .filter(|row| row.origin_server_id.is_none() && host_config::resolve(&row.config).is_ok())
+        .filter(|row| row.origin_server_id.is_none())
         .take(1)
         .map(|mut row| {
             row.connections = vec![row.config.clone()];
@@ -1954,7 +1898,6 @@ pub(super) mod tests {
             inbound,
             control,
             liveness: Default::default(),
-            security: None,
         };
         (
             opened,
@@ -2017,7 +1960,7 @@ pub(super) mod tests {
         (dir, core, host)
     }
 
-    async fn admit_transport(core: &Rc<Core>, host: &Rc<Host>, opened: Opened) {
+    fn admit_transport(core: &Rc<Core>, host: &Rc<Host>, opened: Opened) {
         let generation = {
             let mut link = host.link.borrow_mut();
             assert!(link.conn.is_none());
@@ -2026,7 +1969,7 @@ pub(super) mod tests {
             link.generation += 1;
             link.generation
         };
-        admit(core, host, opened, generation).await;
+        admit(core, host, opened, generation);
     }
 
     fn events(core: &Core) -> Vec<crate::CoreEvent> {
@@ -2096,7 +2039,7 @@ pub(super) mod tests {
             .run_until(async {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 peer.hydrate(false).await;
                 let generation = host.generation();
 
@@ -2193,7 +2136,7 @@ pub(super) mod tests {
             .run_until(async {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 peer.hydrate(false).await;
                 let first = peer.ping(Duration::from_secs(11)).await;
                 let second = peer.ping(Duration::from_secs(26)).await;
@@ -2220,7 +2163,7 @@ pub(super) mod tests {
             .run_until(async {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 requests::gui_observe(
                     &core,
                     host.server_id(),
@@ -2239,7 +2182,7 @@ pub(super) mod tests {
                     let old = host.conn().unwrap();
                     set_app_visible(&core, false);
                     lost(&core, &host, old.generation, connection_closed());
-                    admit_transport(&core, &host, opened).await;
+                    admit_transport(&core, &host, opened);
                     set_app_visible(&core, true);
                     // A close and a server-info update queued by the retired socket arrive late.
                     lost(&core, &host, old.generation, connection_closed());
@@ -2292,7 +2235,7 @@ pub(super) mod tests {
                 let (opened, mut next) = test_transport(&core, &host).await;
                 set_app_visible(&core, false);
                 lost(&core, &host, host.generation(), connection_closed());
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 next.hydrate(false).await;
                 assert_eq!(host.conn().unwrap().subscriptions.borrow().len(), 3);
                 core.cancel.cancel();
@@ -2307,7 +2250,7 @@ pub(super) mod tests {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
                 let (replacement, mut next) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 requests::gui_observe(
                     &core,
                     host.server_id(),
@@ -2345,7 +2288,7 @@ pub(super) mod tests {
                         "file.upload.chunk"
                     );
                 }
-                admit_transport(&core, &host, replacement).await;
+                admit_transport(&core, &host, replacement);
                 requests::handle_message(
                     &core,
                     &host,
@@ -2388,7 +2331,7 @@ pub(super) mod tests {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
                 let (replacement, mut next) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 let feed = test_request(&mut peer.outbound).await;
                 peer.reply(&feed, "session.events.set_subscription.response", json!({"subscriptionId":"old-events"}));
                 let mut project = None;
@@ -2421,7 +2364,7 @@ pub(super) mod tests {
                 }));
                 set_app_visible(&core, false);
                 lost(&core, &host, old.generation, connection_closed());
-                admit_transport(&core, &host, replacement).await;
+                admit_transport(&core, &host, replacement);
                 let first = test_request(&mut next.outbound).await;
                 assert_eq!(first["type"], "session.events.set_subscription.request");
                 assert!(host.dir.borrow().projects().is_empty());
@@ -2452,7 +2395,7 @@ pub(super) mod tests {
             .run_until(async {
                 let (_dir, core, host) = mobile_host();
                 let (opened, mut peer) = test_transport(&core, &host).await;
-                admit_transport(&core, &host, opened).await;
+                admit_transport(&core, &host, opened);
                 peer.hydrate(false).await;
                 requests::gui_request(
                     &core,
@@ -2861,6 +2804,36 @@ pub(super) mod tests {
                 assert!(host.link.borrow().generation > generation);
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn discarded_connection_cannot_replace_or_remove_the_direct_host() {
+        let (_dir, core, _) = mobile_host();
+        let direct = json!({"id":"active","label":"Box","endpoint":"wss://box.test/ws"});
+        let stale = json!({"id":"old","label":"Old","endpoint":"ws://host/ws?role=server"});
+        let connections = storage::connections(&direct, Some(&json!([direct, stale])));
+        let host = Host::new(
+            core.next_key(),
+            direct.clone(),
+            "box".into(),
+            None,
+            connections,
+            None,
+        );
+        core.hosts.borrow_mut().push(host.clone());
+
+        remove_connection(&core, "box", "old").await;
+        assert!(core.contains(&host));
+        connect_host(
+            &core,
+            json!({
+                "config": {"id":"active","label":"Old","endpoint":"ws://host/ws#offer=old"},
+                "connections": [direct]
+            }),
+        )
+        .await;
+        assert_eq!(*host.config.borrow(), direct);
+        assert_eq!(*host.connections.borrow(), [direct]);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

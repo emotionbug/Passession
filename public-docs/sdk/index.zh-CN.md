@@ -6,7 +6,7 @@ PSESS 原生 SDK 让 Rust 应用驱动 daemon，保留既有协议与资源 ID�
 
 | Crate | 用途 |
 | --- | --- |
-| `psess-client` | Tokio 客户端，本地/远程/relay/SSH 传输，Agent RPC、内部归属记录、订阅、分页及文件/终端二进制传输。 |
+| `psess-client` | Tokio 客户端，本地/远程/SSH 传输，Agent RPC、内部归属记录、订阅、分页及文件/终端二进制传输。 |
 | `psess-protocol` | 无损协议消息、原生验证、Provider 目录、路由、时间线辅助函数和加密传输编解码。 |
 | `psess-highlight` | 原生语法解析、借用 token、主题，以及完整文档结果的分批交付。 |
 

@@ -4,6 +4,8 @@ The native `psess-protocol` crate owns shared wire schemas, JSON validation, bin
 
 ## Runtime Path
 
+`psess-protocol` enables `schema-validation` by default for the full wire and configuration validation API. With `default-features = false`, add `features = ["schema-validation"]` to use that API. Neither the GUI nor `psess-client` enables it. Binary terminal snapshots are still validated against the same checked-in terminal schema using a typed, static shape without the general JSON Schema engine.
+
 The public boundary is [`packages/protocol/src/wire.rs`](../packages/protocol/src/wire.rs). Cargo indexes the checked-in message schemas by their required, unique `type`. The build rejects a WebSocket `session.message` union that differs from the standalone session schema. The native `jsonschema` validator compiles each selected branch once per process. A type lookup alone validates a branch only when its entire checked-in schema requires that tag and nothing else (currently `ping` and `pong`). Terminal snapshots and daemon configuration still use their own schemas. Validation is offline.
 
 - `validate_session(&value, Direction)` checks a session message and cross-field semantics.
@@ -15,7 +17,7 @@ The public boundary is [`packages/protocol/src/wire.rs`](../packages/protocol/sr
 
 Direction is relative to the daemon: **Inbound is client → daemon; Outbound is daemon → client**. Do not validate a response against the request catalog. `SessionMessage::new` permits constructing extension messages; it is not full validation. Ordinary serde deserialization checks representation but is not a substitute for `parse` at an untrusted boundary.
 
-The direct WebSocket JSON ceiling is `MAX_WEBSOCKET_MESSAGE_BYTES` (100 MiB). Relay/encrypted frames have independent limits in `crypto`. Binary messages use `binary_frames`, not the JSON validator. Encryption authenticates transport peers/records; daemon password or local-credential authorization is a separate handshake concern.
+The direct WebSocket JSON ceiling is `MAX_WEBSOCKET_MESSAGE_BYTES` (100 MiB). Encrypted SDK frames have independent limits in `crypto`. Binary messages use `binary_frames`, not the JSON validator. Encryption authenticates transport peers/records; daemon password or local-credential authorization is a separate handshake concern.
 
 ## Schema Ownership
 
@@ -28,7 +30,7 @@ Maintained, checked-in schemas are:
 - [`terminal-state.json`](../packages/protocol/schema/terminal-state.json)
 - [`psess.config.v1.json`](../packages/protocol/src/psess.config.v1.json)
 
-`wire` embeds these documents with `include_str!`; update the affected session and envelope definitions together when changing a message. They are runtime authority, not temporary generated build products. Preserve existing discriminator strings, record IDs, optionality, extension fields and binary compatibility. A new message also needs real daemon/client behavior, not just a schema entry.
+Update the affected session and envelope definitions together when changing a message. These schemas are runtime authority, not temporary generated build products. Preserve existing discriminator strings, record IDs, optionality, extension fields and binary compatibility. A new message also needs real daemon/client behavior, not just a schema entry.
 
 ## Example
 

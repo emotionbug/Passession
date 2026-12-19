@@ -1273,11 +1273,9 @@ pub fn form_body(ui: &mut Ui, form: &FormSheet) {
                 );
                 ui.y += ls.y.max(20.0);
             }
-            Kind::Text { multiline, secret } => {
+            Kind::Text { multiline } => {
                 let initial = crate::features::settings::json::scalar_text(&field.value);
-                let mut spec = FieldSpec::new(id.clone(), initial.clone())
-                    .password(*secret)
-                    .enabled(!form.busy);
+                let mut spec = FieldSpec::new(id.clone(), initial.clone()).enabled(!form.busy);
                 if *multiline {
                     spec = spec.multiline();
                 }

@@ -24,12 +24,7 @@ fn dispatch() -> Result<()> {
     };
     let _build_lease = if matches!(
         command.as_str(),
-        "build-relay"
-            | "build-web"
-            | "stage-runtime"
-            | "container-runtime"
-            | "package-desktop"
-            | "package-daemon"
+        "build-web" | "stage-runtime" | "container-runtime" | "package-desktop" | "package-daemon"
     ) {
         Some(build_cache::acquire()?)
     } else {
@@ -39,20 +34,6 @@ fn dispatch() -> Result<()> {
         "build-daemon" => build::build_daemon(args),
         "build-gui" => gui::build_gui(args),
         "build-web" => gui::build_web(args),
-        "build-relay" => {
-            if args.iter().any(|arg| arg != "--release") || args.len() > 1 {
-                bail!("Usage: cargo xtask build-relay [--release]");
-            }
-            let mut process = common::command(common::cargo())?;
-            process
-                .args(["build", "--locked", "-p", "psess-relay"])
-                .args(args);
-            let target = common::BuildTarget::current()?;
-            if target.is_cross()? {
-                process.args(["--target", target.triple]);
-            }
-            common::run(&mut process)
-        }
         "stage-runtime" => build::stage_command(args),
         "container-runtime" => build::container_runtime(args),
         "package-desktop" => package::desktop(args),
@@ -79,7 +60,6 @@ fn help() -> Result<()> {
         "PSESS native build and release tooling
 
   build-daemon [--release | --profile dev-fast|debug|release]
-  build-relay [--release]
   build-gui [linux|macos|windows|android|ios] [--profile dev-fast|debug|release] [--debug] [--run [--device ID]] [--arch arm64|x64|universal] [--format apk|aab]
   build-gui [linux|macos|windows] --smoke [--profile dev-fast|debug|release]
   package-desktop [linux|macos|windows]
@@ -92,7 +72,7 @@ fn help() -> Result<()> {
       dry-run by default; never deletes current, running or recently used build generations
   release <plan|record|verify|manifests|stamp|publish|recovery|rollout>
   dev <daemon|app|cli|home> …
-  maintenance <seed-dev-state|codex-titles|relay-latency|relay-prod>
+  maintenance <seed-dev-state|codex-titles>
 
 For release metadata and the ACP catalog, run python3 xtask --help."
     );

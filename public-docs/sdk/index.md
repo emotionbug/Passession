@@ -6,7 +6,7 @@ PSESS's native SDK drives a daemon from your Rust application. It preserves the 
 
 | Crate | Purpose |
 | --- | --- |
-| `psess-client` | Tokio client, local/remote/relay/SSH transports, agent RPCs, internal ownership records, subscriptions, pagination and binary files/terminals. |
+| `psess-client` | Tokio client, local/remote/SSH transports, agent RPCs, internal ownership records, subscriptions, pagination and binary files/terminals. |
 | `psess-protocol` | Lossless wire messages, native validation, provider catalogs, routing, timeline helpers and encrypted transport codecs. |
 | `psess-highlight` | Native syntax parsing, borrowed tokens, themes and incremental delivery of completed-document results. |
 

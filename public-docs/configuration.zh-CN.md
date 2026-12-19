@@ -68,11 +68,9 @@ psess reload
 psess daemon restart
 ```
 
-运行时安全的设置包括：中继启用、MCP 设置、主机名、CORS 来源、受信任的代理、Git 进程限制、Agent 和脚本终端配置、Provider 定义、元数据生成、应用基础 URL、Provider 目录超时，以及全局插件开关。删除其中某个设置会应用该字段缺省时的行为；删除某个 Provider 会把它从之后的启动中移除。
+运行时安全的设置包括：MCP 设置、主机名、CORS 来源、受信任的代理、Git 进程限制、Agent 和脚本终端配置、Provider 定义、元数据生成、Provider 目录超时，以及全局插件开关。删除其中某个设置会应用该字段缺省时的行为；删除某个 Provider 会把它从之后的启动中移除。
 
-当你删除 `daemon.relay.enabled` 时，新的主目录会保持中继关闭。如果 daemon 启动时其配置就已经省略了这个字段，它会为了兼容而保持旧版的中继开启行为。编辑较旧的配置时，请显式设置 `daemon.relay.enabled`。
-
-监听地址、身份验证、中继端点和 TLS、服务代理地址和日志设置需要重启。重新加载会先应用同一文件中的其他有效编辑，再报告这些路径。
+监听地址、身份验证、服务代理地址和日志设置需要重启。重新加载会先应用同一文件中的其他有效编辑，再报告这些路径。
 
 部署环境变量仍然具有最终决定权。当启动覆盖项阻止文件设置生效时，重新加载会在 `overrideControlledPaths` 中报告。主机名和 CORS 来源等列表仍会跨来源追加。要让文件值生效，请停止部署并在不带覆盖项的情况下重新启动。
 
@@ -86,7 +84,7 @@ psess daemon restart
 
 文件本身不会被修改。应用或 CLI 下一次保存更改时，会写入 daemon 当前使用的配置，并先把之前的文件复制为旁边的 `config.json.invalid`。
 
-决定谁能访问 daemon 或它加载什么代码的设置绝不会被默认值替换。`version`、`daemon.listen`、`daemon.hostnames`、`daemon.trustedProxies`、`daemon.cors`、`daemon.auth`、`daemon.relay`、`daemon.mcp`、`daemon.web`、`daemon.serviceProxy`、`plugins`、`pluginsEnabled` 或 `pluginRegistries` 中的问题是错误：daemon 不会启动，重新加载也不会更改任何内容。不是有效 JSON 的文件同样如此。
+决定谁能访问 daemon 或它加载什么代码的设置绝不会被默认值替换。`version`、`daemon.listen`、`daemon.hostnames`、`daemon.trustedProxies`、`daemon.cors`、`daemon.auth`、`daemon.mcp`、`daemon.web`、`daemon.serviceProxy`、`plugins`、`pluginsEnabled` 或 `pluginRegistries` 中的问题是错误：daemon 不会启动，重新加载也不会更改任何内容。不是有效 JSON 的文件同样如此。
 
 ## Agent Provider {#agent-providers}
 
@@ -134,7 +132,7 @@ daemon 只把一份日志写入文件。前台 daemon 还会把它输出到控�
 
 ## 密码验证 {#password-authentication}
 
-你可以要求连接 daemon 时提供密码。设置后，所有 HTTP 和 WebSocket 客户端都必须通过验证。只有 `/api/health` 存活检查端点例外，以便进程管理器和负载均衡器无需凭据即可探测。
+启用[远程访问](/docs/connectivity)前请设置 daemon 密码。它控制对 daemon API 和 WebSocket 会话的访问，不会加密流量。`/api/health` 存活检查端点仍可免密访问。
 
 设置密码最简单的方式是使用 CLI：
 
@@ -162,46 +160,20 @@ PSESS_PASSWORD=my-secret psess daemon run
 }
 ```
 
-设置密码后，重启 daemon 使更改生效。
+从其他设备直连时，请先设置可信网络上可达的监听地址，例如 `psess daemon config set daemon.listen 192.168.1.10:6767`（替换为本机地址）。重启 daemon 后，监听地址和密码才会生效。
 
 ### 使用密码连接 {#connecting-with-a-password}
 
-CLI 按以下顺序获取密码：
+通过密钥管理器或私有环境设置 `PSESS_PASSWORD`。设置后可运行：
 
-1. `tcp://` 主机 URI 上的 `password` 查询参数：
-
-   ```bash
-   psess --host "tcp://192.168.1.10:6767?password=my-secret" ls
-   ```
-
-2. `PSESS_PASSWORD` 环境变量，在主机未携带内嵌密码时作为后备使用（适用于 `localhost:6767`、裸的 `host:port`，或不带 `password=` 查询参数的 `tcp://` 主机）：
-
-   ```bash
-   PSESS_PASSWORD=my-secret psess ls
-   PSESS_PASSWORD=my-secret psess --host 192.168.1.10:6767 ls
-   ```
-
-URI 中的 `password=` 总是优先于环境变量，因此你可以全局设置 `PSESS_PASSWORD`，同时通过在 URI 中写明密码来连接另一个 daemon。
-
-在移动应用中，在直接连接的设置界面输入密码。
-
-## 中继 {#relay}
-
-新的主目录会写入 `daemon.relay.enabled: false`。配对设备时，PSESS 会先询问再启用中继；已有的主目录保留其已保存的值。选择和配置连接方式见[连接方式](/docs/connectivity)，中继的加密模型见[安全](/docs/security)。
-
-在 `config.json` 中设置持久化的值：
-
-```json
-{
-  "daemon": {
-    "relay": {
-      "enabled": true
-    }
-  }
-}
+```bash
+psess --host ssh://user@workstation ls
+psess --host wss://daemon.example/ws ls
 ```
 
-`PSESS_RELAY_ENABLED=true|false` 会为前台部署覆盖文件中的值。托管的 `start` 使用文件中的值。在通过应用或 `psess daemon pair --relay` 修改中继之前，请结束并重新启动部署以移除它的覆盖项。
+如果端点 URI 支持 `password` 查询参数，该参数优先于 `PSESS_PASSWORD`。避免在命令行、Shell 历史记录或日志中留下密码，不要通过不可信的明文连接发送凭据。
+
+在移动应用中，在直接连接的设置界面输入密码。
 
 ## 常用环境变量 {#common-env-vars}
 
@@ -209,7 +181,6 @@ URI 中的 `password=` 总是优先于环境变量，因此你可以全局设置
 - `PSESS_HOST`，设置 CLI 命令的 daemon 目标
 - `PSESS_PASSWORD`，在 daemon 上表示要求的密码（明文，启动时哈希）；在 CLI 上表示主机 URI 未包含密码时用于连接的密码
 - `PSESS_LISTEN`，覆盖 `daemon.listen`
-- `PSESS_RELAY_ENABLED`，为本次 daemon 启动启用或关闭出站中继
 - `PSESS_HOSTNAMES`，覆盖或扩展 `daemon.hostnames`
 - `PSESS_TRUSTED_PROXIES`，为 `X-Forwarded-*` 请求头配置受信任的反向代理范围
 - `PSESS_LOG_LEVEL`、`PSESS_LOG_FORMAT`，覆盖 `log.level` 和 `log.format`

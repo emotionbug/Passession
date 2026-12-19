@@ -1,8 +1,8 @@
 //! Settings (SettingsProviders): the native port of the Flutter
 //! `features/settings/**` screens — app preferences, theme/appearance,
-//! language, keyboard shortcuts, host overview/connections/pairing, daemon
+//! language, keyboard shortcuts, host overview/connections, daemon
 //! configuration, providers/models/profiles, metadata generation, skills,
-//! Hub access and daemon-connected hosts, usage, plugins, and the restart /
+//! daemon-connected hosts, usage, plugins, and the restart /
 //! durable daemon update flows. Root widget: `SettingsPanel`.
 
 mod host;

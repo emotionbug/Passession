@@ -110,10 +110,7 @@ pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
                 daemon::ensure_daemon(s, env, host);
                 provider_update::ensure(s, env, host);
             }
-            "peers" => {
-                peers::ensure(s, env, host);
-                daemon::ensure_hub(s, env, host);
-            }
+            "peers" => peers::ensure(s, env, host),
             "agents" => {
                 daemon::ensure_daemon(s, env, host);
                 daemon::ensure_skills(s, env, host);

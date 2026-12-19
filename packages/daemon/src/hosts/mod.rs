@@ -533,7 +533,6 @@ impl HostsService {
                 return;
             }
         };
-        let mut floor = security_floor(&row, &target);
         let mut attempt = 0u32;
         loop {
             if cancel.is_cancelled() {
@@ -542,9 +541,7 @@ impl HostsService {
             if self.set_connecting(&id, &cancel).await.is_err() {
                 break;
             }
-            let outcome = self
-                .connect_once(&id, &target, &cancel, &mut floor, &mut attempt)
-                .await;
+            let outcome = self.connect_once(&id, &target, &cancel, &mut attempt).await;
             if cancel.is_cancelled() {
                 break;
             }
@@ -625,34 +622,20 @@ impl HostsService {
         self.changed();
         Ok(())
     }
-    async fn persist_protected_floor(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
-        let _guard = self.inner.mutation.lock().await;
-        ensure!(!cancel.is_cancelled(), "Host connection replaced");
-        let mut rows = self.inner.rows.read().unwrap().clone();
-        let i = row_index(&rows, id)?;
-        if rows[i]["minimumSecurityMode"] == "protected" {
-            return Ok(());
-        }
-        rows[i]["minimumSecurityMode"] = json!("protected");
-        self.persist(&rows).await?;
-        *self.inner.rows.write().unwrap() = rows;
-        self.changed();
-        Ok(())
-    }
     async fn connect_once(
         &self,
         id: &str,
         target: &Target,
         cancel: &CancellationToken,
-        floor: &mut SecurityMode,
         attempt: &mut u32,
     ) -> Result<()> {
-        let mut connection = tokio::select! {_=cancel.cancelled()=>return Ok(()),result=connector::Connection::connect(target,*floor,self.inner.budget.clone(),cancel.clone())=>result?};
-        if connection.security == Some(SecurityMode::Protected) {
-            *floor = SecurityMode::Protected;
-        }
+        let mut connection = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = connector::Connection::connect(
+                target, SecurityMode::Legacy, self.inner.budget.clone(), cancel.clone()
+            ) => result?,
+        };
         let result=async{
-            if connection.security==Some(SecurityMode::Protected){self.persist_protected_floor(id,cancel).await?;}
             let mut hello=json!({"type":"hello","clientId":format!("host-link-{}-{id}",self.identity()?["serverId"].as_str().unwrap_or("")),"clientType":"cli","protocolVersion":1,"capabilities":client_capabilities()});
             if let Some(password)=&target.password{hello["auth"]=json!({"kind":"password","password":password});}connection.sender.json(hello).await?;
             let info = tokio::time::timeout(Duration::from_secs(10), async {
@@ -865,11 +848,6 @@ fn validate_saved(row: &Value) -> Result<()> {
             .is_some_and(|e| e.is_null() || (e["code"].is_string() && e["message"].is_string())),
         "Cannot read saved connected hosts"
     );
-    ensure!(
-        row.get("minimumSecurityMode")
-            .is_none_or(|v| v == "protected"),
-        "Cannot read saved connected hosts"
-    );
     Ok(())
 }
 fn remote_error(message: &Value) -> HostError {
@@ -908,16 +886,4 @@ fn client_capabilities() -> Value {
             .map(|name| (name.to_owned(), Value::Bool(true)))
             .collect(),
     )
-}
-fn security_floor(row: &Value, target: &Target) -> SecurityMode {
-    let offered = target
-        .security
-        .as_ref()
-        .map(|(_, mode)| *mode)
-        .unwrap_or_default();
-    if row["minimumSecurityMode"] == "protected" {
-        SecurityMode::Protected
-    } else {
-        offered
-    }
 }

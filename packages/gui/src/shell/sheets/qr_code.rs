@@ -410,8 +410,8 @@ mod tests {
     }
 
     #[test]
-    fn pairing_link_grows_the_version() {
-        let link = format!("https://app.paseo.sh/#offer={}", "A".repeat(300));
+    fn verification_url_grows_the_version() {
+        let link = format!("https://example.com/verify?code={}", "A".repeat(300));
         let modules = encode(&link).unwrap();
         assert!(modules.len() > 21);
         assert_eq!(modules.len() % 4, 1);

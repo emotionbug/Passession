@@ -1129,53 +1129,47 @@ fn cursor_epochs_and_subscription_keys_never_alias() {
 }
 
 #[test]
-fn ipv6_and_relay_urls_preserve_security_and_routing_identity() {
+fn direct_urls_preserve_ipv6_and_tls() {
     assert_eq!(normalize_host_port(" [::1]:06767 ").unwrap(), "[::1]:6767");
     assert_eq!(
         normalize_loopback_to_localhost("[::1]:6767").unwrap(),
         "localhost:6767"
     );
-    let url = build_relay_websocket_url(
-        "relay.example:443",
-        true,
-        "server +/é",
-        RelayRole::Client,
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(url.path(), "/ws");
-    assert_eq!(
-        url.query_pairs().find(|(k, _)| k == "serverId").unwrap().1,
-        "server +/é"
-    );
+    let url = build_daemon_websocket_url("[::1]:6767", true).unwrap();
+    assert_eq!(url.as_str(), "wss://[::1]:6767/ws");
     assert_eq!(
         extract_host_port_from_websocket_url("wss://[::1]/ws/").unwrap(),
         "[::1]:443"
     );
-    let relay=parse_relay_connection_uri("relay://[::1]:443/server%20%C3%A9?key=a%2Bb%3D&ssl=true&security=protected&password=private").unwrap();
-    assert_eq!(relay.offer.server_id, "server é");
     assert_eq!(
-        relay.offer.minimum_security_mode,
-        Some(MinimumSecurityMode::Protected)
+        parse_direct_websocket_url("WSS://host/custom?role=viewer&mode=preview")
+            .unwrap()
+            .as_str(),
+        "wss://host/custom?role=viewer&mode=preview"
     );
-    assert_eq!(
-        parse_relay_connection_uri(&serialize_relay_connection_uri(&relay).unwrap()).unwrap(),
-        relay
-    );
-    assert!(!format!("{relay:?}").contains("private"));
-    for bad in [
-        "relay://host:443/a?key=x&security=legacy",
-        "relay://u:p@host:443/a?key=x",
-        "relay://host:443/a%2Fb?key=x",
-        "relay://host/a?key=x",
-    ] {
-        assert!(parse_relay_connection_uri(bad).is_err());
-    }
 }
 
 #[test]
-fn shared_offers_and_connection_storage_do_not_leak_passwords() {
+fn direct_parsers_reject_routing_metadata_before_extracting_the_endpoint() {
+    for suffix in [
+        "?serverId=",
+        "?role=client",
+        "?mode=x&ro%6Ce=Se%72ver",
+        "?role=viewer&%53erver%49d=old",
+        "#oFfEr=secret",
+        "#CONNECT=secret",
+    ] {
+        let url = format!("ws://host/ws{suffix}");
+        assert!(parse_direct_websocket_url(&url).is_err());
+        assert!(extract_host_port_from_websocket_url(&url).is_err());
+        assert!(parse_connection_uri(&format!("tcp://host:6767{suffix}")).is_err());
+    }
+    assert!(parse_connection_uri("ReLaY://host:443/id?key=x").is_err());
+    assert!(build_daemon_websocket_url("relay://host:443", true).is_err());
+}
+
+#[test]
+fn connection_storage_does_not_leak_passwords() {
     let parts = parse_connection_uri("tcp://localhost:6767?ssl=true&password=private").unwrap();
     assert!(
         !serialize_connection_uri(&parts, false)
@@ -1186,26 +1180,7 @@ fn shared_offers_and_connection_storage_do_not_leak_passwords() {
         parse_connection_uri(&serialize_connection_uri(&parts, true).unwrap()).unwrap(),
         parts
     );
-    let offer = ConnectionOffer {
-        v: 2,
-        server_id: "server".into(),
-        daemon_public_key_b64: "key".into(),
-        relay: RelayEndpoint {
-            endpoint: "relay.paseo.sh:443".into(),
-            use_tls: Some(true),
-        },
-        minimum_security_mode: Some(MinimumSecurityMode::Protected),
-    };
-    let link = format!("https://paseo.sh/#offer={}", offer.encode().unwrap());
-    assert_eq!(parse_connection_offer_from_url(&link).unwrap(), Some(offer));
-    assert_eq!(parse_connection_offer_from_url("no-offer").unwrap(), None);
-    assert!(parse_connection_offer_from_url("#offer=%%%%").is_err());
-    assert!(
-        ConnectionOffer::parse(
-            br#"{"v":1,"serverId":"s","daemonPublicKeyB64":"k","relay":{"endpoint":"r"}}"#
-        )
-        .is_err()
-    );
+    assert!(!format!("{parts:?}").contains("private"));
 }
 
 #[test]

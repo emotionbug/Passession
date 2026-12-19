@@ -133,18 +133,24 @@ mod tests {
         },
     };
 
-    fn tls_server(name: &str) -> (ServerConfig, CertificateDer<'static>) {
-        let certified = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+    // Test-only self-signed certificates. The DNS certificate deliberately
+    // excludes the loopback IP so the hostname mismatch exercises verification.
+    const DNS: &[u8] = include_bytes!("../../tests/fixtures/dns.der");
+    const IP: &[u8] = include_bytes!("../../tests/fixtures/ip.der");
+
+    fn tls_server(der: &'static [u8]) -> (ServerConfig, CertificateDer<'static>) {
+        let cert = CertificateDer::from(der);
+        let key = include_bytes!("../../tests/fixtures/loopback-key.der");
         let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![certified.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                vec![cert.clone()],
+                PrivatePkcs8KeyDer::from(&key[..]).into(),
             )
             .unwrap();
-        (config, certified.cert.into())
+        (config, cert)
     }
 
     #[tokio::test]
@@ -152,7 +158,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let authority = format!("localhost:{}", endpoint.port());
-        let (config, cert) = tls_server("localhost");
+        let (config, cert) = tls_server(DNS);
         let server = TlsAcceptor::from(Arc::new(config));
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
@@ -229,7 +235,7 @@ mod tests {
     async fn direct_wss_rejects_untrusted_certificate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let (config, _) = tls_server("127.0.0.1");
+        let (config, _) = tls_server(IP);
         let server = TlsAcceptor::from(Arc::new(config));
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -247,7 +253,7 @@ mod tests {
     async fn tailnet_tls_keeps_original_sni_and_rejects_untrusted_certificate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let (config, _) = tls_server("daemon.example.invalid");
+        let (config, _) = tls_server(DNS);
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let hello = LazyConfigAcceptor::new(Acceptor::default(), stream)

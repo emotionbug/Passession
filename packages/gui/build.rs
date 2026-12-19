@@ -48,10 +48,89 @@ fn main() {
         format!("PSESS_VERSION_BUILD={build}"),
     ];
     let includes = [desktop, windows];
-    embed_resource::compile(
+
+    // Cargo selects build dependencies by host. Only native Windows hosts need
+    // SDK discovery; cross-tools supplies the compiler and SDK via wrappers.
+    #[cfg(windows)]
+    embed_resource::compile_for(
         &rc,
+        ["psess-sessions"],
         embed_resource::ParamsMacrosAndIncludeDirs(&macros, &includes),
     )
     .manifest_required()
     .expect("compile packaging/windows/psess-sessions.rc");
+
+    #[cfg(not(windows))]
+    cross_compile(&rc, &macros, &includes);
+}
+
+#[cfg(not(windows))]
+fn cross_compile(rc: &std::path::Path, macros: &[String], includes: &[PathBuf]) {
+    use std::{env, fs::File, process::Command};
+
+    fn run(command: &mut Command) {
+        let status = command
+            .status()
+            .unwrap_or_else(|error| panic!("cannot run {command:?}: {error}"));
+        assert!(status.success(), "{command:?} failed with {status}");
+    }
+
+    let target = env::var("TARGET").expect("cargo sets TARGET");
+    let suffix = target.replace('-', "_");
+    let tool = |name: &str, default: &str| {
+        for key in [
+            format!("{name}_{target}"),
+            format!("{name}_{suffix}"),
+            name.into(),
+        ] {
+            println!("cargo:rerun-if-env-changed={key}");
+            if let Some(path) = env::var_os(key) {
+                return Command::new(path);
+            }
+        }
+        Command::new(default)
+    };
+    let configure = |command: &mut Command| {
+        for definition in macros {
+            command.arg("-D").arg(definition);
+        }
+        for dir in includes {
+            command.arg("-I").arg(dir);
+        }
+    };
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let resource = if target.ends_with("-msvc") {
+        // The clang-cl wrapper owns the Windows SDK include paths. llvm-rc's
+        // built-in preprocessor would use the host's clang instead.
+        let source = out.join("psess-sessions-preprocessed.rc");
+        let mut cc = tool("CC", "clang-cl");
+        configure(&mut cc);
+        run(cc
+            .args(["/EP", "/TC", "/DRC_INVOKED", "--"])
+            .arg(rc)
+            .stdout(File::create(&source).expect("create preprocessed Windows resource")));
+
+        let resource = out.join("psess-sessions.res");
+        let mut compiler = tool("RC", "llvm-rc");
+        for dir in includes {
+            compiler.arg("/I").arg(dir);
+        }
+        run(compiler
+            .args(["/no-preprocess", "/C", "65001", "/fo"])
+            .arg(&resource)
+            .arg("--")
+            .arg(source));
+        resource
+    } else {
+        let arch = target.split('-').next().unwrap();
+        let mut compiler = tool("RC", &format!("{arch}-w64-mingw32-windres"));
+        configure(&mut compiler);
+        let resource = out.join("psess-sessions.o");
+        run(compiler.arg("--output-format=coff").arg(rc).arg(&resource));
+        resource
+    };
+    println!(
+        "cargo:rustc-link-arg-bin=psess-sessions={}",
+        resource.display()
+    );
 }

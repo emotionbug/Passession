@@ -5,7 +5,6 @@ members = [
     "packages/client",
     "packages/plugin",
     "packages/tailnet",
-    "packages/relay",
     "packages/highlight",
     "packages/terminal",
     "xtask",
@@ -66,8 +65,6 @@ opt-level = 2
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.flate2]
-opt-level = 3
-[profile.dev.package.zlib-rs]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3

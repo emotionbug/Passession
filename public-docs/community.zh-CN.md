@@ -29,4 +29,4 @@ nav: 相关项目
 | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [PSESS Self-hosted](https://github.com/blockfeed/paseo-selfhosted)          | 旧网页 UI/运行时的第三方部署，不是原生迁移容器。原生 daemon-only 镜像请按照 [Docker](/docs/docker) 从当前源码构建。                                         |
 | [Devbox Fleet](https://github.com/omrihaviv/devbox-fleet)                   | 为每位开发者创建并维护带有 PSESS、编程 Agent 和 Tailscale 访问的 GCP 开发机。                                                                               |
-| [PSESS Vercel Sandbox](https://github.com/vercel-labs/paseo-vercel-sandbox) | 创建持久化的 Vercel Sandbox，在其中运行 PSESS daemon，并通过 Vercel AI Gateway 使用 Codex、Claude Code、OpenCode 或 Pi。可将每个沙箱配对为远程 PSESS 主机。 |
+| [PSESS Vercel Sandbox](https://github.com/vercel-labs/paseo-vercel-sandbox) | 创建持久化的 Vercel Sandbox，在其中运行 PSESS daemon，并通过 Vercel AI Gateway 使用 Codex、Claude Code、OpenCode 或 Pi。远程访问时请使用受保护的直连端点。 |

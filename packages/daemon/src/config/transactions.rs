@@ -3,11 +3,6 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 pub const RELOADABLE: &[(&str, &str)] = &[
-    ("daemon.relay.enabled", "relay.enabled"),
-    (
-        "daemon.relay.requireProtectedSecurity",
-        "relay.requireProtectedSecurity",
-    ),
     ("daemon.mcp.enabled", "mcp.enabled"),
     ("daemon.mcp.injectIntoAgents", "mcp.injectIntoAgents"),
     ("daemon.web.enabled", "web.enabled"),
@@ -29,7 +24,6 @@ pub const RELOADABLE: &[(&str, &str)] = &[
     ("daemon.appendSystemPrompt", "appendSystemPrompt"),
     ("daemon.terminalProfiles", "terminalProfiles"),
     ("daemon.agentProfiles", "agentProfiles"),
-    ("app.baseUrl", "app.baseUrl"),
     ("agents.providers", "providers"),
     ("agents.catalogRefreshTimeoutMs", "catalogRefreshTimeoutMs"),
     ("agents.idleRuntimeTimeoutMs", "idleRuntimeTimeoutMs"),
@@ -87,8 +81,6 @@ pub fn supported_patch(mut patch: Value, skills: bool) -> Result<Value> {
     let patch = super::schema::normalize_patch(patch)?;
     let mut result = json!({});
     for path in [
-        "relay.enabled",
-        "relay.requireProtectedSecurity",
         "mcp.injectIntoAgents",
         "web.enabled",
         "providers",
@@ -164,8 +156,6 @@ fn remove_providers(config: &mut Value, removed: &[String]) {
 pub fn persist_patch(current: &Value, patch: &Value, remove: &[String]) -> Result<Value> {
     let mut result = current.clone();
     for path in [
-        "relay.enabled",
-        "relay.requireProtectedSecurity",
         "mcp.injectIntoAgents",
         "web.enabled",
         "enableTerminalAgentHooks",

@@ -1,5 +1,5 @@
 //! One admitted daemon connection: the SDK transport (`transport::connector::Connection` for
-//! direct/relay/IPC/SSH endpoints, or a connected-host route over a parent connection) feeding
+//! direct/IPC/SSH endpoints, or a connected-host route over a parent connection) feeding
 //! a `psess_client::DaemonClient` through an owned pump.
 //!
 //! The pump is the Flutter client boundary (`PsessClient._receive` and `_AdmittedTransport`):
@@ -7,8 +7,7 @@
 //!   Flutter capability set and the hello credential;
 //! - invalid inbound frames are dropped instead of tearing the connection down; a malformed
 //!   host-route binary frame resets it;
-//! - the first `server_info` is checked against the expected server identity and the relay
-//!   security floor before the client is admitted;
+//! - the first `server_info` is checked against the expected server identity before admission;
 //! - every accepted frame is also delivered, in wire order, to the core (`Inbound`), which owns
 //!   request correlation, observations and directory synchronization;
 //! - envelope `ping`/`pong` drive the liveness heartbeat.
@@ -116,52 +115,23 @@ pub(crate) struct Opened {
     pub inbound: mpsc::UnboundedReceiver<Inbound>,
     pub control: mpsc::UnboundedSender<Control>,
     pub liveness: Rc<Liveness>,
-    pub security: Option<SecurityMode>,
 }
 
 pub(crate) struct OpenRequest {
     pub client_id: String,
     pub expected_server_id: Option<String>,
-    /// The daemon key was seen protected before (persisted floor or this process).
-    pub protected_known: bool,
     pub timeout: Duration,
 }
 
-/// Admission checks on the first `server_info` (Flutter `_AdmittedTransport.messages`).
-struct Admission {
-    expected_server_id: Option<String>,
-    relay: Option<(Option<SecurityMode>, bool)>,
-}
-
-impl Admission {
-    fn verify(&self, info: &Value) -> Result<(), (CoreError, &'static str)> {
-        if let Some(expected) = &self.expected_server_id
-            && info["serverId"].as_str() != Some(expected.as_str())
-        {
-            return Err((
-                CoreError::new(
-                    "DAEMON_IDENTITY_MISMATCH",
-                    "Connected daemon identity does not match the selected host",
-                    false,
-                ),
-                "Daemon identity mismatch",
-            ));
-        }
-        if let Some((mode, protected_known)) = self.relay {
-            let advertised = info["features"]["relayProtectedSecurity"] == true;
-            if mode != Some(SecurityMode::Protected) && (advertised || protected_known) {
-                return Err((
-                    CoreError::new(
-                        "RELAY_SECURITY_DOWNGRADE",
-                        "Relay protection downgrade detected",
-                        false,
-                    ),
-                    "Relay security downgrade",
-                ));
-            }
-        }
-        Ok(())
+fn verify_identity(expected: Option<&str>, info: &Value) -> Result<(), CoreError> {
+    if expected.is_some() && info["serverId"].as_str() != expected {
+        return Err(CoreError::new(
+            "DAEMON_IDENTITY_MISMATCH",
+            "Connected daemon identity does not match the selected host",
+            false,
+        ));
     }
+    Ok(())
 }
 
 enum Raw {
@@ -329,7 +299,7 @@ struct Pump {
     control: mpsc::UnboundedReceiver<Control>,
     cancel: CancellationToken,
     hello: Hello,
-    admission: Admission,
+    expected_server_id: Option<String>,
     liveness: Rc<Liveness>,
 }
 
@@ -413,8 +383,8 @@ impl Pump {
                                     let message = &root["message"];
                                     if awaiting_info && message["type"] == "status" && message["payload"]["status"] == "server_info" {
                                         awaiting_info = false;
-                                        if let Err((error, reason)) = self.admission.verify(&message["payload"]) {
-                                            let _ = self.raw.send(HostFrame::Close { code: 4002, reason: reason.into() }).await;
+                                        if let Err(error) = verify_identity(self.expected_server_id.as_deref(), &message["payload"]) {
+                                            let _ = self.raw.send(HostFrame::Close { code: 4002, reason: "Daemon identity mismatch".into() }).await;
                                             break Err(error);
                                         }
                                     }
@@ -450,7 +420,6 @@ async fn admit(
     raw: Raw,
     request: OpenRequest,
     auth: Option<Value>,
-    relay: Option<(Option<SecurityMode>, bool)>,
     cancel: CancellationToken,
 ) -> Result<Opened, CoreError> {
     let (out_tx, outgoing) = mpsc::channel(256);
@@ -461,7 +430,6 @@ async fn admit(
         written: raw.written(),
         ..Liveness::default()
     });
-    let security = relay.and_then(|(mode, _)| mode);
     let pump = Pump {
         raw,
         outgoing,
@@ -470,10 +438,7 @@ async fn admit(
         control,
         cancel: cancel.clone(),
         hello: Hello { auth, sent: false },
-        admission: Admission {
-            expected_server_id: request.expected_server_id.clone(),
-            relay,
-        },
+        expected_server_id: request.expected_server_id,
         liveness: liveness.clone(),
     };
     let task = tokio::task::spawn_local(pump.run());
@@ -493,11 +458,10 @@ async fn admit(
         inbound,
         control: control_tx,
         liveness,
-        security,
     })
 }
 
-/// Opens a direct, relay, IPC or SSH connection for one saved `HostConfig`.
+/// Opens a WebSocket, IPC or SSH connection for one saved `HostConfig`.
 pub(crate) async fn open_direct(
     config: &Value,
     request: OpenRequest,
@@ -526,7 +490,6 @@ pub(crate) async fn open_direct(
             ));
         }
         let auth = host_config::authentication(config, &resolved).await;
-        let is_relay = resolved.is_relay();
         let target = resolved.target;
         #[cfg(not(target_arch = "wasm32"))]
         let target = {
@@ -534,25 +497,24 @@ pub(crate) async fn open_direct(
             // Native direct connections also send the password as a bearer header.
             target.password = auth
                 .as_ref()
-                .filter(|auth| auth["kind"] == "password" && !is_relay)
-                .and_then(|auth| auth["password"].as_str().map(str::to_owned));
+                .filter(|auth| auth["kind"] == "password")
+                .and(resolved.password);
             target
         };
-        let minimum = if resolved.require_protected || request.protected_known {
-            SecurityMode::Protected
-        } else {
-            SecurityMode::Legacy
-        };
         #[cfg(not(target_arch = "wasm32"))]
-        let connection =
-            Connection::connect_with_proxy(&target, minimum, global, cancel.clone(), proxy)
-                .await
-                .map_err(|error| CoreError::from_anyhow(&error))?;
+        let connection = Connection::connect_with_proxy(
+            &target,
+            SecurityMode::Legacy,
+            global,
+            cancel.clone(),
+            proxy,
+        )
+        .await
+        .map_err(|error| CoreError::from_anyhow(&error))?;
         #[cfg(target_arch = "wasm32")]
-        let connection = Connection::connect(&target, minimum, global, cancel.clone())
+        let connection = Connection::connect(&target, SecurityMode::Legacy, global, cancel.clone())
             .await
             .map_err(|error| CoreError::from_anyhow(&error))?;
-        let relay = is_relay.then_some((connection.security, request.protected_known));
         let raw = Raw::Direct {
             sender: connection.sender,
             incoming: connection.incoming,
@@ -564,7 +526,7 @@ pub(crate) async fn open_direct(
             expected_server_id: request.expected_server_id.or(resolved.expected_server_id),
             ..request
         };
-        admit(raw, request, auth, relay, cancel.clone()).await
+        admit(raw, request, auth, cancel.clone()).await
     };
     match tokio::time::timeout(deadline, work).await {
         Ok(result) => {
@@ -605,7 +567,7 @@ pub(crate) async fn open_routed(
         unregister: Some(unregister),
     };
     let deadline = request.timeout;
-    match tokio::time::timeout(deadline, admit(raw, request, None, None, cancel.clone())).await {
+    match tokio::time::timeout(deadline, admit(raw, request, None, cancel.clone())).await {
         Ok(result) => result,
         Err(_) => {
             cancel.cancel();
@@ -665,28 +627,15 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_identity_and_relay_downgrades() {
-        let admission = Admission {
-            expected_server_id: Some("srv".into()),
-            relay: Some((Some(SecurityMode::Legacy), false)),
-        };
-        assert_eq!(
-            admission
-                .verify(&json!({"serverId":"other"}))
-                .unwrap_err()
-                .0
-                .code,
-            "DAEMON_IDENTITY_MISMATCH"
-        );
-        assert!(admission.verify(&json!({"serverId":"srv"})).is_ok());
-        assert_eq!(
-            admission
-                .verify(&json!({"serverId":"srv","features":{"relayProtectedSecurity":true}}))
-                .unwrap_err()
-                .0
-                .code,
-            "RELAY_SECURITY_DOWNGRADE"
-        );
+    fn admission_requires_the_selected_server_identity() {
+        for info in [json!({"serverId":"other"}), json!({})] {
+            assert_eq!(
+                verify_identity(Some("srv"), &info).unwrap_err().code,
+                "DAEMON_IDENTITY_MISMATCH"
+            );
+        }
+        assert!(verify_identity(Some("srv"), &json!({"serverId":"srv"})).is_ok());
+        assert!(verify_identity(None, &json!({"serverId":"other"})).is_ok());
     }
 
     #[test]

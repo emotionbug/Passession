@@ -12,9 +12,11 @@ mod store;
 #[cfg(not(target_arch = "wasm32"))]
 mod tailnet;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -52,8 +54,6 @@ pub(crate) struct Core {
         all(test, not(target_arch = "wasm32"))
     ))]
     network_change: RefCell<Option<tokio::task::AbortHandle>>,
-    /// Relay daemon keys seen protected in this process (Flutter `_protectedIdentities`).
-    pub protected_keys: RefCell<HashSet<String>>,
     #[cfg(not(target_arch = "wasm32"))]
     /// Routes being opened (`origin/server`), Flutter `_routing`.
     pub routing: RefCell<HashSet<String>>,
@@ -96,7 +96,6 @@ impl Core {
                 all(test, not(target_arch = "wasm32"))
             ))]
             network_change: RefCell::new(None),
-            protected_keys: RefCell::new(HashSet::new()),
             #[cfg(not(target_arch = "wasm32"))]
             routing: RefCell::new(HashSet::new()),
             initialized: Cell::new(false),

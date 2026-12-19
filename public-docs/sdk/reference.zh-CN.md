@@ -28,12 +28,11 @@ async fn connect_remote() -> Result<DaemonClient> {
 | Unix socket | `unix:///absolute/path/to/daemon.sock` |
 | Windows pipe | `pipe://` 后接实际命名管道路径 |
 | SSH | `ssh://user@host:22?daemonPort=6767` |
-| Relay | daemon 生成的 `relay://` URL 或带 `#connect=` / `#offer=` 的配对 URL |
 | 已注册主机 | 通过本地管理 daemon 解析的 `hst_…` 或 `srv_…` |
 
-原样使用 daemon 生成的配对材料，不要编造公钥。Relay URL 携带 daemon 公钥固定值；加密直连设置 `ConnectOptions.server_public_key`。`minimum_security: psess_client::crypto::SecurityMode::Protected` 要求受保护的加密记录，不会启用 TLS，也不替代公钥固定/密码。`wss` 验证 TLS 端点。不要通过不可信明文 `ws` 发送 daemon 密码。
+对于支持加密记录的直连端点，将 `ConnectOptions.server_public_key` 设为通过独立渠道验证的服务器公钥，重连时保留该固定值。设置公钥后，`minimum_security: psess_client::crypto::SecurityMode::Protected` 要求使用受保护的记录。它不会启用 TLS，也不能替代公钥固定或密码。`wss://` 验证 TLS 端点。不要通过不可信明文连接发送凭据。
 
-`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`、`SecurityMode::Legacy`。可选 `password` 覆盖 URL 认证，否则可从 `PSESS_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、配对 URL 或密钥。
+`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`、`SecurityMode::Legacy`。可选 `password` 覆盖 URL 认证，否则可从 `PSESS_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、连接 URL 或密钥。
 
 SSH 使用本机 `ssh` 可执行文件、非交互批量认证及指向远端回环的 `-W` 转发。事先配置密钥/agent 和可信主机密钥，不会启动远端 daemon。`password` 是 daemon 认证，不是 SSH 登录密码。SSH 配置和主机验证由 SSH 客户端负责。
 
@@ -125,6 +124,8 @@ async fn inspect_errors(client: &DaemonClient, id: &str) -> Result<()> {
 RPC payload 中的字符串 `error`、`accepted: false` 或 `success: false` 通常作为错误暴露，原始 payload 保留在 `ClientError.details`。`wait_for_finish_response` 则不同：其中字符串 `error` 描述 Agent 轮次结果，保留在返回 payload 中。即使 Rust 结果为 `Ok`，也必须检查结果的 `status` 和 `error`；`permission`/`timeout` 不是完成。真正的传输/RPC 失败仍返回 `Err`。失败时需释放订阅并关闭客户端。只归档自己拥有的资源，关闭传输不替代归档。
 
 ## 协议 API
+
+`psess-client` 不启用通用 JSON Schema 引擎。直接依赖 `psess-protocol` 会默认启用 `schema-validation`。在该依赖中设置 `default-features = false` 可省去 `wire` 模块和配置验证器；如需这些 API，请添加 `features = ["schema-validation"]`。两种构建方式都会验证二进制终端快照。
 
 `psess_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` 验证原生 JSON schema。`Inbound` 表示**发往 daemon**，`Outbound` 表示**来自 daemon**。`SessionMessage::parse` 验证且不剥除未知扩展字段；`new` 和普通反序列化不执行完整 schema 验证。协议 crypto 负责传输加密，不负责应用密码授权。权威 schema 维护与示例见[协议验证](../../docs/protocol-validation.md)。
 

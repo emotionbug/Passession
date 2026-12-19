@@ -335,228 +335,12 @@ pub fn remove_connection(core: &CoreHandle, server_id: &str, connection_id: &str
     core.remove_connection(server_id, connection_id);
 }
 
-// ---------------------------------------------------------------------------
-// Endpoint labels (Flutter `HostConfig.resolve` reduced to what labels need).
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EndpointKind {
-    Relay,
-    Local,
-    Ssh,
-    Tcp,
-}
-
-#[derive(Clone, Debug)]
-pub struct Endpoint {
-    pub kind: EndpointKind,
-    pub host: String,
-    pub port: Option<u16>,
-    pub path: String,
-    pub user: String,
-}
-
-impl Endpoint {
-    fn address(&self) -> String {
-        match self.port {
-            Some(port) => format!("{}:{port}", self.host),
-            None => self.host.clone(),
-        }
-    }
-
-    /// Standard web ports dropped (original `formatActiveConnectionLabel`).
-    fn short_address(&self) -> String {
-        match self.port {
-            Some(port) if port != 80 && port != 443 => format!("{}:{port}", self.host),
-            _ => self.host.clone(),
-        }
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(value) = u8::from_str_radix(&input[i + 1..i + 3], 16)
-        {
-            out.push(value);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    let mut bits: u32 = 0;
-    let mut count = 0;
-    let mut out = Vec::new();
-    for ch in input.bytes() {
-        let value = match ch {
-            b'A'..=b'Z' => ch - b'A',
-            b'a'..=b'z' => ch - b'a' + 26,
-            b'0'..=b'9' => ch - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        } as u32;
-        bits = (bits << 6) | value;
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push((bits >> count) as u8);
-            bits &= (1 << count) - 1;
-        }
-    }
-    Some(out)
-}
-
-/// Splits `scheme://[user@]host[:port][/path]`.
-fn split_url(input: &str) -> Option<(String, String, String, Option<u16>, String)> {
-    let (scheme, rest) = input.split_once("://")?;
-    let (authority, path) = match rest.find(['/', '?', '#']) {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let (user, hostport) = match authority.rsplit_once('@') {
-        Some((user, host)) => (user.to_string(), host),
-        None => (String::new(), authority),
-    };
-    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-        let end = stripped.find(']')?;
-        let port = stripped[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse().ok());
-        (format!("[{}]", &stripped[..end]), port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((host, port)) => match port.parse::<u16>() {
-                Ok(port) => (host.to_string(), Some(port)),
-                Err(_) => return None,
-            },
-            None => (hostport.to_string(), None),
-        }
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let path = path.split(['?', '#']).next().unwrap_or("").to_string();
-    Some((scheme.to_ascii_lowercase(), user, host, port, path))
-}
-
-pub fn resolve_endpoint(endpoint: &str) -> Option<Endpoint> {
-    let mut input = endpoint.trim().to_string();
-    if let Some(at) = input.find("#connect=") {
-        input = percent_decode(&input[at + 9..]);
-    }
-    if let Some(at) = input.find("#offer=") {
-        let bytes = base64url_decode(&input[at + 7..])?;
-        let offer: Value = serde_json::from_slice(&bytes).ok()?;
-        let relay = offer.get("relay")?;
-        let address = relay.get("endpoint")?.as_str()?;
-        let (host, port) = match address.rsplit_once(':') {
-            Some((host, port)) => (host.to_string(), port.parse().ok()),
-            None => (address.to_string(), None),
-        };
-        return Some(Endpoint {
-            kind: EndpointKind::Relay,
-            host,
-            port,
-            path: String::new(),
-            user: String::new(),
-        });
-    }
-    if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
-        input = format!("ws://localhost:{input}/ws");
-    }
-    for prefix in ["unix://", "pipe://"] {
-        if let Some(path) = input.strip_prefix(prefix) {
-            if path.is_empty() || path == "~" {
-                return None;
-            }
-            return Some(Endpoint {
-                kind: EndpointKind::Local,
-                host: String::new(),
-                port: None,
-                path: path.to_string(),
-                user: String::new(),
-            });
-        }
-    }
-    if input.starts_with(r"\\.\pipe\") || input.starts_with('/') || input.starts_with("~/") {
-        return Some(Endpoint {
-            kind: EndpointKind::Local,
-            host: String::new(),
-            port: None,
-            path: input,
-            user: String::new(),
-        });
-    }
-    if !input.contains("://") {
-        input = format!("ws://{input}/ws");
-    }
-    let (scheme, user, host, port, path) = split_url(&input)?;
-    let kind = match scheme.as_str() {
-        "ssh" => EndpointKind::Ssh,
-        "relay" => EndpointKind::Relay,
-        "tcp" | "ws" | "wss" => EndpointKind::Tcp,
-        _ => return None,
-    };
-    Some(Endpoint {
-        kind,
-        host,
-        port,
-        path,
-        user,
-    })
-}
-
-fn endpoint_of(config: &Value) -> Option<Endpoint> {
-    resolve_endpoint(str_of(config, "endpoint"))
-}
-
-/// Flutter `hostConnectionLabel`.
-pub fn connection_label(config: &Value) -> String {
-    use super::i18n::t;
-    let label = match endpoint_of(config) {
-        Some(e) => match e.kind {
-            EndpointKind::Relay => format!("{} ({})", t("settings.host.badges.relay"), e.address()),
-            EndpointKind::Local => format!("{} ({})", t("settings.host.badges.local"), e.path),
-            EndpointKind::Ssh => {
-                let user = if e.user.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}@", e.user)
-                };
-                format!("{} ({user}{})", t("settings.host.badges.remoteSsh"), e.host)
-            }
-            EndpointKind::Tcp => format!("TCP ({})", e.address()),
-        },
-        None => t("settingsNative.invalidEndpoint"),
-    };
-    let mode = t(if str_of(config, "networkMode") == "tailnet" {
-        "tailnet.embedded"
-    } else {
-        "tailnet.normal"
-    });
-    format!("{mode} · {label}")
-}
-
 /// Settings host picker hint (original `formatActiveConnectionLabel`).
 pub fn active_connection_label(host: &HostView) -> String {
     if host.local {
         return super::i18n::t("settings.hostPicker.local");
     }
-    match endpoint_of(&host.config) {
-        Some(e) if e.kind == EndpointKind::Local => super::i18n::t("settings.hostPicker.local"),
-        Some(e) => e.short_address(),
-        None => String::new(),
-    }
+    crate::shell::sheets::host_connections::active_connection_label(&host.config)
 }
 
 /// Host overview connection pill (original `formatActiveConnectionBadge`):
@@ -566,12 +350,17 @@ pub fn connection_badge(host: &HostView) -> Option<(bool, String)> {
     if str_of(&host.config, "networkMode") == "tailnet" {
         return Some((true, t("tailnet.embedded")));
     }
-    let e = endpoint_of(&host.config)?;
-    Some(match e.kind {
-        EndpointKind::Relay => (true, t("settings.host.badges.relay")),
-        EndpointKind::Local => (false, t("settings.host.badges.local")),
-        EndpointKind::Ssh => (true, t("settings.host.badges.remoteSsh")),
-        EndpointKind::Tcp => (false, e.short_address()),
+    let info = psess_gui_core::inspect_host_config(&host.config).ok()?;
+    Some(match info.scheme.as_str() {
+        "unix" | "pipe" => (false, t("settings.host.badges.local")),
+        "ssh" => (true, t("settings.host.badges.remoteSsh")),
+        _ => {
+            let address = match info.port {
+                Some(port) if port != 80 && port != 443 => format!("{}:{port}", info.host),
+                _ => info.host,
+            };
+            (false, address)
+        }
     })
 }
 

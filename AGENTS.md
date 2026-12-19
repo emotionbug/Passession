@@ -1,12 +1,12 @@
 # AGENTS.md
 
-PSESS is an environment for running, monitoring and controlling your local AI coding agents from anywhere. A Rust daemon runs on your desktop or server next to your code; native Rust clients on Linux, macOS, Windows, Android and iOS connect to it directly or through the end-to-end encrypted relay. Your code stays on your machine.
+PSESS is an environment for running, monitoring and controlling your local AI coding agents from anywhere. A Rust daemon runs on your desktop or server next to your code; native Rust clients on Linux, macOS, Windows, Android and iOS connect to it directly. Your code stays on your machine.
 
 **Supported agents:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Antigravity, and Muse Code.
 
 ## Repository map
 
-Rust owns the product: the daemon, the native client (Makepad widgets), SDKs, relay, native plugin runtime, and build/release tooling. The unused website is retired.
+Rust owns the product: the daemon, the native client (Makepad widgets), SDKs, native plugin runtime, and build/release tooling. The unused website is retired.
 
 - `packages/daemon` — Rust daemon and `psess` CLI: agent lifecycle, WebSocket API, MCP server, providers, desktop host IPC
 - `packages/gui` — Native client (`psess-gui`, executable `psess-sessions`) for Linux, macOS, Windows, Android and iOS: Makepad shell and feature widgets
@@ -14,10 +14,9 @@ Rust owns the product: the daemon, the native client (Makepad widgets), SDKs, re
 - `packages/gui-platform` — OS integration (`psess-gui-platform`): desktop host, updater, tray, notifications, pickers, mobile bridges and their Android/iOS sources
 - `packages/makepad` — In-tree UI framework, including Android Java. Maintain shared input, selection, scrolling and rendering here. Use local path dependencies; backport individual upstream fixes rather than tracking releases.
 - `packaging/` — Installers, bundle templates, icons, Android Gradle project, notice supplements and font license records
-- `packages/protocol` — Shared Rust wire types, validation and relay cryptography (`psess-protocol`)
+- `packages/protocol` — Shared Rust wire types, validation and endpoint cryptography (`psess-protocol`)
 - `packages/client` — Rust client SDK (`psess-client`)
 - `packages/plugin` — Native backend plugin SDK (`psess-plugin`)
-- `packages/relay` — E2E encrypted relay for remote access (`psess-relay`)
 - `packages/highlight` — Rust syntax highlighting library (`psess-highlight`)
 - `xtask` — Cargo development, build, packaging and release commands
 - `plugins/` — First-party backend extensions (usage sources, providers); `plugin-examples/` — SDK examples
@@ -57,15 +56,13 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/forge-providers.md](docs/forge-providers.md)                   | Adding a git forge: daemon boundary, shared wire facts and Rust client presentation                               |
 | [docs/custom-providers.md](docs/custom-providers.md)                 | Custom provider config: Z.AI, Alibaba/Qwen, ACP agents, profiles, custom binaries                                 |
 | [docs/plugins.md](docs/plugins.md)                                   | Backend extensions — Rust built-ins, native plugin executables, manifests and RPCs                               |
-| [docs/hub.md](docs/hub.md)                                           | PSESS Hub — opt-in connection, authority, session grants, revocation                                              |
 | [docs/service-proxy.md](docs/service-proxy.md)                       | Service proxy: exposing workspace scripts at public URLs, DNS setup, reverse proxy config                         |
-| [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes |
 | [docs/development.md](docs/development.md)                           | Toolchains, dev commands, isolated state and endpoints, native builds, source ownership                           |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                              |
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                    |
 | [docs/protocol-validation.md](docs/protocol-validation.md)           | Rust wire validation, forward-compatible decoding and native validation boundaries                              |
 | [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                             |
-| [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                      |
+| [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations                                         |
 | [docs/terminal-activity.md](docs/terminal-activity.md)               | Interactive terminals and setup/service scripts as daemon-owned PTYs; terminal tabs and read-only logs            |
 | [docs/terminal-performance.md](docs/terminal-performance.md)         | Ghostty emulation via `psess-terminal`, daemon screen threads, observation slots and visible-row rendering         |
 | [docs/agent-stream-performance.md](docs/agent-stream-performance.md) | Assistant text pipeline from the daemon through the Rust core to the virtualized Makepad timeline                 |
@@ -78,8 +75,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/android.md](docs/android.md)                                   | The Android client: build and launch, signing, versions, F-Droid source builds and store metadata                 |
 | [docs/docker.md](docs/docker.md)                                     | Running the native daemon in Docker, volumes, agent images, security                                              |
 | [docs/release.md](docs/release.md)                                   | Release playbook, distribution requirements, draft releases, completion checklist                                 |
-| [SECURITY.md](SECURITY.md)                                           | Relay threat model, E2E encryption, DNS rebinding, agent auth                                                     |
-| [public-docs/hub/security.md](public-docs/hub/security.md)           | Public Hub guide — trust boundaries, untrusted triggers, provider controls, and output authority                  |
+| [SECURITY.md](SECURITY.md)                                           | Direct connection security, DNS rebinding, agent auth                                                            |
 
 ### Writing docs
 

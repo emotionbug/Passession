@@ -1,4 +1,4 @@
-use psess_client::{ClientError, crypto::ChannelError, transport::HostError};
+use psess_client::{ClientError, transport::HostError};
 use serde_json::{Value, json};
 
 /// A failure reported to the GUI. `outcome_unknown` is true when a submitted request may
@@ -34,7 +34,7 @@ impl CoreError {
         json!({"code": self.code, "message": self.message, "outcomeUnknown": self.outcome_unknown})
     }
 
-    /// Classifies SDK, transport and relay security errors without echoing endpoints.
+    /// Classifies SDK and transport errors without echoing endpoints.
     pub(crate) fn from_anyhow(error: &anyhow::Error) -> Self {
         if let Some(error) = error.downcast_ref::<CoreError>() {
             return error.clone();
@@ -54,20 +54,6 @@ impl CoreError {
         if let Some(error) = error.downcast_ref::<HostError>() {
             return Self::new(&error.code, error.message.clone(), false);
         }
-        for cause in error.chain() {
-            if let Some(channel) = cause.downcast_ref::<ChannelError>() {
-                let code = if channel.close_code == 4002 {
-                    "RELAY_SECURITY"
-                } else {
-                    "RELAY_RECORD"
-                };
-                return Self::new(
-                    code,
-                    format!("Relay security failure: {}", channel.reason),
-                    false,
-                );
-            }
-        }
         Self::new("CONNECTION_FAILED", format!("{error:#}"), false)
     }
 
@@ -84,10 +70,7 @@ impl CoreError {
         self.is_auth_failure()
             || matches!(
                 self.code.as_str(),
-                "DAEMON_IDENTITY_MISMATCH"
-                    | "RELAY_SECURITY_DOWNGRADE"
-                    | "PARENT_CLIENT_CLOSED"
-                    | "RELAY_SECURITY"
+                "DAEMON_IDENTITY_MISMATCH" | "PARENT_CLIENT_CLOSED"
             )
     }
 }

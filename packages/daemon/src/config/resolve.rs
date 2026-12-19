@@ -4,10 +4,6 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-use psess_protocol::routing::DEFAULT_RELAY_ENDPOINT;
-
-const APP_BASE_URL: &str = "https://app.paseo.sh";
-
 fn ev<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key).map(String::as_str)
 }
@@ -130,66 +126,8 @@ pub fn resolve(
     user_home: &Path,
     persisted: &Value,
     env: &BTreeMap<String, String>,
-) -> Result<Value> {
-    resolve_with_fallback(home, user_home, persisted, env, None)
-}
-
-pub fn resolve_with_fallback(
-    home: &Path,
-    user_home: &Path,
-    persisted: &Value,
-    env: &BTreeMap<String, String>,
-    relay_fallback: Option<bool>,
-) -> Result<Value> {
-    resolve_with_options(home, user_home, persisted, env, relay_fallback, &json!({}))
-}
-
-pub fn resolve_with_options(
-    home: &Path,
-    user_home: &Path,
-    persisted: &Value,
-    env: &BTreeMap<String, String>,
-    relay_fallback: Option<bool>,
     cli: &Value,
 ) -> Result<Value> {
-    let fallback =
-        relay_fallback.unwrap_or_else(|| persisted.pointer("/daemon/relay/enabled").is_none());
-    let relay_enabled = cli
-        .get("relayEnabled")
-        .and_then(Value::as_bool)
-        .or_else(|| boolean(ev(env, "PSESS_RELAY_ENABLED")));
-    let endpoint = pick(
-        env,
-        "PSESS_RELAY_ENDPOINT",
-        persisted,
-        "/daemon/relay/endpoint",
-        json!(DEFAULT_RELAY_ENDPOINT),
-    );
-    let public_endpoint = pick(
-        env,
-        "PSESS_RELAY_PUBLIC_ENDPOINT",
-        persisted,
-        "/daemon/relay/publicEndpoint",
-        endpoint.clone(),
-    );
-    let tls = cli
-        .get("relayUseTls")
-        .and_then(Value::as_bool)
-        .or_else(|| ev(env, "PSESS_RELAY_USE_TLS").map(|v| boolean(Some(v)).unwrap_or(false)))
-        .or_else(|| {
-            persisted
-                .pointer("/daemon/relay/useTls")
-                .and_then(Value::as_bool)
-        })
-        .unwrap_or(endpoint.as_str() == Some(DEFAULT_RELAY_ENDPOINT));
-    let public_tls = ev(env, "PSESS_RELAY_PUBLIC_USE_TLS")
-        .map(|v| boolean(Some(v)).unwrap_or(false))
-        .or_else(|| {
-            persisted
-                .pointer("/daemon/relay/publicUseTls")
-                .and_then(Value::as_bool)
-        })
-        .unwrap_or(tls);
     let optional_layers = boolean(ev(env, "PSESS_SERVICE_PROXY_ENABLED")).or_else(|| {
         persisted
             .pointer("/daemon/serviceProxy/enabled")
@@ -229,8 +167,6 @@ pub fn resolve_with_options(
     for (key, path) in [
         ("listen", "daemon.listen"),
         ("tray", "daemon.tray"),
-        ("relayEnabled", "daemon.relay.enabled"),
-        ("relayUseTls", "daemon.relay.useTls"),
         ("mcpEnabled", "daemon.mcp.enabled"),
         ("mcpInjectIntoAgents", "daemon.mcp.injectIntoAgents"),
         ("hostnames", ""),
@@ -256,18 +192,9 @@ pub fn resolve_with_options(
         "appendSystemPrompt": defaulted(persisted, "/daemon/appendSystemPrompt", json!("")),
         "pluginsEnabled": defaulted(persisted, "/pluginsEnabled", json!(true)),
         "idleRuntimeTimeoutMs": defaulted(persisted, "/agents/idleRuntimeTimeoutMs", json!(3_600_000)),
-        "relayEnabled": relay_enabled.map(Value::Bool).unwrap_or_else(|| defaulted(persisted, "/daemon/relay/enabled", json!(fallback))),
-        "relayEnabledMutable": relay_enabled.is_none(),
-        "relayRequireProtectedSecurity": defaulted(persisted, "/daemon/relay/requireProtectedSecurity", json!(false)),
-        "relayEndpoint": endpoint,
-        "relayPublicEndpoint": public_endpoint,
-        "relayUseTls": tls,
-        "relayPublicUseTls": public_tls,
         "serviceProxy": service_proxy,
-        "appBaseUrl": pick(env, "PSESS_APP_BASE_URL", persisted, "/app/baseUrl", json!(APP_BASE_URL)),
         "configReload": {
             "overrideControlledPaths": controlled.into_iter().collect::<Vec<_>>(),
-            "relayEnabledFallback": fallback,
             "startupPersisted": persisted,
         },
     });
@@ -459,16 +386,7 @@ fn override_paths_for(env: &BTreeMap<String, String>) -> Vec<String> {
             paths.insert(path.to_owned());
         }
     };
-    for (key, path) in [
-        ("PSESS_LISTEN", "daemon.listen"),
-        ("PSESS_APP_BASE_URL", "app.baseUrl"),
-        ("PSESS_RELAY_ENDPOINT", "daemon.relay.endpoint"),
-        ("PSESS_RELAY_PUBLIC_ENDPOINT", "daemon.relay.publicEndpoint"),
-        ("PSESS_RELAY_USE_TLS", "daemon.relay.useTls"),
-        ("PSESS_RELAY_PUBLIC_USE_TLS", "daemon.relay.publicUseTls"),
-    ] {
-        add(env.contains_key(key), path);
-    }
+    add(env.contains_key("PSESS_LISTEN"), "daemon.listen");
     add(trusted_proxies(env).is_some(), "daemon.trustedProxies");
     add(
         positive(ev(env, "PSESS_GIT_MAX_PROCESSES_PER_SECOND")).is_some(),
@@ -481,10 +399,6 @@ fn override_paths_for(env: &BTreeMap<String, String>) -> Vec<String> {
     add(
         nonempty(ev(env, "PSESS_PASSWORD")).is_some(),
         "daemon.auth.password",
-    );
-    add(
-        boolean(ev(env, "PSESS_RELAY_ENABLED")).is_some(),
-        "daemon.relay.enabled",
     );
     add(
         boolean(ev(env, "PSESS_WEB_ENABLED")).is_some(),
@@ -508,13 +422,11 @@ fn override_paths_for(env: &BTreeMap<String, String>) -> Vec<String> {
 
 pub fn mutable(resolved: &Value) -> Value {
     let mut value = json!({
-        "relay": {"enabled":defaulted(resolved,"/relayEnabled",json!(true)),"requireProtectedSecurity":defaulted(resolved,"/relayRequireProtectedSecurity",json!(false))},
         "mcp": {"enabled":defaulted(resolved,"/mcpEnabled",json!(true)),"injectIntoAgents":defaulted(resolved,"/mcpInjectIntoAgents",json!(true))},
         "web": {"enabled":defaulted(resolved,"/webEnabled",json!(false))},
         "cors": {},
         "trustedProxies":defaulted(resolved,"/trustedProxies",json!(["loopback"])),
         "git":defaulted(resolved,"/git",json!({"maxProcessesPerSecond":64,"maxProcessConcurrency":8})),
-        "app":{"baseUrl":defaulted(resolved,"/appBaseUrl",json!(APP_BASE_URL))},
         "providers":defaulted(resolved,"/providerOverrides",json!({})),
         "metadataGeneration":{"providers":defaulted(resolved,"/metadataGeneration/providers",json!([]))},
         "idleRuntimeTimeoutMs":defaulted(resolved,"/idleRuntimeTimeoutMs",json!(3_600_000)),
@@ -555,11 +467,6 @@ pub fn mutable(resolved: &Value) -> Value {
 pub fn apply_mutable(resolved: &Value, mutable: &Value) -> Value {
     let mut result = resolved.clone();
     for (key, path) in [
-        ("relayEnabled", "/relay/enabled"),
-        (
-            "relayRequireProtectedSecurity",
-            "/relay/requireProtectedSecurity",
-        ),
         ("mcpEnabled", "/mcp/enabled"),
         ("mcpInjectIntoAgents", "/mcp/injectIntoAgents"),
         ("webEnabled", "/web/enabled"),
@@ -567,7 +474,6 @@ pub fn apply_mutable(resolved: &Value, mutable: &Value) -> Value {
         ("corsAllowedOrigins", "/cors/allowedOrigins"),
         ("trustedProxies", "/trustedProxies"),
         ("git", "/git"),
-        ("appBaseUrl", "/app/baseUrl"),
         (
             "providerCatalogRefreshTimeoutMs",
             "/catalogRefreshTimeoutMs",

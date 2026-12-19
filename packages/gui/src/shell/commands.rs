@@ -637,7 +637,7 @@ fn choose_any_host(
     match candidates.len() {
         0 => {
             if matches!(purpose, HostPurpose::NewSession | HostPurpose::AddProject) {
-                host_dialog::open_flow(shell, cx, None, None, None);
+                host_dialog::open_flow(shell, cx, None, None);
             }
         }
         1 => host_chosen(shell, cx, ui, purpose, candidates.remove(0)),
@@ -2019,16 +2019,9 @@ pub fn apply_effect(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, eff
             let message = label.unwrap_or_else(|| tr("common.states.copied"));
             toast(shell, cx, message, false);
         }
-        UiEffect::OpenHostDialog => host_dialog::open_flow(shell, cx, None, None, None),
+        UiEffect::OpenHostDialog => host_dialog::open_flow(shell, cx, None, None),
         UiEffect::OpenHostConnectionDialog { connection } => {
-            host_dialog::open_flow(shell, cx, None, Some(connection), None)
-        }
-        UiEffect::OpenHostPairing { host_id } => {
-            shell
-                .data
-                .overlays
-                .open_sheet(Box::new(host_dialog::PairingSheet::new(host_id)));
-            shell.invalidate_region(cx, crate::shell::ShellRegion::Overlays);
+            host_dialog::open_flow(shell, cx, None, Some(connection))
         }
         UiEffect::CloseSettings => close_page(shell, cx),
         UiEffect::RemoveHost { host_id } => {
@@ -2557,7 +2550,7 @@ pub fn click(
             });
             match host {
                 Some(host) => show_sessions(shell, cx, &host, true, "", ""),
-                None => host_dialog::open_flow(shell, cx, None, None, None),
+                None => host_dialog::open_flow(shell, cx, None, None),
             }
         }
         "nav:search" => open_command_center(shell, cx, false),
@@ -2575,7 +2568,7 @@ pub fn click(
         "nav:close" => shell.data.layout.show_sidebar(compact, false),
         "side:display" => display_menu(shell, cx, ui, anchor_of(shell, id)),
         "side:search" => sidebar::toggle_search(shell, cx),
-        "side:addhost" => host_dialog::open_flow(shell, cx, None, None, None),
+        "side:addhost" => host_dialog::open_flow(shell, cx, None, None),
         // Empty sidebar search: the same query over the whole History (archived included).
         "side:searchhistory" => {
             let query = shell
@@ -2664,7 +2657,7 @@ fn click_prefixed(
         ui.core.refresh_host(sid);
     } else if let Some(sid) = id.strip_prefix("hostauth:") {
         if let Some(host) = hosts::host(state, sid) {
-            host_dialog::open_flow(shell, cx, None, Some(host.config().clone()), None);
+            host_dialog::open_flow(shell, cx, None, Some(host.config().clone()));
         }
     } else if let Some(key) = id.strip_prefix("project:") {
         sidebar::toggle_collapsed(ui, key);
@@ -3765,7 +3758,7 @@ fn host_picker(
 /// sidebar (expanded and scrolled to).
 pub fn open_host(shell: &mut PsessShell, cx: &mut Cx, value: &str) {
     if value == "add" {
-        host_dialog::open_flow(shell, cx, None, None, None);
+        host_dialog::open_flow(shell, cx, None, None);
         return;
     }
     if let Some(id) = value.strip_prefix("settings:") {
@@ -3806,7 +3799,6 @@ fn host_menu(
         ("connections", "settings.hostSections.connections"),
         ("server", "settings.hostSections.server"),
         ("peers", "settings.hostSections.peers"),
-        ("pair", "settings.host.pairDevices.rowTitle"),
         ("up", "settings.appearance.sidebar.moveUp"),
         ("down", "settings.appearance.sidebar.moveDown"),
         ("remove", "settings.host.daemon.remove.title"),
@@ -3869,7 +3861,7 @@ fn host_action(
                 .open_sheet(Box::new(history::ImportSheet::new(host_id, "")));
         }
         "refresh" => ui.core.refresh_host(host_id),
-        "edit" => host_dialog::open_flow(shell, cx, None, Some(host.config().clone()), None),
+        "edit" => host_dialog::open_flow(shell, cx, None, Some(host.config().clone())),
         "connections" => {
             shell
                 .data
@@ -3880,14 +3872,6 @@ fn host_action(
         }
         "server" => open_settings(shell, cx, Some(host_id.to_string()), "host/server"),
         "peers" => open_settings(shell, cx, Some(host_id.to_string()), "host/peers"),
-        "pair" => {
-            shell
-                .data
-                .overlays
-                .open_sheet(Box::new(host_dialog::PairingSheet::new(
-                    host_id.to_string(),
-                )));
-        }
         "up" => sidebar::move_in_order(ui, "hostOrder", order, host_id, -1),
         "down" => sidebar::move_in_order(ui, "hostOrder", order, host_id, 1),
         "remove" => confirm(
@@ -4730,9 +4714,6 @@ pub fn handle_platform_actions(
                 #[cfg(not(target_arch = "wasm32"))]
                 PlatformEvent::SharedImages(share) if main => {
                     super::image_share::receive(shell, cx, share)
-                }
-                PlatformEvent::ConnectionLink { url } if main => {
-                    host_dialog::open_flow(shell, cx, None, None, Some(url))
                 }
                 PlatformEvent::QuitRequested { token, reason } => {
                     match crate::shell::window_state(&shell.data.window_id) {

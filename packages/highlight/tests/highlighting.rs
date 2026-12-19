@@ -168,22 +168,63 @@ fn every_previous_extension_uses_a_real_native_grammar() {
     for (extension, source, needle, style) in cases {
         let lines = highlight_code(source, extension).unwrap();
         assert_eq!(reconstruct(&lines), source, "{extension}");
-        assert_style(source, extension, needle, style);
+        if cfg!(feature = "full") || is_language_supported(extension) {
+            assert_style(source, extension, needle, style);
+        } else {
+            assert!(lines.iter().flatten().all(|token| token.style.is_none()));
+        }
     }
+}
+
+#[cfg(not(feature = "javascript"))]
+#[test]
+fn omitted_grammar_preserves_source_without_advertising_a_parser() {
+    let source = "const 이름 = \"café\";\r\n\n";
+    assert!(!get_supported_extensions().any(|ext| ext == "ts"));
+    assert!(!is_language_supported("x.TS"));
+    assert!(get_parser_for_file("x.ts").unwrap().is_none());
+
+    let lines = highlight_code(source, "x.ts").unwrap();
+    assert_eq!(reconstruct(&lines), source);
+    assert!(lines.iter().flatten().all(|token| token.style.is_none()));
+    let spans = Highlighter::new()
+        .unwrap()
+        .highlight_spans(source, Language::TypeScript)
+        .unwrap();
+    assert_eq!(
+        spans,
+        [psess_highlight::StyledRange {
+            range: 0..source.len(),
+            style: None,
+        }]
+    );
+}
+
+#[cfg(all(feature = "markdown", not(feature = "javascript")))]
+#[test]
+fn markdown_keeps_headings_and_text_around_unavailable_fences() {
+    let source = "```typescript\nconst café = 42;\n```\n\n```unknown\n한글\n```\n\n# End\n";
+    let lines = highlight_code(source, "md").unwrap();
+    assert_eq!(reconstruct(&lines), source);
+    assert!(lines[1].iter().all(|t| t.style != Some(Style::Keyword)));
+    assert_style(source, "md", "End", Style::Heading);
 }
 
 #[test]
 fn detects_case_insensitive_suffixes_without_confusing_directory_names() {
     assert_eq!(
         get_language_for_file("/some.dir/COMPONENT.TSX"),
-        Some(Language::Tsx)
+        cfg!(feature = "javascript").then_some(Language::Tsx)
     );
     assert_eq!(
         get_language_for_file("C:\\folder.ts\\component.VUE"),
-        Some(Language::Vue)
+        cfg!(feature = "web").then_some(Language::Vue)
     );
     assert_eq!(get_language_for_file("/folder.ts/README"), None);
-    assert_eq!(get_language_for_file("mdx"), Some(Language::Markdown));
+    assert_eq!(
+        get_language_for_file("mdx"),
+        cfg!(feature = "markdown").then_some(Language::Markdown)
+    );
     assert_eq!(get_language_for_file("file.unknown"), None);
     assert!(get_parser_for_file("file.unknown").unwrap().is_none());
 }
@@ -228,6 +269,7 @@ fn utf16_adapters_reject_partial_scalars_and_surrogates() {
     assert_eq!(utf16_to_byte(source, 6), None);
 }
 
+#[cfg(feature = "web")]
 #[test]
 fn mixed_languages_keep_script_style_and_expression_boundaries() {
     let svelte = r#"<script lang="ts">let count: number = 42;</script>
@@ -274,6 +316,7 @@ const title: string = "hé🦀";
     }
 }
 
+#[cfg(feature = "javascript")]
 #[test]
 fn jsx_and_tsx_keep_element_names_distinct_from_expression_identifiers() {
     let source = r#"const view = <section aria-label="hé🦀"><Widget title="same" /><span>{value < limit ? "same" : "same"}</span></section>;"#;
@@ -304,6 +347,7 @@ fn jsx_and_tsx_keep_element_names_distinct_from_expression_identifiers() {
     }
 }
 
+#[cfg(feature = "web")]
 #[test]
 fn vue_delimiters_inside_literals_do_not_relocate_repeated_content() {
     let source = r#"<script setup lang="ts">const label: string = 'é🦀}}same';</script>
@@ -342,6 +386,7 @@ fn vue_delimiters_inside_literals_do_not_relocate_repeated_content() {
     assert_eq!(offset, source.len());
 }
 
+#[cfg(all(feature = "markdown", feature = "javascript"))]
 #[test]
 fn markdown_fences_and_inline_links_are_parsed_in_their_own_languages() {
     let source = "# Example\n\nA [link](https://example.com).\n\n```typescript\nconst café: number = 42;\n```\n";
@@ -352,6 +397,7 @@ fn markdown_fences_and_inline_links_are_parsed_in_their_own_languages() {
     assert_eq!(reconstruct(&highlight_code(source, "md").unwrap()), source);
 }
 
+#[cfg(feature = "javascript")]
 #[test]
 fn native_ranges_partition_source_on_utf8_boundaries() {
     let source = "/* 🦀\ncomment */\nconst café = `漢 ${42}`;\n";
@@ -420,11 +466,8 @@ fn incremental_delivery_matches_whole_document_across_multiline_boundaries() {
     }
     assert!(saw_preview && saw_finished);
     assert_eq!(actual, expected);
-    assert!(
-        actual[200]
-            .iter()
-            .all(|token| token.style == Some(Style::Comment))
-    );
+    let comment = cfg!(feature = "javascript").then_some(Style::Comment);
+    assert!(actual[200].iter().all(|token| token.style == comment));
     assert!(steps.next().is_none());
     assert!(matches!(steps.poll_next(), std::task::Poll::Ready(None)));
 }

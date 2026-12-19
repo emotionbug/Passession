@@ -66,7 +66,7 @@ psess usage ls --quiet
 
 ## 已连接的主机 {#connected-hosts}
 
-`--host` 选择要管理其对等注册的 daemon，不会修改应用中保存的连接，也不会向 Hub 注册 daemon。用 `registrationId` 管理注册项；Agent 则通过 `list_connected_daemons` 获取目标的 `serverId`。
+`--host` 选择要管理其对等注册的 daemon，不会修改应用中保存的连接。用 `registrationId` 管理注册项；Agent 则通过 `list_connected_daemons` 获取目标的 `serverId`。
 
 ```sh
 psess --host localhost:6767 host add 'ssh://deploy@build-box' --label build-box --meta team=infra
@@ -79,7 +79,7 @@ psess --host localhost:6767 host enable hst_123
 psess --host localhost:6767 host rm hst_123
 ```
 
-`add` 接受 TCP/主机和端口、`ws://`/`wss://`、本地 socket/管道、SSH，以及 relay/配对 URL。
+`add` 接受 `host:port`、`tcp://`、`ws://`、`wss://`、本地套接字或管道、SSH URI。
 SSH 连接到已经运行的 daemon。如果该 daemon 需要密码，在 SSH URI 中添加 `?password=...`（已有 `daemonPort` 时使用 `&password=...`）。无法访问的目标仍会保存，并自动重试。
 `ls` 包括已禁用和连接失败的主机。`inspect` 包括不含凭据的连接详情和恢复说明。
 JSON 输出不会包含连接凭据。
@@ -328,7 +328,6 @@ psess agent detach <id>        # Make a subagent top-level
 
 ```bash
 psess daemon config set daemon.listen 127.0.0.1:6799 --home ~/psess-test
-psess daemon config set daemon.relay.enabled false --home ~/psess-test
 psess daemon start --home ~/psess-test
 psess project ls --home ~/psess-test
 psess daemon restart --home ~/psess-test
@@ -345,7 +344,7 @@ psess daemon stop --home ~/psess-test
 
 `reload` 校验文件、应用运行时安全的更改，并报告 `appliedPaths`、`restartRequiredPaths` 和 `overrideControlledPaths`。它从不会隐式重启。使用 `--json` 或 `--format yaml` 获得结构化结果。缺少这项能力的较旧主机会报告需要更新。
 
-根级别名 `start`、`status`、`restart`、`reload` 和 `pair` 与 `daemon` 下的命令相同。根级的 `run` 和 `stop` 仍然是 Agent 操作。
+根级别名 `start`、`status`、`restart` 和 `reload` 与 `daemon` 下的命令相同。根级的 `run` 和 `stop` 仍然是 Agent 操作。
 
 ### 持久更新 {#durable-updates}
 
@@ -369,12 +368,12 @@ psess daemon update wait <operation-id> --home ~/psess-test
 在前台部署命令中使用环境变量覆盖：
 
 ```bash
-PSESS_LISTEN=127.0.0.1:6799 PSESS_RELAY_ENABLED=false psess daemon run --home ~/psess-test
+PSESS_LISTEN=127.0.0.1:6799 psess daemon run --home ~/psess-test
 ```
 
 它会一直保持附着，直到进程管理器退出或你取消，没有就绪超时。worker 重启会保留这些启动输入。要修改它们，请停止并重新启动部署。如果主目录中已经有一个运行中的进程管理器，`run` 会返回 `already_running`，而不会接管或启动前台进程。
 
-托管 `start` 忽略继承的 daemon 设置覆盖项，包括 `PORT`、`PSESS_LISTEN` 和中继设置，但保留 Provider 凭据与可执行文件/运行时控制项。`start --foreground` 已移除，请使用 `daemon run`。旧 start/restart 参数如 `--port` 和 `--no-relay` 会在副作用前失败，应改用对应持久设置。`--web-ui` 已废弃，没有原生替代项。见[配置编辑](/docs/configuration#apply-changes)。
+托管 `start` 忽略继承的 daemon 设置覆盖项，包括 `PORT` 和 `PSESS_LISTEN`，但保留 Provider 凭据与可执行文件/运行时控制项。`start --foreground` 已移除，请使用 `daemon run`。旧 start/restart 参数如 `--port` 会在副作用前失败，应改用对应持久设置。`--web-ui` 已废弃，没有原生替代项。见[配置编辑](/docs/configuration#apply-changes)。
 
 ### 选择一个 daemon {#select-one-daemon}
 
@@ -389,64 +388,18 @@ PSESS_LISTEN=127.0.0.1:6799 PSESS_RELAY_ENABLED=false psess daemon run --home ~/
 | 两个环境变量选择器都存在，且没有参数     | `TARGET_AMBIGUOUS`                   |
 | 都没有                                   | 默认的本地主目录 `~/.psess`          |
 
-仅限本地的 `start`、`daemon run`、`config`、`onboard` 和 `set-password` 会拒绝显式的 `--host`，并忽略 `PSESS_HOST`。端点操作保留 TCP、Unix 套接字、Windows 管道、SSH 和配对信息等传输方式。在宿主机上控制容器的 CLI 需要 `--host` 或 `PSESS_HOST`。
-
-## Hub {#hub}
-
-```bash
-psess hub login [url]          # Approve and store organization-scoped CLI access
-psess hub init                 # Create and optionally deploy a starter trigger here
-psess hub connect [url]        # Enroll this daemon using CLI access
-psess hub projects             # List legacy projects in the authenticated organization
-psess hub status               # Show the current Hub relationship
-psess hub permissions list     # Show what this Hub may do on this daemon
-psess hub permissions grant hub.execute    # Let Hub automations run agents here
-psess hub permissions revoke hub.execute   # Take it back
-psess hub disconnect           # End it
-psess hub deploy               # Validate and install .psess/triggers/*.yml
-psess hub deploy --dry-run     # Validate without installing
-psess hub deploy -p <project>   # Deploy an existing legacy project bundle
-psess hub logout               # Remove the active stored CLI login
-```
-
-请在仓库根目录运行 deploy。它默认按确定的路径顺序读取所有直接位于 `.psess/triggers/` 下的 `*.yml` 文件。它会先校验所有触发器，再逐个安装。如果在前面的安装成功之后某个安装失败，错误信息会列出已安装的文件。`--dry-run` 只做校验；它不会创建或激活修订。
-
-对于已有的旧版文件包，传入 `-p, --project <slug>`：包括 `.psess/hub.yml`、直接位于 `.psess/workflows/` 下的 `*.yml` 文件，以及被引用的 workflow 片段。见[从 CLI 部署](/docs/hub/configuration#deploy-from-the-cli)。
-
-`login` 会打开 Hub 的批准页面，并在 `PSESS_HOME` 下保存一个持久的、组织范围的 CLI 凭据。在交互式终端中，它会提议连接这个 daemon，然后单独询问是否允许 Hub 自动化在这里运行 Agent。连接默认为是；执行权限默认为否。随后它会链接到 Hub 的 **Triggers** 页面，并输出 `psess hub init`，以便用代码完成设置。`--json` 和非 TTY 的登录只执行登录，从不提示。保存的登录与 `connect` 创建的 daemon 关系是分开的。
-
-`init` 需要 TTY。它会根据需要登录并连接 daemon，然后列出组织中可以支撑入门触发器的应用连接。只有一个可用连接时会自动选中；有多个时，由你选择一个 **Trigger connection**。如果没有任何连接就绪，设置会引导你前往 **Hub → Apps**，并在选择 Agent 或写入文件之前停止。
-
-设置会询问要运行哪个 Agent Provider、模型和模式。Provider 必须已启用，并且同时提供可选择的模型和执行模式。建议的模型和模式条目是 daemon 的默认值；没有默认值时仍需显式选择模式。Hub 在部署前会对照 daemon 校验这项选择，并且其无人值守的运行只接受 Claude、Codex 和 OpenCode。`deploy` 会执行相同的检查，因此需要指定的 daemon 已连接。随后设置会询问允许触发机器人的身份：GitHub 用户名、Slack 成员 ID 或 Discord 用户 ID。它会校验触发器，写入 `.psess/triggers/<provider>-help.yml`，并询问是否部署。替换该文件需要确认；已有的旧版文件包和其他触发器文件会被保留。见[生成的入门触发器](/docs/hub/configuration#generated-starter-trigger)。
-
-交互式退出会检查同一地址的 daemon 关系，并在删除登录之前询问是否断开。选择否时只删除登录。JSON 和非交互式的退出从不提示，也不会隐式断开；`--disconnect-daemon` 是供自动化使用的显式方式，`--force` 作用于该 daemon 断开操作。如果请求的断开失败，登录会被保留。
-
-每个命令在执行 Hub 或 daemon 工作之前，都会解析并规范化它的目标。地址的优先级依次为：显式的命令地址或 `--hub`、`PSESS_HUB_URL`、当前保存的登录地址，最后是托管版默认地址 `https://hub.paseo.sh`。托管版默认地址从不会覆盖当前的登录。凭据的优先级依次为：`--api-key <secret>`、`PSESS_HUB_API_KEY`，然后是与解析出的地址完全匹配的已保存登录。保存的凭据从不会发送到其他地址。通过参数或环境变量传入的 API 密钥不会被保存。
-
-人类可读的输出会在每个操作之前报告解析出的目标。JSON 输出让 stdout 保持机器可读，并包含规范化后的 Hub 地址。文件包诊断会指出路径，但不会输出配置内容或凭据。
-
-见 [Hub 中的 daemon](/docs/hub/daemons)、[Hub 配置](/docs/hub/configuration)和 [Hub 公开 API](/docs/hub/api)。
+仅限本地的 `start`、`daemon run`、`config`、`onboard` 和 `set-password` 会拒绝显式的 `--host`，并忽略 `PSESS_HOST`。端点操作保留 TCP、WebSocket、Unix 套接字、Windows 管道和 SSH等传输方式。在宿主机上控制容器的 CLI 需要 `--host` 或 `PSESS_HOST`。
 
 ## 连接远程 daemon {#connecting-to-a-remote-daemon}
 
-全局的 `--host` 选项接受本地目标（`host:port`、Unix 套接字或 Windows 管道），也接受配对信息 URL，即移动应用在扫码配对时使用的同一个 `https://app.paseo.sh/#offer=...` 链接。使用配对信息 URL 时，CLI 会通过 PSESS 中继以端到端加密的方式连接，因此你可以驱动另一台机器上的 daemon，而不必把它暴露在网络上。
-
-从你要控制的 daemon 获取配对信息 URL：
+使用 `--host` 连接运行中的 daemon。远程访问时，可在已配置 OpenSSH 密钥或代理的机器上使用 SSH，也可通过可信 TLS 端点使用 `wss://`，或使用 Tailscale 等私有 VPN。开启远程访问前请设置 daemon 密码，连接时按需通过 `PSESS_PASSWORD` 提供。详见[连接方式](/docs/connectivity)。
 
 ```bash
-psess daemon pair          # prints the QR and link when relay is enabled
-psess daemon pair --relay  # enables relay without prompting
-psess daemon pair --json   # structured output; never prompts
+psess --host ssh://user@workstation ls
+psess --host wss://daemon.example/ws run --cwd /srv/project "fix the failing tests"
 ```
 
-新安装默认关闭中继。中继被禁用时会返回 `RELAY_DISABLED` 错误；传入 `--relay` 表示明确同意。对于已停止的主目录，配对会被标记为离线；`--relay` 会保存中继启用设置，配对信息中会包含一条启动说明。运行中但不可达的主目录从不会退回到离线身份。中继配对是端到端加密的。见[安全](/docs/security)。
-
-在任何地方使用它：
-
-```bash
-psess --host 'https://app.paseo.sh/#offer=eyJ2IjoyLC...' ls
-psess --host "$OFFER_URL" run "fix the failing tests"
-```
+`host:port`、`tcp://` 和 `ws://` 默认不加密，仅限在回环地址或可信私有网络上使用。本地客户端还可以使用 Unix 套接字或 Windows 命名管道。
 
 你也可以通过 `PSESS_HOST` 设置一次，而不必在每条命令中传入 `--host`。显式的参数会覆盖环境变量。
 
@@ -492,7 +445,7 @@ psess ls -q                    # IDs only (quiet)
 
 ## 全局选项 {#global-options}
 
-- `--host <target>`，连接另一个 daemon（`host:port`、Unix 套接字，或用于中继的 `https://app.paseo.sh/#offer=...`）。见[连接远程 daemon](#connecting-to-a-remote-daemon)。
+- `--host <target>`，通过 `host:port`、`tcp://`、`ws://`、`wss://`、SSH、Unix 套接字或 Windows 命名管道选择 daemon。见[连接远程 daemon](#connecting-to-a-remote-daemon)。
 - `--json`，JSON 输出
 - `-q, --quiet`，最少的输出
 - `--no-color`，禁用颜色

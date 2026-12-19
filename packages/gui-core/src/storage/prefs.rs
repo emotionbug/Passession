@@ -1,5 +1,5 @@
 //! The Flutter `SharedPreferences` values the native client keeps (`paseo.clientId`,
-//! `paseo.chat.drafts.v1`, `paseo.review.*`, `paseo.relayProtected.*`, `mobile.*`).
+//! `paseo.chat.drafts.v1`, `paseo.review.*`, `mobile.*`).
 //!
 //! The store is `shared_preferences.json` in the application-support directory, using the
 //! `flutter.` key prefix and preserving unrelated plugin values.
@@ -48,6 +48,7 @@ fn split(file: Map<String, Value>) -> (Map<String, Value>, Map<String, Value>) {
     let mut foreign = Map::new();
     for (key, value) in file {
         match key.strip_prefix(PREFIX) {
+            Some(name) if name.starts_with("paseo.relayProtected.") => continue,
             Some(name) => {
                 values.insert(name.to_owned(), value);
             }
@@ -131,15 +132,12 @@ mod tests {
         let paths = Paths::new(dir.path());
         fs::write(
             paths.prefs(),
-            br#"{"flutter.paseo.clientId":"abc","flutter.paseo.chat.drafts.v1":"{}","other.plugin":1}"#,
+            br#"{"flutter.paseo.clientId":"abc","flutter.paseo.chat.drafts.v1":"{\"draft\":\"keep\"}","flutter.paseo.relayProtected.key":true,"other.plugin":1}"#,
         )
         .unwrap();
         let mut prefs = load(&paths);
         assert_eq!(prefs.values["paseo.clientId"], "abc");
-        prefs.values.insert(
-            "paseo.relayProtected.key".into(),
-            stored_value(json!(true)).unwrap(),
-        );
+        assert!(!prefs.values.contains_key("paseo.relayProtected.key"));
         prefs.values.insert(
             "paseo.review.x".into(),
             stored_value(json!({"comments":[]})).unwrap(),
@@ -147,9 +145,9 @@ mod tests {
         save(&paths, &prefs.values, &prefs.foreign).unwrap();
         let file: Value = serde_json::from_slice(&fs::read(paths.prefs()).unwrap()).unwrap();
         assert_eq!(file["other.plugin"], 1);
-        assert_eq!(file["flutter.paseo.relayProtected.key"], true);
+        assert!(file.get("flutter.paseo.relayProtected.key").is_none());
         assert_eq!(file["flutter.paseo.review.x"], "{\"comments\":[]}");
-        assert_eq!(file["flutter.paseo.chat.drafts.v1"], "{}");
+        assert_eq!(file["flutter.paseo.chat.drafts.v1"], "{\"draft\":\"keep\"}");
     }
 
     #[test]

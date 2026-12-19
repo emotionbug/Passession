@@ -81,14 +81,7 @@ impl ConfigService {
         let cli = cli.clone();
         let (persisted, resolved, ignored) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (persisted, ignored) = storage::read_reporting(&home, true, true)?;
-            let resolved = resolve::resolve_with_options(
-                &home,
-                &user_home,
-                &persisted,
-                &environment,
-                None,
-                &cli,
-            )?;
+            let resolved = resolve::resolve(&home, &user_home, &persisted, &environment, &cli)?;
             Ok((persisted, resolved, ignored))
         })
         .await??;
@@ -199,13 +192,6 @@ impl ConfigService {
         let patch = transactions::supported_patch(patch, internal_skills)?;
         let _writer = self.writer.lock().await;
         let before = self.state()?;
-        if get(&patch, "relay.enabled").is_some()
-            && before.resolved.get("relayEnabledMutable") == Some(&Value::Bool(false))
-        {
-            bail!(
-                "Relay is controlled by a daemon launch override. Remove PSESS_RELAY_ENABLED or the relay CLI flag before changing it here."
-            );
-        }
         if get(&patch, "web.enabled").is_some()
             && before
                 .resolved
@@ -313,29 +299,7 @@ impl ConfigService {
             }
             return Err(error);
         }
-        if let Err(error) = app.transport.apply_config(next, previous).await {
-            let git_rollback = app.git.apply_config(previous, next).await;
-            let plugin_rollback = app.plugins.apply_config(previous, next).await;
-            let provider_rollback = app.providers.apply_config(previous, next).await;
-            if git_rollback.is_err() || provider_rollback.is_err() || plugin_rollback.is_err() {
-                return Err(anyhow!(
-                    "Daemon config apply failed: {error}; live rollback errors: git={}, providers={}, plugins={}",
-                    git_rollback
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_default(),
-                    provider_rollback
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_default(),
-                    plugin_rollback
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_default()
-                ));
-            }
-            return Err(error);
-        }
+        app.transport.apply_config(next);
         // Hook installers mutate user-owned provider configuration and retain
         // the source's warning-only failure semantics, not fictitious rollback.
         // Run only once all rejecting live owners have accepted the candidate.
@@ -359,10 +323,6 @@ impl ConfigService {
         let home = app.home.clone();
         let user_home = app.user_home.clone();
         let environment = self.environment.clone();
-        let fallback = before
-            .resolved
-            .pointer("/configReload/relayEnabledFallback")
-            .and_then(Value::as_bool);
         let cli = before
             .resolved
             .pointer("/configReload/cli")
@@ -370,14 +330,7 @@ impl ConfigService {
             .unwrap_or_else(|| json!({}));
         let (persisted, resolved, ignored) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (persisted, ignored) = storage::read_reporting(&home, true, true)?;
-            let resolved = resolve::resolve_with_options(
-                &home,
-                &user_home,
-                &persisted,
-                &environment,
-                fallback,
-                &cli,
-            )?;
+            let resolved = resolve::resolve(&home, &user_home, &persisted, &environment, &cli)?;
             Ok((persisted, resolved, ignored))
         })
         .await??;
@@ -475,16 +428,10 @@ pub async fn save_persisted(home: &Path, value: &Value) -> Result<()> {
     tokio::task::spawn_blocking(move || storage::save(&home, &value)).await?
 }
 
-/// Offline pairing observes persisted settings without inheriting daemon launch
-/// overrides or initializing a configuration file or daemon identity.
-pub async fn resolve_persisted_for_pairing(home: &Path) -> Result<Value> {
-    let home = home.to_path_buf();
-    let user_home = dirs::home_dir().context("Cannot resolve user home directory")?;
-    tokio::task::spawn_blocking(move || {
-        let persisted = storage::read(&home, false, true)?;
-        resolve::resolve(&home, &user_home, &persisted, &BTreeMap::new())
-    })
-    .await?
+/// Status reports the stored listener separately from the running daemon's address.
+pub(crate) async fn configured_listen(home: &Path) -> Result<String> {
+    let persisted = read_persisted(home, false).await?;
+    Ok(resolve::daemon_listen(&persisted, None, None).into_owned())
 }
 
 /// Offline source-compatible field editing; daemon authentication has its own

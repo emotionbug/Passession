@@ -23,7 +23,7 @@ bcrypt = "0.19"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
-clap = "4"
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
 dirs = "7"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -39,7 +39,7 @@ icu_collator = "2.4"
 icu_casemap = "2.4"
 icu_locale_core = "2.4"
 memchr = "2"
-mime_guess = "2"
+mime_guess = { version = "2", default-features = false }
 notify = "9"
 node-semver = "2.2"
 psess-client = { path = "../client" }
@@ -47,8 +47,7 @@ psess-protocol = { path = "../protocol" }
 psess-terminal = { path = "../terminal" }
 percent-encoding = "2"
 portable-pty = "0.9"
-pulldown-cmark = "0.13"
-qrcode = { version = "0.15", default-features = false, features = ["std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
 ryu-js = "1"
 regex = "1"
@@ -62,8 +61,8 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 # System facts and per-process cmd/cwd/environ/exe/user only; no disks,
 # networks, components or user/group enumeration.
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup", "cache"] }
 ego-tree = "0.11"
 html5ever = "0.40"
 semver = "1"
@@ -73,7 +72,7 @@ serde_yaml = "0.9"
 sha1 = "0.11"
 sha2 = "0.11"
 subtle = "2"
-tar = "0.4"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -95,7 +94,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(not(unix))'.dependencies]
-jiff = "1"
+iana-time-zone = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

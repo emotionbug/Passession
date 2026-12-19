@@ -44,7 +44,7 @@ The earlier ARM64 Rust APK was signature/alignment-checked and installed as an i
 
 - `packaging/android/` — Gradle project (`settings.gradle.kts`, `app/build.gradle.kts`), launcher and notification icons (`res/`), `app/debug.keystore`, `version.properties`.
 - `packages/makepad/android/` — Makepad's Android Java (`dev.makepad.android.*`) based on Makepad commit `a1868e19d3bb955200957efb3c880791a43424eb`, the revision makepad-platform 1.0.0 was published from. Local changes include API 24–29 guards and the shared Editable-backed `MakepadInputConnection`: UTF-16 replacement ranges, selection and composition updates, session/revision fencing, full resynchronization on gaps, batch ownership, modifier-preserving composition and hardware insertion. The activity also keeps long-press coordinates within the current gesture and cancels long presses after scrolling starts. `PATCHES.diff` and `UPSTREAM.json` record the import baseline. Track subsequent changes in Git. The crate's JNI symbols require these exact classes; crates.io has no `cargo-makepad` for 1.0.0.
-- `packages/gui-platform/android/` — `AndroidManifest.xml` (launcher `sh.paseo.sessions.MainActivity`, which extends `MakepadActivity`; the `psess` VIEW filter on the `PsessLinkActivity` trampoline; Firebase messaging service; `PsessTailnetService`; FileProvider `sh.paseo.sessions.files`), the Java glue in `java/sh/paseo/sessions/`, `res/` (theme and FileProvider paths) and `platform.gradle.kts` (androidx.core and the Firebase BOM/messaging). The Gradle project compiles these directly; there is no second Gradle app or Makepad Java copy there.
+- `packages/gui-platform/android/` — `AndroidManifest.xml` (launcher `sh.paseo.sessions.MainActivity`, which extends `MakepadActivity`; Firebase messaging service; `PsessTailnetService`; FileProvider `sh.paseo.sessions.files`), the Java glue in `java/sh/paseo/sessions/`, `res/` (theme and FileProvider paths) and `platform.gradle.kts` (androidx.core and the Firebase BOM/messaging). The Gradle project compiles these directly; there is no second Gradle app or Makepad Java copy there.
 
 Native code reaches the Java glue by class and method name over JNI, so the release build never minifies.
 
@@ -94,23 +94,16 @@ therefore always equals the launcher's, and each entry point reaches the
 existing instance without a second window or task:
 
 - The launcher brings the existing task forward unchanged. A document picker,
-  share chooser, camera or permission dialog left open on top is still there,
+  share chooser or permission dialog left open on top is still there,
   and its result still arrives. The Embedded Tailscale notification returns to
   the app the same way.
-- `psess://` links go through `PsessLinkActivity`, an exported trampoline with
-  no UI (`Theme.NoDisplay`, `noHistory`, `excludeFromRecents`, empty
-  affinity). It accepts only a VIEW of scheme `psess`, forwards the link in an
-  extra with `NEW_TASK | SINGLE_TOP | CLEAR_TOP` and finishes. A link opened
-  from a browser therefore never creates `MainActivity` inside the browser's
-  task.
 - Notification taps (local notifications and FCM messages presented by the app)
-  use the same three flags and distinct request codes. FCM tray notifications
+  use `NEW_TASK | SINGLE_TOP | CLEAR_TOP` and distinct request codes. FCM tray notifications
   use the launch intent plus `CLEAR_TOP`. The existing instance receives the tap
   through `onNewIntent`.
 
-Links and notification taps navigate, so unlike the launcher they close a
-picker, chooser or camera that is open above `MainActivity` and cancel its
-result.
+Notification taps navigate, so unlike the launcher they close a picker or
+chooser that is open above `MainActivity` and cancel its result.
 
 Only the most recently created activity drives the native loop; a stale
 instance's lifecycle and surface callbacks are ignored. A configuration or
@@ -151,9 +144,7 @@ can lag by up to a minute. Returning to the app checks stale status immediately.
 
 ## Runtime permissions
 
-The app asks for runtime permissions only from in-context flows: camera when
-the QR scanner opens, notifications when a feature needs them. Nothing is
-requested at launch.
+The app asks for notification permission when a feature needs it, never at launch.
 
 Dismissing the first notification prompt with Back leaves **Allow** available.
 Interrupting a later prompt preserves the previous decision. A refusal is
@@ -164,7 +155,7 @@ changed in system settings or is restricted by policy is `blocked`.
 
 - `ACTION_APP_NOTIFICATION_SETTINGS` for notifications.
 - `ACTION_CHANNEL_NOTIFICATION_SETTINGS` for a channel that already exists.
-- `ACTION_APPLICATION_DETAILS_SETTINGS` for camera and the app.
+- `ACTION_APPLICATION_DETAILS_SETTINGS` for app details.
 - `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` for battery optimization.
 
 If a vendor build lacks the precise screen, the app details screen opens
@@ -207,10 +198,10 @@ The repository's `fastlane/metadata/android` store text and changelog tooling ar
 Start an isolated daemon on the development machine:
 
 ```sh
-PSESS_LISTEN=0.0.0.0:6768 cargo xtask dev daemon
+cargo xtask dev daemon
 ```
 
-Add its host address in the client. A standard Android AVD can reach the machine at `10.0.2.2:6768`; `localhost` inside the emulator means the emulator itself. A physical phone needs a reachable LAN/VPN address or encrypted relay. Use a password for any network-reachable daemon and avoid exposing the port beyond the intended network.
+For an Android emulator or USB-connected device, run `adb reverse tcp:6768 tcp:6768` and add `127.0.0.1:6768` as a direct host. Without the tunnel, a standard Android AVD reaches the development machine at `10.0.2.2:6768`; `localhost` means the emulator itself. For a physical phone over a network, set a password, bind the development daemon to its trusted LAN or VPN address and add that address and port in the app.
 
 An explicitly configured ADB reverse tunnel can instead forward the daemon port to the device's loopback. There is no Metro port to forward and no `EXPO_PUBLIC_*` endpoint baked into a JavaScript bundle. Select the host connection in the client.
 

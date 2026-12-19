@@ -13,7 +13,7 @@ rust-version = "1.100"
 
 [dependencies]
 psess-client = { path = "../psess/packages/client" }
-psess-protocol = { path = "../psess/packages/protocol" }
+psess-protocol = { path = "../psess/packages/protocol", default-features = false }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
@@ -80,4 +80,4 @@ async fn main() -> Result<()> {
 - [Agent](agents.zh-CN.md)：后续消息、标签、父子关系、结构化输出。
 - [会话与目录](workspaces.zh-CN.md)：本地目录、内部归属、终端。
 - [事件](events.zh-CN.md)：持有式订阅与历史修复。
-- [参考](reference.zh-CN.md)：认证、relay、SSH、协议 API。
+- [参考](reference.zh-CN.md)：认证、SSH、协议 API。

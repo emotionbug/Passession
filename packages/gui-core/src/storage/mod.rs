@@ -15,7 +15,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 
-use crate::{CoreError, ids::encode_component};
+use crate::{CoreError, host_config, ids::encode_component};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 
@@ -214,6 +214,21 @@ pub(crate) fn valid_config(config: &Value) -> bool {
     config["id"].is_string() && config["label"].is_string() && config["endpoint"].is_string()
 }
 
+/// Only validated alternatives may reach the connection selector. The caller has already
+/// admitted the selected config; never promote an alternative in its place.
+pub(crate) fn connections(config: &Value, extra: Option<&Value>) -> Vec<Value> {
+    let mut connections = vec![config.clone()];
+    for candidate in extra.and_then(Value::as_array).into_iter().flatten() {
+        if valid_config(candidate)
+            && !connections.iter().any(|c| c["id"] == candidate["id"])
+            && host_config::resolve(candidate).is_ok()
+        {
+            connections.push(candidate.clone());
+        }
+    }
+    connections
+}
+
 pub(crate) fn read_replica(
     paths: &Paths,
     server_id: &str,
@@ -322,13 +337,17 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
         }
         loaded.retained = retained;
         loaded.preferences = object(loaded.retained.get("preferences"));
-        let rows = array(loaded.retained.get("hosts"));
-        loaded.saved_hosts = host_records(&rows);
+        let rows = loaded.retained.get("hosts").and_then(Value::as_array);
         let mut invalid_rows = Vec::new();
-        for (index, row) in rows.into_iter().enumerate() {
-            let config = row["config"].clone();
-            if !valid_config(&config) {
+        for (index, row) in rows.into_iter().flatten().enumerate() {
+            let config = &row["config"];
+            if !valid_config(config) {
                 invalid_rows.push(index);
+                continue;
+            }
+            // Keep unsupported profiles out of both auto-connect and the merge base. A save
+            // must not treat skipping one as an instruction to delete its other connections.
+            if host_config::resolve(config).is_err() {
                 continue;
             }
             let server_id = row["serverId"]
@@ -337,14 +356,7 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
                 .or_else(|| config["id"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            let mut connections = vec![config.clone()];
-            for candidate in array(row.get("connections")) {
-                if valid_config(&candidate)
-                    && !connections.iter().any(|c| c["id"] == candidate["id"])
-                {
-                    connections.push(candidate);
-                }
-            }
+            let connections = connections(config, row.get("connections"));
             let (replica, replica_error) =
                 match read_replica(paths, &server_id, &mut loaded.written_files) {
                     Ok(replica) => (replica, None),
@@ -353,11 +365,13 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
             loaded.hosts.push(LoadedHost {
                 server_id,
                 origin_server_id: row["originServerId"].as_str().map(str::to_owned),
-                config,
+                config: config.clone(),
                 connections,
                 replica,
                 replica_error,
             });
+            let id = config["id"].as_str().unwrap_or_default().to_owned();
+            loaded.saved_hosts.insert(id, row.clone());
         }
         if !invalid_rows.is_empty() {
             loaded.writable = false;
@@ -541,7 +555,7 @@ fn merge_state(
     saved_preferences: &Map<String, Value>,
     saved_hosts: &Map<String, Value>,
 ) -> Result<Saved, CoreError> {
-    let latest = read_state(&paths.state())?;
+    let mut latest = read_state(&paths.state())?;
     if version(&latest) > 1 {
         return Err(CoreError::new(
             "STORAGE_NEWER",
@@ -549,9 +563,27 @@ fn merge_state(
             false,
         ));
     }
-    let latest_rows = array(latest.get("hosts"));
-    if latest_rows.iter().any(|row| !valid_config(&row["config"])) {
-        return Err(structure_error());
+    // An unsupported profile can share an id with a valid one. Preserve it verbatim,
+    // but never let it replace a direct row in the id-keyed three-way merge.
+    let mut latest_hosts = Map::new();
+    let mut skipped = Vec::new();
+    if let Some(Value::Array(rows)) = latest.remove("hosts") {
+        for row in rows {
+            let config = &row["config"];
+            if !valid_config(config) {
+                return Err(structure_error());
+            }
+            let id = config["id"].as_str().unwrap_or_default();
+            if saved_hosts
+                .get(id)
+                .is_some_and(|saved| saved["config"] == *config)
+                || host_config::resolve(config).is_ok()
+            {
+                latest_hosts.insert(id.to_owned(), row);
+            } else {
+                skipped.push(row);
+            }
+        }
     }
     let next_hosts = host_records(&snapshot.hosts);
     let merged_preferences = merge_changes(
@@ -559,7 +591,7 @@ fn merge_state(
         saved_preferences,
         &snapshot.preferences,
     );
-    let merged_hosts = merge_changes(&host_records(&latest_rows), saved_hosts, &next_hosts);
+    let merged_hosts = merge_changes(&latest_hosts, saved_hosts, &next_hosts);
     let mut routes: Vec<String> = array(latest.get("suppressedRoutes"))
         .into_iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
@@ -574,7 +606,13 @@ fn merge_state(
     merged.insert("preferences".into(), Value::Object(merged_preferences));
     merged.insert(
         "hosts".into(),
-        Value::Array(merged_hosts.into_iter().map(|(_, row)| row).collect()),
+        Value::Array(
+            merged_hosts
+                .into_iter()
+                .map(|(_, row)| row)
+                .chain(skipped)
+                .collect(),
+        ),
     );
     merged.insert("suppressedRoutes".into(), json!(routes));
     let encoded = serde_json::to_string(&Value::Object(merged))
@@ -757,6 +795,52 @@ mod tests {
             vec![json!({"projectId":"p"})],
         );
         assert_eq!(fs::read(paths.state()).unwrap(), original);
+    }
+
+    #[test]
+    fn unsupported_profiles_never_promote_alternatives_or_hide_direct_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        fs::create_dir_all(&paths.dir).unwrap();
+        let old = json!({"id":"old","label":"Old","endpoint":"relay://host/srv?key=old"});
+        let other = json!({"id":"other","label":"Other","endpoint":"ws://other.test/ws"});
+        let ignored = json!({"serverId":"srv","config":old,"connections":[old,other]});
+        let active = json!({
+            "id":"active","label":"Box","endpoint":"wss://box.test/ws","expectedServerId":"box"
+        });
+        let ssh = json!({"id":"ssh","label":"SSH","endpoint":"ssh://user@box.test"});
+        let stale = json!({"id":"ssh","label":"Old","endpoint":"wss://host/ws?r%6fle=clie%6et"});
+        let collision = json!({
+            "config":{"id":"active","label":"Old","endpoint":"ws://host/ws?serverId=srv"}
+        });
+        let state = json!({"version":1,"hosts":[
+            ignored,
+            {"serverId":"box","config":active,"connections":[active,stale,ssh,old]},
+            collision
+        ]});
+        fs::write(paths.state(), state.to_string()).unwrap();
+
+        let loaded = load(&paths);
+        assert!(loaded.writable && loaded.error.is_none());
+        assert_eq!(loaded.hosts.len(), 1);
+        let host = &loaded.hosts[0];
+        assert_eq!(host.config, active);
+        assert_eq!(host.connections, [active, ssh]);
+        let snapshot = StateSnapshot {
+            preferences: Map::new(),
+            hosts: vec![json!({
+                "serverId":"box","config":host.config,"connections":host.connections
+            })],
+            suppressed_routes: Vec::new(),
+        };
+        merge_state(&paths, snapshot, &loaded.preferences, &loaded.saved_hosts).unwrap();
+        let reloaded = load(&paths);
+        assert_eq!(reloaded.hosts.len(), 1);
+        assert_eq!(reloaded.hosts[0].connections, host.connections);
+        assert_eq!(reloaded.hosts[0].config, host.config);
+        let retained = reloaded.retained["hosts"].as_array().unwrap();
+        assert!(retained.contains(&ignored));
+        assert!(retained.contains(&collision));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use makepad_widgets::{Cx, Event};
 use psess_gui_core::CoreEvent;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,8 +32,10 @@ const PUSH_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// Events native code raises from any thread; drained on the GUI thread.
 #[derive(Debug, Clone)]
 pub(crate) enum MobileSignal {
-    /// An OS link (`psess://…`, pairing link) opened the app.
-    Link(String),
+    Agent {
+        server_id: String,
+        agent_id: String,
+    },
     /// A notification tap: (delivery identity, application data).
     NotificationTap(String, Map<String, Value>),
     /// Native sharing handed us private copies, not provider URI grants.
@@ -56,6 +58,17 @@ pub(crate) fn deliver(signal: MobileSignal) {
     makepad_widgets::SignalToUI::set_ui_signal();
 }
 
+/// Only agent navigation is accepted from the OS. No link can add a connection.
+pub(crate) fn open_agent_link(link: &str) -> bool {
+    let Some((server_id, agent_id)) = crate::deep_link::parse_agent_deep_link(link) else {
+        return false;
+    };
+    deliver(MobileSignal::Agent {
+        server_id,
+        agent_id,
+    });
+    true
+}
 #[derive(Default)]
 struct PushState {
     registration: PushRegistration,
@@ -84,8 +97,6 @@ impl PushState {
 struct Routing {
     ready: bool,
     pending: VecDeque<PlatformEvent>,
-    /// Links waiting for window readiness or sitting in Makepad's action queue.
-    queued_links: HashSet<String>,
 }
 
 impl Routing {
@@ -95,21 +106,12 @@ impl Routing {
     }
 
     fn route(&mut self, event: PlatformEvent) -> Option<PlatformEvent> {
-        if let PlatformEvent::ConnectionLink { url } = &event
-            && !self.queued_links.insert(url.clone())
-        {
-            return None;
-        }
         if self.ready {
             Some(event)
         } else {
             self.pending.push_back(event);
             None
         }
-    }
-
-    fn link_delivered(&mut self, url: &str) {
-        self.queued_links.remove(url);
     }
 }
 
@@ -194,8 +196,7 @@ pub(crate) fn start(cx: &mut Cx, shared: &Arc<Shared>, state: &mut PlatformState
         .await;
     });
     *shared.mobile.push_task.lock().unwrap() = Some(task.abort_handle());
-    // Links first (they do not depend on push provisioning), then a silent
-    // push sync. The permission is only asked from in-context GUI flows.
+    // Only prompt for permission from in-context GUI flows.
     request_notifications(shared, false, None);
 }
 
@@ -208,18 +209,6 @@ pub(crate) fn shutdown(shared: &Shared) {
         network_ios::stop();
         crate::ios::native::stop_services();
         crate::ios::stop_share_observer();
-    }
-}
-
-pub(crate) fn finish_event(shared: &Shared, event: &Event) {
-    if let Event::Actions(actions) = event {
-        for action in actions.iter() {
-            if let Some(PlatformAction::Event(PlatformEvent::ConnectionLink { url })) =
-                action.downcast_ref::<PlatformAction>()
-            {
-                shared.mobile.routing.lock().unwrap().link_delivered(url);
-            }
-        }
     }
 }
 
@@ -236,7 +225,17 @@ pub(crate) fn handle_event(
     let signals = std::mem::take(&mut *SIGNALS.lock().unwrap());
     for signal in signals {
         match signal {
-            MobileSignal::Link(url) => shared.mobile.route(PlatformEvent::ConnectionLink { url }),
+            MobileSignal::Agent {
+                server_id,
+                agent_id,
+            } => {
+                shared
+                    .mobile
+                    .route(PlatformEvent::Route(PlatformRoute::Agent {
+                        server_id,
+                        agent_id,
+                    }));
+            }
             MobileSignal::NotificationTap(id, data) => receive_tap(shared, id, data),
             MobileSignal::SharedImages(share) => {
                 shared.mobile.route(PlatformEvent::SharedImages(share));
@@ -659,27 +658,6 @@ mod tests {
         push.registered.insert("host".into(), "replacement".into());
         assert!(!push.registration_current("host", "token"));
         assert_eq!(push.registered["host"], "replacement");
-    }
-
-    #[test]
-    fn a_connection_link_is_deduplicated_only_until_gui_delivery() {
-        let url = "psess://pair#offer=example";
-        let link = || PlatformEvent::ConnectionLink { url: url.into() };
-        let mut routing = Routing::default();
-        assert!(routing.route(link()).is_none());
-        assert!(routing.route(link()).is_none());
-        assert_eq!(routing.window_ready().count(), 1);
-
-        // The startup queue has drained, but its posted action is still pending.
-        assert!(routing.route(link()).is_none());
-        routing.link_delivered(url);
-        assert!(matches!(
-            routing.route(link()),
-            Some(PlatformEvent::ConnectionLink { url: received }) if received == url
-        ));
-        assert!(routing.route(link()).is_none());
-        routing.link_delivered(url);
-        assert!(routing.route(link()).is_some());
     }
 
     #[tokio::test]

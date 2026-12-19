@@ -4,20 +4,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
-use tokio_util::sync::CancellationToken;
 
 use super::{
     AgentManager,
     receipts::{CreationAdmission, CreationGuard, CreationHooks, CreationInput},
-    storage::KeyLocks,
     wire::snapshot_payload,
 };
 use crate::providers::prompt;
-
-#[derive(Default)]
-pub(super) struct CreationState {
-    executions: KeyLocks,
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -58,15 +51,14 @@ impl AgentManager {
     /// The internal command accepts both source session and MCP command forms.
     /// Public wire-only restrictions are applied before resolving placement.
     pub async fn create(&self, actor: &Value, input: Value) -> Result<Value> {
-        self.create_command(actor, input, None, None).await
+        self.create_command(actor, input, None).await
     }
 
     async fn create_command(
         &self,
         actor: &Value,
         input: Value,
-        mut receipt: Option<&mut CreationGuard>,
-        cancel: Option<&CancellationToken>,
+        receipt: Option<&mut CreationGuard>,
     ) -> Result<Value> {
         if wants_worktree(&input["worktree"]) {
             return Err(crate::projects::unsupported_worktrees());
@@ -176,123 +168,193 @@ impl AgentManager {
             labels.remove("paseo.parent-server-id");
         }
         let caller_workspace = parent.as_ref().and_then(|p| text(p, "workspaceId"));
-        let mut created_agent = None;
-        let operation = async {
-            require_active(cancel)?;
-            let mut naming_context = None;
-            let workspace_id = if let Some(id) = text(&input,"workspaceId") {
-                let workspace = app.projects.workspace(id).await?.filter(|w| w.get("archivedAt").is_none_or(Value::is_null)).with_context(|| format!("Workspace {id} not found"))?;
-                if !is_mcp || (requested.is_none() && parent.is_none()) { cwd = PathBuf::from(required(&workspace,"cwd")?); }
-                id.to_owned()
-            } else if let Some(parent) = parent.as_ref().filter(|_| requested.is_none()) {
-                let id = text(parent,"workspaceId").with_context(|| format!("Caller agent {} has no workspace",caller_id.unwrap_or_default()))?;
-                cwd = PathBuf::from(required(parent,"cwd")?);
-                id.to_owned()
-            } else {
-                require_directory(&cwd).await?;
-                let first_context = input.get("firstAgentContext").cloned().unwrap_or_else(|| {
-                    let mut value = json!({"prompt":initial_prompt});
-                    copy_as(&input, "attachments", &mut value, "attachments");
-                    value
-                });
-                let workspace = if public && input.get("background").is_some() {
-                    let mut request = json!({"source":{"kind":"directory","path":cwd},"background":input["background"]});
-                    request["firstAgentContext"] = first_context;
-                    app.projects.create_workspace(&request).await?
-                } else {
-                    let workspace = app.projects.ensure_workspace_for_create(&cwd,&first_context,caller_workspace).await?;
-                    naming_context = Some(first_context);
-                    workspace
-                };
-                required(&workspace,"workspaceId")?.to_owned()
-            };
+        let mut naming_context = None;
+        let workspace_id = if let Some(id) = text(&input, "workspaceId") {
+            let workspace = app
+                .projects
+                .workspace(id)
+                .await?
+                .filter(|w| w.get("archivedAt").is_none_or(Value::is_null))
+                .with_context(|| format!("Workspace {id} not found"))?;
+            if !is_mcp || (requested.is_none() && parent.is_none()) {
+                cwd = PathBuf::from(required(&workspace, "cwd")?);
+            }
+            id.to_owned()
+        } else if let Some(parent) = parent.as_ref().filter(|_| requested.is_none()) {
+            let id = text(parent, "workspaceId").with_context(|| {
+                format!(
+                    "Caller agent {} has no workspace",
+                    caller_id.unwrap_or_default()
+                )
+            })?;
+            cwd = PathBuf::from(required(parent, "cwd")?);
+            id.to_owned()
+        } else {
             require_directory(&cwd).await?;
-            config["cwd"] = json!(cwd);
-            let requested_mode = if is_mcp { input.get("mode").or_else(|| config.get("modeId")) } else { config.get("modeId") }.cloned();
-            let features = if is_mcp { input.get("features").or_else(|| config.get("featureValues")) } else { config.get("featureValues") }.cloned();
-            let resolved = self.resolve_creation_config(&config, requested_mode, features, if is_mcp { parent.as_ref() } else { None }, input["unattended"] == true).await?;
-            config.as_object_mut().unwrap().remove("modeId");
-            merge_value(&mut config,&resolved);
-            let mut options = json!({"workspaceId":workspace_id,"labels":labels});
-            for key in ["env","owner","persistSession"] { copy_as(&input,key,&mut options,key); }
-            if let Some(owner) = input.get("owner").filter(|owner| !owner.is_null())
-                && actor["kind"] != "system" && actor["kind"] != "owner" && actor != owner {
-                    bail!("Agent owner does not match authenticated owner");
-                }
-            if config["internal"] == true { options["persistSession"] = json!(false); }
-            if !is_mcp {
-                options["initialPrompt"] = json!(initial_prompt);
-                options["initialTitle"] = json!(initial_title);
-            }
-            require_active(cancel)?;
-            let snapshot = self.create_session(config.take(),text(&input,"agentId").map(str::to_owned),options).await?;
-            let id = required(&snapshot,"id")?.to_owned();
-            created_agent = Some(id.clone());
-            let prompt = if is_mcp { json!(initial_prompt) } else { prompt::build(initial_prompt,array(&input,"images"),array(&input,"attachments")) };
-            let has_prompt = prompt.as_str().is_some_and(|s| !s.is_empty()) || prompt.as_array().is_some_and(|blocks| !blocks.is_empty());
-            if let Some(receipt) = receipt.as_deref_mut() { receipt.agent_ready(snapshot_payload(&snapshot),has_prompt).await?; }
-            require_active(cancel)?;
-            let notification = if is_mcp && input["notifyOnFinish"] == true && has_prompt {
-                if let Some(caller) = caller_id {
-                    Some(self.register_finish_subscription(json!({"childAgentId":id,"callerAgentId":caller,"requireParentOwnership":input["detached"] != true,"delegationId":delegation}),true).await?)
-                } else { None }
-            } else { None };
-            let archive_events = (input["autoArchive"] == true).then(|| self.subscribe_events());
-            let mut live_snapshot = None;
-            let mut started = false;
-            let mut prompt_error = Value::Null;
-            if has_prompt {
-                let mut send = json!({"clearPendingPermissions":true,"notifyOnFinish":false,"initialPrompt":true});
-                send["prompt"] = prompt;
-                copy_as(&input, "delegationId", &mut send, "delegationId");
-                if let Some(delegation) = &delegation {
-                    send["delegationId"] = json!(delegation);
-                    send["delegatingAgentId"] = json!(caller_id);
-                }
-                let mut run_options = json!({});
-                for key in ["outputSchema","clientMessageId"] { copy_as(&input,key,&mut run_options,key); }
-                send["runOptions"] = run_options;
-                if let Some(source) = input.get("source") { send["source"] = source.clone(); }
-                else if let Some(parent) = caller_id { send["source"] = json!({"kind":"agent-message","agentId":parent}); }
-                let failure = if is_mcp { text(&input,"promptFailure").unwrap_or("log") } else { "return-error" };
-                match self.send_immediate(actor,&id,send).await {
-                    Ok(_) => {
-                        started = true;
-                        live_snapshot = self.agent_snapshot(&id).await?;
-                    }
-                    Err(error) if failure == "throw" => {
-                        if let Some(notification) = notification { notification.reject().await?; }
-                        return Err(error);
-                    }
-                    Err(error) if failure == "return-error" => {
-                        prompt_error = json!(error.to_string());
-                        live_snapshot = self.agent_snapshot(&id).await?;
-                    }
-                    Err(error) => tracing::error!(agent_id = %id, ?error, "Failed to run initial prompt"),
-                }
-            }
-            if let Some(notification) = notification { notification.accept().await?; }
-            if let Some(events) = archive_events {
-                self.archive_after_creation_turn(id.clone(),events)?;
-            }
-            require_active(cancel)?;
-            // Directory workspaces minted for this agent are named from the first prompt even
-            // when that prompt fails to start; the prompt text, not the turn, seeds the name.
-            if let Some(context) = naming_context && !initial_prompt.is_empty() {
-                app.projects.schedule_directory_auto_name(&workspace_id,&context).await?;
-            }
-            let mut result = json!({"initialPromptStarted":started,"initialPromptError":prompt_error});
-            result["liveSnapshot"] = live_snapshot.unwrap_or_else(|| snapshot.clone());
-            result["snapshot"] = snapshot;
-            Ok::<_,anyhow::Error>(result)
-        }.await;
-        // Hub failures, unlike ordinary first-turn failures, revoke only resources
-        // created by this invocation. Replayed executions never enter this branch.
-        if operation.is_err() && cancel.is_some() {
-            self.cleanup_creation(actor, created_agent.as_deref())
+            let first_context = input.get("firstAgentContext").cloned().unwrap_or_else(|| {
+                let mut value = json!({"prompt":initial_prompt});
+                copy_as(&input, "attachments", &mut value, "attachments");
+                value
+            });
+            let workspace = if public && input.get("background").is_some() {
+                let mut request = json!({"source":{"kind":"directory","path":cwd},"background":input["background"]});
+                request["firstAgentContext"] = first_context;
+                app.projects.create_workspace(&request).await?
+            } else {
+                let workspace = app
+                    .projects
+                    .ensure_workspace_for_create(&cwd, &first_context, caller_workspace)
+                    .await?;
+                naming_context = Some(first_context);
+                workspace
+            };
+            required(&workspace, "workspaceId")?.to_owned()
+        };
+        require_directory(&cwd).await?;
+        config["cwd"] = json!(cwd);
+        let requested_mode = if is_mcp {
+            input.get("mode").or_else(|| config.get("modeId"))
+        } else {
+            config.get("modeId")
+        }
+        .cloned();
+        let features = if is_mcp {
+            input
+                .get("features")
+                .or_else(|| config.get("featureValues"))
+        } else {
+            config.get("featureValues")
+        }
+        .cloned();
+        let resolved = self
+            .resolve_creation_config(
+                &config,
+                requested_mode,
+                features,
+                if is_mcp { parent.as_ref() } else { None },
+                input["unattended"] == true,
+            )
+            .await?;
+        config.as_object_mut().unwrap().remove("modeId");
+        merge_value(&mut config, &resolved);
+        let mut options = json!({"workspaceId":workspace_id,"labels":labels});
+        for key in ["env", "owner", "persistSession"] {
+            copy_as(&input, key, &mut options, key);
+        }
+        if let Some(owner) = input.get("owner").filter(|owner| !owner.is_null())
+            && actor["kind"] != "system"
+            && actor["kind"] != "owner"
+            && actor != owner
+        {
+            bail!("Agent owner does not match authenticated owner");
+        }
+        if config["internal"] == true {
+            options["persistSession"] = json!(false);
+        }
+        if !is_mcp {
+            options["initialPrompt"] = json!(initial_prompt);
+            options["initialTitle"] = json!(initial_title);
+        }
+        let snapshot = self
+            .create_session(
+                config.take(),
+                text(&input, "agentId").map(str::to_owned),
+                options,
+            )
+            .await?;
+        let id = required(&snapshot, "id")?.to_owned();
+        let prompt = if is_mcp {
+            json!(initial_prompt)
+        } else {
+            prompt::build(
+                initial_prompt,
+                array(&input, "images"),
+                array(&input, "attachments"),
+            )
+        };
+        let has_prompt = prompt.as_str().is_some_and(|s| !s.is_empty())
+            || prompt.as_array().is_some_and(|blocks| !blocks.is_empty());
+        if let Some(receipt) = receipt {
+            receipt
+                .agent_ready(snapshot_payload(&snapshot), has_prompt)
                 .await?;
         }
-        operation
+        let notification = if is_mcp && input["notifyOnFinish"] == true && has_prompt {
+            if let Some(caller) = caller_id {
+                Some(self.register_finish_subscription(json!({"childAgentId":id,"callerAgentId":caller,"requireParentOwnership":input["detached"] != true,"delegationId":delegation}),true).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let archive_events = (input["autoArchive"] == true).then(|| self.subscribe_events());
+        let mut live_snapshot = None;
+        let mut started = false;
+        let mut prompt_error = Value::Null;
+        if has_prompt {
+            let mut send =
+                json!({"clearPendingPermissions":true,"notifyOnFinish":false,"initialPrompt":true});
+            send["prompt"] = prompt;
+            copy_as(&input, "delegationId", &mut send, "delegationId");
+            if let Some(delegation) = &delegation {
+                send["delegationId"] = json!(delegation);
+                send["delegatingAgentId"] = json!(caller_id);
+            }
+            let mut run_options = json!({});
+            for key in ["outputSchema", "clientMessageId"] {
+                copy_as(&input, key, &mut run_options, key);
+            }
+            send["runOptions"] = run_options;
+            if let Some(source) = input.get("source") {
+                send["source"] = source.clone();
+            } else if let Some(parent) = caller_id {
+                send["source"] = json!({"kind":"agent-message","agentId":parent});
+            }
+            let failure = if is_mcp {
+                text(&input, "promptFailure").unwrap_or("log")
+            } else {
+                "return-error"
+            };
+            match self.send_immediate(actor, &id, send).await {
+                Ok(_) => {
+                    started = true;
+                    live_snapshot = self.agent_snapshot(&id).await?;
+                }
+                Err(error) if failure == "throw" => {
+                    if let Some(notification) = notification {
+                        notification.reject().await?;
+                    }
+                    return Err(error);
+                }
+                Err(error) if failure == "return-error" => {
+                    prompt_error = json!(error.to_string());
+                    live_snapshot = self.agent_snapshot(&id).await?;
+                }
+                Err(error) => {
+                    tracing::error!(agent_id = %id, ?error, "Failed to run initial prompt")
+                }
+            }
+        }
+        if let Some(notification) = notification {
+            notification.accept().await?;
+        }
+        if let Some(events) = archive_events {
+            self.archive_after_creation_turn(id.clone(), events)?;
+        }
+        // Directory workspaces minted for this agent are named from the first prompt even
+        // when that prompt fails to start; the prompt text, not the turn, seeds the name.
+        if let Some(context) = naming_context
+            && !initial_prompt.is_empty()
+        {
+            app.projects
+                .schedule_directory_auto_name(&workspace_id, &context)
+                .await?;
+        }
+        let mut result = json!({"initialPromptStarted":started,"initialPromptError":prompt_error});
+        result["liveSnapshot"] = live_snapshot.unwrap_or_else(|| snapshot.clone());
+        result["snapshot"] = snapshot;
+        Ok(result)
     }
 
     async fn resolve_creation_config(
@@ -337,193 +399,6 @@ impl AgentManager {
         app.providers.resolve_create_config(&request).await
     }
 
-    pub async fn hub_validate(&self, input: &Value) -> Result<Value> {
-        let app = self.app()?;
-        let name = required(input, "provider")?;
-        if app.providers.definition(name).is_none() {
-            return Ok(
-                json!([{"path":["provider"],"message":format!("Provider '{name}' is not configured")}]),
-            );
-        }
-        let catalog = app.providers.catalog(name, None, true).await?;
-        if catalog["enabled"] == false {
-            return Ok(
-                json!([{"path":["provider"],"message":format!("Provider '{name}' is disabled")}]),
-            );
-        }
-        if catalog["status"] != "ready" {
-            let message = if catalog["status"] == "error" {
-                text(&catalog, "error")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Provider '{name}' is not available"))
-            } else {
-                format!("Provider '{name}' is not available")
-            };
-            return Ok(json!([{"path":["provider"],"message":message}]));
-        }
-        let models = || {
-            array(&catalog, "models")
-                .iter()
-                .filter(|model| model["isSelectable"] != false)
-        };
-        let requested_model = text(input, "model").filter(|model| !model.is_empty());
-        let selected = match requested_model {
-            Some(requested) => models().find(|model| {
-                text(model, "id") == Some(requested)
-                    || array(model, "aliases")
-                        .iter()
-                        .any(|alias| alias.as_str() == Some(requested))
-            }),
-            None => models()
-                .find(|model| model["isDefault"] == true)
-                .or_else(|| models().next()),
-        };
-        let mut issues = Vec::new();
-        if let Some(model) = requested_model.filter(|_| selected.is_none()) {
-            issues.push(issue(
-                "model",
-                format!("Model '{model}' is not available for provider '{name}'"),
-            ));
-        }
-        if let Some(mode) = text(input, "modeId").filter(|mode| {
-            !mode.is_empty()
-                && !array(&catalog, "modes")
-                    .iter()
-                    .any(|candidate| text(candidate, "id") == Some(*mode))
-        }) {
-            issues.push(issue(
-                "modeId",
-                format!("Mode '{mode}' is not available for provider '{name}'"),
-            ));
-        }
-        if let Some(thinking) = text(input, "thinkingOptionId").filter(|option| {
-            !option.is_empty()
-                && !selected.is_some_and(|model| {
-                    array(model, "thinkingOptions")
-                        .iter()
-                        .any(|candidate| text(candidate, "id") == Some(*option))
-                })
-        }) {
-            issues.push(issue(
-                "thinkingOptionId",
-                format!("Thinking option '{thinking}' is not available for provider '{name}'"),
-            ));
-        }
-        Ok(Value::Array(issues))
-    }
-
-    pub async fn find_owned_execution(
-        &self,
-        daemon_id: &str,
-        execution_id: &str,
-    ) -> Result<Option<Value>> {
-        let key = serde_json::to_string(&(daemon_id, execution_id))?;
-        let _lock = self.creation_state.executions.lock(&key).await;
-        self.owned_execution(
-            &json!({"kind":"daemon","daemonId":daemon_id,"executionId":execution_id}),
-        )
-        .await
-    }
-
-    async fn owned_execution(&self, owner: &Value) -> Result<Option<Value>> {
-        let Some(record) = self.storage()?.find_by_daemon_execution(owner).await? else {
-            return Ok(None);
-        };
-        let id = required(&record, "id")?;
-        if text(&record, "workspaceId").is_none() {
-            bail!("Hub execution agent {id} has no workspaceId");
-        }
-        Ok(Some(self.agent_snapshot(id).await?.unwrap_or(record)))
-    }
-
-    pub async fn hub_create(
-        &self,
-        input: &Value,
-        owner: &Value,
-        cancel: CancellationToken,
-    ) -> Result<Value> {
-        for key in ["executionId", "prompt", "cwd"] {
-            if required(input, key)?.trim().is_empty() {
-                bail!("Hub agent {key} cannot be blank");
-            }
-        }
-        if !Path::new(required(input, "cwd")?).is_absolute() {
-            bail!("Hub agent cwd must be absolute");
-        }
-        let daemon_id = required(owner, "daemonId")?;
-        let execution_id = required(owner, "executionId")?;
-        if owner["kind"] != "daemon" || text(input, "executionId") != Some(execution_id) {
-            bail!("Hub execution owner does not match request");
-        }
-        let key = serde_json::to_string(&(daemon_id, execution_id))?;
-        let _lock = self.creation_state.executions.lock(&key).await;
-        require_active(Some(&cancel))?;
-        if let Some(agent) = self.owned_execution(owner).await? {
-            require_active(Some(&cancel))?;
-            let mut projected = snapshot_payload(&agent);
-            if agent["_live"] == false {
-                projected["status"] = json!("closed");
-            }
-            return Ok(json!({"executionId":execution_id,"agent":projected,"created":false}));
-        }
-        if input["mcpServers"].get("psess").is_some() {
-            bail!("Hub execution MCP server name \"psess\" is reserved by the daemon");
-        }
-        for grant in array(&input["toolPolicy"], "preapproved") {
-            let server = required(grant, "server")?;
-            if input["mcpServers"].get(server).is_none() {
-                bail!(
-                    "Hub tool preapproval '{}.{}' requires MCP server '{}' in the same create request",
-                    server,
-                    required(grant, "tool")?,
-                    server
-                );
-            }
-        }
-        let mut config = json!({});
-        for field in ["model", "mcpServers", "providerOptions", "toolPolicy"] {
-            copy_as(input, field, &mut config, field);
-        }
-        let mut command = json!({"kind":"mcp","provider":input["provider"],"cwd":input["cwd"],"title":input["prompt"],"initialPrompt":input["prompt"],"promptFailure":"throw","notifyOnFinish":false,"owner":owner,"config":config});
-        for (from, to) in [
-            ("modeId", "mode"),
-            ("thinkingOptionId", "thinking"),
-            ("featureValues", "features"),
-            ("env", "env"),
-            ("worktree", "worktree"),
-        ] {
-            copy_as(input, from, &mut command, to);
-        }
-        let result = self
-            .create_command(owner, command, None, Some(&cancel))
-            .await?;
-        Ok(
-            json!({"executionId":execution_id,"agent":snapshot_payload(&result["liveSnapshot"]),"created":true}),
-        )
-    }
-
-    pub async fn hub_cleanup_created(&self, created: &Value, owner: &Value) -> Result<()> {
-        if created["created"] != true {
-            return Ok(());
-        }
-        let id = required(&created["agent"], "id")?;
-        let key = serde_json::to_string(&(
-            required(owner, "daemonId")?,
-            required(owner, "executionId")?,
-        ))?;
-        let _lock = self.creation_state.executions.lock(&key).await;
-        if let Some(agent) = self.agent_snapshot(id).await? {
-            if agent["owner"] != *owner {
-                bail!("Hub execution owner does not match created agent");
-            }
-        } else if let Some(agent) = self.storage()?.get(id).await?
-            && agent["owner"] != *owner
-        {
-            bail!("Hub execution owner does not match created agent");
-        }
-        self.cleanup_creation(owner, Some(id)).await
-    }
-
     fn archive_after_creation_turn(
         &self,
         id: String,
@@ -563,26 +438,6 @@ impl AgentManager {
             }
         });
         Ok(())
-    }
-
-    async fn cleanup_creation(&self, actor: &Value, agent_id: Option<&str>) -> Result<()> {
-        let mut failure = None;
-        if let Some(id) = agent_id {
-            if let Err(error) = self.control(actor, id, "delete", json!({})).await {
-                failure = Some(error);
-            }
-            if let Err(error) = self.storage()?.remove(id).await
-                && failure.is_none()
-            {
-                failure = Some(error);
-            }
-            self.publications.remove(id);
-        }
-        if let Some(error) = failure {
-            Err(error)
-        } else {
-            Ok(())
-        }
     }
 
     pub fn subscribe_creation_events(&self) -> broadcast::Receiver<Value> {
@@ -716,7 +571,7 @@ impl AgentManager {
                     command["type"] = json!("create_agent_request");
                 }
                 let result = self
-                    .create_command(actor, command, Some(&mut guard), None)
+                    .create_command(actor, command, Some(&mut guard))
                     .await?;
                 if result["initialPromptStarted"] == true {
                     guard
@@ -813,9 +668,6 @@ fn merge_object(target: &mut Map<String, Value>, value: Option<&Value>) {
 fn merge_value(target: &mut Value, source: &Value) {
     merge_object(target.as_object_mut().unwrap(), Some(source));
 }
-fn issue(field: &str, message: String) -> Value {
-    json!({"path":[field],"message":message})
-}
 /// Validate retained public placement fields without reinterpreting retired isolation.
 fn validate_public_intent(input: &Value) -> Result<()> {
     if wants_worktree(&input["worktree"]) {
@@ -843,12 +695,6 @@ fn has_initial_prompt(input: &Value) -> bool {
     text(input, "initialPrompt").is_some_and(|s| !s.trim().is_empty())
         || !array(input, "images").is_empty()
         || !array(input, "attachments").is_empty()
-}
-fn require_active(cancel: Option<&CancellationToken>) -> Result<()> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        bail!("Hub relationship authority is no longer active");
-    }
-    Ok(())
 }
 async fn require_directory(path: &Path) -> Result<()> {
     if !tokio::fs::metadata(path)

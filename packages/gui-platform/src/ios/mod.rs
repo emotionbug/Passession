@@ -1,6 +1,6 @@
 //! iOS integration (original ios/Runner AppDelegate, PsessPushEnvironmentPlugin,
-//! flutter_local_notifications/firebase_messaging iOS paths, mobile_scanner's
-//! permission handling, file_selector/share_plus/pasteboard iOS). Delegate
+//! flutter_local_notifications/firebase_messaging iOS paths,
+//! file_selector/share_plus/pasteboard iOS). Delegate
 //! methods are added to Makepad's `NSAppDelegate`; UIKit work runs on the main
 //! queue, which is Makepad's GUI thread.
 
@@ -40,12 +40,7 @@ fn finish_token(result: Result<String, PlatformError>) {
 
 extern "C" fn open_url(_this: &AnyObject, _sel: Sel, _app: Id, url: Id, _options: Id) -> Bool {
     let text: Option<String> = unsafe { rust_string(msg_send![url, absoluteString]) };
-    if let Some(text) = text {
-        // Parsing and approval belong to the existing host dialog.
-        deliver(MobileSignal::Link(text));
-        return Bool::YES;
-    }
-    Bool::NO
+    Bool::new(text.as_deref().is_some_and(crate::mobile::open_agent_link))
 }
 
 extern "C" fn did_register(_this: &AnyObject, _sel: Sel, _app: Id, token: Id) {

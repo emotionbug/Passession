@@ -1,24 +1,24 @@
 use crate::{HighlightStyle, HighlightToken, Language, Parser, get_language_for_file};
-use arborium::advanced::{GrammarConfig, Span};
+#[cfg(any(feature = "javascript", feature = "markdown"))]
+use arborium::advanced::GrammarConfig;
+#[cfg(feature = "parser")]
+use arborium::advanced::Span;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::{
-    cell::RefCell,
-    cmp::Reverse,
-    collections::BTreeSet,
-    fmt,
-    num::NonZeroUsize,
-    ops::Range,
-    sync::{Arc, LazyLock},
-    task::Poll,
-};
+use std::{cell::RefCell, fmt, num::NonZeroUsize, ops::Range, sync::Arc, task::Poll};
+#[cfg(feature = "parser")]
+use std::{cmp::Reverse, collections::BTreeSet, sync::LazyLock};
 
 #[derive(Debug)]
 pub enum Error {
     Grammar(String),
+    #[cfg(feature = "parser")]
     Highlight(arborium::Error),
     InputTooLarge,
-    InvalidParserRange { start: usize, end: usize },
+    InvalidParserRange {
+        start: usize,
+        end: usize,
+    },
     Worker(std::io::Error),
     WorkerDisconnected,
 }
@@ -27,6 +27,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Grammar(message) => write!(f, "cannot initialize syntax grammar: {message}"),
+            #[cfg(feature = "parser")]
             Self::Highlight(error) => error.fmt(f),
             Self::InputTooLarge => {
                 f.write_str("source exceeds the native parser's 32-bit byte range")
@@ -42,18 +43,21 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(feature = "parser")]
             Self::Highlight(error) => Some(error),
             Self::Worker(error) => Some(error),
             _ => None,
         }
     }
 }
+#[cfg(feature = "parser")]
 impl From<arborium::Error> for Error {
     fn from(error: arborium::Error) -> Self {
         Self::Highlight(error)
     }
 }
 
+#[cfg(any(feature = "javascript", feature = "markdown"))]
 fn register(
     store: &arborium::GrammarStore,
     name: &str,
@@ -73,9 +77,11 @@ fn register(
     Ok(())
 }
 
+#[cfg(feature = "parser")]
 fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
     static STORE: LazyLock<Result<Arc<arborium::GrammarStore>, String>> = LazyLock::new(|| {
         let store = Arc::new(arborium::GrammarStore::new());
+        #[cfg(feature = "javascript")]
         for (name, language, highlights, injections, locals) in [
             (
                 "javascript",
@@ -103,6 +109,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
         }
         // Preserve interpolation openers even when Vue's raw-text scanner
         // recovers through an embedded JavaScript string as malformed HTML.
+        #[cfg(feature = "web")]
         register(
             &store,
             "vue",
@@ -115,6 +122,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             arborium::lang_vue::INJECTIONS_QUERY,
             arborium::lang_vue::LOCALS_QUERY,
         )?;
+        #[cfg(feature = "web")]
         register(
             &store,
             "astro",
@@ -125,6 +133,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
         )?;
         // The block-only grammar cannot highlight links, inline code or embedded
         // HTML. Register both upstream Markdown grammars for nested injections.
+        #[cfg(feature = "markdown")]
         register(
             &store,
             "markdown",
@@ -133,6 +142,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             tree_sitter_md::INJECTION_QUERY_BLOCK,
             "",
         )?;
+        #[cfg(feature = "markdown")]
         register(
             &store,
             "markdown_inline",
@@ -142,6 +152,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             "",
         )?;
         // Keep CSS selectors distinct from property declarations, as in PSESS.
+        #[cfg(feature = "web")]
         register(
             &store,
             "css",
@@ -151,6 +162,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             arborium::lang_css::INJECTIONS_QUERY,
             arborium::lang_css::LOCALS_QUERY,
         )?;
+        #[cfg(feature = "web")]
         register(
             &store,
             "scss",
@@ -174,10 +186,11 @@ pub fn get_parser_for_file(filename: &str) -> Result<Option<Arc<Parser>>, Error>
     let Some(language) = get_language_for_file(filename) else {
         return Ok(None);
     };
-    store()?
-        .get(language.grammar_name())
-        .map(Some)
-        .ok_or_else(|| Error::Grammar(language.name().into()))
+    #[cfg(feature = "parser")]
+    if let Some(parser) = store()?.get(language.grammar_name()) {
+        return Ok(Some(parser));
+    }
+    Err(Error::Grammar(language.name().into()))
 }
 
 /// A non-overlapping half-open UTF-8 byte range; plain regions have no style.
@@ -189,12 +202,14 @@ pub struct StyledRange {
 
 /// Reusable native parser context with a shared, lazily compiled grammar cache.
 pub struct Highlighter {
+    #[cfg(feature = "parser")]
     inner: arborium::Highlighter,
 }
 
 impl Highlighter {
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
+            #[cfg(feature = "parser")]
             inner: arborium::Highlighter::with_store_and_config(
                 store()?,
                 arborium::Config {
@@ -208,25 +223,39 @@ impl Highlighter {
     /// A separate parser context that shares already-compiled grammar queries.
     pub fn fork(&self) -> Self {
         Self {
+            #[cfg(feature = "parser")]
             inner: self.inner.fork(),
         }
     }
 
-    /// Highlight an explicitly selected language. This does not fall back to text.
+    /// Omitted language packs yield plain text; enabled parser errors propagate.
     pub fn highlight_spans(
         &mut self,
         code: &str,
         language: Language,
     ) -> Result<Vec<StyledRange>, Error> {
-        if code.len() > u32::MAX as usize {
-            return Err(Error::InputTooLarge);
+        #[cfg(feature = "parser")]
+        if language.enabled() {
+            if code.len() > u32::MAX as usize {
+                return Err(Error::InputTooLarge);
+            }
+            let spans = match language {
+                #[cfg(feature = "web")]
+                Language::Vue => crate::vue::highlight(&mut self.inner, code)?,
+                _ => self.inner.highlight_spans(language.grammar_name(), code)?,
+            };
+            return flatten(code, spans);
         }
-        let spans = if language == Language::Vue {
-            crate::vue::highlight(&mut self.inner, code)?
+        #[cfg(not(feature = "parser"))]
+        let _ = language;
+        Ok(if code.is_empty() {
+            Vec::new()
         } else {
-            self.inner.highlight_spans(language.grammar_name(), code)?
-        };
-        flatten(code, spans)
+            vec![StyledRange {
+                range: 0..code.len(),
+                style: None,
+            }]
+        })
     }
 
     pub fn highlight_code<'a>(
@@ -252,10 +281,7 @@ impl Highlighter {
     fn ranges_for_file(&mut self, code: &str, filename: &str) -> Result<Vec<StyledRange>, Error> {
         match get_language_for_file(filename) {
             Some(language) => self.highlight_spans(code, language),
-            None => Ok(vec![StyledRange {
-                range: 0..code.len(),
-                style: None,
-            }]),
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -286,6 +312,7 @@ pub fn highlight_line<'a>(code: &'a str, filename: &str) -> Result<Vec<Highlight
 // Sweep parser spans rather than allocating a style entry per byte. Later-starting,
 // shorter (inner) spans win; equal ranges prefer later query patterns. The final
 // index breaks ties in favor of injected captures, which the engine appends last.
+#[cfg(feature = "parser")]
 fn flatten(code: &str, spans: Vec<Span>) -> Result<Vec<StyledRange>, Error> {
     let mut events = Vec::with_capacity(spans.len() * 2);
     let styles: Vec<_> = spans
@@ -327,6 +354,7 @@ fn flatten(code: &str, spans: Vec<Span>) -> Result<Vec<StyledRange>, Error> {
     Ok(result)
 }
 
+#[cfg(feature = "parser")]
 fn append_range(ranges: &mut Vec<StyledRange>, range: Range<usize>, style: Option<HighlightStyle>) {
     if range.is_empty() {
         return;

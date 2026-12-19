@@ -261,7 +261,11 @@ fn handle_event(kind: &str, mut payload: Value) {
             .to_owned()
     };
     match kind {
-        "link" => deliver(MobileSignal::Link(text("url"))),
+        "link" => {
+            if let Some(url) = payload.get("url").and_then(Value::as_str) {
+                crate::mobile::open_agent_link(url);
+            }
+        }
         "sharedImages" => deliver(MobileSignal::SharedImages(shared_images(&payload))),
         "notificationTap" => {
             let id = text("id");

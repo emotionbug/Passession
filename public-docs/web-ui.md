@@ -8,7 +8,7 @@ category: Getting started
 
 # Native clients and self-hosting
 
-The Rust daemon does **not** bundle or serve a product web client. The native clients are Rust (Makepad) applications for Linux, macOS, Windows, Android and iOS. The documentation website is separate from the application.
+The optional browser UI is disabled by default. The native clients are Rust (Makepad) applications for Linux, macOS, Windows, Android and iOS. The documentation website is separate from the application.
 
 Do not enable `features.webUi`, set `PSESS_WEB_UI_ENABLED`, or look for an app at `http://localhost:6767/` as an installation step. These former instructions do not create a native client. The HTTP/WebSocket API, MCP and project service proxy remain daemon functions; their existence does not imply a browser UI.
 
@@ -28,7 +28,7 @@ Configuration and history remain under `PSESS_HOME` (default `~/.psess`), or exp
 
 ## Connect safely
 
-Add the daemon as a host in the native client. Use the optional encrypted relay, a trusted VPN, or a secured direct connection. Set authentication before exposing a daemon port. TLS/reverse proxies must forward WebSocket upgrades and preserve the intended host/scheme; password authentication alone does not encrypt traffic.
+Add the daemon as a host in the native client. Use SSH from desktop, a trusted VPN, or WSS. Set authentication before exposing a daemon port. TLS/reverse proxies must forward WebSocket upgrades and preserve the intended host/scheme; password authentication alone does not encrypt traffic.
 
 See [connectivity](/docs/connectivity), [configuration](/docs/configuration), [security](/docs/security), and [Docker](/docs/docker) for the daemon's network and persistence boundaries. A Docker instance is daemon-only, not a self-hosted browser app.
 

@@ -240,8 +240,6 @@ pub enum PermissionSettings {
     /// One notification channel (Android, e.g. `"tailnet"`); elsewhere the
     /// app's notification settings.
     NotificationChannel(String),
-    /// Where camera access is granted (mobile).
-    Camera,
     /// The app's own settings screen (mobile).
     App,
     /// Battery optimization exemptions (Android).
@@ -421,9 +419,6 @@ pub enum PlatformEvent {
     /// Registration or app-owned delivery failed; no private diagnostic data is retained.
     NotificationFailure,
     SharedImages(Result<Arc<SharedImages>, ImageShareError>),
-    ConnectionLink {
-        url: String,
-    },
     /// The guarded quit flow: run every window's close guard, then call
     /// `PlatformHandle::respond_quit(token, allowed)`. Forced OS shutdown skips
     /// this and goes straight to `QuitReady`.
@@ -448,10 +443,6 @@ pub enum PlatformEvent {
     /// System theme or locale changed; refresh the app's resolved appearance.
     AppearanceChanged,
     AudioInterrupted,
-    CameraFrame,
-    QrScanned {
-        link: String,
-    },
     /// The user chose a tailnet control in the OS background presence.
     TailnetControl(TailnetControl),
 }

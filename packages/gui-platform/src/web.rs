@@ -92,7 +92,6 @@ unsupported_requests! {
     background_restrictions(&Arc<Shared>) => "Native background restrictions are not available in the browser.";
     set_badge_count(&Arc<Shared>, u32) => "App badging is not available in the browser.";
     idle_milliseconds(&Arc<Shared>) => "System idle time is not available in the browser.";
-    camera_permission(&Arc<Shared>, bool) => "QR scanning is not available in the browser.";
     desktop_invoke(&str, Value) => DESKTOP_UNAVAILABLE;
     list_editor_targets() => "Local editors are not available in the browser.";
     open_editor(OpenEditorRequest) => "Local editors are not available in the browser.";

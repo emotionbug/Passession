@@ -17,7 +17,7 @@ PSESS 还有 **heartbeat**。heartbeat 会定期向一个已有的 Agent 发送�
 
 cron 是标准的节奏表示。CLI 接受 `5m` 或 `1h` 这样的简单预设，但会把它们编译成 cron，而不是另存一种间隔类型。
 
-两者都按你设定的节奏运行。如果想由外部事件（比如一条评论或一次提及）启动 Agent，请参见 [Hub](/docs/hub)。
+两者都按你设定的节奏运行。
 
 ## 用途 {#what-its-for}
 

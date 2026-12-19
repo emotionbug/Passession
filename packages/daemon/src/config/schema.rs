@@ -7,15 +7,15 @@ pub fn defaults() -> Value {
         "version": 1,
         "daemon": {
             "listen": "127.0.0.1:6767",
-            "cors": { "allowedOrigins": ["https://app.paseo.sh"] },
-            "relay": { "enabled": false },
             "web": { "enabled": false }
-        },
-        "app": { "baseUrl": "https://app.paseo.sh" }
+        }
     })
 }
 
 pub fn normalize_persisted(mut value: Value) -> Result<Value> {
+    if value.pointer("/daemon/relay").is_some() || value.pointer("/app/baseUrl").is_some() {
+        bail!("Relay settings are no longer supported.");
+    }
     visit(&mut value, Kind::Persisted, None).context("Invalid persisted config")?;
     Ok(value)
 }
@@ -28,11 +28,17 @@ pub fn normalize_persisted(mut value: Value) -> Result<Value> {
 /// `normalize_persisted`. The result always passes `normalize_persisted`.
 pub fn recover_persisted(mut value: Value) -> Result<(Value, Vec<String>)> {
     let mut recovery = Recovery::default();
+    if value.pointer("/daemon/relay/enabled") == Some(&Value::Bool(true)) {
+        recovery.ignore("daemon.relay", "Relay is no longer supported");
+    }
     visit(&mut value, Kind::Persisted, Some(&mut recovery)).context("Invalid persisted config")?;
     Ok((value, recovery.ignored))
 }
 
 pub fn normalize_patch(mut value: Value) -> Result<Value> {
+    if value.get("relay").is_some() || value.pointer("/app/baseUrl").is_some() {
+        bail!("Relay settings are no longer supported.");
+    }
     visit(&mut value, Kind::Patch, None).context("Invalid daemon config patch")?;
     // Internal setters share this normalization path but use the full mutable
     // config's strict skills schema; the public patch schema leaves it unknown.
@@ -95,10 +101,8 @@ enum Kind {
     Web,
     Git,
     Cors,
-    Relay,
     ServiceProxy,
     Auth,
-    App,
     Worktrees,
     ServicePorts,
     Agents,
@@ -122,7 +126,6 @@ enum Kind {
     Plugin,
     Registry,
     Patch,
-    PatchRelay,
     PatchMcp,
     PatchProvider,
     PatchModel,
@@ -149,7 +152,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("$schema", Text, false),
                 ("version", Version, false),
                 ("daemon", Daemon, false),
-                ("app", App, false),
                 ("pluginRegistries", Record(&Registry), false),
                 ("pluginsEnabled", Boolean, false),
                 ("plugins", Plugins, false),
@@ -174,7 +176,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("terminalProfiles", Array(&TerminalProfile), false),
                 ("agentProfiles", Array(&AgentProfile), false),
                 ("cors", Cors, false),
-                ("relay", Relay, false),
                 ("serviceProxy", ServiceProxy, false),
                 ("auth", Auth, false),
             ],
@@ -195,17 +196,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
             ],
         ),
         Cors => (Strict, &[("allowedOrigins", Array(&Text), false)]),
-        Relay => (
-            Strict,
-            &[
-                ("enabled", Boolean, false),
-                ("requireProtectedSecurity", Boolean, false),
-                ("endpoint", Text, false),
-                ("publicEndpoint", Text, false),
-                ("useTls", Boolean, false),
-                ("publicUseTls", Boolean, false),
-            ],
-        ),
         ServiceProxy => (
             Strict,
             &[
@@ -215,7 +205,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
             ],
         ),
         Auth => (Strict, &[("password", Bcrypt, false)]),
-        App => (Strict, &[("baseUrl", Text, false)]),
         Worktrees => (
             Strict,
             &[
@@ -369,7 +358,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
         Patch => (
             Keep,
             &[
-                ("relay", PatchRelay, false),
                 ("mcp", PatchMcp, false),
                 ("web", Web, false),
                 ("providers", Record(&PatchProvider), false),
@@ -382,13 +370,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("agentProfiles", Array(&AgentProfile), false),
                 ("pluginsEnabled", Boolean, false),
                 ("plugins", Plugins, false),
-            ],
-        ),
-        PatchRelay => (
-            Keep,
-            &[
-                ("enabled", Boolean, false),
-                ("requireProtectedSecurity", Boolean, false),
             ],
         ),
         PatchMcp => (Keep, &[("injectIntoAgents", Boolean, false)]),
@@ -457,7 +438,6 @@ fn standalone_settings(kind: Kind) -> bool {
         Persisted
             | Daemon
             | Git
-            | App
             | Worktrees
             | ServicePorts
             | Agents
@@ -495,7 +475,6 @@ fn fail_closed(kind: Kind, field: &str) -> bool {
                 | "mcp"
                 | "web"
                 | "cors"
-                | "relay"
                 | "serviceProxy"
                 | "auth"
         ),
@@ -940,8 +919,7 @@ mod tests {
                     {"id": "a", "name": "A", "command": "fish"},
                     {"id": "b", "name": "B", "command": "zsh", "args": [1]},
                     {"id": "c", "name": "C"}
-                ],
-                "relay": {"enabled": false}
+                ]
             },
             "worktrees": {"servicePorts": {"range": "9-1"}},
             "agents": {
@@ -967,8 +945,7 @@ mod tests {
                     "auth": {"password": hash},
                     "git": {"maxProcessConcurrency": 4},
                     "appendSystemPrompt": "keep",
-                    "terminalProfiles": [{"id": "a", "name": "A", "command": "fish"}],
-                    "relay": {"enabled": false}
+                    "terminalProfiles": [{"id": "a", "name": "A", "command": "fish"}]
                 },
                 "worktrees": {},
                 "agents": {
@@ -1019,7 +996,6 @@ mod tests {
             json!({"daemon": {"hostnames": "all"}}),
             json!({"daemon": {"trustedProxies": "loopback"}}),
             json!({"daemon": {"auth": {"password": "not-a-hash"}}}),
-            json!({"daemon": {"relay": {"requireProtectedSecurty": true}}}),
             json!({"daemon": {"mcp": {"enabled": "no"}}}),
             json!({"daemon": {"web": {"enabled": 0}}}),
             json!({"daemon": {"cors": {"allowedOrigins": "*"}}}),

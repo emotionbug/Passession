@@ -170,7 +170,6 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
             entries([("Error", e.to_string())]),
         )),
     }
-    let config = app.transport.config_snapshot();
     let listen = app.transport.listen_string();
     let kind = match listen.as_deref() {
         None => "not configured",
@@ -180,26 +179,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     };
     sections.push(section(
         "Runtime config",
-        entries([
-            ("Listen", kind.into()),
-            ("Relay enabled", config["relayEnabled"].to_string()),
-            (
-                "Relay endpoint configured",
-                config["relayEndpoint"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-                    .to_string(),
-            ),
-            (
-                "Relay public endpoint configured",
-                config["relayPublicEndpoint"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-                    .to_string(),
-            ),
-            ("Relay TLS", config["relayUseTls"].to_string()),
-            ("Relay public TLS", config["relayPublicUseTls"].to_string()),
-        ]),
+        entries([("Listen", kind.into())]),
     ));
     match app.agents.list_snapshots().await {
         Ok(agents) => sections.push(section(
@@ -284,16 +264,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
             Err(e) => format!("  Error: {e}"),
         }
     ));
-    let mut sensitive = vec![];
-    if let Some(listen) = listen.as_deref() {
-        sensitive.push(listen)
-    }
-    for key in ["relayEndpoint", "relayPublicEndpoint"] {
-        if let Some(value) = config[key].as_str() {
-            sensitive.push(value)
-        }
-    }
-    Ok(redact(&sections.join("\n\n"), &sensitive))
+    Ok(redact(&sections.join("\n\n"), listen.as_deref().as_slice()))
 }
 async fn tool(name: &str, args: &[&str]) -> String {
     let result = async {
@@ -354,9 +325,9 @@ pub(super) fn redact(value: &str, sensitive: &[&str]) -> String {
     use std::sync::LazyLock;
     static PATTERNS: LazyLock<[regex::Regex; 3]> = LazyLock::new(|| {
         [
-        regex::Regex::new(r"(?i)(?:psess|paseo)://\S+").unwrap(),
-        regex::Regex::new(r#"(?i)([?&](?:password|token|secret|key|publicKey|daemonPublicKeyB64)=)[^&\s\"']+"#).unwrap(),
-        regex::Regex::new(r#"(?i)((?:password|token|secret|authorization|api[_-]?key|daemonPublicKeyB64|relayKey)[\"']?\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|[^\s,}]+)"#).unwrap(),
+        regex::Regex::new(r"(?i)(?:psess|paseo|relay)://\S+").unwrap(),
+        regex::Regex::new(r#"(?i)([?&#](?:password|token|secret|key|publicKey|daemonPublicKeyB64|offer|connect)=)[^&\s\"']+"#).unwrap(),
+        regex::Regex::new(r#"(?i)((?:password|token|secret|authorization|api[_-]?key|daemonPublicKeyB64|relayKey|relay(?:Public)?Endpoint)[\"']?\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|[^\s,}]+)"#).unwrap(),
     ]
     });
     let mut value = value.to_owned();

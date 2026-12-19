@@ -17,8 +17,8 @@ pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 100 * 1024 * 1024;
 const WRITE_ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Bulk binary transfers (file downloads) wait while this much output is queued on their
-/// physical source. A disk is faster than most links, so an unpaced download over Wi-Fi, a
-/// relay or a phone network reached MAX_BUFFERED_BYTES and disconnected the client. The
+/// physical source. A disk is faster than most links, so an unpaced download over Wi-Fi
+/// or a phone network reached MAX_BUFFERED_BYTES and disconnected the client. The
 /// window also bounds how long replies and live updates wait behind a download.
 const BULK_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PRIMING_FRAMES: usize = 4096;
@@ -67,7 +67,6 @@ pub(super) enum SourceProvenance {
     InteractiveLocalOwner,
     InteractivePasswordOwner,
     HostChannel,
-    LegacyHub,
 }
 
 pub(crate) struct Source {
@@ -353,15 +352,6 @@ impl RequestContext {
         }
     }
     pub async fn send(&self, mut message: Value) -> Result<()> {
-        if matches!(self.owner, Owner::Source)
-            && self.principal()["kind"] == "hub"
-            && matches!(
-                message["type"].as_str(),
-                Some("hub.execution.agent.update" | "hub.execution.agent.stream")
-            )
-        {
-            return self.emit_event(message).await;
-        }
         let handshake = matches!(self.owner, Owner::Source)
             && message["type"] == "status"
             && message["payload"]["status"] == "server_info"
@@ -390,24 +380,20 @@ impl RequestContext {
         } else {
             legacy_message(&mut message);
         }
-        self.queue(OutboundFrame::Text(self.encode_session(&message)?))
+        self.queue(OutboundFrame::Text(Self::encode_session(&message)?))
             .await
     }
-    fn encode_session(&self, message: &Value) -> Result<String> {
+    fn encode_session(message: &Value) -> Result<String> {
         #[derive(serde::Serialize)]
         struct SessionFrame<'a> {
             r#type: &'static str,
             message: &'a Value,
         }
 
-        if self.source.provenance == SourceProvenance::LegacyHub {
-            Ok(serde_json::to_string(message)?)
-        } else {
-            Ok(serde_json::to_string(&SessionFrame {
-                r#type: "session",
-                message,
-            })?)
-        }
+        Ok(serde_json::to_string(&SessionFrame {
+            r#type: "session",
+            message,
+        })?)
     }
     pub async fn send_flushed(&self, message: Value) -> Result<()> {
         self.send(message).await?;
@@ -828,7 +814,7 @@ impl RequestContext {
             }
             None => json!({"type":"status","payload":{"status":"error","message":error}}),
         };
-        self.queue(OutboundFrame::Text(self.encode_session(&reply)?))
+        self.queue(OutboundFrame::Text(Self::encode_session(&reply)?))
             .await
     }
     pub(crate) fn register_events(
@@ -987,7 +973,7 @@ impl RequestContext {
                         projected["payload"]["shouldNotify"] = Value::Bool(should_notify);
                     }
                     legacy_message(&mut projected);
-                    let text = self.encode_session(&projected)?;
+                    let text = Self::encode_session(&projected)?;
                     *cached = Some(text.clone());
                     text
                 };
@@ -1007,7 +993,7 @@ impl RequestContext {
             self.ensure_outbound(&message)?;
             let mut message = message;
             legacy_message(&mut message);
-            self.queue(OutboundFrame::Text(self.encode_session(&message)?))
+            self.queue(OutboundFrame::Text(Self::encode_session(&message)?))
                 .await?;
         }
         Ok(())
@@ -1060,7 +1046,7 @@ impl OwnedSubscription {
         } else {
             legacy_message(&mut message);
         }
-        let frame = OutboundFrame::Text(self.context.encode_session(&message)?);
+        let frame = OutboundFrame::Text(RequestContext::encode_session(&message)?);
         self.deliver(frame).await
     }
     pub async fn emit_binary(&self, bytes: Bytes) -> Result<()> {
@@ -1261,8 +1247,6 @@ pub const SESSION_EVENTS: &[&str] = &[
     "status.plugin_catalog_changed",
     "status.plugin_settings_changed",
     "activity_log",
-    "hub.execution.agent.update",
-    "hub.execution.agent.stream",
     "agent.message_receipt.update",
     "daemon.update.maintenance",
 ];
@@ -1301,46 +1285,35 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stream_frame_matches_session_and_legacy_hub_wire_bytes() {
+    async fn stream_frame_matches_session_wire_bytes() {
         let message = json!({"type":"agent_stream","payload":{
             "agentId":"agent","seq":1,"event":{"type":"timeline","item":{"text":"\"💡\"\n"}}
         }});
-        for provenance in [SourceProvenance::Ordinary, SourceProvenance::LegacyHub] {
-            let (context, mut receiver) = RequestContext::attach_admitted(
-                SourceConfig {
-                    id: "source".into(),
-                    session_id: "session".into(),
-                    client_id: "client".into(),
-                    capabilities: json!({"owned_subscriptions":true}),
-                    principal: json!({}),
-                    permissions: Arc::new(RwLock::new(HashSet::from(["workspace.read".into()]))),
-                    routed: false,
-                    app_version: None,
-                    cancel: CancellationToken::new(),
-                },
-                provenance,
-            );
-            let owner = context
-                .for_request(
-                    json!({"type":"agent.timeline.set_subscription.request","requestId":"r"}),
-                )
-                .begin_subscription("timelines", None, None)
-                .unwrap();
-            owner.emit(message.clone()).await.unwrap();
-            assert!(receiver.try_recv().is_err());
-            owner.activate().await.unwrap();
-            let queued = receiver.try_recv().unwrap();
-            let OutboundFrame::Text(actual) = &queued.frame else {
-                panic!("expected a text frame");
-            };
-            let mut tagged = message.clone();
-            tagged["payload"]["subscriptionId"] = json!(owner.response_id());
-            let expected = if provenance == SourceProvenance::LegacyHub {
-                tagged
-            } else {
-                json!({"type":"session","message":tagged})
-            };
-            assert_eq!(actual, &serde_json::to_string(&expected).unwrap());
-        }
+        let (context, mut receiver) = RequestContext::attach(SourceConfig {
+            id: "source".into(),
+            session_id: "session".into(),
+            client_id: "client".into(),
+            capabilities: json!({"owned_subscriptions":true}),
+            principal: json!({}),
+            permissions: Arc::new(RwLock::new(HashSet::from(["workspace.read".into()]))),
+            routed: false,
+            app_version: None,
+            cancel: CancellationToken::new(),
+        });
+        let owner = context
+            .for_request(json!({"type":"agent.timeline.set_subscription.request","requestId":"r"}))
+            .begin_subscription("timelines", None, None)
+            .unwrap();
+        owner.emit(message.clone()).await.unwrap();
+        assert!(receiver.try_recv().is_err());
+        owner.activate().await.unwrap();
+        let queued = receiver.try_recv().unwrap();
+        let OutboundFrame::Text(actual) = &queued.frame else {
+            panic!("expected a text frame");
+        };
+        let mut tagged = message;
+        tagged["payload"]["subscriptionId"] = json!(owner.response_id());
+        let expected = json!({"type":"session","message":tagged});
+        assert_eq!(actual, &serde_json::to_string(&expected).unwrap());
     }
 }

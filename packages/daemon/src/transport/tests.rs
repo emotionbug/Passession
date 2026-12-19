@@ -13,7 +13,6 @@ async fn retained_session_expiration_arms_only_the_earliest_disconnected_session
                 sources: HashMap::new(),
                 retained_until: None,
                 ephemeral: false,
-                permission_ceiling: None,
             },
         );
     }
@@ -130,12 +129,7 @@ async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_
         ),
         (
             &local,
-            ChannelAdmission::Ordinary(None),
-            SourceProvenance::Ordinary,
-        ),
-        (
-            &local,
-            ChannelAdmission::Ordinary(Some(Admission::owner())),
+            ChannelAdmission::Ordinary(Admission::owner()),
             SourceProvenance::Ordinary,
         ),
         (
@@ -192,8 +186,7 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
     assert_eq!(local, SourceProvenance::InteractiveLocalOwner);
 
     for channel in [
-        ChannelAdmission::Ordinary(None),
-        ChannelAdmission::Ordinary(Some(Admission::owner())),
+        ChannelAdmission::Ordinary(Admission::owner()),
         ChannelAdmission::HostChannel(Admission::owner()),
     ] {
         let (_, provenance) = transport.admit(&hello, channel).await.unwrap();
@@ -242,7 +235,11 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
 #[test]
 fn permission_arrays_are_alternatives_and_unknown_operations_fail_closed() {
     let create = json!({"type":"agent.create.request"});
-    assert!(permissions::allows_inbound(&create, |p| p == "hub.execute"));
+    assert!(!permissions::allows_inbound(&create, |p| p == "hub.execute"));
+    let subscribe = json!({"type":"session.events.set_subscription.request"});
+    for grant in ["workspace.read", "daemon.read"] {
+        assert!(permissions::allows_inbound(&subscribe, |p| p == grant));
+    }
     assert!(permissions::allows_inbound(&create, |p| p == "workspace.write"));
     assert!(!permissions::allows_inbound(&create, |p| p == "workspace.read"));
     assert!(permissions::allows_inbound(
@@ -255,11 +252,11 @@ fn permission_arrays_are_alternatives_and_unknown_operations_fail_closed() {
     ));
     assert!(permissions::allows_outbound(
         &json!({"type":"status","payload":{"status":"agent_created"}}),
-        |p| p == "hub.execute"
+        |p| p == "workspace.write"
     ));
     assert!(!permissions::allows_outbound(
         &json!({"type":"status","payload":{"status":"daemon_config_changed"}}),
-        |p| p == "hub.execute"
+        |p| p == "workspace.write"
     ));
 }
 
@@ -267,7 +264,6 @@ fn permission_arrays_are_alternatives_and_unknown_operations_fail_closed() {
 fn provider_task_stop_requires_workspace_write() {
     let request = json!({"type":"agent.provider_tasks.stop.request"});
     assert!(!permissions::allows_inbound(&request, |p| p == "workspace.read"));
-    assert!(!permissions::allows_inbound(&request, |p| p == "hub.execute"));
     assert!(permissions::allows_inbound(&request, |p| p == "workspace.write"));
     assert_eq!(
         permissions::outbound("agent.provider_tasks.stop.response"),
@@ -280,12 +276,7 @@ fn peer_terminal_submission_and_review_use_distinct_permissions() {
     for (operation, required) in [("perform", "workspace.write"), ("review", "access.manage")] {
         let request = json!({"type":format!("terminal.peer.{operation}.request")});
         let response = json!({"type":format!("terminal.peer.{operation}.response")});
-        for grant in [
-            "workspace.read",
-            "workspace.write",
-            "access.manage",
-            "hub.execute",
-        ] {
+        for grant in ["workspace.read", "workspace.write", "access.manage"] {
             assert_eq!(
                 permissions::allows_inbound(&request, |p| p == grant),
                 grant == required
@@ -333,8 +324,13 @@ async fn remote_desktop_app_update_cannot_bypass_direct_or_routed_grants() {
     let submit_only = ["submit"];
     // Granted link permissions, forwarded session ceiling, denied operations.
     type Case<'a> = (&'a [&'a str], Option<&'a [&'a str]>, &'a [&'a str]);
-    let cases: [Case<'_>; 4] = [
+    let cases: [Case<'_>; 5] = [
         (&["workspace.read"], None, &all),
+        (
+            &["daemon.read", "daemon.manage"],
+            Some(&["hub.execute"]),
+            &all,
+        ),
         (
             &["workspace.read", "daemon.manage"],
             Some(&["workspace.read", "daemon.read"]),
@@ -399,7 +395,7 @@ async fn remote_desktop_app_update_cannot_bypass_direct_or_routed_grants() {
         let server = tokio::spawn(async move {
             server_app
                 .transport
-                .run_channel(inbound, outbound, server_cancel, Some(admission))
+                .run_channel(inbound, outbound, server_cancel, admission)
                 .await
         });
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -445,30 +441,27 @@ fn schema_message_types(schema: &str) -> Vec<String> {
         .collect()
 }
 
-/// A message the protocol declares but the permission table omits fails closed at send time,
-/// which silently broke checkout observation; every declared session message needs an entry.
+/// Only retired wire messages must fail closed even for the owner.
 #[test]
-fn every_declared_session_message_has_a_permission_entry() {
-    let missing: Vec<_> = schema_message_types(include_str!(
+fn every_active_session_message_has_a_permission_entry() {
+    for kind in schema_message_types(include_str!(
         "../../../protocol/schema/session-outbound.json"
-    ))
-    .into_iter()
-    .filter(|kind| permissions::outbound(kind).is_none())
-    .collect();
-    assert!(
-        missing.is_empty(),
-        "outbound without permission: {missing:?}"
-    );
-    let missing: Vec<_> = schema_message_types(include_str!(
+    )) {
+        assert_eq!(
+            permissions::outbound(&kind).is_some(),
+            !kind.starts_with("hub."),
+            "{kind}"
+        );
+    }
+    for kind in schema_message_types(include_str!(
         "../../../protocol/schema/session-inbound.json"
-    ))
-    .into_iter()
-    .filter(|kind| permissions::inbound(kind).is_none())
-    .collect();
-    assert!(
-        missing.is_empty(),
-        "inbound without permission: {missing:?}"
-    );
+    )) {
+        assert_eq!(
+            permissions::inbound(&kind).is_some(),
+            !kind.starts_with("hub."),
+            "{kind}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -773,7 +766,6 @@ async fn failed_legacy_attention_lookup_keeps_authorized_subscribers() {
                         .collect(),
                     retained_until: None,
                     ephemeral: false,
-                    permission_ceiling: None,
                 },
             );
         }
@@ -835,38 +827,44 @@ async fn notification_subscription_deduplicates_per_physical_source() {
 }
 
 #[tokio::test]
-async fn invalid_relay_endpoint_keeps_direct_listener_available() {
+async fn direct_start_preserves_server_id_without_reading_retired_keys() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let app = AppState::new(home.clone(), root.path().into(), root.path().join("psess"));
-    tokio::fs::create_dir(&home).await.unwrap();
-    tokio::fs::write(
-        home.join("config.json"),
-        br#"{"daemon":{"relay":{"enabled":true,"endpoint":"127.0.0.1:not-a-port"}}}"#,
-    )
-    .await
-    .unwrap();
     app.config
         .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
         .await
         .unwrap();
+    let env = app.config.environment();
+    let server_id = ensure_server_id(&home, env.get("PSESS_SERVER_ID").map(String::as_str))
+        .await
+        .unwrap();
+    let key_path = home.join("daemon-keypair.json");
+    storage::write_private(&key_path, b"unreadable")
+        .await
+        .unwrap();
     app.transport.initialize().await.unwrap();
 
-    let authority = app.transport.listen_string().unwrap();
-    let stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
-    let (socket, _) = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio_tungstenite::client_async(format!("ws://{authority}/ws"), stream),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        app.transport.pairing_payload(&json!({})).unwrap()["relayEnabled"],
-        false
-    );
-    drop(socket);
+    assert_eq!(app.transport.identity()["serverId"], server_id);
+    let (context, _) = make_source("owner", true);
+    let info = app.transport.server_info(&context).await.unwrap();
+    for feature in [
+        "relayConfig",
+        "relayProtectedSecurity",
+        "hubAgentRpc",
+        "hubRelationship",
+    ] {
+        assert!(info["payload"]["features"].get(feature).is_none());
+    }
+    let status = app
+        .transport
+        .status_payload(&json!({"requestId":"status"}))
+        .await
+        .unwrap();
+    assert!(status.get("relay").is_none());
+    assert_eq!(status["serverId"], server_id);
     app.transport.shutdown().await.unwrap();
+    assert_eq!(tokio::fs::read(key_path).await.unwrap(), b"unreadable");
 }
 
 #[test]
@@ -901,7 +899,7 @@ async fn web_ui_serves_assets_after_a_live_config_patch_without_changing_daemon_
     std::os::unix::fs::symlink(root.path().join("outside.txt"), web.join("escape.txt")).unwrap();
     let app = AppState::new(home, root.path().into(), root.path().join("psess"));
     app.config
-        .initialize_with_overrides(&json!({"listen": "127.0.0.1:0", "relayEnabled": false}))
+        .initialize_with_overrides(&json!({"listen": "127.0.0.1:0"}))
         .await
         .unwrap();
     app.transport.initialize().await.unwrap();
@@ -1389,7 +1387,7 @@ async fn upload_registration_drains_rejected_frames_without_blocking_other_messa
     let server = tokio::spawn(async move {
         server_app
             .transport
-            .run_channel(inbound, outbound, server_cancel, Some(Admission::owner()))
+            .run_channel(inbound, outbound, server_cancel, Admission::owner())
             .await
     });
     let response = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1467,114 +1465,24 @@ fn hello_validates_grant_vocabulary_without_rejecting_newer_protocol_versions() 
 }
 
 #[tokio::test]
-async fn disabled_pairing_does_not_initialize_identity_or_credentials() {
-    let temporary = tempfile::tempdir().unwrap();
-    let home = temporary.path().join("not-created");
-    let offer = generate_local_pairing_offer(&home, &json!({"relayEnabled":false}), true)
-        .await
-        .unwrap();
-    assert_eq!(offer, json!({"relayEnabled":false,"url":null,"qr":null}));
-    assert!(!home.exists());
-}
+async fn retired_pairing_request_returns_a_parseable_disabled_offer() {
+    use psess_protocol::wire::{Direction, validate_session};
 
-#[tokio::test]
-async fn pairing_reuses_persisted_identity_and_stamps_protected_floor() {
-    let home = tempfile::tempdir().unwrap();
-    let config = json!({"relayEnabled":true,"relayPublicEndpoint":"relay.example:443","relayPublicUseTls":true,"relayRequireProtectedSecurity":true,"appBaseUrl":"https://native.example/"});
-    let first = generate_local_pairing_offer(home.path(), &config, false)
-        .await
-        .unwrap();
-    let second = generate_local_pairing_offer(home.path(), &config, false)
-        .await
-        .unwrap();
-    assert_eq!(first, second);
-    assert!(first["qr"].is_null());
-    let encoded = first["url"]
-        .as_str()
-        .unwrap()
-        .split("#offer=")
-        .nth(1)
-        .unwrap();
-    let offer: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-    assert_eq!(offer["v"], 2);
-    assert_eq!(offer["minimumSecurityMode"], "protected");
-    let key: Value = serde_json::from_slice(
-        &tokio::fs::read(home.path().join("daemon-keypair.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(offer["daemonPublicKeyB64"], key["publicKeyB64"]);
-    assert!(!home.path().join("local-credential").exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(home.path().join("daemon-keypair.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-}
-
-#[tokio::test]
-async fn malformed_existing_identity_never_silently_changes_pairing_keys() {
-    let home = tempfile::tempdir().unwrap();
-    storage::write_private(&home.path().join("server-id"), b"srv_existing\n")
-        .await
-        .unwrap();
-    let corrupt = b"{\"v\":2,\"publicKeyB64\":\"invalid\",\"secretKeyB64\":\"invalid\"}";
-    storage::write_private(&home.path().join("daemon-keypair.json"), corrupt)
-        .await
-        .unwrap();
-    assert!(
-        generate_local_pairing_offer(home.path(), &json!({"relayEnabled":true}), false)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        tokio::fs::read(home.path().join("daemon-keypair.json"))
-            .await
-            .unwrap(),
-        corrupt
-    );
-}
-
-#[tokio::test]
-async fn hub_live_grant_updates_cannot_exceed_hello_permission_ceiling() {
     let transport = TransportService::new(Weak::new());
-    let (context, _) = make_source("source", true);
-    let key = serde_json::to_string(&("hub:relationship", "client")).unwrap();
-    transport.sessions.lock().unwrap().sessions.insert(
-        key,
-        Session {
-            id: "session".into(),
-            permissions: context.source.permissions.clone(),
-            sources: [(context.source_id().into(), Arc::downgrade(&context.source))]
-                .into_iter()
-                .collect(),
-            retained_until: None,
-            ephemeral: false,
-            permission_ceiling: Some(["daemon.read".to_owned()].into_iter().collect()),
-        },
-    );
+    let (source, mut output) = make_source("owner", false);
+    let request = make_request(&source, "daemon.get_pairing_offer.request", "pair");
     transport
-        .update_hub_permissions(
-            "hub:relationship",
-            &[
-                "daemon.read".into(),
-                "workspace.write".into(),
-                "hub.execute".into(),
-            ],
-        )
+        .handle(&request, request.request().unwrap())
         .await
         .unwrap();
-    assert!(context.allows("daemon.read"));
-    assert!(!context.allows("workspace.write"));
-    assert!(!context.allows("hub.execute"));
+    let frame = json_frame(&output.try_recv().unwrap());
+    let message = &frame["message"];
+    validate_session(message, Direction::Outbound).unwrap();
+    assert_eq!(message["type"], "daemon.get_pairing_offer.response");
+    assert_eq!(
+        message["payload"],
+        json!({"requestId":"pair","relayEnabled":false,"url":"","qr":null})
+    );
 }
 
 #[tokio::test]
@@ -1641,7 +1549,6 @@ fn source_guard_cancels_producers_and_retains_only_ordinary_sessions() {
                     .collect(),
                 retained_until: None,
                 ephemeral,
-                permission_ceiling: None,
             },
         );
         {
@@ -1707,7 +1614,6 @@ async fn event_source_selection_requires_demand_authority_and_liveness() {
                 .collect(),
             retained_until: None,
             ephemeral: false,
-            permission_ceiling: None,
         },
     );
     assert!(
@@ -1781,7 +1687,6 @@ async fn update_maintenance_reaches_subscribed_ui_but_never_legacy_or_unsubscrib
                 .collect(),
             retained_until: None,
             ephemeral: false,
-            permission_ceiling: None,
         },
     );
     // The host feed a current Flutter client installs through the real request path.
@@ -1810,7 +1715,7 @@ async fn update_maintenance_reaches_subscribed_ui_but_never_legacy_or_unsubscrib
     assert!(older_output.try_recv().is_err());
     assert!(legacy_output.try_recv().is_err());
     let notice = json!({"type":"daemon.update.maintenance","payload":{}});
-    for permission in ["workspace.read", "daemon.read", "hub.execute"] {
+    for permission in ["workspace.read", "daemon.read"] {
         assert!(
             permissions::allows_outbound(&notice, |p| p == permission),
             "{permission}"
@@ -1854,7 +1759,6 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
                     .collect(),
                 retained_until: None,
                 ephemeral: false,
-                permission_ceiling: None,
             },
         );
         let request = source.for_request(json!({

@@ -78,7 +78,7 @@
     "embedded": "Embedded Tailscale",
     "normalHint": "Use the device’s normal network connection.",
     "hostHint": "Only this host uses the app’s embedded tailnet. Use its Tailscale IP or MagicDNS name and a ws:// or wss:// endpoint. No system DNS lookup or normal-network fallback is used. Enable and log in under Settings → Tailscale first. The host computer must also be on the tailnet, with the daemon listening on a reachable address and its ACL and firewall allowing the connection.",
-    "hostUnsupported": "Embedded Tailscale supports direct ws:// and wss:// hosts only. SSH, relay, pairing links and local IPC are not supported. Enter a direct WebSocket endpoint.",
+    "hostUnsupported": "Embedded Tailscale supports direct ws:// and wss:// hosts only. Enter a direct WebSocket endpoint.",
     "hostNotReady": "Embedded Tailscale is not connected. Open Settings → Tailscale, enable it, log in or reconnect, then refresh status and retry this host.",
     "errors": {
       "timedOut": "Tailscale didn't respond in time. Refresh status and try again.",
@@ -3330,7 +3330,7 @@
       },
       "directAccess": {
         "title": "Direct connections from other devices",
-        "about": "Lets devices on the same network or VPN connect to this daemon without the relay. Devices paired with a QR code don’t need it.",
+        "about": "Lets devices on the same network or VPN connect directly to this daemon.",
         "network": "Allow connections from other devices",
         "networkOff": "Only this computer can connect.",
         "networkOn": "Devices on the same network or VPN can connect with the password. The password does not encrypt the connection, so keep this on only on a network you trust.",
@@ -3450,8 +3450,7 @@
       "setupProviders": {
         "title": "Setup providers",
         "description": "Configure Claude Code, Codex, and more"
-      },
-      "pairDevice": { "title": "Pair device", "description": "Connect your phone to this daemon" }
+      }
     }
   },
   "projectPicker": {
@@ -3614,7 +3613,7 @@
       "hostDisconnected": "Host is not connected"
     }
   },
-  "pairing": {
+  "hostConnection": {
     "hosts": {
       "search": "Search hosts",
       "noMatches": "No matching hosts",
@@ -3623,25 +3622,13 @@
       "active": "Active",
       "invalidEndpoint": "Invalid endpoint — edit this connection"
     },
-    "hostPassword": { "title": "Password for {{host}}", "label": "Host password" },
-    "hostConfirmation": {
-      "title": "Connect to this host?",
-      "description": "This host will be able to run code in this app and reach your other connected hosts. Only connect if you recognize it.",
-      "descriptionChanged": "This link changes how you connect to this host. The host will be able to run code in this app and reach your other connected hosts. Only connect if you recognize it.",
-      "hostLabel": "Host",
-      "fingerprintLabel": "Key fingerprint",
-      "relayLabel": "Relay",
-      "connect": "Connect"
-    },
     "connectionMethods": {
       "title": "Add connection",
       "direct": { "title": "Direct connection", "description": "Local network or VPN." },
       "remoteSsh": {
         "title": "Remote SSH",
         "description": "Connect through the desktop SSH client."
-      },
-      "scanQr": { "title": "Scan QR code", "description": "Encrypted relay connection." },
-      "pasteLink": { "title": "Paste pairing link", "description": "Encrypted relay connection." }
+      }
     },
     "direct": {
       "title": "Direct connection",
@@ -3695,58 +3682,6 @@
       "badgeColor": "Badge color",
       "invalidColor": "Badge color must use #RRGGBB",
       "editConnection": "Edit connection"
-    },
-    "link": {
-      "title": "Paste pairing link",
-      "helper": "Paste the pairing link from your server.",
-      "label": "Pairing link",
-      "errors": {
-        "required": "Paste a pairing link (.../#offer=...)",
-        "missingOffer": "Link must include #offer=...",
-        "emptyOffer": "Offer payload is empty",
-        "invalid": "Invalid pairing link",
-        "unableToPair": "Unable to pair host",
-        "offerInvalid": "This pairing link is expired or invalid. Generate a new link on the host.",
-        "relayUnreachable": "The host could not be reached through the relay. The daemon may be offline or have relay disabled."
-      },
-      "alert": { "failedTitle": "Pairing failed" },
-      "actions": { "cancel": "Cancel", "pair": "Pair", "pairing": "Pairing..." }
-    },
-    "scan": {
-      "title": "Scan QR",
-      "webUnavailableTitle": "Not available on web",
-      "webUnavailableBody": "QR scanning is not supported in the web build. Use \"Paste link\" instead.",
-      "backToSettings": "Back to Settings",
-      "cameraPermissionTitle": "Camera permission",
-      "cameraPermissionBody": "Passession uses the camera only to scan the pairing QR code shown by your daemon.",
-      "cameraDeniedBody": "Camera access is off. Allow it to scan the pairing QR code.",
-      "cameraBlockedBody": "Camera access is off for Passession. Turn it on in Settings, then come back here to scan.",
-      "allowCamera": "Allow camera",
-      "pairing": "Pairing...",
-      "unableToPair": "Unable to pair host",
-      "errorTitle": "Error"
-    },
-    "device": {
-      "loadingOffer": "Loading pairing offer...",
-      "failedToLoadOffer": "Failed to load pairing offer.",
-      "relayDisabled": "Relay is not enabled. Enable relay to pair a device.",
-      "enableTitle": "Enable relay?",
-      "enableDescription": "Relay lets this device connect from anywhere. Pairing traffic is end-to-end encrypted.",
-      "relayDocs": "How relay works",
-      "relayDocsAccessibility": "Read how PSESS relay works",
-      "enableRelay": "Enable relay",
-      "enablingRelay": "Enabling...",
-      "notNow": "Not now",
-      "directConnectionHint": "Without relay, connect directly over TCP, Tailscale, or another VPN. No QR code is created.",
-      "updateRequired": "Update the host to enable relay from Passession.",
-      "unavailable": "Pairing offer unavailable.",
-      "hint": "Scan this QR code with Passession on your phone, or copy the link below.",
-      "securityWarning": "Treat this pairing link like a password. Anyone with it can access this daemon.",
-      "qrUnavailable": "QR code unavailable.",
-      "qrAccessibility": "Pairing QR code",
-      "retry": "Retry",
-      "copy": "Copy",
-      "copied": "Copied"
     }
   },
   "realtimeVoice": {
@@ -5759,7 +5694,7 @@
         "preview": { "workspaceName": "my-workspace" }
       },
       "notFound": "Host not found",
-      "badges": { "relay": "Relay", "local": "Local", "remoteSsh": "Remote SSH" },
+      "badges": { "local": "Local", "remoteSsh": "Remote SSH" },
       "connections": {
         "title": "Connections",
         "removeTitle": "Remove connection",
@@ -5769,11 +5704,6 @@
         "removeErrorMessage": "Unable to remove connection",
         "connectedHostsLoadFailed": "Couldn't load connected hosts",
         "timeout": "Timeout"
-      },
-      "pairDevices": {
-        "title": "Pair devices",
-        "rowTitle": "Pair a device",
-        "rowHint": "Scan a QR code or copy a link to connect your phone to this host"
       },
       "skills": {
         "sectionTitle": "Orchestration skills",

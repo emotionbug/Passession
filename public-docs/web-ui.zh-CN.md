@@ -6,7 +6,7 @@ nav: 原生客户端
 
 # 原生客户端与自托管 {#native-clients-and-self-hosting}
 
-Rust daemon **不捆绑或提供产品网页客户端**。原生客户端使用 Rust（Makepad），支持 Linux、macOS、Windows、Android 和 iOS。文档网站与产品应用是两个独立项目。
+可选的浏览器界面默认关闭。原生客户端使用 Rust（Makepad），支持 Linux、macOS、Windows、Android 和 iOS。文档网站与产品应用是两个独立项目。
 
 不要把启用 `features.webUi`、设置 `PSESS_WEB_UI_ENABLED` 或访问 `http://localhost:6767/` 当作安装步骤；这些旧操作不会生成原生客户端。HTTP/WebSocket API、MCP 和项目服务代理仍是 daemon 功能，但不代表包含浏览器 UI。
 
@@ -26,7 +26,7 @@ psess daemon status
 
 ## 安全连接 {#connect-safely}
 
-在原生客户端添加 daemon 主机。可使用端到端加密中继、可信 VPN 或受保护的直连。暴露端口前先配置认证。TLS/反向代理需转发 WebSocket 升级并正确处理主机和协议；仅有密码认证并不加密传输。
+在原生客户端添加 daemon 主机。可使用桌面端 SSH、可信 VPN 或 WSS。暴露端口前先配置认证。TLS/反向代理需转发 WebSocket 升级并正确处理主机和协议；仅有密码认证并不加密传输。
 
 网络与持久化详情见[连接](/docs/connectivity)、[配置](/docs/configuration)、[安全](/docs/security)和 [Docker](/docs/docker)。Docker 实例仅运行 daemon，不提供自托管浏览器应用。
 

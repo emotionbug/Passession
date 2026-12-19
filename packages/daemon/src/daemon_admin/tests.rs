@@ -378,12 +378,15 @@ async fn diagnostics_tail_is_bounded_and_redacts_secrets() {
     assert!(tail.contains("line 199"));
     assert!(!tail.contains("line 119"));
     let text = diagnostics::redact(
-        "psess://pairing-secret https://relay.internal/?token=abc&key=xyz {\"password\":\"hidden\"} authorization=secret",
-        &["https://relay.internal/"],
+        "psess://pairing-secret https://daemon.internal/?token=abc&key=xyz {\"password\":\"hidden\"} authorization=secret relay://old.example/id relayPublicEndpoint=private.example https://example.org/#offer=old-offer",
+        &["https://daemon.internal/"],
     );
     for secret in [
         "pairing-secret",
-        "relay.internal",
+        "daemon.internal",
+        "old.example",
+        "private.example",
+        "old-offer",
         "abc",
         "xyz",
         "hidden",

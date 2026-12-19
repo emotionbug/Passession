@@ -1,4 +1,4 @@
-use super::super::error;
+use super::error;
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
@@ -168,7 +168,7 @@ impl PasswordReader {
         Ok(password)
     }
 }
-pub(crate) async fn read(cancel: &CancellationToken) -> Result<Zeroizing<String>> {
+pub(super) async fn read(cancel: &CancellationToken) -> Result<Zeroizing<String>> {
     ensure!(
         !cancel.is_cancelled(),
         error("PASSWORD_CANCELLED", "Password update cancelled")

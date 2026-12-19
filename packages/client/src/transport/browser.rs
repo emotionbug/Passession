@@ -32,10 +32,11 @@ impl Connection {
         if target.security.is_some() || minimum != SecurityMode::Legacy {
             return Err(HostError::new(
                 "BROWSER_UNSUPPORTED",
-                "Encrypted pairing is not available in the browser",
+                "Pinned endpoint encryption is not available in the browser",
             )
             .into());
         }
+        psess_protocol::routing::parse_direct_websocket_url(url)?;
         let cancel = parent.child_token();
         if cancel.is_cancelled() {
             bail!("Host connection cancelled");

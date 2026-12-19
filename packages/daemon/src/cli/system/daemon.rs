@@ -23,9 +23,6 @@ use tokio_util::sync::CancellationToken;
 const REMOVED_FLAGS: &[(&str, &str, bool)] = &[
     ("port", "daemon.listen", true),
     ("listen", "daemon.listen", true),
-    ("relay", "daemon.relay.enabled", false),
-    ("no-relay", "daemon.relay.enabled", false),
-    ("relay-use-tls", "daemon.relay.useTls", false),
     ("no-mcp", "daemon.mcp.enabled", false),
     ("no-inject-mcp", "daemon.mcp.injectIntoAgents", false),
     ("hostnames", "daemon.hostnames", true),
@@ -83,7 +80,6 @@ pub fn command() -> Command {
                 .arg(option("idle-timeout", "idle-timeout"))
                 .arg(switch("force-running", "force-running")),
         )
-        .subcommand(Command::new("pair").arg(switch("relay", "relay")))
         .subcommand(Command::new("set-password"))
         .subcommand(
             Command::new("direct-access")
@@ -291,22 +287,6 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
             }
             Ok(Output::new(data).quiet_text("daemon-config").human(human))
         }
-        ["pair"] => {
-            let offer = pairing(&ctx.target, flag(m, "relay"), &ctx.cancel).await?;
-            if offer["relayEnabled"] != true || offer["url"].as_str().is_none_or(str::is_empty) {
-                return Err(error(
-                    "RELAY_DISABLED",
-                    "Relay pairing is disabled for this daemon. Run psess daemon pair --relay to enable it.",
-                ));
-            }
-            let text = format!(
-                "{}\n{}\n{}",
-                offer["qr"].as_str().unwrap_or(""),
-                offer["url"].as_str().unwrap_or(""),
-                offer["connectionUri"].as_str().unwrap_or("")
-            );
-            Ok(Output::new(offer).human(text))
-        }
         ["set-password"] => set_password(ctx).await,
         ["direct-access"] => direct_access(flag(m, "apply-stdin"), ctx).await,
         ["config", action] => configuration(action, m, ctx).await,
@@ -368,7 +348,7 @@ async fn set_password(ctx: &Context) -> Result<Output> {
         )
     );
     let home = ctx.local_home()?;
-    let password = super::prompts::password(&ctx.cancel).await?;
+    let password = super::password::read(&ctx.cancel).await?;
     ensure!(
         !ctx.cancel.is_cancelled(),
         error("PASSWORD_CANCELLED", "Password update cancelled")
@@ -838,13 +818,13 @@ pub(crate) async fn observe_status(
     };
     let mut local = match target {
         DaemonTarget::Instance { home } => {
-            let config = crate::config::resolve_persisted_for_pairing(home).await?;
+            let configured_listen = crate::config::configured_listen(home).await?;
             let local_daemon = match &instance {
                 None => "stopped",
                 Some(instance) if instance.listen.is_some() => "running",
                 Some(_) => "not_ready",
             };
-            json!({"home":home,"pid":instance.as_ref().map(|i|i.pid),"startedAt":instance.as_ref().map(|i|&i.started_at),"listen":instance.as_ref().and_then(|i|i.listen.as_ref()),"serverId":instance.as_ref().and_then(|i|i.server_id.as_ref()),"hostname":instance.as_ref().map(|i|&i.hostname),"configuredListen":config["listen"],"localDaemon":local_daemon,"desktopManaged":instance.as_ref().is_some_and(|i|i.desktop_managed),"logPath":control::daemon_log_path(home)})
+            json!({"home":home,"pid":instance.as_ref().map(|i|i.pid),"startedAt":instance.as_ref().map(|i|&i.started_at),"listen":instance.as_ref().and_then(|i|i.listen.as_ref()),"serverId":instance.as_ref().and_then(|i|i.server_id.as_ref()),"hostname":instance.as_ref().map(|i|&i.hostname),"configuredListen":configured_listen,"localDaemon":local_daemon,"desktopManaged":instance.as_ref().is_some_and(|i|i.desktop_managed),"logPath":control::daemon_log_path(home)})
         }
         _ => json!({"host":target.description()}),
     };
@@ -903,7 +883,6 @@ pub(crate) async fn observe_status(
                     ("daemonExecutable", "nodePath"),
                     ("providers", "providers"),
                     ("providersCached", "providersCached"),
-                    ("relay", "relay"),
                 ] {
                     if let Some(value) = status.get(source) {
                         local[key] = value.clone();
@@ -1138,108 +1117,6 @@ fn redact(value: &Value, hidden: bool) -> Value {
         _ => value.clone(),
     }
 }
-pub async fn pairing(
-    target: &DaemonTarget,
-    enable: bool,
-    cancel: &CancellationToken,
-) -> Result<Value> {
-    if let DaemonTarget::Instance { home } = target
-        && control::read_daemon_instance(home).await?.is_none()
-    {
-        if enable {
-            let mut config = crate::config::read_persisted(home, true).await?;
-            set_path(&mut config, "daemon.relay.enabled", Some(json!(true)))?;
-            crate::config::save_persisted(home, &config).await?;
-        }
-        return pairing_result(crate::transport::offline_pairing_offer(home).await?);
-    }
-    let mut options = ConnectOptions::new(target.clone());
-    options.timeout = Duration::from_millis(1500);
-    let client = crate::client::connect(options, cancel.child_token()).await?;
-    let result = async {
-        client.require_feature(
-            "daemonStatusRpc",
-            "Update the PSESS daemon before pairing from this command.",
-        )?;
-        let request = || {
-            client.request(
-                json!({"type":"daemon.get_pairing_offer.request"}),
-                "daemon.get_pairing_offer.response",
-                Duration::from_millis(1500),
-            )
-        };
-        let mut offer = request().await?;
-        if offer["relayEnabled"] != true && enable {
-            client.require_feature(
-                "relayConfig",
-                "Update the PSESS daemon before enabling relay from this command.",
-            )?;
-            client
-                .request(
-                    json!({"type":"set_daemon_config_request","config":{"relay":{"enabled":true}}}),
-                    "set_daemon_config_response",
-                    Duration::from_secs(30),
-                )
-                .await?;
-            offer = request()
-                .await
-                .context("Relay configuration was saved, but fetching the pairing offer failed")?;
-        }
-        pairing_result(offer)
-    }
-    .await;
-    client.close().await;
-    result
-}
-fn pairing_result(offer: Value) -> Result<Value> {
-    use base64::Engine;
-    let url = offer["url"].as_str().filter(|s| !s.is_empty());
-    let connection = if let Some((_, encoded)) = url.and_then(|url| url.split_once("#offer=")) {
-        let payload: Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(encoded.trim().trim_end_matches('='))?,
-        )?;
-        ensure!(payload["v"] == 2, "Invalid pairing offer version");
-        let required = |key: &str| {
-            payload[key]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("Malformed pairing offer")
-        };
-        let endpoint = payload["relay"]["endpoint"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("Missing relay endpoint")?;
-        const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'!')
-            .remove(b'~')
-            .remove(b'*')
-            .remove(b'\'')
-            .remove(b'(')
-            .remove(b')');
-        let encoded =
-            percent_encoding::utf8_percent_encode(required("serverId")?, COMPONENT).to_string();
-        let mut uri = url::Url::parse(&format!("relay://{endpoint}/{encoded}"))?;
-        uri.query_pairs_mut()
-            .append_pair("key", required("daemonPublicKeyB64")?);
-        if payload["relay"]["useTls"] == true {
-            uri.query_pairs_mut().append_pair("ssl", "true");
-        }
-        if let Some(security) = payload.get("minimumSecurityMode") {
-            ensure!(security == "protected", "Invalid pairing security mode");
-            uri.query_pairs_mut().append_pair("security", "protected");
-        }
-        Some(uri.to_string())
-    } else {
-        None
-    };
-    Ok(
-        json!({"relayEnabled":offer["relayEnabled"],"url":url,"qr":offer["qr"],"connectionUri":connection}),
-    )
-}
 pub async fn onboard(m: &ArgMatches, ctx: &Context) -> Result<Output> {
     let timeout = duration(m, "timeout", 600.0)?;
     let home = ctx.local_home()?;
@@ -1250,13 +1127,6 @@ pub async fn onboard(m: &ArgMatches, ctx: &Context) -> Result<Output> {
         .or_else(|| string(m, "port").map(|p| format!("127.0.0.1:{p}")))
     {
         set_path(&mut config, "daemon.listen", Some(json!(listen)))?;
-    }
-    if flag(m, "relay") || flag(m, "no-relay") {
-        set_path(
-            &mut config,
-            "daemon.relay.enabled",
-            Some(json!(flag(m, "relay"))),
-        )?;
     }
     if flag(m, "no-mcp") {
         set_path(&mut config, "daemon.mcp.enabled", Some(json!(false)))?;
@@ -1290,21 +1160,8 @@ pub async fn onboard(m: &ArgMatches, ctx: &Context) -> Result<Output> {
         .await?;
     }
     let ready = control::wait_for_daemon_ready(&home, timeout, None, &ctx.cancel).await?;
-    let mut offer = if flag(m, "no-relay") {
-        Value::Null
-    } else {
-        pairing(&ctx.target, flag(m, "relay"), &ctx.cancel).await?
-    };
-    if !flag(m, "no-relay") && offer["relayEnabled"] != true && super::prompts::interactive() {
-        eprintln!(
-            "Your connection is end-to-end encrypted. PSESS cannot read your code or messages.\nLearn how it works: https://github.com/emotionbug/Passession/blob/main/SECURITY.md"
-        );
-        if super::prompts::confirm("Enable relay to pair a device?", false, &ctx.cancel).await? {
-            offer = pairing(&ctx.target, true, &ctx.cancel).await?;
-        }
-    }
     pretty(
-        json!({"home":home,"pid":ready.pid,"listen":ready.listen,"pairing":offer,"logPath":control::daemon_log_path(&home)}),
+        json!({"home":home,"pid":ready.pid,"listen":ready.listen,"logPath":control::daemon_log_path(&home)}),
     )
 }
 
@@ -1356,14 +1213,17 @@ mod tests {
         ));
     }
     #[test]
-    fn pairing_uri_preserves_protected_security_and_tls() {
-        use base64::Engine;
-        let encoded=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"v":2,"serverId":"srv_example","daemonPublicKeyB64":"key+value=","relay":{"endpoint":"relay.example:443","useTls":true},"minimumSecurityMode":"protected"})).unwrap());
-        let result=pairing_result(json!({"relayEnabled":true,"url":format!("https://app.example/#offer={encoded}"),"qr":null})).unwrap();
-        assert_eq!(
-            result["connectionUri"],
-            "relay://relay.example:443/srv_example?key=key%2Bvalue%3D&ssl=true&security=protected"
-        );
+    fn retired_remote_commands_are_rejected_before_daemon_startup() {
+        let mut command = crate::cli::build_command();
+        for args in [
+            &["psess", "daemon", "pair"][..],
+            &["psess", "daemon", "run", "--relay"],
+            &["psess", "onboard", "--relay"],
+            &["psess", "onboard", "--no-relay"],
+            &["psess", "hub", "connect"],
+        ] {
+            assert!(command.try_get_matches_from_mut(args).is_err(), "{args:?}");
+        }
     }
     #[test]
     fn config_redaction_covers_nested_arrays_without_mutating_values() {

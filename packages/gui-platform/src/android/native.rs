@@ -65,7 +65,6 @@ pub(crate) fn capabilities() -> Capabilities {
         directory_picker: false,
         save_dialog: false,
         push: true,
-        qr_scan: true,
         share: true,
         photo_library: true,
         idle: false,
@@ -392,12 +391,7 @@ pub(crate) fn request_notification_permission(shared: &Arc<Shared>, done: Comple
 }
 
 pub(crate) fn notification_permission_status(_shared: &Arc<Shared>, done: Completion) {
-    call_async(
-        "permission",
-        json!({"permission": "notifications", "request": false}),
-        done,
-        permission,
-    );
+    call_async("permission", json!({"request": false}), done, permission);
 }
 
 pub(crate) fn open_permission_settings(
@@ -408,7 +402,7 @@ pub(crate) fn open_permission_settings(
     let (target, channel) = match target {
         PermissionSettings::Notifications => ("notifications", None),
         PermissionSettings::NotificationChannel(channel) => ("notifications", Some(channel)),
-        PermissionSettings::Camera | PermissionSettings::App => ("app", None),
+        PermissionSettings::App => ("app", None),
         PermissionSettings::BatteryOptimization => ("batteryOptimization", None),
     };
     call_async(
@@ -423,15 +417,6 @@ pub(crate) fn background_restrictions(shared: &Arc<Shared>, done: Completion) {
     shared.complete_blocking(done, || {
         call("backgroundRestrictions", json!({})).map(PlatformValue::Json)
     });
-}
-
-pub(crate) fn camera_permission(_shared: &Arc<Shared>, request: bool, done: Completion) {
-    call_async(
-        "permission",
-        json!({"permission": "camera", "request": request}),
-        done,
-        permission,
-    );
 }
 
 /// Launcher badges (the vendor broadcast app_badge_plus used; launchers
@@ -504,11 +489,7 @@ pub(crate) async fn push_provisioned() -> Result<bool, PlatformError> {
 pub(crate) async fn notification_permission(
     request: bool,
 ) -> Result<PermissionState, PlatformError> {
-    let value = call_await(
-        "permission",
-        json!({"permission": "notifications", "request": request}),
-    )
-    .await?;
+    let value = call_await("permission", json!({"request": request})).await?;
     Ok(parse_permission(&value))
 }
 

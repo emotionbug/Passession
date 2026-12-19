@@ -28,12 +28,11 @@ async fn connect_remote() -> Result<DaemonClient> {
 | Unix socket | `unix:///absolute/path/to/daemon.sock` |
 | Windows pipe | `pipe://` followed by an actual named-pipe path |
 | SSH | `ssh://user@host:22?daemonPort=6767` |
-| Relay | Daemon-generated `relay://` URL or pairing URL carrying `#connect=` / `#offer=` |
 | Registered host | `hst_…` or `srv_…`, resolved through the local managing daemon |
 
-Use daemon-generated pairing material unchanged; do not invent a public key. Relay URLs carry the daemon key pin. For encrypted direct connections set `ConnectOptions.server_public_key`. `minimum_security: psess_client::crypto::SecurityMode::Protected` requires protected encrypted records; it does not enable TLS or replace a key pin/password. `wss` authenticates the TLS endpoint. Never send a daemon password over untrusted plaintext `ws`.
+For a direct endpoint supporting encrypted records, set `ConnectOptions.server_public_key` to the independently verified server key and keep that pin on reconnect. With the pin set, `minimum_security: psess_client::crypto::SecurityMode::Protected` requires protected records. It does not enable TLS or replace the key pin or password. `wss://` authenticates the TLS endpoint. Never send credentials over an untrusted plaintext connection.
 
-`ConnectOptions::new(target)` defaults to a 15-second connection timeout, `client_type: "cli"`, and `SecurityMode::Legacy`. Optional `password` overrides URL authentication; otherwise `PSESS_PASSWORD` can supply it. `local_credential` is an explicit local credential. Automatic local credentials are used only for the exact endpoint published by the selected local daemon, never arbitrary remote targets. `home` chooses identity/discovery storage for an explicit endpoint; `client_id` overrides the normally persisted SDK identity. Keep passwords, credential files, pairing URLs and keys out of logs.
+`ConnectOptions::new(target)` defaults to a 15-second connection timeout, `client_type: "cli"`, and `SecurityMode::Legacy`. Optional `password` overrides URL authentication; otherwise `PSESS_PASSWORD` can supply it. `local_credential` is an explicit local credential. Automatic local credentials are used only for the exact endpoint published by the selected local daemon, never arbitrary remote targets. `home` chooses identity/discovery storage for an explicit endpoint; `client_id` overrides the normally persisted SDK identity. Keep passwords, credential files, connection URLs and keys out of logs.
 
 SSH uses the local `ssh` executable, noninteractive batch authentication and `-W` forwarding to remote loopback. Configure keys/agent and trusted host keys beforehand. It does not start a remote daemon. The `password` option is daemon authentication, not an SSH login password. SSH configuration and host verification remain the SSH client's responsibility.
 
@@ -124,6 +123,8 @@ Methods return `anyhow::Result`; not every error is `ClientError`. That type pro
 RPC payloads with a string `error`, `accepted: false`, or `success: false` are generally surfaced as errors, with the original payload in `ClientError.details`. `wait_for_finish_response` is deliberately different: its string `error` describes the agent's turn outcome and remains in the returned payload. Always inspect outcome `status` and `error` even when the Rust result is `Ok`; `permission`/`timeout` is not completion. Actual transport/RPC failures still return `Err`. Cleanup must release subscriptions and close the client on failures. Archive only resources you own; closing transport never substitutes for archival.
 
 ## Protocol APIs
+
+`psess-client` does not enable the general JSON Schema engine. A direct `psess-protocol` dependency enables `schema-validation` by default. Set `default-features = false` on that dependency to omit the `wire` module and configuration validator; add `features = ["schema-validation"]` if you need those APIs. Binary terminal snapshot validation stays available either way.
 
 `psess_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` validates native JSON schemas. `Inbound` means **to the daemon**, `Outbound` means **from the daemon**. `SessionMessage::parse` validates without stripping unknown extension fields; `new` and ordinary deserialization are not full schema validation. Protocol crypto handles transport encryption, not application password authorization. See [protocol validation](../../docs/protocol-validation.md) for authoritative schema ownership and examples.
 

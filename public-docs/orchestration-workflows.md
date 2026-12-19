@@ -80,7 +80,7 @@ session, stop the turn through an authorized app or CLI connection to the destin
 Register the destination on the daemon running the main agent using
 [`psess --host A host add …`](/docs/cli#connected-hosts), then
 [enable PSESS tool injection](/docs/orchestration#get-started). A saved host in the app is a
-client connection, not a daemon peer. [Hub](/docs/hub) is separate and is not required.
+client connection, not a daemon peer.
 The checkout and, for a new session, the provider and model must be available on the destination.
 
 > On the connected build-box daemon, continue my parser build investigation in /srv/checkouts/parser. Reuse the existing session if it fits; otherwise start a fresh child there with codex/gpt-5.4. Investigate the failing build without changing files.

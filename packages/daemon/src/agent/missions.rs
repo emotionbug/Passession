@@ -2250,7 +2250,7 @@ mod tests {
         );
         // A workspace-bound cancellation publishes attention with the host identity.
         app.config
-            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
             .await?;
         app.transport.prepare().await?;
         let mut board = Board {

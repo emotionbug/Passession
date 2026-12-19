@@ -59,7 +59,6 @@ live_design! {
     use crate::common::paint::PsessPainter;
     use crate::common::widgets::*;
     use crate::shell::panels::*;
-    use psess_gui_platform::qr::QrScanView;
 
     pub PsessShell = {{PsessShell}} {
         width: Fill, height: Fill,
@@ -72,7 +71,6 @@ live_design! {
         templates: <PanelTemplates> {}
         text_field: <PTextField> {}
         search_field: <PTextField> { bare: true }
-        qr_scan: <QrScanView> {}
     }
 
     pub PsessWindow = <Window> {
@@ -489,8 +487,6 @@ pub struct PsessShell {
     text_field: Option<LivePtr>,
     #[live]
     search_field: Option<LivePtr>,
-    #[live]
-    qr_scan: Option<LivePtr>,
     #[rust(DrawList2d::new(cx))]
     overlay_list: DrawList2d,
     #[rust]
@@ -1174,7 +1170,6 @@ impl Widget for PsessShell {
         }
         commands::apply_initial_geometry(self, cx);
         sheets::register_field_ptr(self.text_field);
-        sheets::register_qr_ptr(self.qr_scan);
 
         let Some(ui) = Self::ui(scope) else {
             // Startup failed: only redraw on resize.

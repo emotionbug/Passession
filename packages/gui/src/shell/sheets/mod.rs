@@ -68,8 +68,6 @@ pub fn live_design(_cx: &mut Cx) {}
 thread_local! {
     /// The shell's `PTextField` template (sheets build their fields lazily from it).
     static FIELD_PTR: Cell<Option<LivePtr>> = const { Cell::new(None) };
-    /// The shell's `QrScanView` template (pairing scan sheet).
-    static QR_PTR: Cell<Option<LivePtr>> = const { Cell::new(None) };
     static FIELDS_ACTIVE: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -78,18 +76,9 @@ pub fn register_field_ptr(ptr: Option<LivePtr>) {
     FIELD_PTR.with(|p| p.set(ptr));
 }
 
-/// Shell: the `QrScanView` template.
-pub fn register_qr_ptr(ptr: Option<LivePtr>) {
-    QR_PTR.with(|p| p.set(ptr));
-}
-
 /// Covered sheets still draw their fields, but only the top owner may autofocus.
 pub(super) fn set_fields_active(active: bool) {
     FIELDS_ACTIVE.with(|current| current.set(active));
-}
-
-pub(crate) fn qr_ptr() -> Option<LivePtr> {
-    QR_PTR.with(Cell::get)
 }
 
 /// What a sheet text field reported this event.
@@ -252,9 +241,6 @@ pub enum SheetFlow {
 pub enum SheetStyle {
     /// `showAdaptiveSheet`: centred dialog on wide layouts, bottom sheet on compact ones.
     Adaptive,
-    /// A pushed full-screen route (`MaterialPageRoute`) with the original back header; the
-    /// back island closes it.
-    FullScreen,
     /// Compact `showModalBottomSheet` + `DraggableScrollableSheet(initial .6, min .3, max .9,
     /// snap)`: the base medium title 24px in, the body below it; dragging resizes, a drag far
     /// below the minimum dismisses. `material_handle` is Material's 32x4 handle in a 48px band
@@ -379,7 +365,7 @@ pub trait Sheet: std::any::Any {
 
     /// The height of a footer pinned below the scrolling body (inside a top divider and
     /// 24/12/24/12 padding, plus the bottom inset on compact draggable sheets), drawn by
-    /// [`Sheet::draw_footer`] on non-full-screen presentations.
+    /// [`Sheet::draw_footer`].
     fn footer_height(&self) -> f64 {
         0.0
     }
@@ -394,10 +380,6 @@ pub trait Sheet: std::any::Any {
         _interactive: bool,
     ) {
     }
-
-    /// Full-screen sheets: the body height below the header, set before each draw
-    /// (`Expanded` children fill it).
-    fn set_body_height(&mut self, _height: f64) {}
 
     /// Draws the body at (`x`, `y`) within `w`; returns the body height. `interactive` is
     /// false while another overlay is above this one.

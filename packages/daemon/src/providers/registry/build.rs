@@ -249,7 +249,7 @@ fn derived(id: &str, base_id: &str, overrides: &Value, resolved: &[Resolved]) ->
             "acp"
         };
         registered(
-            json!({"id":id,"label":label()?,"description":"Custom ACP provider","defaultModeId":null,"modes":[],"supportsExactMcpPreapproval":id=="hub-e2e"}),
+            json!({"id":id,"label":label()?,"description":"Custom ACP provider","defaultModeId":null,"modes":[],"supportsExactMcpPreapproval":false}),
             family.to_owned(),
             &Value::Null,
             overrides,

@@ -78,7 +78,7 @@
     "embedded": "내장 Tailscale",
     "normalHint": "기기의 일반 네트워크 연결을 사용합니다.",
     "hostHint": "이 호스트만 앱의 내장 테일넷을 사용합니다. Tailscale IP 또는 MagicDNS 이름과 ws:// 또는 wss:// 주소를 입력하세요. 시스템 DNS 조회나 일반 네트워크로의 자동 전환은 없습니다. 먼저 설정 → Tailscale에서 활성화하고 로그인하세요. 호스트 컴퓨터도 테일넷에 연결되어 있어야 하며 데몬의 수신 주소, ACL, 방화벽이 연결을 허용해야 합니다.",
-    "hostUnsupported": "내장 Tailscale은 직접 연결하는 ws:// 및 wss:// 호스트만 지원합니다. SSH, 릴레이, 페어링 링크, 로컬 IPC는 지원하지 않습니다. 직접 연결 WebSocket 주소를 입력하세요.",
+    "hostUnsupported": "내장 Tailscale은 직접 연결하는 ws:// 및 wss:// 호스트만 지원합니다. 직접 연결 WebSocket 주소를 입력하세요.",
     "hostNotReady": "내장 Tailscale이 연결되지 않았습니다. 설정 → Tailscale에서 활성화하고 로그인하거나 다시 연결한 뒤 상태를 새로고침하고 이 호스트를 다시 시도하세요.",
     "errors": {
       "timedOut": "Tailscale이 제때 응답하지 않았습니다. 상태를 새로고침한 뒤 다시 시도하세요.",
@@ -3331,7 +3331,7 @@
       },
       "directAccess": {
         "title": "다른 기기에서 직접 연결",
-        "about": "릴레이를 거치지 않고 같은 네트워크나 VPN에 있는 기기에서 이 데몬에 연결하는 방법입니다. QR 코드로 페어링한 기기에는 필요하지 않습니다.",
+        "about": "같은 네트워크나 VPN에 있는 기기에서 이 데몬에 직접 연결할 수 있습니다.",
         "network": "다른 기기의 연결 허용",
         "networkOff": "이 컴퓨터에서만 연결할 수 있습니다.",
         "networkOn": "같은 네트워크나 VPN에 있는 기기가 비밀번호로 연결할 수 있습니다. 비밀번호는 통신을 암호화하지 않으므로 신뢰하는 네트워크에서만 켜 두세요.",
@@ -3451,8 +3451,7 @@
       "setupProviders": {
         "title": "프로바이더 설정",
         "description": "Claude Code, Codex 등을 구성합니다"
-      },
-      "pairDevice": { "title": "기기 페어링", "description": "휴대폰을 이 데몬에 연결합니다" }
+      }
     }
   },
   "projectPicker": {
@@ -3615,7 +3614,7 @@
       "hostDisconnected": "호스트가 연결되어 있지 않습니다"
     }
   },
-  "pairing": {
+  "hostConnection": {
     "hosts": {
       "search": "호스트 검색",
       "noMatches": "일치하는 호스트가 없습니다",
@@ -3624,25 +3623,13 @@
       "active": "사용 중",
       "invalidEndpoint": "잘못된 엔드포인트 — 이 연결을 편집하세요"
     },
-    "hostPassword": { "title": "{{host}}의 비밀번호", "label": "호스트 비밀번호" },
-    "hostConfirmation": {
-      "title": "이 호스트에 연결할까요?",
-      "description": "이 호스트는 이 앱에서 코드를 실행하고 연결된 다른 호스트에 접근할 수 있게 됩니다. 알고 있는 호스트인 경우에만 연결하세요.",
-      "descriptionChanged": "이 링크는 이 호스트에 연결하는 방식을 변경합니다. 호스트는 이 앱에서 코드를 실행하고 연결된 다른 호스트에 접근할 수 있게 됩니다. 알고 있는 호스트인 경우에만 연결하세요.",
-      "hostLabel": "호스트",
-      "fingerprintLabel": "키 지문",
-      "relayLabel": "릴레이",
-      "connect": "연결"
-    },
     "connectionMethods": {
       "title": "연결 추가",
       "direct": { "title": "직접 연결", "description": "로컬 네트워크 또는 VPN." },
       "remoteSsh": {
         "title": "원격 SSH",
         "description": "데스크톱 SSH 클라이언트를 통해 연결합니다."
-      },
-      "scanQr": { "title": "QR 코드 스캔", "description": "암호화된 릴레이 연결." },
-      "pasteLink": { "title": "페어링 링크 붙여넣기", "description": "암호화된 릴레이 연결." }
+      }
     },
     "direct": {
       "title": "직접 연결",
@@ -3696,58 +3683,6 @@
       "badgeColor": "배지 색상",
       "invalidColor": "배지 색상은 #RRGGBB 형식이어야 합니다",
       "editConnection": "연결 편집"
-    },
-    "link": {
-      "title": "페어링 링크 붙여넣기",
-      "helper": "서버에서 받은 페어링 링크를 붙여넣으세요.",
-      "label": "페어링 링크",
-      "errors": {
-        "required": "페어링 링크를 붙여넣으세요 (.../#offer=...)",
-        "missingOffer": "링크에 #offer=...가 포함되어야 합니다",
-        "emptyOffer": "Offer 페이로드가 비어 있습니다",
-        "invalid": "잘못된 페어링 링크",
-        "unableToPair": "호스트를 페어링할 수 없습니다",
-        "offerInvalid": "이 페어링 링크는 만료되었거나 잘못되었습니다. 호스트에서 새 링크를 생성하세요.",
-        "relayUnreachable": "릴레이를 통해 호스트에 연결할 수 없습니다. 데몬이 오프라인이거나 릴레이가 꺼져 있을 수 있습니다."
-      },
-      "alert": { "failedTitle": "페어링 실패" },
-      "actions": { "cancel": "취소", "pair": "페어링", "pairing": "페어링 중..." }
-    },
-    "scan": {
-      "title": "QR 스캔",
-      "webUnavailableTitle": "웹에서 사용할 수 없습니다",
-      "webUnavailableBody": "웹 빌드에서는 QR 스캔이 지원되지 않습니다. 대신 \"링크 붙여넣기\"를 사용하세요.",
-      "backToSettings": "설정으로 돌아가기",
-      "cameraPermissionTitle": "카메라 권한",
-      "cameraPermissionBody": "카메라는 데몬에 표시된 페어링 QR 코드를 스캔할 때만 사용합니다.",
-      "cameraDeniedBody": "카메라 사용이 꺼져 있습니다. QR 코드를 스캔하려면 카메라를 허용하세요.",
-      "cameraBlockedBody": "Passession의 카메라 사용이 꺼져 있습니다. 설정에서 켠 뒤 이 화면으로 돌아와 스캔하세요.",
-      "allowCamera": "카메라 허용",
-      "pairing": "페어링 중...",
-      "unableToPair": "호스트를 페어링할 수 없습니다",
-      "errorTitle": "오류"
-    },
-    "device": {
-      "loadingOffer": "페어링 정보 불러오는 중...",
-      "failedToLoadOffer": "페어링 정보를 불러오지 못했습니다.",
-      "relayDisabled": "릴레이가 활성화되어 있지 않습니다. 기기를 페어링하려면 릴레이를 활성화하세요.",
-      "enableTitle": "릴레이를 활성화하시겠습니까?",
-      "enableDescription": "릴레이를 사용하면 이 장치를 어디에서나 연결할 수 있습니다. 페어링 트래픽은 종단 간 암호화됩니다.",
-      "relayDocs": "릴레이 작동 방식",
-      "relayDocsAccessibility": "PSESS 릴레이 작동 방식 읽기",
-      "enableRelay": "릴레이 활성화",
-      "enablingRelay": "활성화 중...",
-      "notNow": "지금은 아님",
-      "directConnectionHint": "릴레이 없이 TCP, Tailscale 또는 다른 VPN을 통해 직접 연결하세요. QR 코드가 생성되지 않습니다.",
-      "updateRequired": "Passession에서 릴레이를 활성화하려면 호스트를 업데이트하세요.",
-      "unavailable": "페어링 정보를 사용할 수 없습니다.",
-      "hint": "휴대폰의 Passession으로 이 QR 코드를 스캔하거나 아래 링크를 복사하세요.",
-      "securityWarning": "이 페어링 링크는 비밀번호처럼 취급하세요. 링크를 가진 사람은 누구나 이 데몬에 접근할 수 있습니다.",
-      "qrUnavailable": "QR 코드를 사용할 수 없습니다.",
-      "qrAccessibility": "페어링 QR 코드",
-      "retry": "다시 시도",
-      "copy": "복사",
-      "copied": "복사됨"
     }
   },
   "realtimeVoice": {
@@ -5763,7 +5698,7 @@
         "preview": { "workspaceName": "내-워크스페이스" }
       },
       "notFound": "호스트를 찾을 수 없습니다",
-      "badges": { "relay": "릴레이", "local": "로컬", "remoteSsh": "원격 SSH" },
+      "badges": { "local": "로컬", "remoteSsh": "원격 SSH" },
       "connections": {
         "title": "연결",
         "removeTitle": "연결 제거",
@@ -5773,11 +5708,6 @@
         "removeErrorMessage": "연결을 제거할 수 없습니다",
         "connectedHostsLoadFailed": "연결된 호스트를 불러올 수 없습니다",
         "timeout": "시간 초과"
-      },
-      "pairDevices": {
-        "title": "기기 페어링",
-        "rowTitle": "휴대폰이나 다른 기기 연결",
-        "rowHint": "QR 코드를 스캔하거나 링크를 복사하여 휴대폰을 이 호스트에 연결하세요"
       },
       "skills": {
         "sectionTitle": "오케스트레이션 스킬",

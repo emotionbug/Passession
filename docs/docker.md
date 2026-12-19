@@ -18,16 +18,16 @@ The multi-stage build uses Rust and `cargo xtask container-runtime` for the daem
 
 ```sh
 docker run -d --name psess-native \
-  -p 6767:6767 \
+  -p 127.0.0.1:6767:6767 \
   -e PSESS_PASSWORD=change-me \
   -v "$PWD/psess-home:/home/psess" \
   -v "$PWD/workspace:/workspace" \
   psess:local
 ```
 
-Choose a real secret before exposing a port. The default container listen address is `0.0.0.0:6767`; the persistent daemon home is `/home/psess/.psess`. The example maps a separate workspace directory rather than the whole host filesystem. Connect the native client to the machine's address and port with the same password.
+Choose a real secret before exposing a port. The default container listen address is `0.0.0.0:6767`; the persistent daemon home is `/home/psess/.psess`. The example maps a separate workspace directory rather than the whole host filesystem. Connect the local client to `127.0.0.1:6767` with the same password.
 
-For local-only access bind the published port to loopback (`-p 127.0.0.1:6767:6767`). For remote access use a trusted VPN, encrypted relay, or a correctly secured TLS reverse proxy. A proxy must forward WebSocket upgrades, not just ordinary HTTP. No static web-app configuration is needed.
+The example publishes only on loopback. For remote access, use SSH, publish on a trusted VPN interface, or use a TLS reverse proxy that forwards WebSocket upgrades. Do not publish the plain daemon port to the internet.
 
 ## Persistence and agents
 

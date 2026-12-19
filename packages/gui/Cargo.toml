@@ -17,6 +17,17 @@ name = "psess-sessions"
 path = "src/main.rs"
 
 [features]
+default = ["highlight-full"]
+highlight-full = ["psess-highlight/full"]
+highlight-javascript = ["psess-highlight/javascript"]
+highlight-web = ["psess-highlight/web"]
+highlight-native = ["psess-highlight/native"]
+highlight-data = ["psess-highlight/data"]
+highlight-apps = ["psess-highlight/apps"]
+highlight-scripts = ["psess-highlight/scripts"]
+highlight-rust = ["psess-highlight/rust"]
+highlight-go = ["psess-highlight/go"]
+highlight-markdown = ["psess-highlight/markdown"]
 # In-process desktop lifecycle smoke driver (desktop-smoke-driver.md); never packaged.
 desktop-smoke = []
 
@@ -25,8 +36,8 @@ makepad-widgets = { path = "../makepad/makepad-widgets" }
 psess-gui-core = { path = "../gui-core" }
 psess-gui-platform = { path = "../gui-platform" }
 psess-client = { path = "../client" }
-psess-protocol = { path = "../protocol" }
-psess-highlight = { path = "../highlight" }
+psess-protocol = { path = "../protocol", default-features = false }
+psess-highlight = { path = "../highlight", default-features = false }
 psess-terminal = { path = "../terminal" }
 anyhow = "1"
 base64 = "0.23"
@@ -56,5 +67,5 @@ tokio = { version = "1", features = ["fs", "io-util"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 psess-browser = { path = "../browser" }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

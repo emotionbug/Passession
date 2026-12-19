@@ -6,14 +6,34 @@ rust-version.workspace = true
 license.workspace = true
 description = "Native multi-language syntax highlighting and PSESS syntax themes"
 
+[features]
+default = ["full"]
+full = ["web", "native", "data", "apps", "scripts", "rust", "go", "markdown"]
+parser = ["dep:arborium"]
+# JavaScript queries inject JSDoc and regular expressions.
+javascript = [
+    "parser", "arborium/lang-javascript", "arborium/lang-typescript",
+    "arborium/lang-tsx", "arborium/lang-regex", "arborium/lang-jsdoc",
+]
+web = [
+    "javascript", "arborium/lang-css", "arborium/lang-scss", "arborium/lang-html",
+    "arborium/lang-svelte", "arborium/lang-vue", "dep:tree-sitter-astro-next",
+]
+native = ["parser", "arborium/lang-c", "arborium/lang-cpp", "arborium/lang-objc"]
+data = ["parser", "arborium/lang-json", "arborium/lang-xml", "arborium/lang-yaml"]
+apps = [
+    "parser", "arborium/lang-java", "arborium/lang-swift",
+    "arborium/lang-dart", "arborium/lang-c-sharp",
+]
+scripts = [
+    "parser", "arborium/lang-python", "arborium/lang-php", "arborium/lang-nix",
+    "arborium/lang-elixir", "arborium/lang-bash",
+]
+rust = ["parser", "arborium/lang-rust"]
+go = ["parser", "arborium/lang-go"]
+markdown = ["parser", "dep:tree-sitter-md"]
+
 [dependencies]
-arborium = { version = "=2.18.2", default-features = false, features = [
-    "lang-javascript", "lang-typescript", "lang-tsx", "lang-c", "lang-cpp",
-    "lang-objc", "lang-json", "lang-css", "lang-scss", "lang-html",
-    "lang-svelte", "lang-vue", "lang-xml", "lang-java", "lang-python",
-    "lang-go", "lang-php", "lang-yaml", "lang-rust", "lang-swift",
-    "lang-dart", "lang-c-sharp", "lang-nix", "lang-elixir",
-    "lang-regex", "lang-jsdoc", "lang-bash",
-] }
-tree-sitter-astro-next = "=0.1.1"
-tree-sitter-md = { version = "=0.5.4", default-features = false }
+arborium = { version = "=2.18.2", default-features = false, optional = true }
+tree-sitter-astro-next = { version = "=0.1.1", optional = true }
+tree-sitter-md = { version = "=0.5.4", default-features = false, optional = true }

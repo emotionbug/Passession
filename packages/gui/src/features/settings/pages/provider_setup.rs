@@ -741,7 +741,7 @@ mod tests {
             &view(&connection),
             &json!({"enabled":false, "setupAvailable":true})
         ));
-        connection["originServerId"] = "relay-host".into();
+        connection["originServerId"] = "remote-host".into();
         assert!(!available(&view(&connection), &provider));
         connection["originServerId"] = Value::Null;
         connection["serverInfo"]["capabilities"] = json!({});

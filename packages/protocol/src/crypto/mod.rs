@@ -1,4 +1,4 @@
-//! Relay endpoint security, independent of sockets and application admission.
+//! Pinned endpoint security, independent of sockets and application admission.
 //!
 //! Feed each complete WebSocket message to [`SecureChannel::receive`], preserving
 //! its text/binary opcode. Send `ChannelUpdate::outbound` before handling its
@@ -37,7 +37,7 @@ pub use records::{
     protected_record_byte_length,
 };
 
-/// Relay WebSocket limit (not the direct daemon's 100 MiB limit).
+/// Encrypted WebSocket message limit (not the plaintext daemon's 100 MiB limit).
 pub const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const NOISE_PROLOGUE: &[u8] = b"paseo-relay-e2ee/1";

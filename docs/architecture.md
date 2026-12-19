@@ -5,7 +5,7 @@ PSESS is a native client/server system. **Rust owns the daemon, the CLI and the 
 ```text
 Rust desktop client ── optional `daemon ensure` ── Rust lifecycle/supervisor
        │                                            │
-Rust mobile client ── WebSocket / encrypted relay ── Rust daemon
+Rust mobile client ── direct WebSocket ────────── Rust daemon
 Rust CLI / external Rust SDK ─────────────────────┤
                                                   ├─ provider processes
                                                   ├─ persistent state / files / Git
@@ -21,13 +21,13 @@ PSESS's runtime, SDKs and build tools require neither Node, Electron, nor Chromi
 | Component                   | Source                                                                                 | Responsibility                                                                            |
 | --------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | Native executable           | `packages/daemon/src/main.rs`, `cli.rs`, `cli/`                                        | CLI dispatch, daemon commands, client operations                                          |
-| Transport                   | `packages/daemon/src/transport/`, `packages/client/src`, `packages/protocol/src/crypto` | HTTP/WebSocket, authentication, relay encryption, local/remote SDK and CLI connections |
+| Transport                   | `packages/daemon/src/transport/`, `packages/client/src`, `packages/protocol/src/crypto` | HTTP/WebSocket, authentication, local/remote connections and encrypted SDK endpoints |
 | State and configuration     | `state.rs`, `config.rs`, `config/`                                                     | Config resolution, durable state, mutation transactions                                   |
 | Agents                      | `agent.rs`, `agent/`, `providers/`                                                     | Provider processes, permissions, lifecycle, snapshots, timeline persistence and streaming |
 | Projects and directory ownership | `projects.rs`, `projects/`, `directory_sync/` | Existing-directory identity, retained ownership registries and reconciliation |
 | Files and Git               | `files/`, `git/`                                                                       | Remote picker, reads/writes, observation, Git facts and lazy diff bodies                  |
 | Terminals and scripts       | `terminals.rs`, `terminals/` | PTY lifecycle, interactive shells, service scripts, screen state and replayable output |
-| Automation and integrations | `automation/`, `mcp/`, `mcp_client/`, `hosts/`, `hub/`                                 | Schedules, MCP client/server, connected-host and Hub behavior                             |
+| Automation and integrations | `automation/`, `mcp/`, `mcp_client/`, `hosts/`                                 | Schedules, MCP client/server, and connected hosts                             |
 | Daemon lifecycle            | `daemon_control/`                                                                      | Installation, launch owner, supervisor and worker lifecycle                               |
 | Client runtime              | `packages/gui-core/src`                                                                | Host connections, directory synchronization, persisted client state, request/event boundary |
 | Embedded tailnet             | `packages/tailnet`, `packages/client/src/transport`, `packages/gui-core/src/runtime` | App-owned libtailscale lifecycle, authenticated loopback transport, host routing and cancellation |
@@ -36,7 +36,7 @@ PSESS's runtime, SDKs and build tools require neither Node, Electron, nor Chromi
 | Terminal emulation          | `packages/terminal`                                                                    | Ghostty VT engine shared by daemon screens, terminal tabs and logs                        |
 | Packaging                   | `xtask/src`, `packaging/`                                                              | Native runtime assets, installers, provenance, updates, attributions                      |
 
-Paths in the daemon rows are relative to `packages/daemon/src` unless otherwise shown. The client (`psess-client`), shared protocol (`psess-protocol`), relay (`psess-relay`), plugin SDK (`psess-plugin`), highlighting (`psess-highlight`) and terminal emulation (`psess-terminal`, wrapping Ghostty's `libghostty-vt`) are Rust workspace crates. `psess-xtask` owns development and release commands. The unused website source is removed; Markdown documentation remains in the repository.
+Paths in the daemon rows are relative to `packages/daemon/src` unless otherwise shown. The client (`psess-client`), shared protocol (`psess-protocol`), plugin SDK (`psess-plugin`), highlighting (`psess-highlight`) and terminal emulation (`psess-terminal`, wrapping Ghostty's `libghostty-vt`) are Rust workspace crates. `psess-xtask` owns development and release commands. The unused website source is removed; Markdown documentation remains in the repository.
 
 ## Protocol and persistence
 
@@ -46,7 +46,7 @@ The default daemon home is `~/.psess`. `PSESS_HOME` and CLI `--home` select anot
 
 A client disconnect does not end a provider turn or archive a session. Daemon-owned operations must survive socket replacement. Request failures, persistence failures, and unsupported capabilities are visible; the client must not acknowledge a durable mutation before it succeeds.
 
-Embedded Tailscale is a client transport, not an OS VPN or a replacement daemon. One app-owned node is shared across windows; `gui-platform` supplies its OS-backed encryption key, `psess-tailnet` owns encrypted state and the pinned native engine, and `gui-core` owns host admission and lifecycle. Explicitly selected tailnet hosts cannot fall back to saved Normal/relay alternatives. Normal hosts and unrelated public HTTP remain usable at the same time. Host HTTP uses the same network boundary; daemon credentials are restricted to the admitted origin and never follow externally initiated redirect/icon chains.
+Embedded Tailscale is a client transport, not an OS VPN or a replacement daemon. One app-owned node is shared across windows; `gui-platform` supplies its OS-backed encryption key, `psess-tailnet` owns encrypted state and the pinned native engine, and `gui-core` owns host admission and lifecycle. Explicitly selected tailnet hosts cannot fall back to saved Normal connections. Normal hosts and unrelated public HTTP remain usable at the same time. Host HTTP uses the same network boundary; daemon credentials are restricted to the admitted origin and never follow externally initiated redirect/icon chains.
 
 The node outlives focus changes: regaining focus keeps a responsive node and starts one only when none is running. Status checks normally run every 5 s, or once a minute while the mobile app is in the background. A recent healthy check covers quick app switches; route loss does not wait for the next check. Tailnet routes are dropped after three consecutive transient failures (`Starting` during a network rebind, a stalled native call) or at once for a terminal state (sign-in, approval, stopped). A slow native close is waited out, and the next start waits for any drain still holding the state lease, so it never fails as "in use" or creates a second Go node. The lease is a non-blocking `flock` on Unix and `File::try_lock` elsewhere: Rust 1.93's `File::try_lock` and `File::lock` return `Unsupported` on Android, which would fail every start there. Only contention is reported as "in use"; any other lock failure is its own error.
 

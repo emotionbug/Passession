@@ -30,8 +30,7 @@ pub(crate) fn wire_admission(app: &AppState, message: &Value) -> Result<Option<W
         return Ok(None);
     }
     let mutating = crate::transport::permissions::inbound(kind).is_some_and(|permissions| {
-        // Permissions are alternatives, not cumulative requirements. A read-only
-        // subscription remains read-only when hub.execute also authorizes it.
+        // Permissions are alternatives, not cumulative requirements.
         !permissions.is_empty()
             && permissions
                 .iter()

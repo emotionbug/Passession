@@ -934,7 +934,7 @@ mod tests {
             std::env::current_exe()?,
         );
         app.config
-            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
             .await?;
         app.transport.prepare().await?;
         let push_path = app.home.join("push-tokens.json");

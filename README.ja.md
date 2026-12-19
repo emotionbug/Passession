@@ -64,7 +64,7 @@ cargo xtask build-gui ios
 
 `cargo xtask build-daemon` はデバッグ版と資産を生成します。`cargo xtask build-daemon --release` は `target/release/` に最適化された**ローカルビルド**と資産を生成しますが、公開リリースとしての検証を保証しません。`psess onboard` は明示的な初期設定です。引数なしの `psess` は CLI チャットを開き、インストールや初期設定は行いません。
 
-通常のデータディレクトリは `~/.psess` で、`PSESS_HOME` または `--home` で変更できます。`config.json`、エージェント履歴、プロジェクト/ワークスペース情報、接続資格情報は既存の永続化仕様を維持します。リモート接続には `--host`、必要に応じて `PSESS_PASSWORD` を使います。SSH 接続は既存デーモンに接続するだけで、インストールはしません。[Docker ガイド](docs/docker.md)はネイティブデーモンのみのコンテナーを構築します。HTTP ルートでアプリは配信しません。
+通常のデータディレクトリは `~/.psess` で、`PSESS_HOME` または `--home` で変更できます。`config.json`、エージェント履歴、プロジェクト/ワークスペース情報、接続資格情報は既存の永続化仕様を維持します。リモート接続には `--host`、必要に応じて `PSESS_PASSWORD` を使います。SSH 接続は既存デーモンに接続するだけで、インストールはしません。[Docker ガイド](docs/docker.md)はネイティブデーモンのみのコンテナーを構築します。HTTP ルートでアプリは配信しません。 モバイル端末では信頼できるネットワークや Tailscale 経由で[ホストに直接接続](public-docs/connectivity.md)します。
 
 PSESS は指定された[データディレクトリ](docs/data-model.md#directory-layout)のみを使用します。新規インストール時に他のプロファイルを自動で取り込むことはありません。
 
@@ -80,10 +80,10 @@ psess ls
 psess attach <session-id>
 psess send <session-id> "also add tests"
 psess import --provider pi <native-session-id>
-psess run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
+psess --host ssh://user@workstation run --cwd /workspace --provider codex "review the diff"
 ```
 
-外部連携用 Rust SDK `psess-client` は `packages/client`、共通の通信仕様とリレー暗号化を持つ `psess-protocol` は `packages/protocol` にあります。デーモンとネイティブクライアントは同じクレートを使います。従来の TypeScript SDK をラップせず Rust SDK に置き換えます。
+外部連携用 Rust SDK `psess-client` は `packages/client`、共通の通信仕様とSDK 接続の暗号化機能を持つ `psess-protocol` は `packages/protocol` にあります。デーモンとネイティブクライアントは同じクレートを使います。従来の TypeScript SDK をラップせず Rust SDK に置き換えます。
 
 ## ソース構成と検証範囲
 
@@ -96,7 +96,7 @@ psess run --host workstation.local:6767 --cwd /workspace --provider codex "revie
 | パッケージングリソースとインストーラー                                           | `packaging`                                             |
 | Rust SDK と共通プロトコル                                                       | `packages/client`、`packages/protocol`                  |
 | ネイティブバックエンドプラグイン SDK                                           | `packages/plugin`                                      |
-| Rust リレーと構文ハイライト                                                    | `packages/relay`、`packages/highlight`                  |
+| Rust 構文ハイライト                                                            | `packages/highlight`                                    |
 | Rust ビルド・リリースツール                                                    | `xtask`                                                |
 
 ランタイム境界を変更する前に[アーキテクチャ](docs/architecture.md)、[開発](docs/development.md)、[テスト](docs/testing.md)、[リリース](docs/release.md)を確認してください。Linux ではデーモンとデスクトップホストのライフサイクルの実行実績があり、ネイティブ Rust クライアント自体の実行証拠は別途管理します。この移行では Windows、macOS、Android、iOS の実機実行はありません。各 OS の CI 定義は実行証拠ではありません。最新の証拠と制限はテスト文書を参照してください。
@@ -109,5 +109,4 @@ PSESS のソースは Apache-2.0 で、依存関係には各自のライセン�
 
 [Discord](https://discord.gg/jz8T2uahpH) · [Reddit](https://www.reddit.com/r/PsessAI/) · [GitHub Sponsors](https://github.com/sponsors/boudra) · [スポンサー](https://paseo.sh/sponsor)
 
-- [getpaseo/paseo-relay](https://github.com/getpaseo/paseo-relay)：独立した Elixir 製分散リレープロジェクト。
 - [psess-vscode](https://marketplace.visualstudio.com/items?itemName=hinnes.psess-vscode)：VS Code 拡張。今回のネイティブ移行での互換性検証を保証するものではありません。

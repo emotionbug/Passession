@@ -28,10 +28,10 @@ You bring your own provider credentials and use your existing subscriptions. Pas
 
 <b>Privacy</b>
 
-No telemetry, no tracking, no account required. The app talks only to daemons you point it at. Remote access goes through an end-to-end encrypted relay that cannot read your traffic, or over your own network or VPN if you prefer.
+No telemetry, no tracking, no account required. The app connects directly to daemons you choose. For remote access, use a private network or VPN such as Tailscale.
 
 <b>You need a daemon to connect to</b>
 
-This app is not useful on its own. Install the Paseo daemon on the computer where your code and agent CLIs live, then pair this app with it from Settings. The desktop app bundles the daemon, or you can run it from npm or Docker.
+Install the PSESS daemon on the computer where your code and agent CLIs live, then enter its address in the app. The desktop app bundles the daemon.
 
 Setup instructions: https://paseo.sh
