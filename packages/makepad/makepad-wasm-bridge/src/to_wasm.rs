@@ -56,10 +56,10 @@ pub trait ToWasm {
         let id = Self::live_id();
         wrapper.push_str(&format!("{}(t0){{\n", Self::type_name()));
         wrapper.push_str("let app = this.app;\n");
-        wrapper.push_str(&format!("this.reserve_u32({});\n", 4 + Self::u32_size()));
-        wrapper.push_str(&format!("app.u32[this.u32_offset ++] = {};\n", id.0 & 0xffff_ffff));
-        wrapper.push_str(&format!("app.u32[this.u32_offset ++] = {};\n", (id.0 >> 32)));
-        wrapper.push_str("let block_len_offset = this.u32_offset ++ - this.u32_ptr;\n\n");
+        wrapper.push_str(&format!(
+            "let block = this.begin_block({}, {}, {});\n",
+            id.0 as u32, id.0 >> 32, Self::u32_size()
+        ));
         
         let mut out = WasmJSOutput{temp_alloc:0, fns:vec![WasmJSOutputFn{name:String::new(), body:String::new(), temp:0}]};
         
@@ -75,10 +75,7 @@ pub trait ToWasm {
             }
         }
         
-        wrapper.push_str("if( (this.u32_offset & 1) != 0){ app.u32[this.u32_offset ++] = 0;}\n");
-        wrapper.push_str("let new_len = (this.u32_offset - this.u32_ptr) >> 1;\n");
-        wrapper.push_str("app.u32[this.u32_ptr + block_len_offset] = new_len;\n");
-        wrapper.push_str("app.u32[this.u32_ptr + 1] = new_len;\n");
+        wrapper.push_str("this.end_block(block);\n");
         wrapper.push_str("}\n");
         wrapper
     }
@@ -123,6 +120,16 @@ impl ToWasmMsg {
         }
     }
     
+    /// Reuse the consumed request for the next reply. Don't pin a large paste
+    /// or startup message for the lifetime of the app.
+    pub fn recycle(mut self) -> FromWasmMsg {
+        if self.data.capacity() > 8192 {
+            return FromWasmMsg::new();
+        }
+        self.data.resize(1, 0);
+        self.into_from_wasm()
+    }
+
     pub fn as_ref(&self) -> ToWasmMsgRef<'_> {
         ToWasmMsgRef{
             data: &self.data,
@@ -179,9 +186,9 @@ impl<'a> ToWasmMsgRef<'a> {
     
     pub fn read_string(&mut self) -> String {
         let chars = self.read_u32();
-        let mut out = String::new();
+        let mut out = String::with_capacity(chars as usize);
         for _ in 0..chars {
-            out.push(char::from_u32(self.read_u32()).unwrap_or('?'));
+            out.push(char::from_u32(self.read_u32()).unwrap_or(char::REPLACEMENT_CHARACTER));
         }
         out
     }

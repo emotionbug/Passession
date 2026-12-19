@@ -66,10 +66,13 @@ pub struct FromWasmMsg {
 
 impl FromWasmMsg {
     pub fn new() -> Self {
-        Self {
-            data: vec![0],
-            odd: false
-        }
+        Self::with_capacity(1)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let mut data = Vec::with_capacity(capacity);
+        data.push(0);
+        Self { data, odd: false }
     }
     
     pub fn reserve_u64(mut self, capacity_u64: usize) -> Self {

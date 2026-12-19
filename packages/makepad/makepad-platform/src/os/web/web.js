@@ -22,7 +22,7 @@ export class WasmWebBrowser extends WasmBridge {
         this.canvas = canvas;
         this.handlers = {};
         this.timers = [];
-        this.text_copy_response = "";
+        this.to_wasm = this.new_to_wasm();
         this.web_sockets = [];
         this.window_info = {}
         this.xr_capabilities = {
@@ -41,9 +41,6 @@ export class WasmWebBrowser extends WasmBridge {
     }
     
     async load_deps() {
-        
-        this.to_wasm = this.new_to_wasm();
-        
         await this.query_xr_capabilities();
         
         this.to_wasm.ToWasmGetDeps({
@@ -240,8 +237,12 @@ export class WasmWebBrowser extends WasmBridge {
         document.body.style.cursor = web_cursor_map[args.web_cursor] || 'default'
     }
     
-    FromWasmTextCopyResponse(args) {
-        this.text_copy_response = args.response
+    FromWasmTextCopyResponse({response}) {
+        if (response) this.clipboard_event?.clipboardData.setData("text/plain", response);
+    }
+
+    FromWasmCopyToClipboard({text}) {
+        navigator.clipboard?.writeText(text).catch(error => console.warn("Clipboard write refused", error));
     }
     
     FromWasmShowTextIME(args) {
@@ -631,49 +632,39 @@ export class WasmWebBrowser extends WasmBridge {
         return this.new_from_wasm(ret_ptr);
     }
 
-    dispatch_first_msg(){
-        let from_wasm = this.wasm_return_first_msg();
-        from_wasm.dispatch_on_app();
-        from_wasm.free();
+    dispatch_first_msg() {
+        this.dispatch_response(this.wasm_return_first_msg());
     }
-    
-    do_wasm_pump() {
-        let to_wasm = this.to_wasm;
-        this.to_wasm = this.new_to_wasm();
-        let from_wasm = this.wasm_process_msg(to_wasm);
-        from_wasm.dispatch_on_app();
-        from_wasm.free();
-    }
-    
 
-    wasm_process_msg(to_wasm) {
-        if(this.debug_sum_ptr !== undefined){
-            console.log("CECKING IN PROCESS MSG");
-            let ptr = this.debug_sum_ptr;
-            this.debug_sum_ptr = undefined;
-            var u8_out = new Uint8Array(this.memory.buffer, ptr.ptr, ptr.len);
-            let sum = 0
-            for(let i = 0; i<ptr.len;i++){
-                sum += u8_out[i];
-            }
-            console.log("Got sum"+sum);
+    dispatch_response(msg) {
+        try {
+            msg.dispatch_on_app();
+        } finally {
+            msg.free(this.to_wasm);
         }
-        
-        
-        let ret_ptr = this.exports.wasm_process_msg(to_wasm.release_ownership(), this.wasm_app)
-        this.update_array_buffer_refs();
-        return this.new_from_wasm(ret_ptr);
     }
-    
+
     do_wasm_pump() {
-        let to_wasm = this.to_wasm;
-        this.to_wasm = this.new_to_wasm();
-        let from_wasm = this.wasm_process_msg(to_wasm);
-        from_wasm.dispatch_on_app();
-        from_wasm.free();
+        // During a Rust import Cx is still mutably borrowed. Queue new input
+        // until it returns. JS response handlers may pump synchronously.
+        if (this.processing_wasm) {
+            this.pump_pending = true;
+            return;
+        }
+        do {
+            this.pump_pending = false;
+            this.processing_wasm = true;
+            let ptr;
+            try {
+                ptr = this.exports.wasm_process_msg(this.to_wasm.release_ownership(), this.wasm_app);
+            } finally {
+                this.processing_wasm = false;
+                this.update_array_buffer_refs();
+            }
+            this.dispatch_response(this.new_from_wasm(ptr));
+        } while (this.pump_pending);
     }
-    
-    
+
     // init and setup
     
     
@@ -1086,75 +1077,59 @@ export class WasmWebBrowser extends WasmBridge {
         ta.style.height = 1 + 'px'
         ta.style.width = 1 + 'px'
         
-        //document.addEventListener('focusout', this.onFocusOut.bind(this))
-        var was_paste = false;
-        this.neutralize_ime = false;
-        var last_len = 0;
-        
-        this.handlers.on_cut = e => {
-            setTimeout(_ => {
-                ta.value = "";
-                last_len = 0;
-            }, 0)
-        }
-        
-        ta.addEventListener('cut', e => this.handlers.on_cut(e));
-        
-        this.handlers.on_copy = e => {
-            setTimeout(_ => {
-                ta.value = "";
-                last_len = 0;
-            }, 0)
-        }
-        
-        ta.addEventListener('copy', e => this.handlers.on_copy(e));
-        
-        this.handlers.on_paste = e => {
-            was_paste = true;
-        }
-        
-        ta.addEventListener('paste', e => this.handlers.on_paste(e));
-        
-        this.handlers.on_select = e => {}
-        
-        ta.addEventListener('select', e => this.handlers.on_select(e))
-        
-        this.handlers.on_input = e => {
-            if (ta.value.length > 0) {
-                if (was_paste) {
-                    was_paste = false;
-                    
-                    this.to_wasm.ToWasmTextInput({
-                        was_paste: true,
-                        input: ta.value.substring(last_len),
-                        replace_last: false,
-                    })
-                    ta.value = "";
-                }
-                else {
-                    var replace_last = false;
-                    var text_value = ta.value;
-                    if (ta.value.length >= 2) { // we want the second char
-                        text_value = ta.value.substring(1, 2);
-                        ta.value = text_value;
-                    }
-                    else if (ta.value.length == 1 && last_len == ta.value.length) { // its an IME replace
-                        replace_last = true;
-                    }
-                    // we should send a replace last
-                    if (replace_last || text_value != '\n') {
-                        this.to_wasm.ToWasmTextInput({
-                            was_paste: false,
-                            input: text_value,
-                            replace_last: replace_last,
-                        });
-                    }
-                }
+        // Ask the focused widget only for an actual native clipboard event.
+        // A cut must not delete anything if there is no writable destination.
+        const copy = e => {
+            e.preventDefault();
+            if (!e.clipboardData || this.processing_wasm) return;
+            const previous = this.clipboard_event;
+            this.clipboard_event = e;
+            try {
+                if (e.type === "cut") this.to_wasm.ToWasmTextCut();
+                else this.to_wasm.ToWasmTextCopy();
                 this.do_wasm_pump();
+            } finally {
+                this.clipboard_event = previous;
             }
-            last_len = ta.value.length;
         };
-        ta.addEventListener('input', e => this.handlers.on_input(e));
+        ta.addEventListener("copy", copy);
+        ta.addEventListener("cut", copy);
+
+        const send_text = (input, was_paste) => {
+            if (!input) return;
+            this.to_wasm.ToWasmTextInput({input, was_paste, replace_last: false});
+            this.do_wasm_pump();
+        };
+        let composing = false;
+        let committed = null;
+        ta.addEventListener("compositionstart", () => {
+            composing = true;
+            committed = null;
+        });
+        ta.addEventListener("compositionend", e => {
+            composing = false;
+            committed = e.data ?? ta.value;
+            ta.value = "";
+            send_text(committed, false);
+        });
+        ta.addEventListener("paste", e => {
+            committed = null;
+            if (!e.clipboardData) return;
+            e.preventDefault();
+            send_text(e.clipboardData.getData("text/plain"), true);
+        });
+        ta.addEventListener("input", e => {
+            // Leave preedit entirely to the IME. Some engines send the final
+            // input before compositionend, others echo it just afterwards.
+            if (composing || e.isComposing) return;
+            const text = ta.value;
+            ta.value = "";
+            const echo = committed !== null && (e.inputType === "insertFromComposition" || text === committed);
+            committed = null;
+            if (echo) return;
+            const paste = e.inputType === "insertFromPaste";
+            if (paste || text !== "\n") send_text(text, paste);
+        });
         
         ta.addEventListener('mousedown', e => this.handlers.on_mouse_down(e));
         ta.addEventListener('mouseup', e => this.handlers.on_mouse_up(e));
@@ -1166,43 +1141,14 @@ export class WasmWebBrowser extends WasmBridge {
             this.focus_keyboard_input();
         })
         
-        var ugly_ime_hack = false;
-        
         this.handlers.on_keydown = e => {
-            let code = e.keyCode;
-            
-            //if (code == 91) {firefox_logo_key = true; e.preventDefault();}
-            if (code == 18 || code == 17 || code == 16) e.preventDefault(); // alt
-            if (code === 8 || code === 9) e.preventDefault() // backspace/tab
-            if ((code === 88 || code == 67) && (e.metaKey || e.ctrlKey)) { // copy or cut
-                // we need to request the clipboard
-                this.to_wasm.ToWasmTextCopy();
-                this.do_wasm_pump();
-                ta.value = this.text_copy_response;
-                ta.selectionStart = 0;
-                ta.selectionEnd = ta.value.length;
-            }
-            //    this.keyboardCut = true // x cut
-            //if(code === 65 && (e.metaKey || e.ctrlKey)) this.keyboardSelectAll = true     // all (select all)
-            if (code === 89 && (e.metaKey || e.ctrlKey)) e.preventDefault() // all (select all)
-            if (code === 83 && (e.metaKey || e.ctrlKey)) e.preventDefault() // ctrl s
-            if (code === 90 && (e.metaKey || e.ctrlKey)) {
-                this.update_text_area_pos();
-                ta.value = "";
-                ugly_ime_hack = true;
-                ta.readOnly = true;
-                e.preventDefault()
-            }
-            // if we are using arrow keys, home or end
-            let key_code = e.keyCode;
-            
-            if (key_code >= 33 && key_code <= 40) {
-                ta.value = "";
-                last_len = ta.value.length;
-            }
-            //if(key_code
+            if (composing || e.isComposing || e.keyCode === 229) return;
+            committed = null;
+            const code = e.keyCode;
+            if (code === 18 || code === 17 || code === 16 || code === 8 || code === 9) e.preventDefault();
+            if ((code === 89 || code === 83 || code === 90) && (e.metaKey || e.ctrlKey)) e.preventDefault();
             this.to_wasm.ToWasmKeyDown({key: {
-                key_code: key_code,
+                key_code: code,
                 char_code: e.charCode,
                 is_repeat: e.repeat,
                 time: e.timeStamp / 1000.0,
@@ -1215,17 +1161,9 @@ export class WasmWebBrowser extends WasmBridge {
         ta.addEventListener('keydown', e => this.handlers.on_keydown(e));
         
         this.handlers.on_keyup = e => {
-            let code = e.keyCode;
-            
-            if (code == 18 || code == 17 || code == 16) e.preventDefault(); // alt
-            if (code == 91) {e.preventDefault();}
-            var ta = this.text_area;
-            if (ugly_ime_hack) {
-                ugly_ime_hack = false;
-                document.body.removeChild(ta);
-                this.bind_keyboard();
-                this.update_text_area_pos();
-            }
+            if (composing || e.isComposing || e.keyCode === 229) return;
+            const code = e.keyCode;
+            if (code === 18 || code === 17 || code === 16 || code === 91) e.preventDefault();
             this.to_wasm.ToWasmKeyUp({key: {
                 key_code: e.keyCode,
                 char_code: e.charCode,

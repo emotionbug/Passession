@@ -22,7 +22,7 @@ export class WasmBridge {
         this.exports = wasm.exports;
         this.memory = wasm._memory;
         this.wasm_url = wasm._wasm_url;
-        this.buffer_ref_len_check = 0;
+        this.decoder = new TextDecoder();
         
         this.from_wasm_args = {};
         
@@ -50,11 +50,11 @@ export class WasmBridge {
     }
     
     update_array_buffer_refs() {
-        if (this.buffer_ref_len_check != this.memory.buffer.byteLength) {
-            this.f32 = new Float32Array(this.memory.buffer);
-            this.u32 = new Uint32Array(this.memory.buffer);
-            this.f64 = new Float64Array(this.memory.buffer);
-            this.buffer_ref_len_check = this.memory.buffer.byteLength;
+        const buffer = this.memory.buffer;
+        if (this.u32?.buffer !== buffer || this.u32.byteLength !== buffer.byteLength) {
+            this.f32 = new Float32Array(buffer);
+            this.u32 = new Uint32Array(buffer);
+            this.f64 = new Float64Array(buffer);
         }
     }
     
@@ -119,22 +119,10 @@ export class WasmBridge {
         this.exports.wasm_init_panic_hook();
         this.update_array_buffer_refs();
     }
-    /*
-    chars_to_string(chars_ptr, len) {
-        let out = "";
-        let array = new Uint32Array(this.memory.buffer, chars_ptr, len);
-        for (let i = 0; i < len; i ++) {
-            out += String.fromCharCode(array[i]);
-        }
-        return out
-    }*/
-    
+
     u8_to_string(ptr, len){
-        let u8 = new Uint8Array(this.memory.buffer, ptr, len);
-        let copy = new Uint8Array(len);
-        copy.set(u8);
-        const decoder = new TextDecoder();
-        return decoder.decode(copy);
+        const bytes = new Uint8Array(this.memory.buffer, ptr, len);
+        return this.decoder.decode(bytes.buffer instanceof ArrayBuffer ? bytes : bytes.slice());
     }
 
     js_console_log(u8_ptr, len) {
@@ -214,77 +202,96 @@ export class WasmBridge {
 
 export class ToWasmMsg {
     constructor(app) {
-        this.app = app
-        this.ptr = app.wasm_new_msg_with_u64_capacity(1024);
-        this.u32_ptr = this.ptr >> 2;
+        this.app = app;
+        this.reset(0);
+    }
+
+    reset(ptr) {
+        this.ptr = ptr;
+        this.u32_ptr = ptr >>> 2;
         this.u32_offset = this.u32_ptr + 2;
-        this.u32_needed_capacity = 0; //app.u32[this.u32_ptr] << 1;
+        this.u32_needed_capacity = 2;
     }
-    
-    reserve_u32(u32_capacity) {
-        let app = this.app;
-        
-        this.u32_needed_capacity += u32_capacity;
-        let u64_needed_capacity = ((this.u32_needed_capacity & 1) + this.u32_needed_capacity) >> 1;
-        let offset = this.u32_offset - this.u32_ptr;
-        let u64_len = ((offset & 1) + offset) >> 1;
-        
-        if (app.u32[this.u32_ptr] - u64_len < u64_needed_capacity) {
-            app.u32[this.u32_ptr + 1] = u64_len;
-            this.ptr = this.app.wasm_msg_reserve_u64(this.ptr, u64_needed_capacity);
-            this.u32_ptr = this.ptr >> 2;
-            this.u32_offset = this.u32_ptr + offset;
+
+    begin_block(lo, hi, size) {
+        this.reserve_u32(4 + size); // id, length, body and possible alignment
+        const start = this.u32_offset - this.u32_ptr;
+        const words = this.app.u32;
+        words[this.u32_offset++] = lo;
+        words[this.u32_offset++] = hi;
+        words[this.u32_offset++] = 0;
+        return start;
+    }
+
+    end_block(start) {
+        const words = this.app.u32;
+        if (this.u32_offset & 1) words[this.u32_offset++] = 0;
+        // The buffer may have moved. The block length includes its id, not
+        // the message header or any preceding blocks.
+        this.u32_needed_capacity = this.u32_offset - this.u32_ptr;
+        words[this.u32_ptr + start + 2] = (this.u32_needed_capacity - start) / 2;
+    }
+
+    write_length() {
+        const offset = this.u32_offset - this.u32_ptr;
+        if (offset & 1) this.app.u32[this.u32_offset] = 0;
+        const len = Math.ceil(offset / 2);
+        this.app.u32[this.u32_ptr + 1] = len;
+        return len;
+    }
+
+    reserve_u32(count) {
+        const app = this.app;
+        // Other exports (e.g. network callbacks) can grow memory between events.
+        app.update_array_buffer_refs();
+        this.u32_needed_capacity += count;
+        const needed = Math.ceil(this.u32_needed_capacity / 2);
+        const offset = this.u32_offset - this.u32_ptr;
+        if (!this.ptr) {
+            this.ptr = app.wasm_new_msg_with_u64_capacity(Math.max(32, needed));
+        } else if (needed > app.u32[this.u32_ptr]) {
+            const len = this.write_length();
+            this.ptr = app.wasm_msg_reserve_u64(this.ptr, needed - len);
+        } else {
+            return;
         }
+        this.u32_ptr = this.ptr >>> 2;
+        this.u32_offset = this.u32_ptr + offset;
     }
-    
-    // i forgot how to do memcpy with typed arrays. so, we'll do this.
-    push_data_u8(input_buffer) {
-        
-        
-        let app = this.app;
-        
-        let u8_len = input_buffer.byteLength;
-        let output_ptr = app.wasm_new_data_u8(u8_len);
-        var u8_out = new Uint8Array(app.memory.buffer, output_ptr, u8_len)
-        var u8_in = new Uint8Array(input_buffer)
-        
-        u8_out.set(u8_in);
-        
-        app.u32[this.u32_offset ++] = output_ptr;
-        app.u32[this.u32_offset ++] = u8_len;
+
+    push_data_u8(input) {
+        const app = this.app;
+        const len = input.byteLength;
+        const buffer = ArrayBuffer.isView(input) ? input.buffer : input;
+        const offset = input.byteOffset ?? 0;
+        const in_memory = buffer === app.memory.buffer;
+        const ptr = app.wasm_new_data_u8(len);
+        const bytes = !in_memory && input instanceof Uint8Array
+            ? input : new Uint8Array(in_memory ? app.memory.buffer : buffer, offset, len);
+        new Uint8Array(app.memory.buffer, ptr, len).set(bytes);
+        app.u32[this.u32_offset++] = ptr;
+        app.u32[this.u32_offset++] = len;
     }
-    
+
     release_ownership() {
-        if (this.ptr === 0) {
-            throw new Error("double finalise")
-        }
-        let app = this.app;
-        let ptr = this.ptr;
-        let offset = this.u32_offset - this.u32_ptr;
-        
-        if ((offset & 1) != 0) {
-            app.u32[this.u32_offset + 1] = 0
-        }
-        
-        let u64_len = ((offset & 1) + offset) >> 1;
-        app.u32[this.u32_ptr + 1] = u64_len;
-        
-        this.app = null;
-        this.ptr = 0;
-        this.u32_ptr = 0;
-        this.u32_offset = 0;
-        this.u32_needed_capacity = 0;
-        
+        const ptr = this.ptr;
+        if (!ptr) throw new Error("double finalise");
+        this.write_length();
+        this.reset(0);
         return ptr;
     }
-    
+
     push_str(str) {
-        let app = this.app;
+        // The bridge stores one u32 per Rust char, not per UTF-16 code unit.
         this.reserve_u32(str.length + 1);
-        app.u32[this.u32_offset ++] = str.length;
-        for (let i = 0; i < str.length; i ++) {
-            app.u32[this.u32_offset ++] = str.charCodeAt(i)
+        const words = this.app.u32;
+        const start = this.u32_offset++;
+        for (let i = 0; i < str.length; i++) {
+            const point = str.codePointAt(i);
+            if (point > 0xffff) i++;
+            words[this.u32_offset++] = point >= 0xd800 && point <= 0xdfff ? 0xfffd : point;
         }
+        words[start] = this.u32_offset - start - 1;
     }
 }
 
@@ -292,13 +299,18 @@ export class FromWasmMsg {
     constructor(app, ptr) {
         this.app = app
         this.ptr = ptr;
-        this.u32_ptr = this.ptr >> 2;
+        this.u32_ptr = ptr >>> 2;
         this.u32_offset = this.u32_ptr + 2;
     }
-    
-    free() {
-        let app = this.app;
-        app.wasm_msg_free(this.ptr);
+
+    free(next) {
+        // A nested pump may already have acquired the next input. Never reuse
+        // a response until its last handler returns, or retain more than 64 KiB.
+        if (next && !next.ptr && this.app.u32[this.u32_ptr] <= 8192) {
+            next.reset(this.ptr);
+        } else {
+            this.app.wasm_msg_free(this.ptr);
+        }
         this.app = null;
         this.ptr = 0;
         this.u32_ptr = 0;
@@ -310,7 +322,7 @@ export class FromWasmMsg {
         let len = app.u32[this.u32_offset ++];
         let str = "";
         for (let i = 0; i < len; i ++) {
-            str += String.fromCharCode(app.u32[this.u32_offset ++]);
+            str += String.fromCodePoint(app.u32[this.u32_offset ++]);
         }
         return str
     }

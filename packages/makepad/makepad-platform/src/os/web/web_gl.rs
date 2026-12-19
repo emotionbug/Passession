@@ -370,7 +370,7 @@ impl Cx {
                 let glsl_options = generate_glsl::GlslOptions{
                     use_ovr_multiview: false,
                     use_uniform_buffers: false,
-                    use_inout: false,
+                    use_inout: self.os.webgl2,
                 };
                 
                 let vertex = generate_glsl::generate_vertex_shader(
@@ -394,7 +394,7 @@ impl Cx {
                 let programs = &mut self.draw_shaders.os_shaders;
                 let id = programs.iter().position(|ds| ds.in_vertex == vertex && ds.in_pixel == pixel)
                     .unwrap_or_else(|| {
-                        programs.push(CxOsDrawShader::new(vertex, pixel));
+                        programs.push(CxOsDrawShader::new(vertex, pixel, self.os.webgl2));
                         programs.len() - 1
                     });
                 cx_shader.os_shader_id = Some(id);
@@ -452,14 +452,15 @@ impl CxOsDrawShader{
         self.linked = true;
     }
 
-    pub fn new(
-        in_vertex: String,
-        in_pixel: String,
-    ) -> Self {
-        
-        const COMMON: &str = "
-            precision highp float;
-            precision highp int;
+    fn new(in_vertex: String, in_pixel: String, webgl2: bool) -> Self {
+        // GLSL ES 3 has derivatives and transpose built in; only WebGL 1
+        // needs the extension and matrix helpers.
+        const PRECISION: &str = "precision highp float;\nprecision highp int;\n";
+        const ES3: &str = "
+            vec4 sample2d(sampler2D sampler, vec2 pos){return texture(sampler, pos).zyxw;}
+            vec4 sample2d_rt(sampler2D sampler, vec2 pos){return texture(sampler, vec2(pos.x, 1.0 - pos.y));}
+        ";
+        const ES1: &str = "
             vec4 sample2d(sampler2D sampler, vec2 pos){return texture2D(sampler, pos).zyxw;}
             vec4 sample2d_rt(sampler2D sampler, vec2 pos){return texture2D(sampler, vec2(pos.x, 1.0 - pos.y));}
             mat4 transpose(mat4 m){return mat4(
@@ -470,10 +471,13 @@ impl CxOsDrawShader{
             mat3 transpose(mat3 m){return mat3(m[0][0],m[1][0],m[2][0],m[0][1],m[1][1],m[2][1],m[0][2],m[1][2],m[2][2]);}
             mat2 transpose(mat2 m){return mat2(m[0][0],m[1][0],m[0][1],m[1][1]);}
         ";
-        let vertex = format!("{COMMON}{in_vertex}");
-        let pixel = format!("
-            #extension GL_OES_standard_derivatives : enable
-            {COMMON}
+        let (version, extension, helpers, output) = if webgl2 {
+            ("#version 300 es\n", "", ES3, "out vec4 fragColor;\n")
+        } else {
+            ("#version 100\n", "#extension GL_OES_standard_derivatives : enable\n", ES1, "")
+        };
+        let vertex = format!("{version}{PRECISION}{helpers}{in_vertex}");
+        let pixel = format!("{version}{extension}{PRECISION}{helpers}{output}
             vec4 depth_clip(vec4 w, vec4 c, float clip){{return c;}}
             {in_pixel}");
         

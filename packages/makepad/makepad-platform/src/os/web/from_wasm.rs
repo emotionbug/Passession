@@ -101,6 +101,11 @@ pub struct FromWasmTextCopyResponse {
 }
 
 #[derive(FromWasm)]
+pub struct FromWasmCopyToClipboard {
+    pub text: String
+}
+
+#[derive(FromWasm)]
 pub struct FromWasmOpenUrl {
     pub url: String,
     pub in_place: bool

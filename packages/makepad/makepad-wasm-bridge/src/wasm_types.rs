@@ -299,7 +299,7 @@ impl ToWasm for f64 {
     }
     
     fn to_wasm_js_body(out: &mut WasmJSOutput, slot: usize, _is_recur: bool, prop: &str, _temp: usize) {
-        out.push_ln(slot, "this.u32_offset += this.u32_offset&1;");
+        out.push_ln(slot, "if (this.u32_offset & 1) app.u32[this.u32_offset++] = 0;");
         out.push_ln(slot, &format!("app.f64[this.u32_offset>>1] = {};", prop));
         out.push_ln(slot, "this.u32_offset += 2;");
     }

@@ -49,7 +49,7 @@ impl Cx {
         
         let mut to_wasm_msg = ToWasmMsg::take_ownership(msg_ptr);
         let mut network_responses = Vec::new();
-        self.os.from_wasm = Some(FromWasmMsg::new());
+        self.os.from_wasm.get_or_insert_with(FromWasmMsg::new);
         let mut to_wasm = to_wasm_msg.as_ref();
         let mut is_animation_frame = None;
         while !to_wasm.was_last_block() {
@@ -59,6 +59,7 @@ impl Cx {
                 live_id!(ToWasmGetDeps) => { // fetch_deps
                     let tw = ToWasmGetDeps::read_to_wasm(&mut to_wasm);
                     self.cpu_cores = tw.cpu_cores as usize;
+                    self.os.webgl2 = tw.gpu_info.webgl2;
                     self.gpu_info.init_from_info(
                         tw.gpu_info.min_uniform_vectors,
                         tw.gpu_info.vendor,
@@ -172,11 +173,15 @@ impl Cx {
                     self.call_event_handler(&Event::TextInput(tw.into()));
                 }
                 
-                live_id!(ToWasmTextCopy) => {
+                live_id!(ToWasmTextCopy) | live_id!(ToWasmTextCut) => {
                     let response = Rc::new(RefCell::new(None));
-                    self.call_event_handler(&Event::TextCopy(TextClipboardEvent {
-                        response: response.clone()
-                    }));
+                    let clipboard = TextClipboardEvent { response: response.clone() };
+                    let event = if block_id == live_id!(ToWasmTextCut) {
+                        Event::TextCut(clipboard)
+                    } else {
+                        Event::TextCopy(clipboard)
+                    };
+                    self.call_event_handler(&event);
                     let response = response.borrow_mut().take();
                     if let Some(response) = response {
                         self.os.from_wasm(FromWasmTextCopyResponse {response});
@@ -377,8 +382,8 @@ impl Cx {
             self.os.from_wasm(FromWasmRequestAnimationFrame { delay_ms: delay.as_secs_f64() * 1000.0 });
         }
         
-        //return wasm pointer to caller
-        self.os.from_wasm.take().unwrap().release_ownership()
+        // Exchange buffers, not contents. JS owns the reply until dispatch ends.
+        self.os.from_wasm.replace(to_wasm_msg.recycle()).unwrap().release_ownership()
     }
     
          
@@ -440,8 +445,8 @@ impl Cx {
                 CxOsOp::HideTextIME => {
                     self.os.from_wasm(FromWasmHideTextIME {});
                 },
-                CxOsOp::CopyToClipboard(_) =>{
-                    crate::error!("Clipboard actions not supported in web")
+                CxOsOp::CopyToClipboard(text) => {
+                    self.os.from_wasm(FromWasmCopyToClipboard {text});
                 }
                 CxOsOp::SetCursor(cursor) => {
                     self.os.from_wasm(FromWasmSetMouseCursor::new(cursor));
@@ -535,6 +540,7 @@ impl CxOsApi for Cx {
             ToWasmKeyUp::to_js_code(),
             ToWasmTextInput::to_js_code(),
             ToWasmTextCopy::to_js_code(),
+            ToWasmTextCut::to_js_code(),
             ToWasmTimerFired::to_js_code(),
             ToWasmPaintDirty::to_js_code(),
             ToWasmWebGlRestored::to_js_code(),
@@ -567,6 +573,7 @@ impl CxOsApi for Cx {
             FromWasmSetDocumentTitle::to_js_code(),
             FromWasmSetMouseCursor::to_js_code(),
             FromWasmTextCopyResponse::to_js_code(),
+            FromWasmCopyToClipboard::to_js_code(),
             FromWasmShowTextIME::to_js_code(),
             FromWasmHideTextIME::to_js_code(),
             FromWasmCreateThread::to_js_code(),
@@ -682,6 +689,7 @@ pub unsafe extern "C" fn wasm_thread_alloc_tls_and_stack(tls_size: u32) -> u32 {
 // storage buffers for graphics API related platform
 pub struct CxOs {
     pub (crate) window_geom: WindowGeom,
+    pub(crate) webgl2: bool,
     
     pub  from_wasm: Option<FromWasmMsg>,
     
@@ -700,6 +708,7 @@ impl Default for CxOs{
     fn default()->Self{
         Self{
             window_geom: WindowGeom::default(),
+            webgl2: false,
                     
             from_wasm: Some(FromWasmMsg::new()),
                     

@@ -27,6 +27,7 @@ use {
 
 #[derive(ToWasm)]
 pub struct WGpuInfo {
+    pub webgl2: bool,
     pub min_uniform_vectors: u32,
     pub vendor: String,
     pub renderer: String
@@ -503,8 +504,10 @@ impl Into<TextInputEvent> for ToWasmTextInput {
 }
 
 #[derive(ToWasm)]
-pub struct ToWasmTextCopy {
-}
+pub struct ToWasmTextCopy {}
+
+#[derive(ToWasm)]
+pub struct ToWasmTextCut {}
 
 // Keyboard API
 
