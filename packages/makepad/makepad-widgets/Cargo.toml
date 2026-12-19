@@ -1,0 +1,47 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-widgets"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad widgets"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.makepad-derive-widget]
+path = "../makepad-derive-widget"
+
+[dependencies.makepad-draw]
+path = "../makepad-draw"
+
+[dependencies.makepad-fonts-chinese-bold]
+path = "../makepad-fonts-chinese-bold"
+
+[dependencies.makepad-fonts-chinese-bold-2]
+path = "../makepad-fonts-chinese-bold-2"
+
+[dependencies.makepad-fonts-chinese-regular]
+path = "../makepad-fonts-chinese-regular"
+
+[dependencies.makepad-fonts-chinese-regular-2]
+path = "../makepad-fonts-chinese-regular-2"
+
+[dependencies.makepad-fonts-emoji]
+path = "../makepad-fonts-emoji"
+
+[dependencies.makepad-html]
+path = "../makepad-html"
+
+[dependencies.image]
+version = "0.25"
+features = ["png", "jpeg"]
+default-features = false
+
+[dependencies.pulldown-cmark]
+version = "0.13"
+features = ["simd"]
+default-features = false
+
+[dependencies.unicode-segmentation]
+version = "1.11.0"

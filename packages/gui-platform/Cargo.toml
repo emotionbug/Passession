@@ -12,7 +12,7 @@ name = "psess_gui_platform"
 path = "src/lib.rs"
 
 [dependencies]
-makepad-widgets = "=1.0.0"
+makepad-widgets = { path = "../makepad/makepad-widgets" }
 psess-gui-core = { path = "../gui-core" }
 anyhow = "1"
 percent-encoding = "2"
@@ -131,7 +131,7 @@ rqrr = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-makepad-android-state = "0.1"
+makepad-android-state = { path = "../makepad/makepad-android-state" }
 
 [dev-dependencies]
 tempfile = "3"

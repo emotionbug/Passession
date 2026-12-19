@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_mapped_glyphs_without_drawable_outlines() {
-        let bytes = include_bytes!("../vendor/makepad-widgets/resources/IBMPlexSans-Text.ttf");
+        let bytes = include_bytes!("../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
         let mut tables = split_sfnt(bytes);
         let (_, outlines) = tables.iter_mut().find(|(tag, _)| tag == b"glyf").unwrap();
         outlines.fill(0);
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn validation_accepts_bundled_latin_hangul_and_whitespace() {
-        let latin = include_bytes!("../vendor/makepad-widgets/resources/IBMPlexSans-Text.ttf");
+        let latin = include_bytes!("../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
         let hangul = include_bytes!("../../gui/resources/fonts/NotoSansKR-Regular.otf");
         for (bytes, probe) in [
             (latin.as_slice(), 'A'),
@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn rebuilt_sfnt_round_trips_with_valid_checksums() {
-        let bytes = include_bytes!("../vendor/makepad-widgets/resources/IBMPlexSans-Text.ttf");
+        let bytes = include_bytes!("../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
         let mut tables = split_sfnt(bytes);
         // Force a different directory/layout and an obsolete adjustment.
         tables.retain(|(tag, _)| tag != b"DSIG");

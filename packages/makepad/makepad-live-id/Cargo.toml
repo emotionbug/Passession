@@ -1,0 +1,13 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-live-id"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad live id symbol interning"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.makepad-live-id-macros]
+path = "../makepad-live-id-macros"

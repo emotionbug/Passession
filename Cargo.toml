@@ -16,7 +16,7 @@ members = [
     "packages/browser",
     "packages/gui-web",
 ]
-exclude = ["packages/gui-platform/vendor", "packages/gui/vendor", "packages/terminal/vendor", "packages/daemon/vendor", "packages/highlight/vendor"]
+exclude = ["packages/makepad", "packages/gui-platform/vendor", "packages/gui/vendor", "packages/terminal/vendor", "packages/daemon/vendor", "packages/highlight/vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -89,14 +89,7 @@ codegen-units = 256
 incremental = true
 debug = 1
 
-# Vendored Makepad patches: see component VENDORED.md files; makepad-platform's
-# also records the adjacent shader compiler's Android GLES compatibility patch.
 [patch.crates-io]
-makepad-platform = { path = "packages/gui-platform/vendor/makepad-platform" }
-makepad-draw = { path = "packages/gui-platform/vendor/makepad-draw" }
-makepad-widgets = { path = "packages/gui-platform/vendor/makepad-widgets" }
-makepad-shader-compiler = { path = "packages/gui-platform/vendor/makepad-shader-compiler" }
-makepad-vector = { path = "packages/gui-platform/vendor/makepad-vector" }
 # Keep the Secret Service store on the existing Tokio runtime.
 zbus-secret-service-keyring-store = { path = "packages/gui-platform/vendor/zbus-secret-service-keyring-store" }
 # libghostty-vt-sys build-script patch: packages/terminal/vendor/VENDORED.md.

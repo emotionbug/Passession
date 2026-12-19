@@ -1,0 +1,14 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-live-id-macros"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad live id macros"
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies.makepad-micro-proc-macro]
+path = "../makepad-micro-proc-macro"

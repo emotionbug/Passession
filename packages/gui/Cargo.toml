@@ -21,7 +21,7 @@ path = "src/main.rs"
 desktop-smoke = []
 
 [dependencies]
-makepad-widgets = "=1.0.0"
+makepad-widgets = { path = "../makepad/makepad-widgets" }
 psess-gui-core = { path = "../gui-core" }
 psess-gui-platform = { path = "../gui-platform" }
 psess-client = { path = "../client" }

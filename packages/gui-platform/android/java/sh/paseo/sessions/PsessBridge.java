@@ -417,9 +417,9 @@ final class PsessBridge {
     // ----- lifecycle -----
 
     /**
-     * Installs the safe-area/keyboard observer. The vendored MakepadActivity's
-     * own IME listeners carry BuildCutover's API 24 guards
-     * (packaging/android/makepad/PATCHES.diff) and are left in place.
+     * Installs the safe-area/keyboard observer. MakepadActivity's
+     * own IME listeners handle the API 24 guards
+     * and are left in place.
      */
     void attachViews() {
         // Host connections need the default path even when Embedded Tailscale is off.

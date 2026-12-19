@@ -1,0 +1,16 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-micro-serde-derive"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad micro serde derive macro"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[lib]
+proc-macro = true
+
+[dependencies.makepad-micro-proc-macro]
+path = "../makepad-micro-proc-macro"

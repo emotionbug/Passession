@@ -1,0 +1,11 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-html"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad html parser"
+license = "MIT OR Apache-2.0"
+
+[dependencies.makepad-live-id]
+path = "../makepad-live-id"

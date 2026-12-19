@@ -1,0 +1,26 @@
+[package]
+publish = false
+edition = "2015"
+name = "makepad-objc-sys"
+version = "1.0.0"
+authors = [
+    "Makepad <info@makepad.nl>",
+    "Steven Sheldon",
+]
+description = "Makepad fork of SSheldon/rust-objc without libc dep."
+homepage = "https://github.com/makepad/makepad/"
+keywords = [
+    "objective-c",
+    "osx",
+    "ios",
+    "cocoa",
+    "uikit",
+]
+license = "MIT"
+repository = "https://github.com/makepad/makepad/"
+resolver = "2"
+
+[features]
+cargo-clippy = []
+exception = []
+verify_message = []

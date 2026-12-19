@@ -243,6 +243,10 @@ fn checksums(lock: &toml::Value) -> Result<Checksums<'_>> {
             let name = package["name"]
                 .as_str()
                 .context("Missing locked package name")?;
+            ensure!(
+                !name.starts_with("makepad-"),
+                "{name} must use a local path under packages/makepad, not {source}"
+            );
             let version = package["version"]
                 .as_str()
                 .context("Missing locked package version")?;
@@ -497,16 +501,13 @@ fn browser_module(path: &str) -> bool {
         "packages/client/src/transport/browser.rs"
             | "packages/gui-platform/src/web.rs"
             | "packages/gui-platform/src/webview/web.rs"
-    ) || within(
-        path,
-        "packages/gui-platform/vendor/makepad-platform/src/os/web",
-    )
+    ) || within(path, "packages/makepad/makepad-platform/src/os/web")
 }
 
 fn ios_only(path: &str) -> bool {
     path.starts_with("packages/gui-platform/ios/")
         || path.starts_with("packages/gui-platform/src/ios/")
-        || path.starts_with("packages/gui-platform/vendor/makepad-platform/src/os/apple/ios/")
+        || path.starts_with("packages/makepad/makepad-platform/src/os/apple/ios/")
         || path.starts_with("packaging/ios/")
 }
 
@@ -719,6 +720,9 @@ fn component_inputs(
     Ok((selected, context))
 }
 fn package_path(platform: &str, path: &str) -> bool {
+    if within(path, "packages/makepad/android") {
+        return platform == "android";
+    }
     let Some(relative) = path.strip_prefix("packaging/") else {
         return false;
     };
@@ -1317,18 +1321,36 @@ mod tests {
         let paths = BTreeSet::from([
             "packages/gui-platform/ios/Share/Info.plist".into(),
             "packages/gui-platform/src/ios/native.rs".into(),
-            "packages/gui-platform/vendor/makepad-platform/src/os/apple/ios/ios.rs".into(),
+            "packages/makepad/makepad-platform/src/os/apple/ios/ios.rs".into(),
             "packaging/ios/Assets.xcassets/Icon.png".into(),
             "packages/client/src/transport/browser.rs".into(),
             "packages/gui-platform/src/web.rs".into(),
             "packages/gui-platform/src/webview/web.rs".into(),
-            "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js".into(),
+            "packages/makepad/makepad-platform/src/os/web/web.js".into(),
         ]);
         let plan = ci_decisions(Path::new("/nonexistent"), &paths).unwrap();
         assert_eq!(plan["gui"], false);
         assert_eq!(plan["native"], false);
         assert_eq!(plan["packages"], json!([]));
     }
+    #[test]
+    fn rejects_external_makepad_even_on_another_target() {
+        // CI on Linux must also catch registry or git dependencies gated on Android.
+        for source in [
+            "registry+https://example.org/index",
+            "git+https://example.org/ui",
+        ] {
+            let lock = toml::toml! {
+                [[package]]
+                name = "makepad-android-state"
+                version = "0.1.0"
+                source = source
+            };
+            let error = checksums(&toml::Value::Table(lock)).unwrap_err();
+            assert!(error.to_string().contains("makepad-android-state"));
+        }
+    }
+
     #[test]
     fn shared_feature_tree_resolves_only_unique_target_packages() {
         let lock = Checksums::new();
@@ -1381,7 +1403,9 @@ mod tests {
             "packages/client/src/transport/browser.rs",
             "packages/daemon/src/transport/http/web.rs",
             "packages/gui-platform/src/web.rs",
-            "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js",
+            "packages/makepad/makepad-platform/src/lib.rs",
+            "packages/makepad/makepad-platform/src/os/web/web.js",
+            "packages/makepad/android/java/dev/makepad/android/MakepadActivity.java",
             "packages/gui-platform/ios/Info.plist",
             "xtask/src/gui.rs",
             "xtask/src/gui/web.rs",
@@ -1414,6 +1438,7 @@ mod tests {
             {"id":"client","name":"psess-client","source":null,"manifest_path":root.join("packages/client/Cargo.toml")},
             {"id":"tailnet","name":"psess-tailnet","source":null,"manifest_path":root.join("packages/tailnet/Cargo.toml")},
             {"id":"platform","name":"psess-gui-platform","source":null,"manifest_path":root.join("packages/gui-platform/Cargo.toml")},
+            {"id":"makepad","name":"makepad-platform","source":null,"manifest_path":root.join("packages/makepad/makepad-platform/Cargo.toml")},
             {"id":"web","name":"psess-gui-web","source":null,"manifest_path":root.join("packages/gui-web/Cargo.toml")},
             {"id":"browser","name":"psess-browser","source":null,"manifest_path":root.join("packages/browser/Cargo.toml")}
         ],"workspace_members":["gui","daemon","client","tailnet","platform","web","browser"],"resolve":{"nodes":[
@@ -1421,7 +1446,8 @@ mod tests {
             {"id":"daemon","features":[],"deps":[{"pkg":"client","dep_kinds":[{"kind":"build"}]}]},
             {"id":"client","features":[],"deps":[{"pkg":"tailnet","dep_kinds":[{"kind":null}]}]},
             {"id":"tailnet","features":[],"deps":[]},
-            {"id":"platform","features":[],"deps":[]},
+            {"id":"platform","features":[],"deps":[{"pkg":"makepad","dep_kinds":[{"kind":null}]}]},
+            {"id":"makepad","features":[],"deps":[]},
             {"id":"web","features":[],"deps":[]},
             {"id":"browser","features":[],"deps":[]}
         ]}});
@@ -1459,7 +1485,11 @@ mod tests {
             ("packages/client/src/transport/browser.rs", vec![]),
             ("packages/gui-platform/src/web.rs", vec![]),
             (
-                "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js",
+                "packages/makepad/makepad-platform/src/lib.rs",
+                vec![ComponentId::App],
+            ),
+            (
+                "packages/makepad/makepad-platform/src/os/web/web.js",
                 vec![],
             ),
             ("xtask/src/gui/web.rs", vec![]),
@@ -1491,6 +1521,21 @@ mod tests {
         }
         for target in ["linux-x64", "android-arm64", "ios-arm64"] {
             let before = hashes(target);
+            let java =
+                root.join("packages/makepad/android/java/dev/makepad/android/MakepadActivity.java");
+            let package_before = package_hash(root, &all, target).unwrap();
+            fs::write(&java, "changed Java bridge").unwrap();
+            assert_eq!(
+                hashes(target),
+                before,
+                "{target}: Java is compiled by Gradle"
+            );
+            assert_eq!(
+                package_hash(root, &all, target).unwrap() != package_before,
+                target == "android-arm64",
+                "{target}: Android Java bridge"
+            );
+            fs::write(java, "original").unwrap();
             for path in ["xtask/src/gui.rs", "packages/gui-platform/ios/Info.plist"] {
                 let original = fs::read(root.join(path)).unwrap();
                 fs::write(root.join(path), "changed mobile recipe").unwrap();

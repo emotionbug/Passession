@@ -1,0 +1,40 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-draw"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad 2d drawing API"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.ab_glyph_rasterizer]
+version = "0.1.8"
+
+[dependencies.makepad-html]
+path = "../makepad-html"
+
+[dependencies.makepad-platform]
+path = "../makepad-platform"
+
+[dependencies.rustybuzz]
+version = "0.20"
+
+[dependencies.makepad-vector]
+path = "../makepad-vector"
+
+[dependencies.png]
+version = "0.18"
+
+[dependencies.sdfer]
+version = "0.2.1"
+
+[dependencies.ttf-parser]
+version = "0.25.1"
+
+[dependencies.unicode-linebreak]
+version = "0.1.5"
+
+[dependencies.unicode-segmentation]
+version = "1.11.0"

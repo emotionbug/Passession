@@ -4,7 +4,7 @@
 
 - Python **3.11+**, standard library only, for `python3 xtask release` metadata, `cargo xtask release publish` and `python3 xtask maintenance acp-catalog`. Run `python3 xtask --help` for the available commands. No Python runtime is bundled with the app.
 
-- Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, Makepad 1.0.0), client/protocol/plugin/highlighting SDKs, relay and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
+- Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, `packages/makepad`), client/protocol/plugin/highlighting SDKs, relay and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
 - Zig **0.15.2** on every target. `psess-terminal` links Ghostty's VT library, which the vendored `libghostty-vt-sys` build script compiles with `zig build` (`packages/terminal/vendor/VENDORED.md`). Put `zig` on `PATH` or set `ZIG` to the executable; `xtask` build commands stop before compiling when it is missing or outside Ghostty's accepted range (0.15.x, patch 2 or newer). A cold build `git clone`s Ghostty at the pinned commit into Cargo's `OUT_DIR` and lets Zig fetch Ghostty's package dependencies, so it needs network access. Offline, set `GHOSTTY_SOURCE_DIR` to a checkout of that commit and `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-populated Zig package directory (passed to `zig build --system`).
 - Go **1.27.5** for native GUI bundles' embedded libtailscale engine; daemon-only builds do not require Go. Put it on `PATH` or set `GO` to its executable. `packages/tailnet/native/go.mod`, `go.sum` and `UPSTREAM.json` pin the toolchain, dependency graph and maintained upstream source; builds reject another Go version and never rewrite the module graph.
 - Node, npm, Flutter/Dart and a TypeScript compiler are not PSESS build prerequisites. Separately installed agent CLIs retain their own runtime requirements.
@@ -113,9 +113,13 @@ On Windows, the GUI uses the Windows subsystem and launches the bundled `daemon 
 
 On Windows, run `cargo test --locked -p psess-gui-platform --lib desktop_daemon_cli_starts_without_console_and_captures_output` to check that the daemon CLI has no console window, sees EOF on stdin, and can write captured stdout and stderr. Native Release does not run product tests.
 
-Makepad platform, draw, widgets, vector and shader compiler are patched through `packages/gui-platform/vendor/` and root `[patch.crates-io]`. Each crate retains its upstream license and `VENDORED.md` provenance. Platform carries Android API 24 compatibility, native lifecycle/input fixes, the packaged live-watcher guard and the `windows` 0.62 port; draw carries Unicode line breaking and runtime font families; widgets carries scrollbar and caret behavior and decodes images with `image`. Draw and vector use the standard `rustybuzz` 0.20 and `ttf-parser` 0.25. Makepad vector uses `resvg` 0.45, while the GUI uses 0.47. Keep changes in the existing copy, not a second framework fork. The source watcher is disabled when `MAKEPAD_PACKAGE_DIR` is set: staged builds have no live reload; plain `cargo run` keeps it.
+Passession maintains Makepad directly in `packages/makepad/`, including the Android Java bridge. Implement shared input, drag selection, scrolling, text layout and rendering here; keep app-specific behavior in `packages/gui` and `packages/gui-platform`. All Makepad dependencies are local paths. The framework crates are not workspace members: Cargo selects platform-specific crates through the client dependency graph, with one root `Cargo.lock`. Run focused tests from the root, for example `cargo test --locked -p makepad-widgets --lib text_input`.
 
-`zbus-secret-service-keyring-store` is patched the same way so the Linux Secret Service store uses the shared Tokio-only zbus without its async-io executor; see its `VENDORED.md`.
+Do not track upstream releases or regenerate the tree. Backport individual fixes as needed, recording their origin in the commit. Review external dependencies such as `resvg`, Windows bindings and JNI separately. Preserve per-crate licenses, `UPSTREAM.json` (original archive checksums and revisions), the Android import records and the historical `VENDORED.md` notes. Git records subsequent changes.
+
+The source watcher is disabled when `MAKEPAD_PACKAGE_DIR` is set: staged builds have no live reload; plain `cargo run` keeps it.
+
+`zbus-secret-service-keyring-store` uses a root `[patch.crates-io]` override so the Linux Secret Service store uses the shared Tokio-only zbus without its async-io executor; see its `VENDORED.md`.
 
 Additional narrow patches share existing dependencies: `packages/terminal/vendor/portable-pty` uses the workspace's nix/winreg versions and `packages/daemon/vendor/node-semver` omits miette diagnostics without replacing its Node-compatible range parser. Each retains its license, upstream manifest and `VENDORED.md` provenance; remove a patch when upstream supports the same dependency graph.
 
@@ -144,7 +148,7 @@ Completed discovery invalidates synchronous and asynchronous layouts, typography
 - Native client: `packages/gui` (Makepad shell, theme, common widgets, `src/features/*`), `packages/gui-core` (host connections, directory synchronization, persisted client state), `packages/gui-platform` (desktop activation, updater, notifications, pickers, audio, Android/iOS sources).
 - Embedded Tailscale: `packages/tailnet` (Rust lifecycle, portable Go/C engine, maintained tsnet source and encrypted state), OS credential providers in `packages/gui-platform`, transport and host policy in `packages/client` and `packages/gui-core`.
 - Terminal emulation: `packages/terminal` (`psess-terminal`, Ghostty VT for daemon screens, terminal tabs and logs) and its vendored `libghostty-vt-sys` build-script patch under `vendor/`.
-- Native build, packaging and release: `xtask/src`; packaging resources, the Android Gradle project and vendored Makepad Android Java: `packaging/`.
+- Native build, packaging and release: `xtask/src`; packaging resources and the Android Gradle project: `packaging/`.
 - Rust SDKs: `packages/client`, `packages/protocol`, `packages/plugin`, `packages/highlight`; relay: `packages/relay`.
 
 Use Rust instrumentation for daemon and client work. Browser/CDP and React profilers do not profile the native client. A development mock provider can test controlled UI states but is not evidence of real provider interoperability.

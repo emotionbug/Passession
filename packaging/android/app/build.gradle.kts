@@ -85,7 +85,10 @@ android {
     sourceSets {
         getByName("main") {
             manifest.srcFile(platformDir.resolve("AndroidManifest.xml"))
-            java.directories += listOf(rootProject.file("makepad/java").path, platformDir.resolve("java").path)
+            java.directories += listOf(
+                rootProject.file("../../packages/makepad/android/java").path,
+                platformDir.resolve("java").path,
+            )
             res.directories += listOf(rootProject.file("res").path, platformDir.resolve("res").path)
             assets.directories += required("psessAssets")
             jniLibs.directories += required("psessJniLibs")
@@ -119,7 +122,7 @@ android {
     }
 
     lint {
-        // The vendored upstream makepad Java is not lint-clean (e.g. Bluetooth
+        // The Makepad Java code is not lint-clean (e.g. Bluetooth
         // permission checks for APIs the app never reaches).
         checkReleaseBuilds = false
     }

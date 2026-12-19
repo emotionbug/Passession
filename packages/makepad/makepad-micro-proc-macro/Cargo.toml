@@ -1,0 +1,10 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-micro-proc-macro"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad micro proc macro util lib"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"

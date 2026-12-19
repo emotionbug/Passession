@@ -1,0 +1,20 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-vector"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad vector api"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.ttf-parser]
+version = "0.25"
+features = ["opentype-layout"]
+default-features = false
+
+# SVG glyph parsing does not need the renderer or system fonts.
+[dependencies.resvg]
+version = "0.45.1"
+default-features = false

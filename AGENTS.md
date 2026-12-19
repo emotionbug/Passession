@@ -12,7 +12,8 @@ Rust owns the product: the daemon, the native client (Makepad widgets), SDKs, re
 - `packages/gui` — Native client (`psess-gui`, executable `psess-sessions`) for Linux, macOS, Windows, Android and iOS: Makepad shell and feature widgets
 - `packages/gui-core` — Client runtime (`psess-gui-core`): host connections, directory synchronization, persisted client state
 - `packages/gui-platform` — OS integration (`psess-gui-platform`): desktop host, updater, tray, notifications, pickers, mobile bridges and their Android/iOS sources
-- `packaging/` — Installers, bundle templates, icons, Android Gradle project, vendored Makepad Android Java, notice supplements and font license records
+- `packages/makepad` — In-tree UI framework, including Android Java. Maintain shared input, selection, scrolling and rendering here. Use local path dependencies; backport individual upstream fixes rather than tracking releases.
+- `packaging/` — Installers, bundle templates, icons, Android Gradle project, notice supplements and font license records
 - `packages/protocol` — Shared Rust wire types, validation and relay cryptography (`psess-protocol`)
 - `packages/client` — Rust client SDK (`psess-client`)
 - `packages/plugin` — Native backend plugin SDK (`psess-plugin`)

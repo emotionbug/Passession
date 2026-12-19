@@ -1,0 +1,237 @@
+{
+  "repository": "https://github.com/makepad/makepad",
+  "crates": [
+    {
+      "name": "makepad-android-state",
+      "version": "0.1.0",
+      "archiveSha256": "dd004cda8be459fd76954218b76a1249a079fb9360bbca4e724cb7ddb2962857",
+      "revision": "4427192e2729e061af3b0a67ff165fe348231b25",
+      "dirty": false,
+      "path": "libs/android_state"
+    },
+    {
+      "name": "makepad-derive-live",
+      "version": "1.0.0",
+      "archiveSha256": "2ee892c9f885bce664b8d3a7a890ce271b3d6960cd7dd59c9a964c5ef679db44",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "platform/derive_live"
+    },
+    {
+      "name": "makepad-derive-wasm-bridge",
+      "version": "1.0.0",
+      "archiveSha256": "11caac35196f3f0fee2c199c3c0cf16037ff296b6e3c3738f804cda0cd360758",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/wasm_bridge/derive"
+    },
+    {
+      "name": "makepad-derive-widget",
+      "version": "1.0.0",
+      "archiveSha256": "4ba3364a7a0dab9b714014b78e67c875fae6522f8ba9bddb7f899fe0623239f5",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/derive_widget"
+    },
+    {
+      "name": "makepad-draw",
+      "version": "1.0.0",
+      "archiveSha256": "de6d007a4364deadfe250732712516c7f9d1e31ebb9484c9051fa6c41bd0ff03",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "draw"
+    },
+    {
+      "name": "makepad-fonts-chinese-bold",
+      "version": "1.0.1",
+      "archiveSha256": "30978a872db584c112cefff3668efc3e6abea3e4dd96ec2560fd9fd5e31e3ba2",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/fonts/chinese_bold"
+    },
+    {
+      "name": "makepad-fonts-chinese-bold-2",
+      "version": "1.0.1",
+      "archiveSha256": "4b63d41003cb79ebd382c2f5b176185508c93e27c304e16677b3647054391f69",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/fonts/chinese_bold_2"
+    },
+    {
+      "name": "makepad-fonts-chinese-regular",
+      "version": "1.0.1",
+      "archiveSha256": "be2800f3d3da5bb1a6653da7db36ef604face70744831cf38feb18deb31093b4",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/fonts/chinese_regular"
+    },
+    {
+      "name": "makepad-fonts-chinese-regular-2",
+      "version": "1.0.1",
+      "archiveSha256": "3d875c0518722d880e2ab7197f731e6a17f7b990e2c661aa77444b58e85416f7",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/fonts/chinese_regular_2"
+    },
+    {
+      "name": "makepad-fonts-emoji",
+      "version": "1.0.0",
+      "archiveSha256": "513997fb0f0e649881ffab743f0aeb19d63125d404ee2445a2364f35f94619a2",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets/fonts/emoji"
+    },
+    {
+      "name": "makepad-futures",
+      "version": "1.0.0",
+      "archiveSha256": "27f08c056f422bfea7c0be56db6a6140b0b4ac9e8719b60b99996e1616f9a634",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/futures"
+    },
+    {
+      "name": "makepad-futures-legacy",
+      "version": "1.0.0",
+      "archiveSha256": "e27bf6f655d3a5b538f8f298ba7a6a9103984ec24fbd7b10d0aed22d3b339a67",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/futures_legacy"
+    },
+    {
+      "name": "makepad-html",
+      "version": "1.0.0",
+      "archiveSha256": "84c6d9872427cddc4505748e130fe93c54031e56d8c5b010a906c77e595e8e7e",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/html"
+    },
+    {
+      "name": "makepad-http",
+      "version": "1.0.0",
+      "archiveSha256": "4d019c2ee9e1a2ef324bf9a3a5941173e1240d72df4444cc3bc17871c4b6b196",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/http"
+    },
+    {
+      "name": "makepad-jni-sys",
+      "version": "0.4.0",
+      "archiveSha256": "9775cbec5fa0647500c3e5de7c850280a88335d1d2d770e5aa2332b801ba7064",
+      "revision": "7a017e5aafdc835988dc489efb7357e1ac4c7df0",
+      "dirty": false,
+      "path": "libs/jni-sys"
+    },
+    {
+      "name": "makepad-live-compiler",
+      "version": "1.0.0",
+      "archiveSha256": "d4fbdf4148bfb0ef3c38eac764a97ee1243249f37d99c0c6ed1b94b6a6d1867c",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "platform/live_compiler"
+    },
+    {
+      "name": "makepad-live-id",
+      "version": "1.0.0",
+      "archiveSha256": "1ee6e3e340abbf7de5e70fb6e848e121066f1b3e5845d9bc3eb689f544719ee9",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/live_id"
+    },
+    {
+      "name": "makepad-live-id-macros",
+      "version": "1.0.0",
+      "archiveSha256": "dcdb4dab2091b8588c8b3b23ff13c4d65558559590a9dd2dd1edd412c772b19b",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/live_id/id_macros"
+    },
+    {
+      "name": "makepad-live-tokenizer",
+      "version": "1.0.0",
+      "archiveSha256": "eab7602b22536a6bbbc1c1041205008bb3fd474eef522e13d7d8d964c9bdcadf",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "platform/live_tokenizer"
+    },
+    {
+      "name": "makepad-math",
+      "version": "1.0.0",
+      "archiveSha256": "f1f2b5e8591ee5d974e4a7e39172c91f9671cc57c4ace0b40f7c551c7cbec453",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/math"
+    },
+    {
+      "name": "makepad-micro-proc-macro",
+      "version": "1.0.0",
+      "archiveSha256": "c0147a4fcc0f891173556b459b8830de2e11542c6f1071038a4cf1cf73e6ecf0",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/micro_proc_macro"
+    },
+    {
+      "name": "makepad-micro-serde",
+      "version": "1.0.0",
+      "archiveSha256": "e5d7eb31626348b42e4d741d6783ff3a006b075fd7bbca9ffe7ac81a89e6de8c",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/micro_serde"
+    },
+    {
+      "name": "makepad-micro-serde-derive",
+      "version": "1.0.0",
+      "archiveSha256": "1b3bca6e32b8822ef4ae792f90c346008e056d71b55b8d8030f3afd240e17d4a",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/micro_serde/derive"
+    },
+    {
+      "name": "makepad-objc-sys",
+      "version": "1.0.0",
+      "archiveSha256": "c195852bf1e5dc94b791340d497a7b3b0f92ecafc8ebfaab00f60b04dbe82556",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/objc-sys"
+    },
+    {
+      "name": "makepad-platform",
+      "version": "1.0.0",
+      "archiveSha256": "261157075e9bdd494925fe5dc1650828c8c047f087b413d00f0e3e8e650eb7b8",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "platform"
+    },
+    {
+      "name": "makepad-shader-compiler",
+      "version": "1.0.0",
+      "archiveSha256": "8bae5f220762bc75344b4050cbc12428e39a04faa9b2ea80f90edccca7985bca",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "platform/shader_compiler"
+    },
+    {
+      "name": "makepad-vector",
+      "version": "1.0.0",
+      "archiveSha256": "cdc7f49b4be2f20c94c3bddaca1bdad02ca2b18687d0b3cb5f574b8a52aae3ee",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "draw/vector"
+    },
+    {
+      "name": "makepad-wasm-bridge",
+      "version": "1.0.0",
+      "archiveSha256": "905269c4d88c5ad0fbff51fb8a424f28da1ed8e961f9a79e1a917645931f847e",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "libs/wasm_bridge"
+    },
+    {
+      "name": "makepad-widgets",
+      "version": "1.0.0",
+      "archiveSha256": "a5860c55bd4c7f57ce6787f3b79800d57e23073fde4d62c33db4faabdae30c64",
+      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
+      "dirty": true,
+      "path": "widgets"
+    }
+  ]
+}

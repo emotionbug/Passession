@@ -50,25 +50,15 @@ pub fn build_web(args: &[String]) -> Result<()> {
         "--lib",
     ]))?;
     let metadata = notices::cargo_metadata(TARGET)?;
-    let dependencies = notices::dependency_closure(&metadata, PACKAGE)?;
-    let bridge = dependencies
-        .iter()
-        .find(|package| package["name"] == "makepad-wasm-bridge")
-        .context("Missing makepad-wasm-bridge dependency")?;
-    let bridge = Path::new(
-        bridge["manifest_path"]
-            .as_str()
-            .context("Missing makepad-wasm-bridge manifest path")?,
-    )
-    .parent()
-    .context("makepad-wasm-bridge manifest has no parent")?;
 
     let output = web_output()?;
     let temporary = tempfile::tempdir_in(output.parent().context("Missing web build directory")?)?;
     let stage = temporary.path().join("web");
     let workspace = root()?;
     let page = workspace.join("packages/browser/web");
-    let platform = workspace.join("packages/gui-platform/vendor/makepad-platform/src/os/web");
+    let makepad = workspace.join("packages/makepad");
+    let platform = makepad.join("makepad-platform/src/os/web");
+    let bridge = makepad.join("makepad-wasm-bridge");
     copy_tree(
         &target_root()?
             .join(TARGET)

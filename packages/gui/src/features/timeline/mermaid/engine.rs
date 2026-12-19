@@ -542,9 +542,8 @@ deactivate B";
 
     #[cfg(target_arch = "wasm32")]
     fn load_test_fonts() {
-        let plex = include_bytes!(
-            "../../../../../gui-platform/vendor/makepad-widgets/resources/IBMPlexSans-Text.ttf"
-        );
+        let plex =
+            include_bytes!("../../../../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
         let korean = include_bytes!("../../../../resources/fonts/NotoSansKR-Regular.otf");
         BUNDLED_FILES.with(|files| {
             files.get_or_init(|| Ok(vec![Rc::new(plex.to_vec()), Rc::new(korean.to_vec())]));

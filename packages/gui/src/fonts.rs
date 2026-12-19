@@ -573,7 +573,7 @@ mod tests {
     use super::*;
 
     const PLEX: &[u8] =
-        include_bytes!("../../gui-platform/vendor/makepad-widgets/resources/IBMPlexSans-Text.ttf");
+        include_bytes!("../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
     const NOTO: &[u8] = include_bytes!("../resources/fonts/NotoSansKR-Regular.otf");
 
     fn face(data: &[u8]) -> FontFace {
@@ -869,9 +869,8 @@ mod tests {
     #[test]
     fn lazy_code_fallback_preserves_mono_and_collection_outlines() {
         let jetendard = include_bytes!("../resources/fonts/Jetendard-Regular.ttf");
-        let user = include_bytes!(
-            "../../gui-platform/vendor/makepad-widgets/resources/LiberationMono-Regular.ttf"
-        );
+        let user =
+            include_bytes!("../../makepad/makepad-widgets/resources/LiberationMono-Regular.ttf");
         for mono in [jetendard.as_slice(), user.as_slice()] {
             check_lazy_fallback(
                 mono,

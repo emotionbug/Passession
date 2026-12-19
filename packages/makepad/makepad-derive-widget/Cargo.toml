@@ -1,0 +1,23 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-derive-widget"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad widget derive macros"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[features]
+default = ["nightly"]
+nightly = []
+
+[lib]
+proc-macro = true
+
+[dependencies.makepad-live-id]
+path = "../makepad-live-id"
+
+[dependencies.makepad-micro-proc-macro]
+path = "../makepad-micro-proc-macro"

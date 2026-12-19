@@ -1,0 +1,13 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-fonts-chinese-regular-2"
+version = "1.0.1"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad chinese fonts"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.makepad-platform]
+path = "../makepad-platform"

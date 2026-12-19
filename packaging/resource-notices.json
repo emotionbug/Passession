@@ -206,7 +206,7 @@
   "components": [
     {
       "name": "makepad Android Java glue",
-      "path": "packaging/android/makepad",
+      "path": "packages/makepad/android",
       "platforms": [
         "android"
       ],

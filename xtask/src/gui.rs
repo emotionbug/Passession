@@ -732,7 +732,7 @@ fn ensure_android_floor(library: &Path) -> Result<()> {
         .collect();
     ensure!(
         newer.is_empty(),
-        "{} links system libraries newer than Android API {ANDROID_API}: {}. Load them at runtime instead (packages/gui-platform/vendor/makepad-platform).",
+        "{} links system libraries newer than Android API {ANDROID_API}: {}. Load them at runtime instead (packages/makepad/makepad-platform).",
         library.display(),
         newer.join(", ")
     );

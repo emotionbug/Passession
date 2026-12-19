@@ -1,0 +1,19 @@
+[package]
+publish = false
+edition = "2021"
+name = "makepad-live-compiler"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad platform live DSL compiler"
+homepage = "https://github.com/makepad/makepad/"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies.makepad-derive-live]
+path = "../makepad-derive-live"
+
+[dependencies.makepad-live-tokenizer]
+path = "../makepad-live-tokenizer"
+
+[dependencies.makepad-math]
+path = "../makepad-math"
