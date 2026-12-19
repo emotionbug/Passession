@@ -70,7 +70,7 @@ live_design! {
         }
         draw_image: <DrawComposerImage> {}
         draw_mark: <DrawSegment> {}
-        input: <ComposerInput> { is_multiline: true }
+        input: <ComposerInput> { is_multiline: true, shared_changes: true }
         profile_editor: <SettingsSheetHost> {}
         search: <ComposerInput> { draw_text: { text_style: { line_spacing: 1.2 } } }
     }
@@ -857,7 +857,7 @@ impl ComposerPanel {
             .ctl
             .as_mut()
             .unwrap()
-            .editor_changed(self.input.text_ref(), caret);
+            .editor_changed_shared(self.input.text_snapshot(), caret);
         let path = HeapLiveIdPath::default();
         let uid = self.widget_uid();
         self.apply(cx, ui, &path, uid, out);
@@ -872,10 +872,10 @@ impl ComposerPanel {
         actions: &ActionsBuf,
     ) {
         let input_uid = self.input.widget_uid();
-        let mut changed = None;
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(input_uid) {
-            match action {
-                TextInputAction::Changed(text) => changed = Some(text),
+        let mut changed = false;
+        for action in actions.filter_widget_actions(input_uid) {
+            match action.cast_ref::<TextInputAction>() {
+                TextInputAction::Changed(_) | TextInputAction::SharedChanged(_) => changed = true,
                 TextInputAction::KeyFocus | TextInputAction::KeyFocusLost => {
                     let focused = !self.st.hidden
                         && self.input.area().is_valid(cx)
@@ -891,10 +891,11 @@ impl ComposerPanel {
             }
         }
         let cursor = self.input.cursor().index;
-        if let Some(text) = changed {
+        if changed {
             self.st.input_manual_scroll = false;
             self.st.last_cursor = cursor;
-            let out = self.ctl().editor_changed(&text, cursor);
+            let text = self.input.text_snapshot();
+            let out = self.ctl().editor_changed_shared(text, cursor);
             self.apply(cx, ui, path, uid, out);
         } else if cursor != self.st.last_cursor {
             if !self.input.is_dragging_selection() {
@@ -908,11 +909,11 @@ impl ComposerPanel {
 
     fn search_actions(&mut self, cx: &mut Cx, ui: &mut UiContext, actions: &ActionsBuf) {
         let uid = self.search.widget_uid();
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(uid) {
-            match action {
+        for action in actions.filter_widget_actions(uid) {
+            match action.cast_ref::<TextInputAction>() {
                 TextInputAction::Changed(text) => {
                     self.st.cancel_gestures();
-                    self.st.search_text = text;
+                    self.st.search_text.clone_from(text);
                     self.st.sheet_scroll = 0.0;
                     if matches!(self.st.overlay(), Overlay::Forge) {
                         self.ctl().start_forge_picker();

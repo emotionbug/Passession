@@ -42,7 +42,7 @@ pub enum IosEvent {
     
     TextEdit {
         session: u64,
-        text: String,
+        text: super::ios_text_input::NativeText,
         selection: (usize, usize),
         composing: Option<(usize, usize)>,
         ended: bool,

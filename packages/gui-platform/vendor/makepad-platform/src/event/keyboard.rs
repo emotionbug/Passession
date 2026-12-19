@@ -1,5 +1,6 @@
 use {
     std::rc::Rc,
+    std::sync::Arc,
     std::cell::RefCell,
     crate::{
         makepad_live_compiler::*,
@@ -368,7 +369,7 @@ pub struct TextImeEvent(pub(crate) Rc<TextImeSnapshot>);
 pub struct TextImeSnapshot {
     pub session: u64,
     pub revision: u64,
-    pub text: String,
+    pub(crate) document: Arc<TextImeDocument>,
     /// Android and Apple input methods use UTF-16 code units.
     pub selection_start: usize,
     pub selection_end: usize,
@@ -376,6 +377,27 @@ pub struct TextImeSnapshot {
     pub(crate) selection_bytes: (usize, usize),
     /// UTF-8 start, previous end and current end of a known editor change.
     pub(crate) delta: Option<(usize, usize, usize)>,
+}
+
+/// Separate the document from revision metadata so that selection and
+/// unmark events can share the text even while an earlier hit is retained.
+#[derive(Clone, Debug, Default)]
+pub struct TextImeDocument {
+    pub text: String,
+}
+
+impl std::ops::Deref for TextImeSnapshot {
+    type Target = TextImeDocument;
+
+    fn deref(&self) -> &Self::Target {
+        &self.document
+    }
+}
+
+impl std::ops::DerefMut for TextImeSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.document)
+    }
 }
 
 impl std::ops::Deref for TextImeEvent {
@@ -392,9 +414,22 @@ impl TextImeEvent {
         let (selection_start, selection_end) = selection;
         let selection_bytes = utf16_range_to_utf8(&text, selection);
         Self(Rc::new(TextImeSnapshot {
-            session, revision, text, selection_start, selection_end, composing, selection_bytes,
-            delta: None,
+            session, revision, document: Arc::new(TextImeDocument { text }),
+            selection_start, selection_end, composing, selection_bytes, delta: None,
         }))
+    }
+
+    /// A full publication replaces the previous text even if an earlier hit
+    /// is still retained. Don't clone that obsolete text before overwriting it.
+    #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "ios",
+        all(target_os = "linux", not(linux_direct), not(target_env = "ohos"))))]
+    pub(crate) fn set_text(&mut self, text: &str) {
+        let snapshot = Rc::make_mut(&mut self.0);
+        if let Some(document) = Arc::get_mut(&mut snapshot.document) {
+            text.clone_into(&mut document.text);
+        } else {
+            snapshot.document = Arc::new(TextImeDocument { text: text.into() });
+        }
     }
 
     pub fn selection_utf8(&self) -> (usize, usize) {
@@ -403,42 +438,92 @@ impl TextImeEvent {
 
     /// Keep the original edit location even when adjacent characters repeat.
     pub fn replacement<'a>(&'a self, previous: &str) -> (usize, usize, &'a str) {
-        if let Some((start, old_end, end)) = self.delta {
-            // A widget may have filtered a prior snapshot. Verify unchanged
-            // runs with slice equality, not a second search for both boundaries.
-            if previous.len() == old_end + (self.text.len() - end)
-                && previous.as_bytes()[..start] == self.text.as_bytes()[..start]
-                && previous.as_bytes()[old_end..] == self.text.as_bytes()[end..]
-            {
-                let (from, to, text) = ime_replacement(&previous[start..old_end], &self.text[start..end]);
-                return (start + from, start + to, text);
+        ime_replacement_with_delta(previous, &self.text, self.delta)
+    }
+}
+
+/// A widget may have filtered a prior snapshot. Verify unchanged runs with
+/// slice equality before using either a native edit or its inverse as a hint.
+pub(crate) fn ime_replacement_with_delta<'a>(previous: &str, next: &'a str,
+    delta: Option<(usize, usize, usize)>) -> (usize, usize, &'a str) {
+    if let Some((start, old_end, end)) = delta {
+        if end <= next.len() && previous.len() == old_end + (next.len() - end)
+            && previous.as_bytes()[..start] == next.as_bytes()[..start]
+            && previous.as_bytes()[old_end..] == next.as_bytes()[end..]
+        {
+            if start == old_end || start == end { return (start, old_end, &next[start..end]); }
+            let (from, to, text) = ime_replacement(&previous[start..old_end], &next[start..end]);
+            return (start + from, start + to, text);
+        }
+    }
+    ime_replacement(previous, next)
+}
+
+/// Cache the selection endpoints (and on Android the document end). Offsets
+/// near a caret or a marked run need only traverse the intervening characters.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ImePosition {
+    pub byte: usize,
+    pub unit: usize,
+}
+
+impl ImePosition {
+    #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android",
+        all(target_os = "linux", not(linux_direct), not(target_env = "ohos"))))]
+    pub fn at_byte(text: &str, byte: usize, anchors: &[Self]) -> Self {
+        let mut near = Self::default();
+        for &anchor in anchors {
+            if anchor.byte.abs_diff(byte) < near.byte.abs_diff(byte) { near = anchor; }
+        }
+        let unit = if byte >= near.byte {
+            near.unit + text[near.byte..byte].encode_utf16().count()
+        } else {
+            near.unit - text[byte..near.byte].encode_utf16().count()
+        };
+        Self { byte, unit }
+    }
+
+    pub fn at_unit(text: &str, unit: usize, anchors: &[Self]) -> Self {
+        let mut near = Self::default();
+        for &anchor in anchors {
+            if anchor.unit.abs_diff(unit) < near.unit.abs_diff(unit) { near = anchor; }
+        }
+        if near.unit > unit {
+            for ch in text[..near.byte].chars().rev() {
+                near.byte -= ch.len_utf8();
+                near.unit -= ch.len_utf16();
+                if near.unit <= unit { break; }
+            }
+        } else if near.unit < unit {
+            for ch in text[near.byte..].chars() {
+                if near.unit + ch.len_utf16() > unit { break; }
+                near.byte += ch.len_utf8();
+                near.unit += ch.len_utf16();
+                if near.unit == unit { break; }
             }
         }
-        ime_replacement(previous, &self.text)
+        near
+    }
+
+    #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "ios",
+        all(target_os = "linux", not(linux_direct), not(target_env = "ohos"))))]
+    pub fn selection(text: &str, (anchor, cursor): (usize, usize), [a, b]: [Self; 2]) -> [Self; 2] {
+        let floor = |byte: usize| {
+            let mut byte = byte.min(text.len());
+            while !text.is_char_boundary(byte) { byte -= 1; }
+            byte
+        };
+        let start = Self::at_byte(text, floor(anchor.min(cursor)), &[a, b]);
+        let end = Self::at_byte(text, floor(anchor.max(cursor)), &[start, a, b]);
+        if anchor <= cursor { [start, end] } else { [end, start] }
     }
 }
 
 /// Translate either selection direction in one pass, flooring partial surrogate pairs.
 pub fn utf16_range_to_utf8(text: &str, (start, end): (usize, usize)) -> (usize, usize) {
-    let mut chars = text.chars().peekable();
-    let mut byte = 0;
-    let mut units = 0;
-    let mut offset = |target| {
-        while units < target {
-            let Some(&ch) = chars.peek() else { break };
-            if units + ch.len_utf16() > target { break; }
-            units += ch.len_utf16();
-            byte += ch.len_utf8();
-            chars.next();
-        }
-        byte
-    };
-    if start <= end {
-        (offset(start), offset(end))
-    } else {
-        let end = offset(end);
-        (offset(start), end)
-    }
+    let left = ImePosition::at_unit(text, start.min(end), &[]);
+    let right = ImePosition::at_unit(text, start.max(end), &[left]);
+    if start <= end { (left.byte, right.byte) } else { (right.byte, left.byte) }
 }
 
 pub(crate) fn ime_replacement<'a>(previous: &str, next: &'a str) -> (usize, usize, &'a str) {

@@ -12,7 +12,7 @@ const HASH_STRIDE: usize = 4096;
 
 /// Read-only layouts build all indexes on their layout thread. Editable
 /// snapshots use caret and visibility indexes, but seldom need word lookup.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct SourceIndex {
     hashes: OnceLock<Vec<u64>>,
     words: OnceLock<Vec<usize>>,
@@ -26,7 +26,8 @@ pub(super) struct SourceIndex {
 
 impl SourceIndex {
     pub fn new(text: &Substr, rows: &[LaidoutRow]) -> Self {
-        let index = Self::editor(rows);
+        let mut index = Self::default();
+        index.extend_rows(rows);
         index.hashes.get_or_init(|| Self::hashes(text));
         index.words.get_or_init(|| Self::words(text));
         index
@@ -47,32 +48,56 @@ impl SourceIndex {
         hashes
     }
 
-    pub(super) fn editor(rows: &[LaidoutRow]) -> Self {
-        let mut row_allocations = 0;
-        let mut row_bottoms = Vec::with_capacity(rows.len());
-        let mut row_tops = Vec::with_capacity(rows.len());
-        let mut cursor_boundaries = Vec::with_capacity(rows.len());
-        let mut bottom = f32::NEG_INFINITY;
-        let mut cursor_boundary = f32::NEG_INFINITY;
-        for (index, row) in rows.iter().enumerate() {
-            row_allocations += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
-            let top = (row.origin_in_lpxs.y - row.ascender_in_lpxs)
-                .min(row.origin_in_lpxs.y + row.glyph_index.top);
+    pub(super) fn take_prefix(&mut self, rows: &[LaidoutRow], first: usize) -> Self {
+        let mut prefix = std::mem::take(self);
+        prefix.hashes.take();
+        prefix.words.take();
+        // The old layout still owns the discarded tail until deferred disposal.
+        self.row_allocations = rows[first..].iter()
+            .map(|row| vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes()).sum();
+        prefix.row_allocations -= self.row_allocations;
+        prefix.row_bottoms.truncate(first);
+        prefix.row_tops.truncate(first);
+        // The midpoint before the changed row also depends on the new row.
+        prefix.cursor_boundaries.truncate(first.saturating_sub(1));
+        prefix
+    }
+
+    pub(super) fn extend_rows(&mut self, rows: &[LaidoutRow]) {
+        let first = self.row_bottoms.len();
+        let added = rows.len() - first;
+        self.row_bottoms.reserve(added);
+        self.row_tops.resize(rows.len(), f32::INFINITY);
+        self.cursor_boundaries.reserve(rows.len() - self.cursor_boundaries.len());
+        let mut bottom = self.row_bottoms.last().copied().unwrap_or(f32::NEG_INFINITY);
+        for row in &rows[first..] {
+            self.row_allocations += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
             let row_bottom = (row.origin_in_lpxs.y - row.descender_in_lpxs)
                 .max(row.origin_in_lpxs.y + row.glyph_index.bottom);
             bottom = bottom.max(row_bottom);
-            row_bottoms.push(bottom);
-            row_tops.push(top);
-            let spacing = rows.get(index + 1).map_or(0.0, |next| row.line_spacing_in_lpxs(next));
-            // Prefix maxima preserve the original first-matching-row search.
-            cursor_boundary = cursor_boundary.max(row.origin_in_lpxs.y + spacing * 0.5);
-            cursor_boundaries.push(cursor_boundary);
+            self.row_bottoms.push(bottom);
         }
+        let mut boundary = self.cursor_boundaries.last().copied().unwrap_or(f32::NEG_INFINITY);
+        for index in self.cursor_boundaries.len()..rows.len() {
+            let row = &rows[index];
+            let spacing = rows.get(index + 1).map_or(0.0, |next| row.line_spacing_in_lpxs(next));
+            boundary = boundary.max(row.origin_in_lpxs.y + spacing * 0.5);
+            self.cursor_boundaries.push(boundary);
+        }
+        // An overhanging mark can change earlier suffix minima. Stop only
+        // when an unchanged row has the same minimum as before the edit.
         let mut top = f32::INFINITY;
-        for row_top in row_tops.iter_mut().rev() { top = top.min(*row_top); *row_top = top; }
-        Self {
-            hashes: OnceLock::new(), words: OnceLock::new(), row_allocations,
-            row_bottoms, row_tops, cursor_boundaries,
+        for index in (0..rows.len()).rev() {
+            let row = &rows[index];
+            top = top.min(row.origin_in_lpxs.y - row.ascender_in_lpxs)
+                .min(row.origin_in_lpxs.y + row.glyph_index.top);
+            if index < first && self.row_tops[index] == top { break; }
+            self.row_tops[index] = top;
+        }
+        if self.row_bottoms.capacity() > 1024 && self.row_bottoms.capacity() / 4 > rows.len() {
+            self.row_bottoms.shrink_to_fit();
+            self.row_tops.shrink_to_fit();
+            self.cursor_boundaries.shrink_to_fit();
         }
     }
 

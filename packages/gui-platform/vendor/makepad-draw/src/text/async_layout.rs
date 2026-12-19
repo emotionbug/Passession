@@ -53,7 +53,7 @@ pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>, row_allocations: usize) {
     if rows.is_empty() || !DEFER_LAYOUT_DROP.try_with(Cell::get).unwrap_or(false) { return; }
     // A local edit or a small label shouldn't pin its whole source until a tick.
     if rows.len() <= 4 && rows.iter().all(|row| row.glyphs.len() <= 64) { return; }
-    let bytes = vec_bytes(rows) + row_allocations + rows[0].text.parent().len();
+    let bytes = vec_bytes(rows) + row_allocations;
     let _ = RETIRED_ROWS.try_with(|retired| {
         let mut pending = retired.borrow_mut();
         // Backpressure: dispose this incoming snapshot on its owner instead of
@@ -403,7 +403,7 @@ impl Hydration {
             let source = &self.transfer.rows[self.text.rows.len()];
             let row = self.row.get_or_insert_with(|| LaidoutRow {
                 origin_in_lpxs: source.origin,
-                text: self.text.text.substr(source.start..source.end),
+                text: self.text.text.substr(source.start..source.end).into(),
                 newline: source.newline,
                 width_in_lpxs: source.width,
                 ascender_in_lpxs: source.ascender,

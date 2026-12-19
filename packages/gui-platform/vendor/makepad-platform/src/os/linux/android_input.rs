@@ -1,7 +1,7 @@
 //! A session identifies one editor. Within it, Java revisions order local
 //! edits. Java applies native patches for that revision in FIFO order and
 //! acknowledges each before sending any edit based on it.
-use crate::event::{keyboard::ime_replacement, TextImeEvent, TextImeSnapshot};
+use crate::event::{ime_replacement_with_delta, ImePosition as Position, TextImeEvent, TextImeSnapshot};
 use std::{collections::VecDeque, rc::Rc};
 
 #[derive(Debug)]
@@ -40,48 +40,6 @@ pub(super) struct Update {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Position {
-    byte: usize,
-    unit: usize,
-}
-
-// A caret, the other selection endpoint and the document end make nearby
-// edits cheap without maintaining a per-character index for every document.
-fn at_byte(text: &str, byte: usize, anchors: &[Position]) -> Position {
-    let mut near = Position::default();
-    for &anchor in anchors {
-        if anchor.byte.abs_diff(byte) < near.byte.abs_diff(byte) { near = anchor; }
-    }
-    let unit = if byte >= near.byte {
-        near.unit + text[near.byte..byte].encode_utf16().count()
-    } else {
-        near.unit - text[byte..near.byte].encode_utf16().count()
-    };
-    Position { byte, unit }
-}
-
-fn at_unit(text: &str, unit: usize, anchors: &[Position]) -> Position {
-    let mut near = Position::default();
-    for &anchor in anchors {
-        if anchor.unit.abs_diff(unit) < near.unit.abs_diff(unit) { near = anchor; }
-    }
-    if near.unit > unit {
-        for ch in text[..near.byte].chars().rev() {
-            near.byte -= ch.len_utf8();
-            near.unit -= ch.len_utf16();
-            if near.unit <= unit { break; }
-        }
-    } else if near.unit < unit {
-        for ch in text[near.byte..].chars() {
-            if near.unit + ch.len_utf16() > unit { break; }
-            near.byte += ch.len_utf8();
-            near.unit += ch.len_utf16();
-        }
-    }
-    near
-}
-
-#[derive(Clone, Copy, Default)]
 struct Change {
     start: Position,
     end: Position,
@@ -104,22 +62,23 @@ impl Change {
         ];
     }
 
-    fn between<'a>(old: &str, positions: [Position; 3], text: &'a str, selection: (usize, usize))
+    fn between<'a>(old: &str, positions: [Position; 3], text: &'a str, selection: (usize, usize),
+        delta: Option<(usize, usize, usize)>)
         -> (Self, Option<&'a str>, Option<Vec<u16>>) {
         let mut change = Self { positions, ..Default::default() };
-        let (replacement, transfer) = if old == text {
+        let (replacement, transfer) = if std::ptr::eq(old, text) || old == text {
             (None, None)
         } else {
-            let (from, to, inserted) = ime_replacement(old, text);
-            let start = at_byte(old, from, &positions);
-            let end = at_byte(old, to, &[start, positions[0], positions[1], positions[2]]);
+            let (from, to, inserted) = ime_replacement_with_delta(old, text, delta);
+            let start = Position::at_byte(old, from, &positions);
+            let end = Position::at_byte(old, to, &[start, positions[0], positions[1], positions[2]]);
             let transfer: Vec<u16> = inserted.encode_utf16().collect();
             change.replace(start, end, inserted.len(), transfer.len());
             (Some(inserted), Some(transfer))
         };
         let [a, b, length] = change.positions;
-        let anchor = at_byte(text, selection.0, &change.positions);
-        let caret = at_byte(text, selection.1, &[anchor, a, b, length]);
+        let anchor = Position::at_byte(text, selection.0, &change.positions);
+        let caret = Position::at_byte(text, selection.1, &[anchor, a, b, length]);
         change.positions = [anchor, caret, length];
         (change, replacement, transfer)
     }
@@ -171,30 +130,34 @@ impl Pending {
 }
 
 struct JavaBase {
-    text: String,
+    snapshot: TextImeSnapshot,
     positions: [Position; 3],
-    selection: (usize, usize),
-    composing: Option<(usize, usize)>,
 }
 
-fn apply_edit(text: &mut String, positions: &mut [Position; 3], edit: &Edit)
-    -> Option<(usize, usize, usize)> {
+fn apply_edit(snapshot: &mut TextImeSnapshot, positions: &mut [Position; 3], edit: &Edit) -> Option<()> {
     let mut change = Change { positions: *positions, ..Default::default() };
     let mut delta = (0, 0, 0);
     if let Some(replacement) = &edit.replacement {
         let (from, to) = edit.range;
-        let start = at_unit(text, from, positions);
-        let end = at_unit(text, to, &[start, positions[0], positions[1], positions[2]]);
+        let start = Position::at_unit(&snapshot.text, from, positions);
+        let end = Position::at_unit(&snapshot.text, to, &[start, positions[0], positions[1], positions[2]]);
         if from > to || start.unit != from || end.unit != to { return None; }
         change.replace(start, end, replacement.text.len(), replacement.units);
-        text.replace_range(start.byte..end.byte, &replacement.text);
+        if &snapshot.text[start.byte..end.byte] != replacement.text.as_str() {
+            snapshot.text.replace_range(start.byte..end.byte, &replacement.text);
+        }
         delta = (start.byte, end.byte, start.byte + replacement.text.len());
     }
     let [a, b, length] = change.positions;
-    let anchor = at_unit(text, edit.selection.0, &change.positions);
-    let caret = at_unit(text, edit.selection.1, &[anchor, a, b, length]);
+    let anchor = Position::at_unit(&snapshot.text, edit.selection.0, &change.positions);
+    let caret = Position::at_unit(&snapshot.text, edit.selection.1, &[anchor, a, b, length]);
     *positions = [anchor, caret, length];
-    Some(delta)
+    snapshot.delta = Some(delta);
+    snapshot.revision = edit.revision;
+    snapshot.selection_bytes = (anchor.byte, caret.byte);
+    (snapshot.selection_start, snapshot.selection_end) = edit.selection;
+    snapshot.composing = edit.composing;
+    Some(())
 }
 
 #[derive(Default)]
@@ -245,18 +208,16 @@ impl Mirror {
 
     fn rebase(&mut self, edit: &mut Edit) -> Option<()> {
         let before = self.pending.front()?.change.positions;
-        let mut java = JavaBase {
-            text: self.event.text.clone(), positions: before,
-            selection: edit.selection, composing: edit.composing,
-        };
+        let (from, to) = edit.range;
+        if from > to || to > before[2].unit { return None; }
+        // Cursor-only races share the same document through reconciliation.
+        let mut java = JavaBase { snapshot: (*self.event).clone(), positions: before };
         for patch in self.pending.iter().rev() {
             let change = patch.change;
             if change.start.byte != change.end.byte || !patch.removed.is_empty() {
-                java.text.replace_range(change.start.byte..change.end.byte, &patch.removed);
+                java.snapshot.text.replace_range(change.start.byte..change.end.byte, &patch.removed);
             }
         }
-        let (from, to) = edit.range;
-        if from > to || to > before[2].unit { return None; }
         let forward = |unit| self.pending.iter().fold(unit, |u, patch| patch.forward(u));
         let selection = |[a, b, _]: [Position; 3]| (a.unit.min(b.unit), a.unit.max(b.unit));
         let (left, right) = selection(before);
@@ -270,10 +231,10 @@ impl Mirror {
                 // A subsequent IME revision can replace the run just typed
                 // ahead. Follow that run if it moved with the caret.
                 let count = to - from;
-                let prior = at_unit(&self.event.text, caret.saturating_sub(count), &self.positions);
-                let old = at_unit(&java.text, from, &before);
+                let prior = Position::at_unit(&self.event.text, caret.saturating_sub(count), &self.positions);
+                let old = Position::at_unit(&java.snapshot.text, from, &before);
                 let same_run = caret - prior.unit == count
-                    && self.event.text[prior.byte..self.positions[1].byte] == java.text[old.byte..before[1].byte];
+                    && self.event.text[prior.byte..self.positions[1].byte] == java.snapshot.text[old.byte..before[1].byte];
                 // Backspacing a rejected character must not delete the
                 // accepted character immediately before it.
                 if same_run || (inserted.text.is_empty() && forward(from) != forward(to)) {
@@ -282,7 +243,7 @@ impl Mirror {
                     (forward(from), forward(to))
                 }
             } else if left == right && anchor == caret && from == left && inserted.text.is_empty() {
-                let mut next = at_unit(&self.event.text, caret + (to - from), &self.positions);
+                let mut next = Position::at_unit(&self.event.text, caret + (to - from), &self.positions);
                 if next.unit == caret && caret < self.positions[2].unit {
                     next.unit += self.event.text[next.byte..].chars().next()?.len_utf16();
                 }
@@ -292,7 +253,7 @@ impl Mirror {
             };
             Some((new_from, new_to))
         } else { None };
-        apply_edit(&mut java.text, &mut java.positions, edit)?;
+        apply_edit(&mut java.snapshot, &mut java.positions, edit)?;
         if let (Some((new_from, new_to)), Some(inserted)) = (range, &edit.replacement) {
             edit.range = (new_from, new_to);
             let map = |unit: usize| {
@@ -326,14 +287,9 @@ impl Mirror {
             return Admission::Resync;
         }
         let snapshot = Rc::make_mut(&mut self.event.0);
-        let Some(delta) = apply_edit(&mut snapshot.text, &mut self.positions, &edit) else {
+        if apply_edit(snapshot, &mut self.positions, &edit).is_none() {
             return Admission::Resync;
-        };
-        snapshot.delta = Some(delta);
-        snapshot.revision = edit.revision;
-        snapshot.selection_bytes = (self.positions[0].byte, self.positions[1].byte);
-        (snapshot.selection_start, snapshot.selection_end) = edit.selection;
-        snapshot.composing = edit.composing;
+        }
         self.dispatching = true;
         Admission::Dispatch(self.event.clone())
     }
@@ -348,12 +304,13 @@ impl Mirror {
             self.apply(patch.change, patch.replacement.as_deref());
         }
         let java = self.concurrent.take()?;
-        let (change, _, transfer) = Change::between(&java.text, java.positions,
-            &self.event.text, self.event.selection_bytes);
+        let (change, _, transfer) = Change::between(&java.snapshot.text, java.positions,
+            &self.event.text, self.event.selection_bytes, None);
         let composing = if corrected { None } else { self.event.composing };
-        if transfer.is_none() && java.selection == (self.positions[0].unit, self.positions[1].unit)
-            && composing == java.composing { return None; }
-        self.pending.push_back(Pending::inverse(&java.text, java.positions, change));
+        let java_selection = (java.snapshot.selection_start, java.snapshot.selection_end);
+        if transfer.is_none() && java_selection == (self.positions[0].unit, self.positions[1].unit)
+            && composing == java.snapshot.composing { return None; }
+        self.pending.push_back(Pending::inverse(&java.snapshot.text, java.positions, change));
         Some(Update { composing, ..change.update(self.session(), self.revision(), transfer) })
     }
 
@@ -381,13 +338,18 @@ impl Mirror {
     pub fn publish(&mut self, text: &str, selection: (usize, usize), restart: bool) -> Option<Update> {
         if restart {
             self.reset();
-            let (change, _, transfer) = Change::between("", self.positions, text, selection);
+            let (change, _, transfer) = Change::between("", self.positions, text, selection, None);
             self.apply(change, Some(text));
             return Some(Update { restart: true, ..change.update(self.session(), 0, Some(transfer.unwrap_or_default())) });
         }
         // Multiple publications during one dispatch share a single Java base.
         self.correction = None;
-        let (change, replacement, transfer) = Change::between(&self.event.text, self.positions, text, selection);
+        // A filter often rejects the just-inserted run. The inverse is only a
+        // hint: a widget can rewrite other text during the same dispatch.
+        let inverse = if self.dispatching {
+            self.event.delta.map(|(start, old_end, end)| (start, end, old_end))
+        } else { None };
+        let (change, replacement, transfer) = Change::between(&self.event.text, self.positions, text, selection, inverse);
         if replacement.is_none() && self.event.selection_bytes == selection
             && self.positions[0].unit == self.event.selection_start
             && self.positions[1].unit == self.event.selection_end { return None; }
@@ -622,6 +584,39 @@ mod tests {
         let Admission::Dispatch(next) = mirror.receive(edit(1, (0, 0), None, (2, 0))) else { panic!() };
         assert_eq!(next.selection_utf8(), (2, 0));
         assert!(mirror.finish().is_none());
+    }
+
+    #[test]
+    fn rejected_repeated_insert_corrects_the_native_range_not_an_adjacent_copy() {
+        let mut mirror = Mirror::default();
+        mirror.publish("한한", (3, 3), true);
+        let Admission::Dispatch(first) = mirror.receive(edit(1, (1, 1), Some("한"), (2, 2))) else { panic!() };
+        assert_eq!(first.replacement("한한"), (3, 3, "한"));
+        mirror.publish("한한", (3, 3), false);
+        let patch = mirror.finish().unwrap();
+        assert_eq!((patch.range, patch.replacement), ((1, 2), encoded("")));
+        mirror.applied(1, 1, false);
+
+        let Admission::Dispatch(_) = mirror.receive(edit(2, (1, 2), Some("😀"), (3, 3))) else { panic!() };
+        mirror.publish("글", (3, 3), false);
+        let patch = mirror.finish().unwrap();
+        assert_eq!((patch.range, patch.replacement), ((0, 3), encoded("글")));
+    }
+
+    #[test]
+    fn selection_superseding_cursor_moves_is_the_base_of_a_filtered_edit() {
+        let mut mirror = Mirror::default();
+        mirror.publish("a😀한", (8, 8), true);
+        mirror.publish("a😀한", (1, 1), false);
+        mirror.publish("a😀한", (5, 5), false);
+        let Admission::Dispatch(first) = mirror.receive(edit(1, (0, 0), None, (3, 1))) else { panic!() };
+        assert_eq!(first.selection_utf8(), (5, 1));
+        mirror.publish("a한", (1, 1), false);
+        assert_eq!(mirror.finish().unwrap().range, (1, 3));
+        mirror.applied(1, 1, false);
+        let Admission::Dispatch(next) = mirror.receive(edit(2, (1, 1), Some("글"), (2, 2))) else { panic!() };
+        assert_eq!((next.text.as_str(), next.selection_utf8()), ("a글한", (4, 4)));
+        assert_eq!(first.text, "a😀한");
     }
 
     #[test]

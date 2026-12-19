@@ -3,7 +3,7 @@
 use super::{
     ios_app::{get_ios_class_global, IosApp},
     ios_event::IosEvent,
-    ios_state::{accepts_edit, utf16_selection, TextSession},
+    ios_state::{accepts_edit, TextSession},
 };
 use crate::{
     area::Area,
@@ -13,12 +13,14 @@ use crate::{
 };
 
 const SESSION: &str = "makepadSession";
+const DOCUMENT: &str = "makepadDocument";
 const MUTATION_DEPTH: &str = "makepadMutationDepth";
 const SINGLE_LINE: &str = "makepadSingleLine";
 
 pub(super) fn define_text_view() -> *const Class {
     let mut decl = ClassDecl::new("MakepadTextInputView", class!(UITextView)).unwrap();
     decl.add_ivar::<u64>(SESSION);
+    decl.add_ivar::<ObjcId>(DOCUMENT); // borrowed from the active Editor
     decl.add_ivar::<u32>(MUTATION_DEPTH);
     decl.add_ivar::<BOOL>(SINGLE_LINE);
 
@@ -86,25 +88,62 @@ pub(super) extern "C" fn text_ended(_: &Object, _: Sel, view: ObjcId) {
     unsafe { report(view, true); }
 }
 
+/// A queued callback must describe the document at report time, even if the
+/// responder publishes another edit before the callback is admitted.
+#[derive(Clone)]
+pub struct NativeText(RcObjcId);
+
+impl std::fmt::Debug for NativeText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeText")
+    }
+}
+
+impl NativeText {
+    fn new(text: &str) -> Self {
+        Self(RcObjcId::from_unowned(NonNull::new(str_to_nsstring(text)).unwrap()))
+    }
+
+    unsafe fn capture(view: ObjcId) -> Option<Self> {
+        // A selection delegate callback can precede the text callback, even
+        // for a same-length rewrite. Compare the storage's live string without
+        // asking UITextView for a copy or converting it to UTF-8 on every move.
+        let storage: ObjcId = msg_send![view, textStorage];
+        let string: ObjcId = msg_send![storage, string];
+        if string == nil { return None; }
+        let document = *(*view).get_ivar::<ObjcId>(DOCUMENT);
+        let same: BOOL = msg_send![string, isEqualToString: document];
+        if same == YES {
+            return Some(Self(RcObjcId::from_unowned(NonNull::new(document)?)));
+        }
+        let copy: ObjcId = msg_send![string, copy];
+        Some(Self(RcObjcId::from_owned(NonNull::new(copy)?)))
+    }
+
+    // NSString conversion can fail if a native edit supplied malformed UTF-16.
+    // Consume this borrow before returning to UIKit's autorelease pool.
+    unsafe fn utf8(&self) -> Option<&str> {
+        let string = self.0.as_id();
+        let bytes: *const u8 = msg_send![string, UTF8String];
+        if bytes.is_null() { return None; }
+        let length: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8_ENCODING];
+        std::str::from_utf8(std::slice::from_raw_parts(bytes, length)).ok()
+    }
+}
+
 unsafe fn report(view: ObjcId, ended: bool) {
     let session = *(*view).get_ivar::<u64>(SESSION);
     if session == 0 || *(*view).get_ivar::<u32>(MUTATION_DEPTH) != 0 { return; }
     let first: BOOL = msg_send![view, isFirstResponder];
     if !ended && first == NO { return; }
-    let string: ObjcId = msg_send![view, text];
-    // NSString conversion can fail if a native edit supplied malformed UTF-16.
-    if string == nil { return; }
-    let bytes: *const u8 = msg_send![string, UTF8String];
-    if bytes.is_null() { return; }
-    let length: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8_ENCODING];
-    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(bytes, length)) else { return; };
+    let Some(text) = NativeText::capture(view) else { return; };
     let selected: NSRange = msg_send![view, selectedRange];
-    let len: usize = msg_send![string, length];
+    let len: usize = msg_send![text.0.as_id(), length];
     let start = (selected.location as usize).min(len);
     let end = (selected.location.saturating_add(selected.length) as usize).min(len);
     let mark = if ended { None } else { marked_range(view).filter(|&(start, end)| start < end && end <= len) };
     let event = IosEvent::TextEdit {
-        session, text: text.to_owned(), selection: (start, end), composing: mark, ended,
+        session, text, selection: (start, end), composing: mark, ended,
     };
     if ended { IosApp::defer_callback(event); } else { IosApp::do_callback(event); }
 }
@@ -138,6 +177,7 @@ pub(super) struct TextInput {
 
 struct Editor {
     native: ObjcId, // owns an alloc retain
+    document: NativeText,
     area: Area,
     id: u64,
     traits: (bool, bool, bool, bool),
@@ -153,18 +193,20 @@ impl TextInput {
 
     pub fn publish(&mut self, area: Area, id: u64, text: &str, (start, end): (usize, usize),
         traits: (bool, bool, bool, bool)) -> Option<TextImeEvent> {
-        let selection = utf16_selection(text, start, end);
         if let Some(editor) = self.active.as_mut().filter(|editor| editor.id == id && editor.traits == traits) {
             editor.area = area;
-            let (text_changed, interrupted) = editor.session.publish(text, selection)?;
+            let (text_changed, interrupted) = editor.session.publish(text, (start, end))?;
             editor.caret = None;
-            unsafe { sync_document(editor.native, text_changed.then_some(text), selection, interrupted); }
-            return interrupted.then(|| editor.session.snapshot());
+            if text_changed { editor.set_document(NativeText::new(text)); }
+            let document = text_changed.then_some(&editor.document);
+            unsafe { sync_document(editor.native, document, editor.session.selection, interrupted); }
+            return interrupted.then(|| editor.session.snapshot((0, 0, 0)));
         }
 
         let Some((host, delegate)) = IosApp::text_input_host() else { return None; };
         self.next_session += 1;
-        let session = TextSession::new(self.next_session, text, selection);
+        let session = TextSession::new(self.next_session, text, (start, end));
+        let document = NativeText::new(text);
         let (password, numeric, terminal, single_line) = traits;
         unsafe {
             let native: ObjcId = msg_send![get_ios_class_global().text_view, alloc];
@@ -189,9 +231,10 @@ impl TextInput {
             if single_line { let () = msg_send![native, setReturnKeyType: 9isize]; } // Done
             let () = msg_send![native, setDelegate: delegate];
             let () = msg_send![host, addSubview: native];
-            sync_document(native, Some(text), selection, false);
+            (*native).set_ivar(DOCUMENT, document.0.as_id());
+            sync_document(native, Some(&document), session.selection, false);
             let session_id = session.id;
-            let old = self.active.replace(Editor { native, area, id, traits, session, delivered: 0, caret: None });
+            let old = self.active.replace(Editor { native, document, area, id, traits, session, delivered: 0, caret: None });
             if let Some(old) = old {
                 // Fence any old UIKit callbacks before handing the native keyboard off.
                 (*old.native).set_ivar(SESSION, 0u64);
@@ -205,9 +248,14 @@ impl TextInput {
         None
     }
 
-    pub fn observe(&mut self, session: u64, text: String, selection: (usize, usize), composing: Option<(usize, usize)>) -> Option<TextImeEvent> {
+    pub fn observe(&mut self, session: u64, text: NativeText, selection: (usize, usize), composing: Option<(usize, usize)>) -> Option<TextImeEvent> {
         let editor = self.active.as_mut().filter(|editor| editor.session.id == session)?;
-        editor.session.observe(text, selection, composing)
+        if editor.document.0.as_id() == text.0.as_id() {
+            return editor.session.observe(None, selection, composing);
+        }
+        let edit = editor.session.observe(Some(unsafe { text.utf8()? }), selection, composing);
+        editor.set_document(text);
+        edit
     }
 
     pub fn did_end_editing(&self, session: u64) -> bool {
@@ -266,10 +314,15 @@ impl TextInput {
 }
 
 impl Editor {
+    fn set_document(&mut self, document: NativeText) {
+        unsafe { (*self.native).set_ivar(DOCUMENT, document.0.as_id()); }
+        self.document = document;
+    }
+
     fn end_composition(&mut self) -> Option<TextImeEvent> {
         self.session.composing.take()?;
         unsafe { sync_document(self.native, None, self.session.selection, true); }
-        Some(self.session.snapshot())
+        Some(self.session.snapshot((0, 0, 0)))
     }
 }
 
@@ -278,6 +331,7 @@ impl Drop for Editor {
         unsafe {
             let native = self.native;
             (*native).set_ivar(SESSION, 0u64);
+            (*native).set_ivar(DOCUMENT, nil);
             let () = msg_send![native, setDelegate: nil];
             let _: BOOL = msg_send![native, resignFirstResponder];
             let () = msg_send![native, removeFromSuperview];
@@ -286,11 +340,11 @@ impl Drop for Editor {
     }
 }
 
-unsafe fn sync_document(native: ObjcId, text: Option<&str>, (start, end): (usize, usize), unmark: bool) {
+unsafe fn sync_document(native: ObjcId, text: Option<&NativeText>, (start, end): (usize, usize), unmark: bool) {
     let depth = *(*native).get_ivar::<u32>(MUTATION_DEPTH);
     (*native).set_ivar(MUTATION_DEPTH, depth + 1);
     if unmark { let () = msg_send![native, unmarkText]; }
-    if let Some(text) = text { let () = msg_send![native, setText: str_to_nsstring(text)]; }
+    if let Some(text) = text { let () = msg_send![native, setText: text.0.as_id()]; }
     let range = NSRange { location: start as u64, length: (end - start) as u64 };
     let () = msg_send![native, setSelectedRange: range];
     (*native).set_ivar(MUTATION_DEPTH, depth);

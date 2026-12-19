@@ -105,29 +105,24 @@ impl Layouter {
     // The editor owns its snapshot. Do not put each intermediate draft in the
     // shared cache: that would pin the old rows and force a deep copy on edit.
     pub(super) fn layout_editor(
-        &mut self, text: &str, style: Style, options: LayoutOptions, previous: Option<Rc<LaidoutText>>,
+        &mut self, text: impl Into<Substr>, style: Style, options: LayoutOptions,
+        previous: Option<(Rc<LaidoutText>, EditorChange)>,
     ) -> Rc<LaidoutText> {
         let family = self.loader.get_or_load_font_family(style.font_family_id);
-        let previous = previous.filter(|old| old.editor.as_ref().is_some_and(|editor| {
+        let previous = previous.filter(|(old, _)| old.editor.as_ref().is_some_and(|editor| {
             editor.style == style && editor.options == options && editor.family.as_ptr() == Rc::as_ptr(family)
         }));
-        let edit = if let Some(old) = previous {
-            let (prefix, suffix) = common_edges(&old.text, text);
-            if prefix == old.text.len() && prefix == text.len() { return old; }
-            Some((old, prefix, suffix))
-        } else {
-            None
-        };
         let editor = Editor {
             family: Rc::downgrade(family), style, options, breaks: Vec::new(),
+            stable_rows: 0, stable_bytes: 0,
         };
         let mut context = LayoutContext::new(&mut self.loader, text.into(), options);
         context.editor = Some(Box::new(editor));
-        if let Some((old, prefix, suffix)) = edit {
-            return Rc::new(context.reflow(style, old, prefix, suffix));
+        if let Some((old, change)) = previous {
+            return Rc::new(context.reflow(style, old, change));
         }
-        context.layout_span_multiline(&Span { style, len: text.len() }, true);
-        Rc::new(context.finish_editor())
+        context.layout_span_multiline(&Span { style, len: context.text.len() }, true);
+        Rc::new(context.finish_editor(SourceIndex::default()))
     }
 
     pub fn get_or_layout(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
@@ -187,29 +182,37 @@ pub(super) struct Editor {
     style: Style,
     options: LayoutOptions,
     breaks: Vec<RowBreak>,
+    // Prefix rows share immutable source blocks. The active tail borrows the
+    // current snapshot until a later edit moves it into the stable prefix.
+    stable_rows: usize,
+    stable_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RowBreak {
-    // Furthest probe affecting this break, relative to the start of the row.
-    // The following character must also agree (Unicode break before it).
+    // Furthest probe affecting this or any earlier break. The following
+    // character must also agree (Unicode break before it).
     inspected: usize,
     continues_word: bool,
+    max_width: f32,
 }
 
-fn common_edges(old: &str, new: &str) -> (usize, usize) {
-    let (a, b) = (old.as_bytes(), new.as_bytes());
-    // Compare blocks, not individual characters, over a long unchanged draft.
-    const BLOCK: usize = 256;
-    let mut prefix = a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK))
-        .take_while(|(a, b)| a == b).count() * BLOCK;
-    prefix += a[prefix..].iter().zip(&b[prefix..]).take_while(|(a, b)| a == b).count();
-    let prefix = old.floor_char_boundary(prefix);
-    let mut suffix = a[prefix..].rchunks_exact(BLOCK).zip(b[prefix..].rchunks_exact(BLOCK))
-        .take_while(|(a, b)| a == b).count() * BLOCK;
-    suffix += a[prefix..a.len() - suffix].iter().rev()
-        .zip(b[prefix..b.len() - suffix].iter().rev()).take_while(|(a, b)| a == b).count();
-    (prefix, old.len() - old.ceil_char_boundary(old.len() - suffix))
+/// Unchanged UTF-8 edges around one replacement or a batch since last layout.
+#[derive(Clone, Copy, Debug)]
+pub struct EditorChange {
+    prefix: usize,
+    suffix: usize,
+}
+
+impl EditorChange {
+    pub fn new(range: std::ops::Range<usize>, old_len: usize) -> Self {
+        Self { prefix: range.start, suffix: old_len - range.end }
+    }
+
+    pub fn include(&mut self, next: Self) {
+        self.prefix = self.prefix.min(next.prefix);
+        self.suffix = self.suffix.min(next.suffix);
+    }
 }
 
 #[derive(Debug)]
@@ -242,32 +245,68 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    fn reflow(mut self, style: Style, mut old: Rc<LaidoutText>, prefix: usize, suffix: usize) -> LaidoutText {
-        let old_breaks = &old.editor.as_ref().unwrap().breaks;
-        let first = old.rows.iter().zip(old_breaks)
-            .take_while(|(row, br)| row.text.start_in_parent() + br.inspected < prefix)
-            .count();
-        let mut in_word = first > 0 && old_breaks[first - 1].continues_word;
-        self.editor.as_mut().unwrap().breaks.extend_from_slice(&old_breaks[..first]);
-        // Move glyph buffers unless another reader still needs the old snapshot.
-        if first > 0 {
-            if let Some(old) = Rc::get_mut(&mut old) {
-                self.rows = std::mem::take(&mut old.rows);
-                old.rows = self.rows.split_off(first);
-            } else {
-                self.rows.extend_from_slice(&old.rows[..first]);
-            }
-            for row in &mut self.rows {
-                row.text = self.text.substr(row.text.start_in_parent()..row.text.end_in_parent());
-            }
-            let last = self.rows.last().unwrap();
-            self.current_point_in_lpxs = Point::new(0.0, last.origin_in_lpxs.y);
-            self.current_row_start = last.text.end_in_parent() + usize::from(last.newline);
-            self.current_row_end = self.current_row_start;
-        }
+    fn reuse_prefix(&mut self, old: &mut Rc<LaidoutText>, change: EditorChange) -> SourceIndex {
+        let previous = old.editor.as_ref().unwrap();
+        let first = previous.breaks.partition_point(|br| br.inspected < change.prefix);
+        if first == 0 { return SourceIndex::default(); }
 
+        let stable = previous.stable_rows.min(first);
+        let stable_bytes = previous.stable_bytes;
+        let editor = self.editor.as_mut().unwrap();
+        let mut source_index = SourceIndex::default();
+        if let Some(old) = Rc::get_mut(old) {
+            if let Some(index) = Arc::get_mut(&mut old.source_index) {
+                source_index = index.take_prefix(&old.rows, first);
+            }
+            let breaks = &mut old.editor.as_mut().unwrap().breaks;
+            self.rows = std::mem::take(&mut old.rows);
+            editor.breaks = std::mem::take(breaks);
+            // A normal tail edit needs neither the old probes nor temporary
+            // row storage. Leave large deletions to deferred layout disposal.
+            if change.suffix == 0 && self.rows.len() - first <= 4 {
+                self.rows.truncate(first);
+                editor.breaks.truncate(first);
+            } else {
+                old.rows = self.rows.split_off(first);
+                *breaks = editor.breaks.split_off(first);
+            }
+        } else {
+            self.rows.extend_from_slice(&old.rows[..first]);
+            editor.breaks.extend_from_slice(&old.editor.as_ref().unwrap().breaks[..first]);
+        }
+        let last = self.rows.last().unwrap();
+        self.current_point_in_lpxs = Point::new(0.0, last.origin_in_lpxs.y);
+        self.current_row_start = last.text.end_in_parent() + usize::from(last.newline);
+        self.current_row_end = self.current_row_start;
+        self.inspected = editor.breaks[first - 1].inspected;
+
+        // Never keep one entire old draft per appended row. Seal just
+        // the newly stable bytes, rebasing only after a large deletion.
+        if stable_bytes > self.text.len().saturating_mul(2) {
+            for row in &mut self.rows {
+                row.text = self.text.substr(row.text.start_in_parent()..row.text.end_in_parent()).into();
+            }
+            return source_index;
+        }
+        editor.stable_rows = first;
+        editor.stable_bytes = stable_bytes;
+        if stable < first {
+            let start = self.rows[stable].text.start_in_parent();
+            let block = Substr::from(&self.text[start..self.current_row_start]);
+            editor.stable_bytes += block.len();
+            for row in &mut self.rows[stable..] {
+                let offset = row.text.start_in_parent() - start;
+                row.text.slice = block.substr(offset..offset + row.text.len());
+            }
+        }
+        source_index
+    }
+
+    fn reflow(mut self, style: Style, mut old: Rc<LaidoutText>, change: EditorChange) -> LaidoutText {
+        let source_index = self.reuse_prefix(&mut old, change);
+        let mut in_word = self.editor.as_ref().unwrap().breaks.last().is_some_and(|br| br.continues_word);
+        let suffix = change.suffix;
         let old_breaks = &old.editor.as_ref().unwrap().breaks;
-        let removed = old_breaks.len() - old.rows.len();
         let text = self.text.clone();
         let family = self.loader.get_or_load_font_family(style.font_family_id).clone();
         let mut tail = old.rows.len();
@@ -283,7 +322,7 @@ impl<'a> LayoutContext<'a> {
             let offset = old.text.len() - (text.len() - start);
             let index = old.rows.partition_point(|row| row.text.start_in_parent() < offset);
             if index == 0 || index == old.rows.len() || old.rows[index].text.start_in_parent() != offset
-                || old_breaks[removed + index - 1].continues_word != continues_word
+                || old_breaks[index - 1].continues_word != continues_word
             {
                 return false;
             }
@@ -302,29 +341,37 @@ impl<'a> LayoutContext<'a> {
             in_word = false;
         }
         if tail < old.rows.len() {
-            self.editor.as_mut().unwrap().breaks.extend_from_slice(&old_breaks[removed + tail..]);
-            let append = |mut row: LaidoutRow| {
+            let append = |(mut row, br): (LaidoutRow, &RowBreak)| {
+                let probe = br.inspected - row.text.start_in_parent();
+                self.inspected = self.inspected.max(self.current_row_start + probe);
                 self.current_row_end += row.text.len();
-                row.text = self.text.substr(self.current_row_start..self.current_row_end);
-                self.push_row(row);
+                row.text = self.text.substr(self.current_row_start..self.current_row_end).into();
+                self.push_row(row, br.continues_word);
             };
             if let Some(old) = Rc::get_mut(&mut old) {
-                old.rows.drain(tail..).for_each(append);
+                let breaks = &old.editor.as_ref().unwrap().breaks[tail..];
+                old.rows.drain(tail..).zip(breaks).for_each(append);
             } else {
-                old.rows[tail..].iter().cloned().for_each(append);
+                old.rows[tail..].iter().cloned().zip(&old.editor.as_ref().unwrap().breaks[tail..]).for_each(append);
             }
         }
-        self.finish_editor()
+        self.finish_editor(source_index)
     }
 
-    fn finish_editor(mut self) -> LaidoutText {
+    fn finish_editor(mut self, mut index: SourceIndex) -> LaidoutText {
+        let editor = self.editor.as_mut().unwrap();
+        if editor.stable_rows == 0 {
+            editor.stable_rows = self.rows.len();
+            editor.stable_bytes = self.text.len();
+        }
         // Moving the prefix also moves the old document's spare capacity.
         // Release it after a large deletion, not on ordinary typing.
         if self.rows.capacity() > 1024 && self.rows.capacity() / 4 > self.rows.len() {
             self.rows.shrink_to_fit();
+            editor.breaks.shrink_to_fit();
         }
-        let source_index = Arc::new(SourceIndex::editor(&self.rows));
-        self.finish_with_index(source_index)
+        index.extend_rows(&self.rows);
+        self.finish_with_index(Arc::new(index))
     }
 
     fn current_row_is_first(&self) -> bool {
@@ -497,13 +544,6 @@ impl<'a> LayoutContext<'a> {
     ) {
         use {super::num::Zero, std::mem};
 
-        if let Some(editor) = &mut self.editor {
-            editor.breaks.push(RowBreak {
-                inspected: self.inspected.max(self.current_row_end) - self.current_row_start,
-                continues_word,
-            });
-        }
-
         let glyphs = mem::take(&mut self.glyphs);
         let fallback_font = fallback_font_family.fonts().get(0);
         let fallback_font_size_in_lpxs = fallback_style.font_size_in_lpxs();
@@ -546,7 +586,7 @@ impl<'a> LayoutContext<'a> {
         let glyph_index = Arc::new(GlyphIndex::new(&text, &glyphs, width_in_lpxs));
         let row = LaidoutRow {
             origin_in_lpxs: Point::ZERO,
-            text,
+            text: text.into(),
             newline,
             width_in_lpxs,
             ascender_in_lpxs,
@@ -558,10 +598,15 @@ impl<'a> LayoutContext<'a> {
             glyphs,
         };
 
-        self.push_row(row);
+        self.push_row(row, continues_word);
     }
 
-    fn push_row(&mut self, mut row: LaidoutRow) {
+    fn push_row(&mut self, mut row: LaidoutRow, continues_word: bool) {
+        if let Some(editor) = &mut self.editor {
+            self.inspected = self.inspected.max(self.current_row_end);
+            let max_width = editor.breaks.last().map_or(row.width_in_lpxs, |br| br.max_width.max(row.width_in_lpxs));
+            editor.breaks.push(RowBreak { inspected: self.inspected, continues_word, max_width });
+        }
         self.current_point_in_lpxs.x = 0.0;
         self.current_point_in_lpxs.y += self.rows.last().map_or(row.ascender_in_lpxs, |prev_row| {
             prev_row.line_spacing_in_lpxs(&row)
@@ -581,16 +626,16 @@ impl<'a> LayoutContext<'a> {
     }
 
     fn finish_with_index(self, source_index: Arc<SourceIndex>) -> LaidoutText {
+        let width = match &self.editor {
+            Some(editor) => editor.breaks.last().unwrap().max_width,
+            None => self.rows.iter().map(|row| row.width_in_lpxs).reduce(f32::max).unwrap_or(0.0),
+        };
         LaidoutText {
             source_index,
             editor: self.editor,
             text: self.text,
             size_in_lpxs: Size::new(
-                self.rows
-                    .iter()
-                    .map(|row| row.width_in_lpxs)
-                    .reduce(f32::max)
-                    .unwrap_or(0.0),
+                width,
                 self.current_point_in_lpxs.y - self.rows.last().map_or(0.0, |row| row.descender_in_lpxs),
             ),
             rows: self.rows,
@@ -929,7 +974,8 @@ pub struct LaidoutText {
 
 impl Drop for LaidoutText {
     fn drop(&mut self) {
-        super::async_layout::retire_rows(&mut self.rows, self.source_index.row_allocations);
+        let stable_bytes = self.editor.as_ref().map_or(0, |editor| editor.stable_bytes);
+        super::async_layout::retire_rows(&mut self.rows, self.source_index.row_allocations + stable_bytes + self.text.parent().len());
     }
 }
 
@@ -1029,10 +1075,38 @@ impl LaidoutText {
     }
 }
 
+/// Row offsets always refer to the document, even when the bytes live in
+/// an immutable prefix block shared across successive editor layouts.
+#[derive(Clone, Debug)]
+pub struct RowText {
+    slice: Substr,
+    start: usize,
+}
+
+impl From<Substr> for RowText {
+    fn from(slice: Substr) -> Self {
+        Self { start: slice.start_in_parent(), slice }
+    }
+}
+
+impl RowText {
+    pub fn start_in_parent(&self) -> usize { self.start }
+    pub fn end_in_parent(&self) -> usize { self.start + self.slice.len() }
+    pub fn as_str(&self) -> &str { self.slice.as_str() }
+    pub fn shallow_eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.slice.shallow_eq(&other.slice)
+    }
+}
+
+impl std::ops::Deref for RowText {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_str() }
+}
+
 #[derive(Clone, Debug)]
 pub struct LaidoutRow {
     pub origin_in_lpxs: Point<f32>,
-    pub text: Substr,
+    pub text: RowText,
     pub newline: bool,
     pub width_in_lpxs: f32,
     pub ascender_in_lpxs: f32,
@@ -1146,6 +1220,15 @@ mod psess_linebreak_tests {
         })
     }
 
+    // Whole-document fixtures don't come with the original replacement range.
+    fn changed(old: Rc<LaidoutText>, text: &str) -> (Rc<LaidoutText>, EditorChange) {
+        let prefix = old.text.chars().zip(text.chars()).take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8()).sum::<usize>();
+        let suffix = old.text[prefix..].chars().rev().zip(text[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+        (old, EditorChange { prefix, suffix })
+    }
+
     #[test]
     fn edited_paragraphs_match_fresh_layout_after_split_merge_and_replacement() {
         let (mut layouter, style) = layouter();
@@ -1169,14 +1252,14 @@ mod psess_linebreak_tests {
             };
             let mut previous = None;
             for text in contents {
-                let result = layouter.layout_editor(text, style, options, previous.take());
+                let result = layouter.layout_editor(text, style, options, previous.take().map(|old| changed(old, text)));
                 let fresh = layouter.layout_shared(text.into(), &[Span { style, len: text.len() }], options);
                 assert_eq!(result.rows.len(), fresh.rows.len(), "{text:?}");
                 assert_eq!(result.size_in_lpxs, fresh.size_in_lpxs);
                 for (a, b) in result.rows.iter().zip(&fresh.rows) {
                     assert_eq!((a.text.as_str(), a.text.start_in_parent(), a.newline),
                         (b.text.as_str(), b.text.start_in_parent(), b.newline));
-                    assert!(Arc::ptr_eq(a.text.parent(), result.text.parent()));
+                    assert_eq!(&result.text[a.text.start_in_parent()..a.text.end_in_parent()], a.text.as_str());
                     assert_eq!(a.origin_in_lpxs, b.origin_in_lpxs);
                     assert_eq!(a.width_in_lpxs, b.width_in_lpxs);
                 }
@@ -1195,12 +1278,12 @@ mod psess_linebreak_tests {
         }
     }
 
-    fn assert_fresh(layouter: &mut Layouter, style: Style, options: LayoutOptions, edited: &LaidoutText) {
+    fn assert_fresh(layouter: &mut Layouter, style: Style, options: LayoutOptions, edited: &LaidoutText) -> LaidoutText {
         let fresh = layouter.layout_shared(edited.text.clone(), &[Span { style, len: edited.text.len() }], options);
         assert_eq!(edited.size_in_lpxs, fresh.size_in_lpxs);
         assert_eq!(edited.rows.len(), fresh.rows.len());
         for (a, b) in edited.rows.iter().zip(&fresh.rows) {
-            assert!(a.text.shallow_eq(&b.text), "{:?} != {:?}", a.text, b.text);
+            assert_eq!((a.text.start_in_parent(), a.text.as_str()), (b.text.start_in_parent(), b.text.as_str()));
             assert_eq!(a.newline, b.newline);
             assert_eq!(a.origin_in_lpxs, b.origin_in_lpxs);
             assert_eq!(a.width_in_lpxs, b.width_in_lpxs);
@@ -1220,6 +1303,7 @@ mod psess_linebreak_tests {
             }
         }
         assert_eq!(edited.text_prefix_hash(edited.text.len()), fresh.text_prefix_hash(fresh.text.len()));
+        fresh
     }
 
     #[test]
@@ -1233,8 +1317,9 @@ mod psess_linebreak_tests {
             let glyphs = prefix.glyphs.as_ptr();
             let index = prefix.glyph_index.clone();
             let start = prefix.text.start_in_parent();
+            let append = EditorChange::new(text.len()..text.len(), text.len());
             text.push('x');
-            let next = layouter.layout_editor(&text, style, options, Some(initial));
+            let next = layouter.layout_editor(&text, style, options, Some((initial, append)));
             let reused = next.rows.iter().find(|row| row.text.start_in_parent() == start).unwrap();
             assert_eq!(reused.glyphs.as_ptr(), glyphs);
             assert!(Arc::ptr_eq(&reused.glyph_index, &index));
@@ -1242,7 +1327,8 @@ mod psess_linebreak_tests {
             let tail = next.rows.last().unwrap().glyph_index.clone();
             let middle = text.len() / 2;
             text.replace_range(middle..middle + 1, "z");
-            let edited = layouter.layout_editor(&text, style, options, Some(next));
+            let change = EditorChange::new(middle..middle + 1, text.len());
+            let edited = layouter.layout_editor(&text, style, options, Some((next, change)));
             assert!(Arc::ptr_eq(&edited.rows.last().unwrap().glyph_index, &tail));
             assert_fresh(&mut layouter, style, options, &edited);
         }
@@ -1268,16 +1354,67 @@ mod psess_linebreak_tests {
             for replacement in ["a", "  ", "\t", "\n\n", "", "🇰🇷🇺🇸", "👩\u{200d}💻", "ffice", "\u{301}", "\u{a0}"] {
                 let start = text.floor_char_boundary(text.len() / 2);
                 let end = text.ceil_char_boundary(start + 1);
+                let change = EditorChange::new(start..end, text.len());
                 text.replace_range(start..end, replacement);
-                let result = layouter.layout_editor(&text, style, options, previous.take());
+                let result = layouter.layout_editor(&text, style, options, previous.take().map(|old| (old, change)));
                 assert_fresh(&mut layouter, style, options, &result);
                 previous = Some(result);
             }
             layouter.redefine_font_family(style.font_family_id, FontFamilyDefinition { font_ids: vec![sans] });
-            let result = layouter.layout_editor(&text, style, options, previous.take());
+            let result = layouter.layout_editor(&text, style, options, previous.take().map(|old| changed(old, &text)));
             assert_fresh(&mut layouter, style, options, &result);
             previous = Some(result);
         }
+    }
+
+    #[test]
+    fn editor_tail_edits_keep_indexed_hits_visibility_and_selection_in_sync() {
+        let (mut layouter, style) = layouter();
+        let mut options = LayoutOptions {
+            wrap: true, max_width_in_lpxs: Some(94.0), align: 0.5, line_spacing_scale: 0.8,
+            ..Default::default()
+        };
+        let mut text = "head\tline\nwrapped paragraph e\u{301}\n".repeat(12);
+        let mut editor = layouter.layout_editor(&text, style, options, None);
+        let mut retained = None;
+        for replacement in ["A", "\u{301}", "\n", "one two three\t", "🇬", "🇧", "\n\n", "가", "👩", "\u{200d}💻", "\n", "last"] {
+            let at = text.len();
+            let change = EditorChange::new(at..at, at);
+            text.push_str(replacement);
+            if replacement == "가" { retained = Some(editor.clone()); }
+            editor = layouter.layout_editor(&text, style, options, Some((editor, change)));
+            let fresh = assert_fresh(&mut layouter, style, options, &editor);
+            assert_eq!(editor.text.as_str(), text);
+            let selection = Selection {
+                anchor: Cursor { index: text.len(), prefer_next_row: false },
+                cursor: Cursor { index: 2, prefer_next_row: true },
+            };
+            for row in &editor.rows {
+                let y = row.origin_in_lpxs.y;
+                let clip = (y - 2.0, y + 3.0);
+                assert_eq!(editor.visible_row_range(clip.0, clip.1), fresh.visible_row_range(clip.0, clip.1));
+                assert_eq!(editor.selection_rects_in_lpxs_clipped(selection, clip.0, clip.1),
+                    fresh.selection_rects_in_lpxs_clipped(selection, clip.0, clip.1));
+                for delta in [-7.0, 0.0, 7.0] {
+                    let point = Point::new(17.0, y + delta);
+                    assert_eq!(editor.point_in_lpxs_to_cursor(point), fresh.point_in_lpxs_to_cursor(point));
+                }
+            }
+            assert_eq!(editor.word_at(at), fresh.word_at(at));
+        }
+        let retained = retained.unwrap();
+        assert!(retained.text.ends_with("\n\n"));
+        assert_fresh(&mut layouter, style, options, &retained);
+        let cut = "head\tline\nwrapped paragraph e\u{301}\n".len();
+        let change = EditorChange::new(cut..text.len(), text.len());
+        text.truncate(cut);
+        editor = layouter.layout_editor(&text, style, options, Some((editor, change)));
+        assert_fresh(&mut layouter, style, options, &editor);
+        options.max_width_in_lpxs = Some(45.0);
+        let change = EditorChange::new(cut..cut, cut);
+        text.push_str("new line");
+        editor = layouter.layout_editor(&text, style, options, Some((editor, change)));
+        assert_fresh(&mut layouter, style, options, &editor);
     }
 
     #[test]
@@ -1315,7 +1452,9 @@ mod psess_linebreak_tests {
     #[test]
     fn editing_the_middle_moves_unchanged_glyph_buffers_without_mutating_readers() {
         let (mut layouter, style) = layouter();
-        let edit = |l: &mut Layouter, source, old| l.layout_editor(source, style, LayoutOptions::default(), old);
+        let edit = |l: &mut Layouter, source: &str, old: Option<Rc<LaidoutText>>| {
+            l.layout_editor(source, style, LayoutOptions::default(), old.map(|old| changed(old, source)))
+        };
         let initial = edit(&mut layouter, "one\ntwo\nthree", None);
         let first = initial.rows[0].glyphs.as_ptr();
         let last = initial.rows[2].glyphs.as_ptr();

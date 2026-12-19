@@ -8,7 +8,8 @@
 //! composed appears in the editor at once instead of in the input method's own window.
 //! Cocoa uses the same mirror for marked-text replacements and unmark/commit.
 
-use crate::{area::Area, event::{TextImeEvent, TextImeSnapshot}};
+use crate::{area::Area, event::{ImePosition as Position, TextImeEvent}};
+use std::rc::Rc;
 
 /// One composition message from IMM32, XIM or Wayland text-input.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,12 +40,11 @@ pub(crate) struct Interruption {
 pub(crate) struct ImeComposer<A = Area> {
     area: A,
     editor: Option<u64>,
-    text: String,
-    /// Published (anchor, cursor) in UTF-8 bytes.
-    selection: (usize, usize),
-    /// UTF-8 byte range of the composition inside `text`.
-    composing: Option<(usize, usize)>,
-    revision: u64,
+    // Mutate the mirror in place between deliveries. A queued or retained
+    // snapshot keeps its own revision, even during a commit + new preedit.
+    event: TextImeEvent,
+    selection: [Position; 2],
+    composing: Option<[Position; 2]>,
 }
 
 impl<A: Copy + PartialEq + Default> ImeComposer<A> {
@@ -69,36 +69,33 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
     #[cfg(any(target_os = "macos", test))]
     pub fn replace(&mut self, text: &str, replacement: Option<(usize, usize)>, selected: Option<(usize, usize)>) -> Option<TextImeEvent> {
         self.editor?;
-        let (start, end) = replacement.map(|(start, end)| (
-            utf16_to_utf8(&self.text, start), utf16_to_utf8(&self.text, end),
-        )).or(self.composing).unwrap_or(self.selection);
-        let (start, end) = (start.min(end), start.max(end));
-        self.text.replace_range(start..end, text);
-        self.composing = selected.filter(|_| !text.is_empty()).map(|_| (start, start + text.len()));
-        self.selection = selected.map_or((start + text.len(), start + text.len()), |(anchor, cursor)| (
-            start + utf16_to_utf8(text, anchor), start + utf16_to_utf8(text, cursor),
-        ));
-        Some(self.snapshot())
+        let [start, end] = if let Some((a, b)) = replacement {
+            let [anchor, cursor] = self.selection;
+            let start = at_unit_ceil(&self.event.text, a.min(b), &[anchor, cursor]);
+            let end = at_unit_ceil(&self.event.text, a.max(b), &[start, anchor, cursor]);
+            [start, end]
+        } else {
+            self.replacement_range()
+        };
+        Some(self.replace_range(start, end, text, selected.is_some(), selected))
     }
 
     /// `unmarkText` commits what is already visible; it does not insert it again.
     #[cfg(any(target_os = "macos", test))]
     pub fn finish(&mut self) -> Option<TextImeEvent> {
         self.composing.take()?;
-        Some(self.snapshot())
+        Some(self.snapshot((0, 0, 0)))
     }
 
     #[cfg(any(target_os = "macos", test))]
     pub fn marked_range(&self) -> Option<(usize, usize)> {
-        self.composing.map(|(start, end)| (
-            self.text[..start].encode_utf16().count(), self.text[..end].encode_utf16().count(),
-        ))
+        self.composing.map(|[start, end]| (start.unit, end.unit))
     }
 
     #[cfg(any(target_os = "macos", test))]
     pub fn selected_range(&self) -> (usize, usize) {
-        let (anchor, cursor) = self.selection;
-        (self.text[..anchor.min(cursor)].encode_utf16().count(), self.text[..anchor.max(cursor)].encode_utf16().count())
+        let [anchor, cursor] = self.selection;
+        (anchor.unit.min(cursor.unit), anchor.unit.max(cursor.unit))
     }
 
     /// Mirrors the focused editor as drawn. A snapshot from `compose` leaves the editor
@@ -106,20 +103,21 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
     /// click, filtered input, another editor) ends the composition where it stands.
     pub fn publish(&mut self, area: A, editor: u64, text: &str, anchor: usize, cursor: usize) -> Interruption {
         let mut interruption = Interruption::default();
-        let selection = (char_floor(text, anchor), char_floor(text, cursor));
         let same = self.editor == Some(editor);
         self.area = area;
-        if same && self.text == text && self.selection == selection {
-            return interruption;
-        }
+        let changed = self.event.text != text;
+        let anchors = if changed { Default::default() } else { self.selection };
+        let selection = Position::selection(text, (anchor, cursor), anchors);
+        if same && !changed && self.selection == selection { return interruption; }
         self.editor = Some(editor);
-        self.text.clear();
-        self.text.push_str(text);
+        if changed {
+            self.event.set_text(text);
+        }
         self.selection = selection;
         if self.composing.take().is_some() {
             interruption.cancel = true;
             if same {
-                interruption.notify = Some(self.snapshot());
+                interruption.notify = Some(self.snapshot((0, 0, 0)));
             }
         }
         interruption
@@ -133,8 +131,8 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
         }
         self.area = A::default();
         self.editor = None;
-        self.text.clear();
-        self.selection = (0, 0);
+        self.event.set_text("");
+        self.selection = Default::default();
         self.composing.take().is_some()
     }
 
@@ -146,80 +144,75 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
         if self.editor.is_none() {
             return events;
         }
-        let (mut start, mut end) = self.composing.unwrap_or_else(|| {
-            let (a, b) = self.selection;
-            (a.min(b), a.max(b))
-        });
         if let Some(result) = update.result {
-            self.text.replace_range(start..end, &result);
-            start += result.len();
-            end = start;
-            self.composing = None;
-            self.selection = (start, start);
-            events.push(self.snapshot());
+            let [start, end] = self.replacement_range();
+            events.push(self.replace_range(start, end, &result, false, None));
         }
-        match update.composition {
-            Some(composition) if !composition.is_empty() => {
-                self.text.replace_range(start..end, &composition);
-                let caret = start + update.cursor.map_or(composition.len(), |units| utf16_to_utf8(&composition, units));
-                self.composing = Some((start, start + composition.len()));
-                self.selection = (caret, caret);
-                events.push(self.snapshot());
+        if let Some(composition) = update.composition {
+            if !composition.is_empty() || self.composing.is_some() {
+                let [start, end] = self.replacement_range();
+                let selected = update.cursor.map(|pos| (pos, pos));
+                events.push(self.replace_range(start, end, &composition, true, selected));
             }
-            Some(_) => {
-                if self.composing.take().is_some() {
-                    self.text.replace_range(start..end, "");
-                    self.selection = (start, start);
-                    events.push(self.snapshot());
-                }
-            }
-            None => {}
         }
         // Ending without a result discards what was still being composed.
         if update.ended {
-            if let Some((start, end)) = self.composing.take() {
-                self.text.replace_range(start..end, "");
-                self.selection = (start, start);
-                events.push(self.snapshot());
+            if let Some([start, end]) = self.composing {
+                events.push(self.replace_range(start, end, "", false, None));
             }
         }
         events
     }
 
-    fn snapshot(&mut self) -> TextImeEvent {
-        self.revision += 1;
-        let text = &self.text;
-        let units = |byte: usize| text[..byte].encode_utf16().count();
-        TextImeEvent(TextImeSnapshot {
-            session: 0,
-            revision: self.revision,
-            text: text.clone(),
-            selection_start: units(self.selection.0),
-            selection_end: units(self.selection.1),
-            composing: self.composing.map(|(start, end)| (units(start), units(end))),
-            selection_bytes: self.selection,
-            delta: None,
-        }.into())
+    fn replacement_range(&self) -> [Position; 2] {
+        let [a, b] = self.composing.unwrap_or(self.selection);
+        if a.byte <= b.byte { [a, b] } else { [b, a] }
     }
-}
 
-fn char_floor(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn utf16_to_utf8(text: &str, units: usize) -> usize {
-    let mut seen = 0;
-    for (index, ch) in text.char_indices() {
-        if seen >= units {
-            return index;
+    fn replace_range(&mut self, start: Position, end: Position, text: &str, marked: bool,
+        selected: Option<(usize, usize)>) -> TextImeEvent {
+        let snapshot = Rc::make_mut(&mut self.event.0);
+        if &snapshot.text[start.byte..end.byte] != text {
+            snapshot.text.replace_range(start.byte..end.byte, text);
         }
-        seen += ch.len_utf16();
+        let offset = |p: Position| Position { byte: start.byte + p.byte, unit: start.unit + p.unit };
+        // Only the inserted run needs decoding. Cocoa selects within it; IMM
+        // and Linux default the caret to the end of the preedit.
+        let mut local = [Position::default(); 2];
+        if let Some((anchor, cursor)) = selected {
+            let left = at_unit_ceil(text, anchor.min(cursor), &[]);
+            let right = at_unit_ceil(text, anchor.max(cursor), &[left]);
+            local = if anchor <= cursor { [left, right] } else { [right, left] };
+        }
+        let finish = offset(Position::at_byte(text, text.len(), &local));
+        self.selection = if selected.is_some() { local.map(offset) } else { [finish; 2] };
+        self.composing = (marked && !text.is_empty()).then_some([start, finish]);
+        self.snapshot((start.byte, end.byte, finish.byte))
     }
-    text.len()
+
+    fn snapshot(&mut self, delta: (usize, usize, usize)) -> TextImeEvent {
+        let snapshot = Rc::make_mut(&mut self.event.0);
+        snapshot.revision += 1;
+        let [a, b] = self.selection;
+        snapshot.selection_bytes = (a.byte, b.byte);
+        snapshot.selection_start = a.unit;
+        snapshot.selection_end = b.unit;
+        snapshot.composing = self.composing.map(|[start, end]| (start.unit, end.unit));
+        snapshot.delta = Some(delta);
+        self.event.clone()
+    }
+}
+
+// Desktop composition ranges historically snap a split surrogate to the
+// following boundary. Android and UIKit selection snapshots round down.
+fn at_unit_ceil(text: &str, unit: usize, anchors: &[Position]) -> Position {
+    let mut pos = Position::at_unit(text, unit, anchors);
+    if pos.unit < unit && pos.byte < text.len() {
+        let ch = text[pos.byte..].chars().next().unwrap();
+        pos.unit += ch.len_utf16();
+        pos.byte += ch.len_utf8();
+    }
+    pos
 }
 
 #[cfg(test)]
@@ -268,6 +261,33 @@ mod tests {
         apply(&mut editor, vec![event]);
         assert_eq!(editor, "x😀한글!");
         assert_eq!(ime.selected_range(), (5, 5));
+    }
+
+    #[test]
+    fn moving_a_reversed_selection_retains_prior_hits_and_marks_the_exact_repeated_run() {
+        let mut ime = composer("😀한한", 10, 10);
+        let first = ime.replace("ㅎ", None, Some((1, 1))).unwrap();
+        let moved = ime.publish(2, 7, &first.text, 7, 4).notify.unwrap();
+        assert_eq!((moved.selection_start, moved.selection_end), (3, 2));
+        assert_eq!(moved.selection_utf8(), (7, 4));
+        assert_eq!(ime.selected_range(), (2, 3));
+        let next = ime.replace("한한", None, Some((2, 0))).unwrap();
+        assert_eq!(next.replacement(&moved.text), (7, 7, "한"));
+        assert_eq!(next.selection_utf8(), (10, 4));
+        assert_eq!(next.composing, Some((2, 4)));
+        assert_eq!((first.text.as_str(), first.selection_utf8(), first.composing), ("😀한한ㅎ", (13, 13), Some((4, 5))));
+        assert_eq!(moved.composing, None);
+    }
+
+    #[test]
+    fn split_surrogate_caret_rounds_up_and_explicit_replacement_uses_updated_offsets() {
+        let mut ime = composer("a😀끝", 5, 5);
+        let first = ime.replace("한😀", None, Some((2, 1))).unwrap();
+        assert_eq!(first.selection_utf8(), (12, 8));
+        assert_eq!(ime.selected_range(), (4, 6));
+        let next = ime.replace("글", Some((5, 2)), None).unwrap();
+        assert_eq!((next.text.as_str(), next.selection_utf8()), ("a😀글끝", (8, 8)));
+        assert_eq!(ime.selected_range(), (4, 4));
     }
 
     #[test]

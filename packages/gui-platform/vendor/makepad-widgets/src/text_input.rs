@@ -9,7 +9,7 @@ use {
                     CursorPosition,
                     Selection
                 },
-                layouter::LaidoutText,
+                layouter::{EditorChange, LaidoutText},
             },
             *
         },
@@ -18,7 +18,7 @@ use {
         text_selection::{TextDrop, TextSelectionController, TextSelectionUnit},
         widget::*,
     },
-    std::rc::Rc,
+    std::{rc::Rc, sync::Arc},
     unicode_segmentation::{GraphemeCursor, UnicodeSegmentation},
 };
 use crate::makepad_draw::event::{DigitId, TextImeEvent, TouchState};
@@ -818,13 +818,16 @@ pub struct TextInput {
     #[live(false)] return_key_submits: bool,
     #[live] empty_text: String,
     #[rust] text: String,
+    /// Share the immutable draft with the action owner and the next layout.
+    #[live] shared_changes: bool,
+    #[rust] shared_text: Option<Arc<str>>,
     /// Seconds between opacity toggles; omit to use the platform default.
     /// Zero holds the caret visible.
     #[live] blink_speed: Option<f64>,
 
     #[rust] password_text: String,
     #[rust] laidout_text: Option<Rc<LaidoutText>>,
-    #[rust] previous_layout: Option<Rc<LaidoutText>>,
+    #[rust] previous_layout: Option<(Rc<LaidoutText>, EditorChange)>,
     #[rust] layout_metrics: Option<TextInputLayoutMetrics>,
     #[rust] selection: Selection,
     #[rust] history: History,
@@ -850,6 +853,9 @@ pub struct TextInput {
      fn apply_value_unknown(&mut self, cx: &mut Cx, apply: &mut Apply, index: usize, nodes: &[LiveNode]) -> usize {
         if nodes[index].id == live_id!(text){
             if !apply.from.is_update_from_doc(){
+                self.shared_text = None;
+                self.laidout_text = None;
+                self.previous_layout = None;
                 return self.text.apply(cx, apply, index, nodes)
             }
         }
@@ -1033,7 +1039,7 @@ impl TextInput {
                 replace_with: "\n".to_string(),
             });
             self.draw_bg.redraw(cx);
-            cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+            self.notify_changed(cx, scope);
         } else {
             // A multiline desktop submit is not a request to close its editor.
             if !self.is_multiline {
@@ -1412,6 +1418,19 @@ impl TextInput {
         &self.text
     }
 
+    pub fn text_snapshot(&mut self) -> Arc<str> {
+        self.shared_text.get_or_insert_with(|| Arc::from(self.text.as_str())).clone()
+    }
+
+    fn notify_changed(&mut self, cx: &mut Cx, scope: &Scope) {
+        let action = if self.shared_changes {
+            TextInputAction::SharedChanged(self.text_snapshot())
+        } else {
+            TextInputAction::Changed(self.text.clone())
+        };
+        cx.widget_action(self.widget_uid(), &scope.path, action);
+    }
+
     pub fn text_scale(&self) -> f32 {
         self.draw_text.font_scale
     }
@@ -1436,16 +1455,24 @@ impl TextInput {
             &self.text
         };
         let display = Self::display_lines(text, !self.is_multiline);
+        let source = if !self.is_password && matches!(display, std::borrow::Cow::Borrowed(_)) {
+            self.shared_text.get_or_insert_with(|| Arc::from(display.as_ref())).clone()
+        } else {
+            Arc::from(display.as_ref())
+        };
         self.laidout_text = Some(self.draw_text.layout_editor(
-            cx, &display, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
+            cx, source, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
         ));
     }
 
-    fn invalidate_edited_layout(&mut self) {
-        // More edits can arrive before painting. Preserve just the last
-        // measured snapshot, never use its old byte offsets for navigation.
+    fn invalidate_edited_layout(&mut self, change: EditorChange) {
+        self.shared_text = None;
+        // More edits can arrive before painting. Their common untouched
+        // edges still refer to the last layout, never to an intermediate IME state.
         if let Some(layout) = self.laidout_text.take() {
-            self.previous_layout = Some(layout);
+            self.previous_layout = Some((layout, change));
+        } else if let Some((_, pending)) = &mut self.previous_layout {
+            pending.include(change);
         }
         if self.text.is_empty() || self.is_password {
             self.previous_layout = None;
@@ -1666,7 +1693,7 @@ impl TextInput {
                 self.create_or_extend_edit_group(kind);
                 self.apply_edit(cx, Edit { start, end, replace_with: String::new() });
                 self.draw_bg.redraw(cx);
-                cx.widget_action(self.widget_uid(), &scope.path, TextInputAction::Changed(self.text.clone()));
+                self.notify_changed(cx, scope);
             }
             _ => {}
         }
@@ -1835,16 +1862,16 @@ impl TextInput {
         self.reveal_cursor = true;
         self.selection.cursor.index = edit.start + edit.replace_with.len();
         self.selection.anchor.index = self.selection.cursor.index;
-        self.history.apply_edit(edit, &mut self.text);
-        self.invalidate_edited_layout();
+        let change = self.history.apply_edit(edit, &mut self.text);
+        self.invalidate_edited_layout(change);
         self.reset_blink_timer(cx);
         self.check_text_is_empty(cx);
     }
 
     fn undo(&mut self, cx: &mut Cx) -> bool {
-        if let Some(new_selection) = self.history.undo(self.selection, &mut self.text) {
+        if let Some((new_selection, change)) = self.history.undo(self.selection, &mut self.text) {
             self.ime_composing = false;
-            self.invalidate_edited_layout();
+            self.invalidate_edited_layout(change);
             self.selection = new_selection;
             self.reveal_cursor = true;
             self.reset_blink_timer(cx);
@@ -1856,9 +1883,9 @@ impl TextInput {
     }
 
     fn redo(&mut self, cx: &mut Cx) -> bool {
-        if let Some(new_selection) = self.history.redo(self.selection, &mut self.text) {
+        if let Some((new_selection, change)) = self.history.redo(self.selection, &mut self.text) {
             self.ime_composing = false;
-            self.invalidate_edited_layout();
+            self.invalidate_edited_layout(change);
             self.selection = new_selection;
             self.reveal_cursor = true;
             self.reset_blink_timer(cx);
@@ -2072,6 +2099,7 @@ impl Widget for TextInput {
             }
         );
         self.history.clear();
+        self.shared_text = None;
         self.laidout_text = None;
         self.previous_layout = None;
         self.draw_bg.redraw(cx);
@@ -2286,7 +2314,7 @@ impl TextInput {
                 };
                 if changed {
                     self.draw_bg.redraw(cx);
-                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                    self.notify_changed(cx, scope);
                 }
             }
             Hit::FingerDown(fe) if fe.mouse_button().is_some_and(|b| b.is_secondary())
@@ -2337,7 +2365,7 @@ impl TextInput {
                             self.extend_pointer_selection(cx, point - shift, DVec2::default());
                         }
                         if self.finish_move(cx, TextInteraction::shortcut(fe.modifiers)) {
-                            cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                            self.notify_changed(cx, scope);
                         }
                     } else {
                         self.selection_drag.finish(cx);
@@ -2387,7 +2415,7 @@ impl TextInput {
             }
             Hit::TextIme(edit) if !self.is_read_only => {
                 if self.apply_ime(cx, &edit) {
-                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                    self.notify_changed(cx, scope);
                 }
             }
             Hit::TextInput(TextInputEvent {
@@ -2397,7 +2425,7 @@ impl TextInput {
                 ..
             }) => {
                 if self.insert_text(cx, input, replace_last || was_paste) {
-                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                    self.notify_changed(cx, scope);
                 }
             }
             Hit::TextCopy(event) if !self.is_password => {
@@ -2416,7 +2444,7 @@ impl TextInput {
                         }
                     );
                     self.draw_bg.redraw(cx);
-                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                    self.notify_changed(cx, scope);
                 }
             }
             Hit::KeyDown(event) => {
@@ -2563,17 +2591,17 @@ impl TextInputRef {
     }
 
     pub fn returned(&self, actions: &Actions) -> Option<(String, KeyModifiers)> {
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(self.widget_uid()){
-            if let TextInputAction::Returned(text, modifiers) = action {
-                return Some((text, modifiers));
+        for action in actions.filter_widget_actions(self.widget_uid()){
+            if let TextInputAction::Returned(text, modifiers) = action.cast_ref() {
+                return Some((text.clone(), *modifiers));
             }
         }
         None
     }
     
     pub fn escaped(&self, actions: &Actions) -> bool {
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(self.widget_uid()){
-            if let TextInputAction::Escaped = action {
+        for action in actions.filter_widget_actions(self.widget_uid()){
+            if let TextInputAction::Escaped = action.cast_ref() {
                 return true;
             }
         }
@@ -2581,18 +2609,21 @@ impl TextInputRef {
     }
 
     pub fn changed(&self, actions: &Actions) -> Option<String> {
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(self.widget_uid()){
-            if let TextInputAction::Changed(text) = action{
-                return Some(text);
-            }
-        }
-        None
+        self.changed_ref(actions).map(str::to_owned)
+    }
+
+    pub fn changed_ref<'a>(&self, actions: &'a Actions) -> Option<&'a str> {
+        actions.filter_widget_actions(self.widget_uid()).find_map(|action| match action.cast_ref() {
+            TextInputAction::Changed(text) => Some(text.as_str()),
+            TextInputAction::SharedChanged(text) => Some(text.as_ref()),
+            _ => None,
+        })
     }
 
     pub fn key_down_unhandled(&self, actions: &Actions) -> Option<KeyEvent> {
-        for action in actions.filter_widget_actions_cast::<TextInputAction>(self.widget_uid()){
-            if let TextInputAction::KeyDownUnhandled(event) = action{
-                return Some(event);
+        for action in actions.filter_widget_actions(self.widget_uid()){
+            if let TextInputAction::KeyDownUnhandled(event) = action.cast_ref() {
+                return Some(*event);
             }
         }
         None
@@ -2642,6 +2673,7 @@ pub enum TextInputAction {
     Returned(String, KeyModifiers),
     Escaped,
     Changed(String),
+    SharedChanged(Arc<str>),
     KeyDownUnhandled(KeyEvent),
 }
 
@@ -2664,49 +2696,32 @@ impl History {
         }
     }
 
-    fn apply_edit(&mut self, edit: Edit, text: &mut String) {
-        let inverted_edit = edit.invert(&text);
-        edit.apply(text);
+    fn apply_edit(&mut self, edit: Edit, text: &mut String) -> EditorChange {
+        let inverted_edit = edit.invert(text);
+        let change = edit.apply(text);
         self.undo_stack.push_edit(inverted_edit);
         self.redo_stack.clear();
+        change
     }
 
     fn undo(
         &mut self,
         selection: Selection,
         text: &mut String,
-    ) -> Option<Selection> {
-        if let Some((new_selection, edits)) = self.undo_stack.pop_edit_group() {
-            self.redo_stack.push_edit_group(selection);
-            for edit in &edits {
-                let inverted_edit = edit.invert(text);
-                edit.apply(text);
-                self.redo_stack.push_edit(inverted_edit);
-            }
-            self.current_edit_kind = None;
-            Some(new_selection)
-        } else {
-            None
-        }
+    ) -> Option<(Selection, EditorChange)> {
+        let result = self.undo_stack.replay(selection, text, &mut self.redo_stack)?;
+        self.current_edit_kind = None;
+        Some(result)
     }
 
     fn redo(
         &mut self,
         selection: Selection,
         text: &mut String,
-    ) -> Option<Selection> {
-        if let Some((new_selection, edits)) = self.redo_stack.pop_edit_group() {
-            self.undo_stack.push_edit_group(selection);
-            for edit in &edits {
-                let inverted_edit = edit.invert(text);
-                edit.apply(text);
-                self.undo_stack.push_edit(inverted_edit);
-            }
-            self.current_edit_kind = None;
-            Some(new_selection)
-        } else {
-            None
-        }
+    ) -> Option<(Selection, EditorChange)> {
+        let result = self.redo_stack.replay(selection, text, &mut self.undo_stack)?;
+        self.current_edit_kind = None;
+        Some(result)
     }
 
     fn clear(&mut self) {
@@ -2744,14 +2759,17 @@ impl EditStack {
         self.edits.push(edit);
     }
     
-    fn pop_edit_group(&mut self) -> Option<(Selection, Vec<Edit>)> {
-        match self.edit_groups.pop() {
-            Some(edit_group) => Some((
-                edit_group.selection,
-                self.edits.drain(edit_group.edit_start..).rev().collect()
-            )),
-            None => None,
-        }
+    fn replay(&mut self, selection: Selection, text: &mut String, inverse: &mut Self) -> Option<(Selection, EditorChange)> {
+        let group = self.edit_groups.pop()?;
+        inverse.push_edit_group(selection);
+        let change = self.edits.drain(group.edit_start..).rev().map(|edit| {
+            inverse.push_edit(edit.invert(text));
+            edit.apply(text)
+        }).reduce(|mut change, next| {
+            change.include(next);
+            change
+        }).expect("undo group contains at least one edit");
+        Some((group.selection, change))
     }
     
     fn clear(&mut self) {
@@ -2774,8 +2792,10 @@ struct Edit {
 }
 
 impl Edit {
-    fn apply(&self, text: &mut String) {
+    fn apply(&self, text: &mut String) -> EditorChange {
+        let change = EditorChange::new(self.start..self.end, text.len());
         text.replace_range(self.start..self.end, &self.replace_with);
+        change
     }
 
     fn invert(&self, text: &str) -> Self {
@@ -3585,6 +3605,65 @@ mod keyboard_edit_tests {
     }
 
     #[test]
+    fn shared_changes_keep_their_own_snapshot_across_reflow_undo_and_replacement() {
+        let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
+        input.layout.flow = Flow::RightWrap;
+        input.shared_changes = true;
+        let draft = "first line\nwrapped text\n".repeat(8);
+        input.set_text(&mut cx, &draft);
+        input.set_cursor(&mut cx, Cursor { index: draft.len(), prefer_next_row: true }, false);
+        input.retained_text_layout(&mut cx, Some(65.0));
+        let actions = enter(&mut cx, &mut input, false, true);
+        let [TextInputAction::SharedChanged(line)] = actions.as_slice() else { panic!("missing shared edit") };
+        let layout = input.retained_text_layout(&mut cx, Some(65.0));
+        assert!(Arc::ptr_eq(line, layout.text.parent()));
+        assert_eq!(line.as_ref(), format!("{draft}\n"));
+        drop(layout);
+        for value in ["a", "\u{301}", "한", "글"] {
+            assert!(input.insert_text(&mut cx, value.into(), false));
+        }
+        let typed = input.text_snapshot();
+        assert_eq!(typed.as_ref(), format!("{draft}\na\u{301}한글"));
+        let layout = input.retained_text_layout(&mut cx, Some(65.0));
+        assert!(Arc::ptr_eq(&typed, layout.text.parent()));
+        drop(layout);
+        assert!(input.undo(&mut cx));
+        assert_eq!(input.cursor().index, line.len());
+        assert_eq!(input.retained_text_layout(&mut cx, Some(65.0)).text.as_str(), line.as_ref());
+        assert!(input.redo(&mut cx));
+        assert_eq!(input.retained_text_layout(&mut cx, Some(65.0)).text.as_str(), typed.as_ref());
+        input.set_text(&mut cx, "external");
+        assert_eq!(input.text_snapshot().as_ref(), "external");
+        assert_eq!(line.as_ref(), format!("{draft}\n"));
+        assert_eq!(typed.as_ref(), format!("{draft}\na\u{301}한글"));
+    }
+
+    #[test]
+    fn edits_at_both_ends_before_paint_preserve_neither_stale_edge() {
+        let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
+        input.layout.flow = Flow::RightWrap;
+        let text = "prefix\nsame middle\nsame middle\nsuffix";
+        input.set_text(&mut cx, text);
+        input.retained_text_layout(&mut cx, Some(90.0));
+        input.set_cursor(&mut cx, Cursor { index: text.len(), prefer_next_row: false }, false);
+        assert!(input.insert_text(&mut cx, " 끝".into(), false));
+        input.set_cursor(&mut cx, Cursor { index: 0, prefer_next_row: true }, false);
+        assert!(input.insert_text(&mut cx, "앞\n".into(), false));
+        let layout = input.retained_text_layout(&mut cx, Some(90.0));
+        let expected = format!("앞\n{text} 끝");
+        let fresh = input.text_layout(&mut cx, &expected, Some(90.0));
+        assert_eq!(layout.rows.len(), fresh.rows.len());
+        for (actual, expected) in layout.rows.iter().zip(&fresh.rows) {
+            assert_eq!(actual.text.as_str(), expected.text.as_str());
+            assert_eq!(actual.text.start_in_parent(), expected.text.start_in_parent());
+        }
+        assert_eq!(input.cursor().index, "앞\n".len());
+        assert_eq!(layout.cursor_to_position(input.cursor()).row_index, 1);
+    }
+
+    #[test]
     fn multiline_edits_before_paint_reflow_with_current_viewport_and_undo_group() {
         let (mut cx, mut input) = editor();
         input.set_is_multiline(&mut cx, true);
@@ -3637,7 +3716,7 @@ mod keyboard_edit_tests {
         // The placeholder uses this same viewport-space width conversion.
         let placeholder = input.text_layout(&mut cx, "ab cd ef gh ij kl", Some(80.0));
         assert_eq!(placeholder.size_in_lpxs, painted.size_in_lpxs);
-        assert!(placeholder.rows.iter().map(|r| &r.text).eq(painted.rows.iter().map(|r| &r.text)));
+        assert!(placeholder.rows.iter().map(|r| r.text.as_str()).eq(painted.rows.iter().map(|r| r.text.as_str())));
     }
 
     #[test]

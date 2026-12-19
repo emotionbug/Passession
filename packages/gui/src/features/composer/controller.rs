@@ -217,7 +217,7 @@ pub struct Controller {
     /// Blob tokens → whether they came from a drop (images join the tray either way).
     pub blob_tokens: HashMap<u64, bool>,
     /// The editor text the controller last synced (Flutter `_syncingEditor` guard).
-    pub editor_text: String,
+    pub editor_text: Arc<str>,
     pub editor_generation_seen: Option<i64>,
     pub fullscreen_open: bool,
     pub usage_reports: Vec<Value>,
@@ -284,7 +284,7 @@ impl Controller {
             requests: HashMap::new(),
             platform_requests: HashMap::new(),
             blob_tokens: HashMap::new(),
-            editor_text: String::new(),
+            editor_text: Arc::default(),
             editor_generation_seen: None,
             fullscreen_open: false,
             usage_reports: Vec::new(),
@@ -704,11 +704,11 @@ impl Controller {
     pub fn sync_editor(&mut self, out: &mut Outputs) {
         let draft = self.draft();
         let text = s(get(&draft, "text"));
-        if text != self.editor_text {
+        if text != self.editor_text.as_ref() {
             // An external replacement (including send) invalidates both
             // command and file completion ranges from the previous draft.
             self.autocomplete.update("", 0);
-            text.clone_into(&mut self.editor_text);
+            self.editor_text = Arc::from(text);
             out.set_editor = Some((text.to_owned(), text.len()));
             out.redraw = true;
         }
@@ -717,16 +717,17 @@ impl Controller {
 
     /// Flutter `_editorChanged`: the user's own edit.
     pub fn editor_changed(&mut self, text: &str, cursor: usize) -> Outputs {
-        let mut out = Outputs::default();
-        if self.autocomplete.update(text, cursor) {
-            out.start_file_debounce = true;
+        self.editor_changed_shared(Arc::from(text), cursor)
+    }
+
+    pub(super) fn editor_changed_shared(&mut self, text: Arc<str>, cursor: usize) -> Outputs {
+        if text == self.editor_text {
+            return self.cursor_moved(cursor);
         }
-        if text != self.editor_text {
-            text.clone_into(&mut self.editor_text);
-            self.update_draft(json!({"text": text}));
-            self.sync_forge_auto_attach(&mut out);
-        }
-        out.redraw = true;
+        self.editor_text = text;
+        let mut out = self.cursor_moved(cursor);
+        self.update_draft(json!({"text": self.editor_text.as_ref()}));
+        self.sync_forge_auto_attach(&mut out);
         out
     }
 
@@ -1251,7 +1252,7 @@ impl Controller {
             self.autocomplete.update("", 0);
             self.update_draft(json!({"text": next}));
             out.set_editor = Some((next.clone(), caret));
-            self.editor_text = next;
+            self.editor_text = next.into();
             self.sync_forge_auto_attach(&mut out);
             out.focus = true;
             out.redraw = true;
@@ -1591,7 +1592,7 @@ impl Controller {
         if retry.is_none() && empty {
             return out;
         }
-        if retry.is_none() && self.editor_text != s(&draft["text"]) {
+        if retry.is_none() && self.editor_text.as_ref() != s(&draft["text"]) {
             // Another view submitted or changed this draft before our next draw.
             self.sync_editor(&mut out);
             return out;
@@ -2588,6 +2589,26 @@ mod tests {
         drop(ui);
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_editor_snapshot_is_not_reapplied_or_mutated_by_external_updates() {
+        let mut composer = Controller::new(1);
+        composer.target.host_id = uuid::Uuid::new_v4().to_string();
+        composer.target.id = "agent".into();
+        composer.key = composer.target.draft_key();
+        let draft: Arc<str> = Arc::from("head\n한글 draft");
+        let mut out = composer.editor_changed_shared(draft.clone(), "head\n한".len());
+        assert!(Arc::ptr_eq(&composer.editor_text, &draft));
+        let generation = composer.draft()["editorGeneration"].clone();
+        composer.sync_editor(&mut out);
+        assert!(out.set_editor.is_none());
+        composer.editor_changed_shared(draft.clone(), draft.len());
+        assert_eq!(composer.draft()["editorGeneration"], generation);
+        composer.update_draft(json!({"text": "restored"}));
+        composer.sync_editor(&mut out);
+        assert_eq!(out.set_editor, Some(("restored".into(), 8)));
+        assert_eq!(draft.as_ref(), "head\n한글 draft");
     }
 
     #[test]

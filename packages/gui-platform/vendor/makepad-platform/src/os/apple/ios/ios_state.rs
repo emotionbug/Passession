@@ -1,9 +1,9 @@
 use crate::{
     area::Area,
-    event::{TextImeEvent, TouchPoint, TouchState},
+    event::{ime_replacement, ImePosition as Position, TextImeEvent, TouchPoint, TouchState},
     makepad_math::DVec2,
 };
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const ACTIVE: u8 = 1;
@@ -36,57 +36,71 @@ impl WakeGate {
     }
 }
 
-pub(super) fn utf16_selection(text: &str, anchor: usize, cursor: usize) -> (usize, usize) {
-    fn boundary(text: &str, mut byte: usize) -> usize {
-        byte = byte.min(text.len());
-        while !text.is_char_boundary(byte) { byte -= 1; }
-        byte
-    }
-    let start = boundary(text, anchor.min(cursor));
-    let end = boundary(text, anchor.max(cursor));
-    let start_units = text[..start].encode_utf16().count();
-    (start_units, start_units + text[start..end].encode_utf16().count())
-}
-
-/// Last mirror admitted from this native responder. UIKit performs range edits
-/// on its UITextInput document; snapshots carry the result to the Rust editor.
+/// Last mirror admitted from this native responder. Keep canonical byte/unit
+/// anchors separate from UIKit's raw offsets (which can split a surrogate).
 pub(super) struct TextSession {
     pub id: u64,
-    revision: u64,
-    text: String,
+    event: TextImeEvent,
+    positions: [Position; 2],
     pub selection: (usize, usize),
     pub composing: Option<(usize, usize)>,
 }
 
 impl TextSession {
     pub fn new(id: u64, text: &str, selection: (usize, usize)) -> Self {
-        Self { id, revision: 0, text: text.into(), selection, composing: None }
+        let mut session = Self {
+            id, event: TextImeEvent::default(), positions: Default::default(),
+            selection: (0, 0), composing: None,
+        };
+        session.publish(text, selection);
+        session
     }
 
-    /// An unchanged Rust echo preserves the native mark. A changed text or
-    /// selection is a new edit and ends the mark without reverting its text.
-    pub fn publish(&mut self, text: &str, selection: (usize, usize)) -> Option<(bool, bool)> {
-        let text_changed = self.text != text;
+    /// Rust publishes UTF-8 bytes, in either direction. An unchanged echo
+    /// preserves the mark; moving the selection ends it without reverting text.
+    pub fn publish(&mut self, text: &str, (a, b): (usize, usize)) -> Option<(bool, bool)> {
+        let text_changed = self.event.text != text;
+        let anchors = if text_changed { Default::default() } else { self.positions };
+        let [start, end] = Position::selection(text, (a.min(b), a.max(b)), anchors);
+        let selection = (start.unit, end.unit);
         if !text_changed && self.selection == selection { return None; }
-        if text_changed {
-            self.text.clear();
-            self.text.push_str(text);
-        }
+        if text_changed { self.event.set_text(text); }
+        self.positions = [start, end];
         self.selection = selection;
         Some((text_changed, self.composing.take().is_some()))
     }
 
-    pub fn observe(&mut self, text: String, selection: (usize, usize), composing: Option<(usize, usize)>) -> Option<TextImeEvent> {
-        if self.text == text && self.selection == selection && self.composing == composing { return None; }
-        self.text = text;
+    pub fn observe(&mut self, text: Option<&str>, selection: (usize, usize),
+        composing: Option<(usize, usize)>) -> Option<TextImeEvent> {
+        let mut delta = (0, 0, 0);
+        if let Some(text) = text.filter(|text| *text != self.event.text) {
+            let (from, to, inserted) = ime_replacement(&self.event.text, text);
+            delta = (from, to, from + inserted.len());
+            // The unchanged prefix still has the previous byte/unit mapping.
+            let start = Position::at_byte(&self.event.text, from, &self.positions);
+            self.positions = [start; 2];
+            self.event.set_text(text);
+        } else if self.selection == selection && self.composing == composing {
+            return None;
+        }
+        let [a, b] = self.positions;
+        let anchor = Position::at_unit(&self.event.text, selection.0, &self.positions);
+        let cursor = Position::at_unit(&self.event.text, selection.1, &[anchor, a, b]);
+        self.positions = [anchor, cursor];
         self.selection = selection;
         self.composing = composing;
-        Some(self.snapshot())
+        Some(self.snapshot(delta))
     }
 
-    pub fn snapshot(&mut self) -> TextImeEvent {
-        self.revision += 1;
-        TextImeEvent::new(self.id, self.revision, self.text.clone(), self.selection, self.composing)
+    pub fn snapshot(&mut self, delta: (usize, usize, usize)) -> TextImeEvent {
+        let snapshot = Rc::make_mut(&mut self.event.0);
+        snapshot.session = self.id;
+        snapshot.revision += 1;
+        snapshot.selection_bytes = (self.positions[0].byte, self.positions[1].byte);
+        (snapshot.selection_start, snapshot.selection_end) = self.selection;
+        snapshot.composing = self.composing;
+        snapshot.delta = Some(delta);
+        self.event.clone()
     }
 }
 
@@ -198,40 +212,72 @@ mod tests {
 
     #[test]
     fn reversed_selection_and_surrogate_pair_keep_character_boundaries() {
-        assert_eq!(utf16_selection("A😀한z", 8, 1), (1, 4));
-        assert_eq!(utf16_selection("A😀한z", 3, 99), (1, 5));
+        let mut session = TextSession::new(1, "A😀한z", (8, 1));
+        assert_eq!(session.selection, (1, 4));
+        assert_eq!(session.publish("A😀한z", (3, 99)), Some((false, false)));
+        assert_eq!(session.selection, (1, 5));
     }
 
     #[test]
     fn snapshots_replace_middle_text_and_finish_composition_without_reinserting() {
         let mut editor = String::from("A😀old!");
-        let mut session = TextSession::new(9, &editor, (3, 6));
+        let mut session = TextSession::new(9, &editor, (5, 8));
         for (text, selection, mark) in [
             ("A😀ㅎ!", (4, 4), Some((3, 4))),
             ("A😀한!", (4, 4), Some((3, 4))),
             ("A😀한!", (4, 4), None),
             ("A😀!", (3, 3), None),
         ] {
-            let edit = session.observe(text.into(), selection, mark).unwrap();
+            let edit = session.observe(Some(text), selection, mark).unwrap();
             let (start, end, fragment) = edit.replacement(&editor);
             editor.replace_range(start..end, fragment);
             assert_eq!(editor, text);
             assert_eq!(edit.composing, mark);
         }
-        assert_eq!(session.revision, 4);
-        assert!(session.observe(editor, (3, 3), None).is_none());
+        assert_eq!(session.event.revision, 4);
+        assert!(session.observe(Some(&editor), (3, 3), None).is_none());
     }
 
     #[test]
     fn rust_echo_preserves_a_mark_but_moving_selection_finishes_it() {
-        let mut session = TextSession::new(1, "A😀", (3, 3));
-        session.observe("A😀か".into(), (4, 4), Some((3, 4))).unwrap();
-        assert_eq!(session.publish("A😀か", (4, 4)), None);
+        let mut session = TextSession::new(1, "A😀", (5, 5));
+        session.observe(Some("A😀か"), (4, 4), Some((3, 4))).unwrap();
+        assert_eq!(session.publish("A😀か", (8, 8)), None);
         assert_eq!(session.composing, Some((3, 4)));
         assert_eq!(session.publish("A😀か", (1, 1)), Some((false, true)));
-        let edit = session.snapshot();
+        let edit = session.snapshot((0, 0, 0));
         assert_eq!((edit.text.as_str(), edit.composing), ("A😀か", None));
         assert_eq!(edit.selection_utf8(), (1, 1));
+    }
+
+    #[test]
+    fn selection_only_and_unmark_preserve_prior_hits_across_same_length_rewrites() {
+        let mut session = TextSession::new(7, "😀ㅎ한", (7, 7));
+        let first = session.observe(None, (3, 3), Some((2, 3))).unwrap();
+        let second = session.observe(Some("😀하한"), (3, 3), Some((2, 3))).unwrap();
+        assert_eq!(second.replacement(&first.text), (4, 7, "하"));
+        let moved = session.observe(None, (2, 4), Some((2, 3))).unwrap();
+        assert_eq!(moved.selection_utf8(), (4, 10));
+        assert!(session.observe(None, (2, 4), Some((2, 3))).is_none());
+        assert_eq!(session.publish("😀하한", (10, 4)), None);
+        let finished = session.observe(None, (2, 4), None).unwrap();
+        assert_eq!((finished.text.as_str(), finished.revision, finished.composing), ("😀하한", 4, None));
+        assert_eq!((first.text.as_str(), first.selection_utf8(), first.composing), ("😀ㅎ한", (7, 7), Some((2, 3))));
+        assert_eq!(second.selection_utf8(), (7, 7));
+        assert_eq!(moved.composing, Some((2, 3)));
+    }
+
+    #[test]
+    fn split_surrogate_selection_does_not_poison_later_byte_offsets() {
+        let mut session = TextSession::new(3, "한😀글", (10, 10));
+        let partial = session.observe(None, (2, 3), None).unwrap();
+        assert_eq!(partial.selection_utf8(), (3, 7));
+        assert_eq!(session.publish("한😀글", (3, 7)), Some((false, false)));
+        assert_eq!(session.selection, (1, 3));
+        let moved = session.observe(None, (3, 4), None).unwrap();
+        assert_eq!(moved.selection_utf8(), (7, 10));
+        let changed = session.observe(Some("😀😀글"), (2, 4), None).unwrap();
+        assert_eq!(changed.selection_utf8(), (4, 8));
     }
 
     #[test]

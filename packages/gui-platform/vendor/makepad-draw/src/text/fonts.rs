@@ -143,8 +143,8 @@ impl Fonts {
     }
 
     pub(crate) fn layout_editor(
-        &mut self, text: &str, style: layouter::Style, options: layouter::LayoutOptions,
-        previous: Option<Rc<LaidoutText>>,
+        &mut self, text: Arc<str>, style: layouter::Style, options: layouter::LayoutOptions,
+        previous: Option<(Rc<LaidoutText>, layouter::EditorChange)>,
     ) -> Rc<LaidoutText> {
         self.layouter.layout_editor(text, style, options, previous)
     }

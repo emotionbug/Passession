@@ -12,7 +12,7 @@ use {
             fonts::Fonts,
             geom::{Point, Rect, Size, Transform},
             layouter::{
-                BorrowedLayoutParams, LaidoutGlyph, LaidoutRow, LaidoutText, LayoutOptions, Span,
+                BorrowedLayoutParams, EditorChange, LaidoutGlyph, LaidoutRow, LaidoutText, LayoutOptions, Span,
                 Style,
             },
             loader::{FontDefinition, FontFamilyDefinition},
@@ -448,8 +448,8 @@ impl DrawText {
     /// Reuse paragraphs only from this editor at unchanged layout metrics
     /// (including font catalog revision). Width is in viewport pixels.
     pub fn layout_editor(
-        &self, cx: &mut Cx, text: &str, width: Option<f32>, wrap: bool, align: Align,
-        previous: Option<Rc<LaidoutText>>,
+        &self, cx: &mut Cx, text: std::sync::Arc<str>, width: Option<f32>, wrap: bool, align: Align,
+        previous: Option<(Rc<LaidoutText>, EditorChange)>,
     ) -> Rc<LaidoutText> {
         CxDraw::lazy_construct_fonts(cx);
         let options = LayoutOptions {
