@@ -686,6 +686,11 @@ fn entry(
             let (cx0, cw) = content_box(&look, x, w, true);
             let call = str_of(get(item, "callId")).to_owned();
             let aside = side_answer(item);
+            let images = ImageContext {
+                ctx,
+                row: id,
+                entry: &row.entry,
+            };
             let badge = Badge {
                 key: format!("tool:{call}:{}", ctx.expanded_tools),
                 glyph: presentation.icon,
@@ -700,7 +705,7 @@ fn entry(
                 initially_expanded: ctx.expanded_tools || aside,
                 force_inline: aside,
                 open_file: presentation.open_file_path.clone(),
-                image: Some((&presentation, id)),
+                image: Some((&presentation, images)),
                 borderless: false,
                 sheet: format!("tool:{id}"),
                 tap: None,
@@ -711,7 +716,7 @@ fn entry(
                 draw_details(
                     cx,
                     d,
-                    Some(ImageContext { ctx, row: id }),
+                    Some(images),
                     &blocks,
                     detail_is_full_bleed(&presentation.detail),
                     presentation.is_loading_details,
@@ -1523,7 +1528,7 @@ struct Badge<'a> {
     /// expanded as `initially_expanded` says.
     tap: Option<HitTarget>,
     /// A collapsed tool can preview its images without building its details.
-    image: Option<(&'a tools::ToolCallPresentation<'a>, &'a str)>,
+    image: Option<(&'a tools::ToolCallPresentation<'a>, ImageContext<'a>)>,
     /// Why the call failed, in a few words ("exit 101"), at the row's right edge.
     note: Option<String>,
 }
@@ -1539,7 +1544,7 @@ fn badge_images(
     bounds: Rect,
 ) -> f64 {
     if let Some(path) = tool.read_image_path() {
-        let h = images.preview(cx, d, Some(path.into()), bounds, true);
+        let h = images.preview(cx, d, Ok(path.into()), bounds, true);
         return if h == 0.0 { 0.0 } else { h + 8.0 };
     }
     if expanded {
@@ -1568,7 +1573,7 @@ fn badge_images(
             line = 0.0;
         }
         let rect = rect_xywh(bounds.pos.x + col as f64 * (width + GAP), y, width, height);
-        line = line.max(images.preview(cx, d, tools::eval_image_source(image), rect, false));
+        line = line.max(images.preview(cx, d, tools::eval_image(images.entry, image), rect, false));
     }
     y - bounds.pos.y + line + 8.0
 }
@@ -1822,9 +1827,9 @@ fn draw_badge(
     } else {
         header_h
     };
-    if let Some((tool, row)) = badge.image {
+    if let Some((tool, images)) = badge.image {
         let bounds = rect_xywh(lx, y + height + 2.0, (x + w - 8.0 - lx).max(1.0), 200.0);
-        height += badge_images(cx, d, ImageContext { ctx, row }, tool, expanded, bounds);
+        height += badge_images(cx, d, images, tool, expanded, bounds);
     }
     height
 }
@@ -2004,6 +2009,11 @@ fn embedded_calls(
         let item = get(call, "item");
         let presentation = build_tool_call_presentation(item, ctx.cwd.as_deref(), None);
         let call_id = str_of(get(item, "callId")).to_owned();
+        let images = ImageContext {
+            ctx,
+            row: id,
+            entry: call,
+        };
         let badge = Badge {
             key: format!("tool:{call_id}:embedded"),
             glyph: presentation.icon,
@@ -2015,7 +2025,7 @@ fn embedded_calls(
             initially_expanded: false,
             force_inline: true,
             open_file: presentation.open_file_path.clone(),
-            image: Some((&presentation, id)),
+            image: Some((&presentation, images)),
             borderless: false,
             sheet: String::new(),
             tap: None,
@@ -2026,7 +2036,7 @@ fn embedded_calls(
             draw_details(
                 cx,
                 d,
-                Some(ImageContext { ctx, row: id }),
+                Some(images),
                 &blocks,
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,
@@ -2595,7 +2605,11 @@ pub fn sheet_body(
             draw_details(
                 cx,
                 d,
-                Some(ImageContext { ctx, row: id }),
+                Some(ImageContext {
+                    ctx,
+                    row: id,
+                    entry: &row.entry,
+                }),
                 &presentation.blocks(),
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,

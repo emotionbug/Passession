@@ -5,7 +5,6 @@
 //! images. Text is selectable and copyable; layout is cached per text/width/theme and only
 //! visible items draw.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
@@ -19,7 +18,7 @@ use crate::features::timeline::canvas::{range_rects, range_rects_visible};
 use crate::features::timeline::markdown::parser::{Markdown, StyleDepth};
 use crate::theme::{Palette, Typography, with_alpha};
 
-use super::images::ImageSlot;
+use super::images::ImageUri;
 use super::kit::{Kit, RichFont, RichSpan, laidout_size, rect};
 
 // ---------------------------------------------------------------------------------------------
@@ -122,9 +121,12 @@ struct Inline {
 
 #[derive(Clone, Debug)]
 struct InlineImage {
-    src: String,
+    src: ImageUri,
     alt: String,
     link: Option<usize>,
+    /// A texture eviction must not collapse offscreen rows and move the
+    /// viewport away from the images the user is trying to see.
+    dimensions: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 impl Inline {
@@ -425,9 +427,15 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
                     if let Some((src, alt)) = b.image.take() {
                         let link = b.style.link;
                         let inline = b.inline();
-                        inline
-                            .images
-                            .push((inline.text.len(), InlineImage { src, alt, link }));
+                        inline.images.push((
+                            inline.text.len(),
+                            InlineImage {
+                                src: src.into(),
+                                alt,
+                                link,
+                                dimensions: Default::default(),
+                            },
+                        ));
                     }
                 }
                 _ => {}
@@ -519,7 +527,7 @@ enum Item {
     Text(usize),
     Image {
         rect: Rect,
-        key: String,
+        key: ImageUri,
         alt: String,
         link: Option<String>,
     },
@@ -647,7 +655,8 @@ pub struct MarkdownPreview {
     touch_selection: bool,
     owner_draw_pos: DVec2,
     /// Image sources in document order (relative to the file), for the owner to resolve.
-    pub image_sources: Vec<String>,
+    image_sources: Vec<ImageUri>,
+    visible_images: Vec<ImageUri>,
 }
 
 impl Default for MarkdownPreview {
@@ -681,11 +690,12 @@ impl Default for MarkdownPreview {
             touch_selection: false,
             owner_draw_pos: DVec2::default(),
             image_sources: Vec::new(),
+            visible_images: Vec::new(),
         }
     }
 }
 
-fn collect_images(blocks: &[Block], out: &mut Vec<String>) {
+fn collect_images(blocks: &[Block], out: &mut Vec<ImageUri>) {
     for block in blocks {
         match block {
             Block::Paragraph(inline) | Block::Heading(_, inline) => {
@@ -708,7 +718,7 @@ fn collect_images(blocks: &[Block], out: &mut Vec<String>) {
 struct Ctx<'a> {
     kit: &'a mut Kit,
     look: &'a MarkdownLook,
-    images: &'a dyn Fn(&str) -> ImageState,
+    images: &'a dyn Fn(&ImageUri) -> ImageState,
     runs: Vec<Run>,
     items: Vec<(f64, f64, Item)>,
     links: &'a [String],
@@ -916,22 +926,25 @@ impl Ctx<'_> {
     fn image(&mut self, cx: &mut Cx, image: &InlineImage, width: f64, pos: DVec2) -> f64 {
         let state = (self.images)(&image.src);
         let link = image.link.and_then(|index| self.links.get(index)).cloned();
+        let bounds = |(w, h): (usize, usize)| {
+            let scale = (width.max(1.0) / (w as f64).max(1.0)).min(1.0);
+            rect(pos.x, pos.y, w as f64 * scale, h as f64 * scale)
+        };
         let r = match &state {
-            ImageState::Ready {
-                width: w,
-                height: h,
-                ..
-            } => {
-                let scale = (width.max(1.0) / (*w as f64).max(1.0)).min(1.0);
-                rect(pos.x, pos.y, *w as f64 * scale, *h as f64 * scale)
+            ImageState::Ready { width, height, .. } => {
+                let dimensions = (*width, *height);
+                image.dimensions.set(Some(dimensions));
+                bounds(dimensions)
             }
-            ImageState::Loading => rect(pos.x, pos.y, 16.0, 16.0),
+            ImageState::Loading => bounds(image.dimensions.get().unwrap_or((16, 16))),
             ImageState::Failed(error) => {
-                let label = if image.alt.is_empty() {
-                    error.as_str()
+                let explicit = super::images::display_error(error);
+                let fallback = if image.alt.is_empty() {
+                    error
                 } else {
                     &image.alt
                 };
+                let label = explicit.as_deref().unwrap_or(fallback);
                 let measured = self.plain(
                     cx,
                     label,
@@ -1127,6 +1140,7 @@ impl MarkdownPreview {
         self.blocks = blocks;
         self.links = links;
         self.image_sources.clear();
+        self.visible_images.clear();
         collect_images(&self.blocks, &mut self.image_sources);
         self.source_revision = Some(revision);
         self.layout_key = None;
@@ -1145,7 +1159,7 @@ impl MarkdownPreview {
         kit: &mut Kit,
         look: &MarkdownLook,
         width: f64,
-        images: &dyn Fn(&str) -> ImageState,
+        images: &dyn Fn(&ImageUri) -> ImageState,
         image_epoch: u64,
     ) {
         // A new source revision invalidates the key in `prepare`; no source bytes are needed.
@@ -1228,7 +1242,7 @@ impl MarkdownPreview {
         kit: &mut Kit,
         area: Rect,
         look: &MarkdownLook,
-        images: &dyn Fn(&str) -> ImageState,
+        images: &dyn Fn(&ImageUri) -> ImageState,
         image_epoch: u64,
         owner: Area,
     ) {
@@ -1245,6 +1259,8 @@ impl MarkdownPreview {
         // Selection highlights under their text.
         let selection = self.ordered_selection();
         let mut action_anchor = None;
+        let mut visible_count = 0;
+        let mut changed = false;
         for &index in self.paint_index.visible(top, bottom) {
             match &self.items[index].2 {
                 Item::Fill {
@@ -1289,16 +1305,30 @@ impl MarkdownPreview {
                 }
                 Item::Image {
                     rect: r, key, alt, ..
-                } => match images(key) {
-                    ImageState::Ready { texture, .. } => {
-                        kit.texture(cx, r.translate(self.origin), &texture, 0.0, 1.0)
+                } => {
+                    if self.visible_images.get(visible_count) != Some(key) {
+                        self.visible_images.truncate(visible_count);
+                        self.visible_images.push(key.clone());
+                        changed = true;
                     }
-                    ImageState::Loading => kit.spinner(cx, r.translate(self.origin), p.muted),
-                    ImageState::Failed(_) => {
-                        let _ = alt;
+                    visible_count += 1;
+                    match images(key) {
+                        ImageState::Ready { texture, .. } => {
+                            kit.texture(cx, r.translate(self.origin), &texture, 0.0, 1.0)
+                        }
+                        ImageState::Loading => kit.spinner(cx, r.translate(self.origin), p.muted),
+                        ImageState::Failed(_) => {
+                            let _ = alt;
+                        }
                     }
-                },
+                }
             }
+        }
+        self.visible_images.truncate(visible_count);
+        if changed {
+            // Dispatch owns the host connection. Only visible images may
+            // trigger a read, including when scrolling back after eviction.
+            crate::common::wake::FILES.raise();
         }
         if self.height > area.size.y + 1.0 {
             let thumb_h = (area.size.y * area.size.y / self.height).max(24.0);
@@ -1578,7 +1608,9 @@ impl MarkdownPreview {
             let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
                 continue;
             };
-            let start = run.links.partition_point(|(_, b, _)| *b <= first.text.start_in_parent());
+            let start = run
+                .links
+                .partition_point(|(_, b, _)| *b <= first.text.start_in_parent());
             for (a, b, href) in &run.links[start..] {
                 if *a >= last.text.end_in_parent() {
                     break;
@@ -1752,13 +1784,18 @@ impl MarkdownPreview {
         PreviewEvent::None
     }
 
-    pub fn image_keys(&self) -> &[String] {
+    pub fn image_keys(&self) -> &[ImageUri] {
         &self.image_sources
     }
-}
 
-/// Per-panel cache of resolved image states by source (keeps `HashMap` lookups off `Kit`).
-pub type ImageCache = HashMap<String, ImageSlot>;
+    pub(super) fn visible_images(&self) -> &[ImageUri] {
+        &self.visible_images
+    }
+
+    pub(super) fn hide_images(&mut self) {
+        self.visible_images.clear();
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2239,6 +2276,51 @@ mod tests {
         panel.hit(touch_move(thumb, dvec2(353.0, 140.0), 0.016));
         panel.hit(touch_move(thumb, dvec2(353.0, 170.0), 0.032));
         assert_eq!(panel.preview.scroll_y, 60.0 * 4000.0 / 600.0);
+    }
+
+    #[test]
+    fn image_eviction_keeps_scroll_geometry_without_retaining_the_texture() {
+        let mut panel = Panel::document("![first](one.png)\n\n![next](two.png)");
+        let mut kit = Kit::new(&mut panel.cx);
+        let look = MarkdownLook {
+            palette: crate::theme::current_palette(),
+            typography: crate::theme::current_typography(),
+            compact_width: true,
+        };
+        let before = panel.preview.height;
+        let texture = makepad_widgets::image_cache::ImageBuffer::new(&[255; 4], 1, 1)
+            .unwrap()
+            .into_new_texture(&mut panel.cx);
+        panel.preview.layout(
+            &mut panel.cx,
+            &mut kit,
+            &look,
+            357.0,
+            &|uri| {
+                if &**uri == "one.png" {
+                    ImageState::Ready {
+                        texture: texture.clone(),
+                        width: 300,
+                        height: 900,
+                    }
+                } else {
+                    ImageState::Loading
+                }
+            },
+            1,
+        );
+        let measured = panel.preview.height;
+        assert!(measured > before + 600.0);
+        drop(texture);
+        panel.preview.layout(
+            &mut panel.cx,
+            &mut kit,
+            &look,
+            357.0,
+            &|_| ImageState::Loading,
+            2,
+        );
+        assert_eq!(panel.preview.height, measured);
     }
 
     #[test]

@@ -8,7 +8,7 @@ Links must retain their context: relative file links resolve against the documen
 
 Use native theme/text styles and preserve copy/selection, code formatting, lists, tables and long-content scrolling. Chat keeps stable row identity and source-indexed selection while its `PortalList` virtualizes rows. File preview shares the editing session's remote content; switching presentation must not create a second save owner. Keep error states visible for failed file/image acquisition. Do not fabricate a successful preview for unsupported content.
 
-Inline images are acquired through `timeline::images::fitted_image` at the available width × 320 px × DPI scale; a larger box re-decodes in the background while the current texture stays visible. The lightbox and avatars use `image()` at full quality (4096 px cap). The cache holds at most 500 acquisitions and 100 MiB of decoded pixels, evicting the least recently used ready image first. At most four acquisitions fetch or decode at once, and decodes share the two Files image workers.
+Chat images fit the available width × 320 px at display scale. A larger box requests sharper pixels while the current image stays visible. The lightbox, avatars and zoomable file view keep full quality up to 4096 px per side. Files Markdown loads visible images only, up to 2048 px wide and 4096 px tall, and keeps their layout when pixels are evicted. Chat and Files each cache up to 100 MiB of decoded pixels, least recently used first (500 chat acquisitions; 1000 Files entries shared by local and web images and icons). Both share two native decode workers and a 256 MiB budget for outstanding inputs and output pixels. Images over 32 MiB before rasterization, or rasters over 16,384 px per side or 128 MiB in native or RGBA pixels, are rejected even for a thumbnail. Chat starts at most four acquisitions at once; work that cannot fit waits for capacity.
 
 A completed **Read** of an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`, `bmp`, `tif`/`tiff`, `svg`) shows that file below the row, at most 200 px tall. The row reads the file as it is on the host now, not a copy of what the agent saw. While the image loads, the row keeps the full 200 px; a file that cannot be read or decoded takes no space.
 
@@ -101,13 +101,21 @@ the prior complete assistant snapshot remains selectable meanwhile.
 `PortalList`'s opt-in measurement pass determines exact heights and final row
 positions before painting. Only then is the viewport supplied to `ChatKit` and
 `Canvas`. Never substitute preliminary upward/sticky-row positions or stale
-geometry for this contract. Row and glyph indexes cull final-position paint,
-including ordinary giant unwrapped code lines, before glyph rasterization.
-Selection keeps the full authoritative layout. Visible decorations use clipped
-indexed ranges; caret, word and selected-prefix lookups reuse source indexes.
-`Canvas` retains layout runs and separators rather than concatenating every
-paragraph into a new source string on every paint. Explicit selection copy
-materializes only the requested source range; code-copy hits share a `Substr`.
+geometry for this contract. Within a long assistant message, scrolling revisits
+the visible blocks, including visible rows of long lists and tables. Count
+overhanging glyphs as visible even outside their line's advance. Row and glyph
+indexes then cull text, including giant unwrapped code lines, before rasterization.
+
+Keep the whole published message available for selection, copy and Find. A
+match outside the viewport must still supply its scroll destination. Reuse
+positions only while the source and layout agree: a disclosure, a newly loaded
+image or even same-height image fallback text can change later offsets. A
+streaming revision can keep its unchanged prefix, never the superseded tail.
+
+`Canvas` retains layout runs and separators without joining the text on paint.
+Drag hits respect nested clips and source order even in overlapping columns.
+Spatial and prefix-hash indexes are built on demand; explicit copy materializes
+only the selected source range. Code-copy hits share a `Substr`.
 
 Unchanged chat rows reuse their measured height and retained drawing. Scrolling
 and reflow still repaint at the final position: translating old glyphs would
@@ -120,10 +128,9 @@ selection/input registration must stay active until they settle.
 
 The assistant pipeline no longer uses the previous desktop presentation cap.
 Full source reaches the parser and layout path; no new truncation was added.
-Synchronous Markdown entry points remain for other feature surfaces. Work still
-scales with document content on the workers and with rendered block/decorative
-structure on the UI; pathological overlapping glyphs cannot be safely discarded
-merely to claim a constant frame time.
+Synchronous Markdown entry points remain for other feature surfaces. Parsing,
+initial measurement and indexing still scale with document content. Repaint
+cost depends on the visible structure, including overlapping glyphs.
 
 ## Verification
 

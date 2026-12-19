@@ -8,6 +8,10 @@
 //! selectable and copied with its exact source spelling.
 
 mod layouts;
+mod projection;
+mod series;
+
+use series::{MIN_ROWS, Nested, Series};
 
 use super::super::canvas::*;
 use super::super::highlight;
@@ -206,6 +210,10 @@ pub struct ParagraphCache {
     snapshot: Option<Rc<ParsedChunk>>,
     entries: ParagraphEntries,
     dynamic_height: bool,
+    /// An asynchronous image/diagram can reflow without a new source.
+    volatile: bool,
+    diagram: bool,
+    nested: Option<Box<Nested>>,
     pending: bool,
     advance_available: bool,
     advance_deadline: Option<Instant>,
@@ -262,7 +270,7 @@ struct PreparationCursor {
 }
 
 /// Only a complete dry traversal of static blocks can seed a later measurement.
-/// Paint still visits every block to register selection runs at the final origin.
+/// A successor may reuse that same prefix of a final-position projection.
 #[derive(Clone, Copy)]
 struct PrefixMeasurement {
     chunks: usize,
@@ -324,6 +332,7 @@ struct DocumentLayout {
     occurrence: Option<usize>,
     resume: Option<PreparationCursor>,
     cache: ParagraphCache,
+    projection: Option<Box<projection::Projection>>,
 }
 
 #[derive(Default)]
@@ -341,6 +350,7 @@ impl MarkdownPresentation {
         self.reprepare_published = true;
         for doc in self.published.iter_mut().chain(&mut self.preparing) {
             doc.resume = None;
+            doc.projection = None;
             if let Some(prefix) = &mut doc.prefix {
                 prefix.measured = None;
             }
@@ -435,6 +445,7 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
                 font_size: opts.font_size,
                 occurrence: opts.find.as_ref().map(|find| find.occurrence),
                 resume: None,
+                projection: None,
                 cache: ParagraphCache::default(),
             });
         }
@@ -442,6 +453,9 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
             measured_layout = prepare_document(cx, d, opts, &mut preparing, x, y);
             if !preparing.cache.pending {
                 d.state.markdown_worker.publish(preparing.snapshot.revision);
+                if let Some(previous) = &mut presentation.published {
+                    preparing.inherit_projection(previous);
+                }
                 presentation.published = Some(preparing);
                 presentation.reprepare_published = false;
             } else {
@@ -525,6 +539,11 @@ fn draw_document(
     let current_find = doc.occurrence == opts.find.as_ref().map(|find| find.occurrence)
         && doc.snapshot.find_pattern.as_deref()
             == opts.find.as_ref().map(|find| find.pattern.as_str());
+    if current_find && let Some(height) = doc.projected(cx, d, opts, dvec2(x, y)) {
+        opts.font_size = font_size;
+        d.look = look;
+        return height;
+    }
     let preparing = !doc.cache.frozen;
     let mut start = (0, 0);
     let mut height = 0.0;
@@ -1179,10 +1198,14 @@ fn draw_prepared(
     let found = prepared.found;
     let laidout = prepared.laidout.clone();
     let size = laidout_size(&laidout);
+    let pos = dvec2(x, y);
     if d.dry() {
+        if d.canvas.recording && !d.canvas.dry {
+            paint_find(cx, d, &laidout, pos, found);
+            d.canvas.add_run(laidout, pos, Some('\n'));
+        }
         return size.y;
     }
-    let pos = dvec2(x, y);
     let visible = d
         .kit
         .viewport
@@ -1229,20 +1252,7 @@ fn draw_prepared(
             );
         }
     }
-    if let Some((s, e)) = found {
-        let location = laidout.cursor_to_position(Cursor {
-            index: s,
-            prefer_next_row: true,
-        });
-        if let Some(row) = laidout.rows.get(location.row_index) {
-            d.state
-                .find_y
-                .get_or_insert(y + (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64);
-        }
-        for r in range_rects_visible(&laidout, s, e, pos, d.kit.viewport) {
-            d.kit.rect(cx, r.translate(pos), p.warning, 2.0);
-        }
-    }
+    paint_find(cx, d, &laidout, pos, found);
     d.kit.draw_rich(cx, pos, &laidout);
     for &(s, e) in rich
         .strikes
@@ -1380,7 +1390,7 @@ fn image(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    url: &str,
+    url: &images::ImageUri,
     alt: &str,
     x: f64,
     y: f64,
@@ -1389,6 +1399,7 @@ fn image(
     link: Option<&(String, FileLinkSourceType)>,
 ) -> f64 {
     d.state.markdown_paragraphs.dynamic_height = true;
+    d.state.markdown_paragraphs.volatile = true;
     let owner = d.result_owner(cx);
     let state = images::fitted_image(
         cx,
@@ -1440,16 +1451,18 @@ fn image_bounds(width: usize, height: usize, x: f64, y: f64, available: f64) -> 
     rect_xywh(x + (available - width) * 0.5, y, width, height)
 }
 
-fn image_hit(url: &str, alt: &str, link: Option<&(String, FileLinkSourceType)>) -> HitTarget {
+fn image_hit(
+    url: &images::ImageUri,
+    alt: &str,
+    link: Option<&(String, FileLinkSourceType)>,
+) -> HitTarget {
     match link {
         Some((href, kind)) => HitTarget::Link {
             href: Arc::from(href.as_str()),
             kind: *kind,
             text: Arc::from(alt),
         },
-        None => HitTarget::Image {
-            key: url.to_owned(),
-        },
+        None => HitTarget::Image { key: url.clone() },
     }
 }
 
@@ -1476,10 +1489,25 @@ pub fn draw_blocks(
     color: Vec4,
     tight: bool,
 ) -> f64 {
+    let key = blocks.as_ptr() as usize;
+    let cache = &d.state.markdown_paragraphs;
+    let saved = cache
+        .nested
+        .as_ref()
+        .and_then(|n| n.bodies.get(&key))
+        .cloned();
+    let mut recording = (blocks.len() >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+        .then(|| Series::new(blocks.len()));
+    let rows = saved
+        .as_ref()
+        .map_or(0..blocks.len(), |s| s.visible(d, opts, y));
+    let mut cursor = y + saved.as_ref().map_or(0.0, |s| s.top(rows.start));
     let mut gap = 0.0;
-    let mut cursor = y;
-    for block in blocks {
+    for block in &blocks[rows] {
         cursor += gap;
+        if let Some(series) = &mut recording {
+            series.record(cursor - y, y, d, opts);
+        }
         cursor += draw_block(cx, d, opts, block, x, cursor, w, color, 0, None);
         gap = if tight {
             4.0
@@ -1487,7 +1515,16 @@ pub fn draw_blocks(
             after_block(block, d.look.compact)
         };
     }
-    cursor - y
+    if let Some(mut series) = recording {
+        series.record(cursor - y, y, d, opts);
+        d.state
+            .markdown_paragraphs
+            .nested
+            .get_or_insert_with(Box::default)
+            .bodies
+            .insert(key, Rc::new(series));
+    }
+    saved.map_or(cursor - y, |s| s.finish(d, opts))
 }
 
 fn after_block(block: &Block, compact: bool) -> f64 {
@@ -1652,6 +1689,12 @@ pub fn measured<R>(
     result
 }
 
+struct Ordered {
+    column: f64,
+    extra: f64,
+    labels: Vec<(String, f64)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list(
     cx: &mut Cx2d,
@@ -1671,7 +1714,16 @@ fn list(
     let line = (fs * 1.4).round();
     // OrderedListSpan: every ordered list reserves the "99." column, widened by
     // whole pixels when one of its numbers is wider.
-    let ordered = start.map(|first| {
+    let key = items.as_ptr() as usize;
+    let cache = &d.state.markdown_paragraphs;
+    let saved = cache
+        .nested
+        .as_ref()
+        .and_then(|n| n.lists.get(&key))
+        .cloned();
+    let mut recording = (items.len() >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+        .then(|| Series::new(items.len()));
+    let measured = start.filter(|_| saved.is_none()).map(|first| {
         let column = d.kit.measure(cx, Font::Medium, fs, 1.4, "99.", None).x;
         let labels: Vec<(String, f64)> = (0..items.len() as u64)
             .map(|index| {
@@ -1683,25 +1735,37 @@ fn list(
         let widest = labels
             .iter()
             .fold(column, |widest, (_, width)| widest.max(*width));
-        (column, (widest - column).ceil(), labels)
+        Ordered {
+            column,
+            extra: (widest - column).ceil(),
+            labels,
+        }
     });
-    let mut cursor = y;
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
+    let ordered = saved.as_ref().map_or(&measured, |s| &s.1);
+    let rows = saved
+        .as_ref()
+        .map_or(0..items.len(), |s| s.0.visible(d, opts, y));
+    let mut cursor = y + saved.as_ref().map_or(0.0, |s| s.0.top(rows.start));
+    let first = rows.start;
+    for index in rows {
+        let item = &items[index];
+        if index > first {
             cursor += 4.0;
         }
-        let (kind, marker, extra) = match (item.task, &ordered) {
+        if let Some(series) = &mut recording {
+            series.record(cursor - y, y, d, opts);
+        }
+        let (kind, marker, extra) = match (item.task, ordered) {
             (Some(checked), _) => (Marker::Task(checked), 14.0, 0.0),
-            (None, Some((column, extra, _))) => (Marker::Ordered, *column, *extra),
+            (None, Some(list)) => (Marker::Ordered, list.column, list.extra),
             (None, None) => (Marker::Bullet, 3.0, 0.0),
         };
         let (anchor, column) = list_columns(parent, marker, extra);
         let center = cursor + line * 0.5;
         match kind {
             Marker::Ordered => {
-                if let Some((label, width)) = ordered
-                    .as_ref()
-                    .and_then(|(_, _, labels)| labels.get(index))
+                if let Some((label, width)) =
+                    ordered.as_ref().and_then(|list| list.labels.get(index))
                 {
                     d.kit.label(
                         cx,
@@ -1760,33 +1824,44 @@ fn list(
         }
         cursor = item_y.max(cursor + line);
     }
-    cursor - y
+    if let Some(mut series) = recording {
+        series.record(cursor - y, y, d, opts);
+        d.state
+            .markdown_paragraphs
+            .nested
+            .get_or_insert_with(Box::default)
+            .lists
+            .insert(key, Rc::new((series, measured)));
+    }
+    saved.map_or(cursor - y, |s| s.0.finish(d, opts))
+}
+
+struct TableLayout {
+    widths: Vec<f64>,
+    scroll: Option<Rc<std::cell::Cell<f64>>>,
+    row_heights: Vec<f64>,
+    table_h: f64,
+    total: f64,
+    max_scroll: f64,
+    seen: usize,
 }
 
 /// TableContainerView: bold header on surface2, 1px border with a 6px radius,
 /// 12x8 cell padding, columns sized to content between 60 and 300 (plus
 /// padding); body rows alternate surface0/surface1; wide tables scroll sideways.
 #[allow(clippy::too_many_arguments)]
-fn table(
+fn table_layout(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    aligns: &[Alignment],
     head: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
-    x: f64,
-    y: f64,
     w: f64,
     color: Vec4,
-) -> f64 {
-    let p = d.look.palette;
+) -> Option<TableLayout> {
     let fs = opts.font_size;
     let height = (fs * 1.4).round() / fs;
     let columns = head.len();
-    if columns == 0 {
-        return 0.0;
-    }
-    let key = opts.next_key("table");
     let all_rows = std::iter::once((true, head)).chain(rows.iter().map(|r| (false, r.as_slice())));
     let mut widths = vec![84.0f64; columns];
     let matches = measured(cx, d, opts, |cx, d, opts| {
@@ -1823,7 +1898,7 @@ fn table(
         if let Some(find) = opts.find.as_deref_mut() {
             find.seen += matches;
         }
-        return 0.0;
+        return None;
     }
     for width in &mut widths {
         *width = width.min(324.0);
@@ -1842,10 +1917,9 @@ fn table(
     // pixel there is nothing to scroll, so no scroll bar and no strip reserved for one.
     let overflow = total - w;
     let max_scroll = if overflow < 0.5 { 0.0 } else { overflow };
-    d.state.extent_x.insert(key.clone(), max_scroll);
 
     // Row heights.
-    let paint = !d.dry();
+    let paint = !d.dry() || (d.canvas.recording && !d.canvas.dry);
     let mut row_heights = Vec::with_capacity(if paint { rows.len() + 1 } else { 0 });
     let mut table_h = 0.0;
     let seen = measured(cx, d, opts, |cx, d, opts| {
@@ -1898,8 +1972,69 @@ fn table(
         if let Some(find) = opts.find.as_deref_mut() {
             find.seen += matches;
         }
+        return None;
+    }
+    let scroll =
+        (max_scroll > 0.0 && rows.len() + 1 >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+            .then(Rc::default);
+    Some(TableLayout {
+        widths,
+        scroll,
+        row_heights,
+        table_h,
+        total,
+        max_scroll,
+        seen,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    opts: &mut MdOpts,
+    aligns: &[Alignment],
+    head: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    x: f64,
+    y: f64,
+    w: f64,
+    color: Vec4,
+) -> f64 {
+    let columns = head.len();
+    if columns == 0 {
         return 0.0;
     }
+    let p = d.look.palette;
+    let fs = opts.font_size;
+    let height = (fs * 1.4).round() / fs;
+    let key = opts.next_key("table");
+    let id = head.as_ptr() as usize;
+    let cache = &d.state.markdown_paragraphs;
+    let saved = cache
+        .nested
+        .as_ref()
+        .and_then(|n| n.tables.get(&id))
+        .cloned();
+    let measured = if saved.is_none() {
+        table_layout(cx, d, opts, head, rows, w, color)
+    } else {
+        None
+    };
+    let Some(layout) = measured.as_ref().or_else(|| saved.as_ref().map(|s| &s.1)) else {
+        return 0.0;
+    };
+    let widths = &layout.widths;
+    let row_heights = &layout.row_heights;
+    let TableLayout {
+        table_h,
+        total,
+        max_scroll,
+        seen,
+        ..
+    } = *layout;
+    d.state.extent_x.insert(key.clone(), max_scroll);
+    let paint = !d.dry() || (d.canvas.recording && !d.canvas.dry);
     // A table wider than the column reserves the scroll bar's strip below it.
     let bar_h = if max_scroll > 0.0 {
         super::super::scrollbar::BAR
@@ -1921,22 +2056,38 @@ fn table(
         .copied()
         .unwrap_or(0.0)
         .clamp(0.0, max_scroll);
+    if let Some(offset) = &layout.scroll {
+        offset.set(scroll);
+        d.canvas.table_scroll = Some(offset.clone());
+    }
     let clip = rect_xywh(x, y, w, table_h + bar_h);
-    cx.begin_turtle(
-        Walk {
-            abs_pos: Some(clip.pos),
-            margin: Margin::default(),
-            width: Size::Fixed(w),
-            height: Size::Fixed(clip.size.y),
-        },
-        Layout::default(),
-    );
+    if !d.dry() {
+        cx.begin_turtle(
+            Walk {
+                abs_pos: Some(clip.pos),
+                margin: Margin::default(),
+                width: Size::Fixed(w),
+                height: Size::Fixed(clip.size.y),
+            },
+            Layout::default(),
+        );
+    }
     d.canvas.push_clip(clip);
     let tx = x - scroll;
     d.kit
         .rect(cx, rect_xywh(tx, y, total, table_h), p.surface0, 6.0);
-    let mut cy = y;
-    for (r, (bold, cells)) in all_rows.enumerate() {
+    let mut recording = (rows.len() + 1 >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+        .then(|| Series::new(rows.len() + 1));
+    let visible = saved
+        .as_ref()
+        .map_or(0..rows.len() + 1, |s| s.0.visible(d, opts, y));
+    let mut cy = y + saved.as_ref().map_or(0.0, |s| s.0.top(visible.start));
+    for r in visible {
+        if let Some(series) = &mut recording {
+            series.record(cy - y, y, d, opts);
+        }
+        let bold = r == 0;
+        let cells = if bold { head } else { &rows[r - 1] };
         let rh = row_heights[r];
         let fill = if bold {
             p.surface2
@@ -2022,6 +2173,18 @@ fn table(
         }
         cy += rh;
     }
+    d.canvas.table_scroll = None;
+    if let Some(saved) = &saved {
+        saved.0.finish(d, opts);
+    } else if let (Some(mut series), Some(measured)) = (recording, measured) {
+        series.record(table_h, y, d, opts);
+        d.state
+            .markdown_paragraphs
+            .nested
+            .get_or_insert_with(Box::default)
+            .tables
+            .insert(id, Rc::new((series, measured)));
+    }
     d.kit.bordered(
         cx,
         rect_xywh(tx, y, total, table_h),
@@ -2031,6 +2194,9 @@ fn table(
         1.0,
     );
     d.canvas.pop_clip();
+    if d.dry() {
+        return table_h + bar_h;
+    }
     cx.end_turtle();
     if max_scroll > 0.0 {
         d.canvas.add_hit(clip, HitTarget::ScrollX(key.clone()));
@@ -2113,6 +2279,8 @@ fn code_block(
 ) -> f64 {
     if lang.trim().eq_ignore_ascii_case("mermaid") {
         d.state.markdown_paragraphs.dynamic_height = true;
+        d.state.markdown_paragraphs.volatile = true;
+        d.state.markdown_paragraphs.diagram = true;
         let diagram = super::super::mermaid::draw(cx, d, opts, text, x, y, w);
         if diagram.show_source {
             return diagram.height
@@ -2251,7 +2419,23 @@ fn code_source(
         };
         let pane_top = y + divider + 1.0 + (header + inset - 1.0 - divider - 1.0);
         let h = (pane_top - y) + size.y + inset.max(bar_h);
+        if d.dry() && (!d.canvas.recording || d.canvas.dry) {
+            return h;
+        }
+        let pane = rect_xywh(x + 1.0, y + divider + 1.0, pane_w, h - divider - 2.0);
+        let scroll = d
+            .state
+            .scroll_x
+            .get(&key)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max_scroll);
+        let origin = dvec2(x + inset - 1.0 - scroll, pane_top);
         if d.dry() {
+            d.canvas.push_clip(pane);
+            paint_find(cx, d, &laid, origin, found);
+            d.canvas.add_run(laid, origin, Some('\n'));
+            d.canvas.pop_clip();
             return h;
         }
         d.kit
@@ -2292,15 +2476,7 @@ fn code_source(
             with_alpha(p.foreground, 0x33 as f32 / 255.0),
             0.0,
         );
-        let pane = rect_xywh(x + 1.0, y + divider + 1.0, pane_w, h - divider - 2.0);
         d.state.extent_x.insert(key.clone(), max_scroll);
-        let scroll = d
-            .state
-            .scroll_x
-            .get(&key)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(0.0, max_scroll);
         cx.begin_turtle(
             Walk {
                 abs_pos: Some(pane.pos),
@@ -2311,7 +2487,6 @@ fn code_source(
             Layout::default(),
         );
         d.canvas.push_clip(pane);
-        let origin = dvec2(x + inset - 1.0 - scroll, pane_top);
         if let Some(diff) = diff {
             layouts::diff_rows(cx, d, diff, &laid, origin, pane);
         }
@@ -2341,11 +2516,15 @@ fn code_source(
     // wrapped at 1.45 line height, copy glyph 8px from the top-right corner.
     let size = laidout_size(&laid);
     let h = size.y.max((code_size * 1.45).round()) + 24.0;
+    let origin = dvec2(x + 12.0, y + 12.0);
     if d.dry() {
+        if d.canvas.recording && !d.canvas.dry {
+            paint_find(cx, d, &laid, origin, found);
+            d.canvas.add_run(laid, origin, Some('\n'));
+        }
         return h;
     }
     d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface2, 8.0);
-    let origin = dvec2(x + 12.0, y + 12.0);
     paint_find(cx, d, &laid, origin, found);
     d.kit.draw_rich(cx, origin, &laid);
     d.canvas.add_run(laid, origin, Some('\n'));
@@ -2379,9 +2558,6 @@ fn paint_find(
     origin: DVec2,
     found: Option<(usize, usize)>,
 ) {
-    if d.dry() {
-        return;
-    }
     let Some((s, e)) = found else { return };
     let location = laid.cursor_to_position(Cursor {
         index: s,
@@ -2391,6 +2567,9 @@ fn paint_find(
         d.state
             .find_y
             .get_or_insert(origin.y + (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64);
+    }
+    if d.dry() {
+        return;
     }
     for r in range_rects_visible(laid, s, e, origin, d.kit.viewport) {
         d.kit
@@ -2603,7 +2782,13 @@ mod font_epoch_tests {
             .collect();
         assert_eq!(
             fragments,
-            [("a", fg), ("b", found), ("한글", found), ("c", found), ("d", fg)]
+            [
+                ("a", fg),
+                ("b", found),
+                ("한글", found),
+                ("c", found),
+                ("d", fg)
+            ]
         );
     }
 
@@ -2620,7 +2805,8 @@ mod font_epoch_tests {
             for viewport in [None, Some(rect_xywh(0.0, 0.0, 720.0, 400.0))] {
                 d.kit.viewport = viewport;
                 draw.begin_turtle(Walk::abs_rect(clip), Layout::default());
-                d.kit.draw_laidout(draw, Font::Mono, d.look.palette.foreground, origin, &laid);
+                d.kit
+                    .draw_laidout(draw, Font::Mono, d.look.palette.foreground, origin, &laid);
                 draw.end_turtle();
                 let drawer = &d.kit.text_mono;
                 let glyphs: usize = drawer
@@ -2753,6 +2939,7 @@ mod font_epoch_tests {
                 font_size: opts.font_size,
                 occurrence: Some(2),
                 resume: None,
+                projection: None,
                 cache: ParagraphCache::default(),
             };
             // Expire between blocks, independently of machine speed.
@@ -2785,12 +2972,140 @@ mod font_epoch_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn projected_scroll_preserves_copy_find_carets_and_nested_row_offsets() {
+        use super::super::worker::ParseOptions;
+
+        with_native_draw(|cx, d, _| {
+            let mut source = String::new();
+            for i in 0..16 {
+                source.push_str(&format!("[paragraph {i}](https://example.org/p{i})\n\n"));
+            }
+            for i in 1..=24 {
+                source.push_str(&format!("{i}. [list {i}](https://example.org/l{i})\n"));
+            }
+            source.push_str("\n| head | value |\n| --- | --- |\n");
+            for i in 0..24 {
+                source.push_str(&format!(
+                    "| [table {i}](https://example.org/t{i}) | 한글 |\n"
+                ));
+            }
+            source.push_str("\nneedle at the very end");
+            let mut mark = FindMark {
+                pattern: Regex::new("needle").unwrap(),
+                occurrence: 0,
+                seen: 0,
+            };
+            d.state.markdown_worker.update(
+                ("long", "host", "agent"),
+                Rc::new(serde_json::json!({"item": {"text": source}})),
+                true,
+                ParseOptions {
+                    root: None,
+                    linkify: false,
+                    find: Some(&mark.pattern),
+                },
+                0.0,
+                |_| true,
+            );
+            let snapshot = d.state.markdown_worker.candidate().unwrap();
+            let mut opts = MdOpts {
+                font_size: 14.0,
+                key: "long",
+                find: Some(&mut mark),
+                core: None,
+                host_id: "host",
+                workspace_root: None,
+                syntax_theme: "one",
+                counter: 0,
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut doc = DocumentLayout {
+                prefix: PrefixLayout::for_snapshot(&snapshot, None),
+                snapshot,
+                look: d.look,
+                theme_epoch: crate::theme::epoch(),
+                width: 300.0,
+                font_size: opts.font_size,
+                occurrence: Some(0),
+                resume: None,
+                projection: None,
+                cache: ParagraphCache {
+                    advance_available: true,
+                    advance_deadline: Some(deadline),
+                    inline_remaining: INTERACTIVE_SOURCE_BYTES,
+                    inline_deadline: Some(deadline),
+                    ..Default::default()
+                },
+            };
+            let height = measured(cx, d, &mut opts, |cx, d, opts| {
+                draw_document(cx, d, opts, &mut doc, 0.0, 12.0)
+            });
+            assert!(!doc.cache.pending);
+            doc.cache.frozen = true;
+            d.canvas.begin(DVec2::default());
+            assert_eq!(draw_document(cx, d, &mut opts, &mut doc, 0.0, 12.0), height);
+            let find_y = d.state.find_y.unwrap();
+            d.canvas.selection = Some((d.canvas.source_len(), 0));
+            let text = d.canvas.selected_text().unwrap();
+            let hash = d.canvas.selection_source_hash();
+            let targets = ["paragraph 3", "list 17", "table 18", "paragraph 1"].map(|word| {
+                let offset = text.find(word).unwrap();
+                (offset, d.canvas.caret_rect(offset, true).unwrap())
+            });
+            let viewport = rect_xywh(0.0, 0.0, 300.0, 42.0);
+            d.kit.viewport = Some(viewport);
+            d.canvas.viewport = Some(viewport);
+            for (offset, caret) in targets {
+                let origin = dvec2(0.0, 10.0 - caret.pos.y);
+                d.canvas.begin(origin);
+                d.state.find_y = None;
+                opts.counter = 0;
+                opts.find.as_deref_mut().unwrap().seen = 0;
+                assert_eq!(
+                    draw_document(cx, d, &mut opts, &mut doc, 0.0, origin.y + 12.0),
+                    height
+                );
+                assert_eq!(opts.counter, 1);
+                assert_eq!(opts.find.as_ref().unwrap().seen, 1);
+                assert_eq!(d.state.find_y, Some(origin.y + find_y));
+                assert_eq!(
+                    d.canvas.caret_rect(offset, true),
+                    Some(caret.translate(origin))
+                );
+                assert_eq!(d.canvas.selected_text().as_deref(), Some(text.as_str()));
+                assert_eq!(d.canvas.selection_source_hash(), hash);
+                assert!(
+                    d.canvas
+                        .selection_rects()
+                        .iter()
+                        .all(|r| viewport.contains(r.center()))
+                );
+                assert!(matches!(
+                    d.canvas.hit_at(caret.center()),
+                    Some(HitTarget::Link { .. })
+                ));
+                assert!(!d.canvas.hits.iter().any(|(_, hit)| matches!(
+                    hit, HitTarget::Link { href, .. } if href.as_ref() == "https://example.org/t0"
+                )));
+            }
+            assert!(doc.projection.is_some());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn streaming_table_prefix_keeps_find_keys_height_and_selection_in_sync() {
         use super::super::worker::ParseOptions;
 
         with_native_draw(|draw, d, _| {
             let mut previous = None;
-            let head = "| needle | path |\n| --- | --- |\n| one | [source](src/lib.rs) |\n\n```\nneedle\n```\n\n";
+            let head = format!(
+                "{}| needle | path |\n| --- | --- |\n| one | [source](src/lib.rs) |\n\n```\nneedle\n```\n\n",
+                "prefix\n\n".repeat(10)
+            );
+            let viewport = rect_xywh(0.0, 0.0, 320.0, 60.0);
+            d.kit.viewport = Some(viewport);
+            d.canvas.viewport = Some(viewport);
             let pattern = Regex::new("needle").unwrap();
             let tails = ["open", "open needle", "open needle\n\nnext"];
             for (revision, tail) in tails.into_iter().enumerate() {
@@ -2834,6 +3149,7 @@ mod font_epoch_tests {
                     font_size: opts.font_size,
                     occurrence: Some(2),
                     resume: None,
+                    projection: None,
                     cache: ParagraphCache {
                         advance_available: true,
                         advance_deadline: Some(deadline),
@@ -2848,6 +3164,9 @@ mod font_epoch_tests {
                 let matches = if revision == 0 { 2 } else { 3 };
                 assert_eq!(opts.find.as_ref().unwrap().seen, matches);
                 assert!(d.state.markdown_worker.publish(doc.snapshot.revision));
+                if let Some(previous) = &mut previous {
+                    doc.inherit_projection(previous);
+                }
                 doc.cache.frozen = true;
                 opts.counter = 0;
                 opts.find.as_deref_mut().unwrap().seen = 0;
@@ -2860,6 +3179,11 @@ mod font_epoch_tests {
                 assert_eq!(opts.counter, 2);
                 assert_eq!(opts.find.as_ref().unwrap().seen, matches);
                 assert_eq!(d.state.find_y.is_some(), revision != 0);
+                assert!(d.state.find_y.is_none_or(|y| y > viewport.size.y));
+                assert!(
+                    d.canvas.hits.is_empty(),
+                    "offscreen rows must not own input"
+                );
                 d.canvas.selection = Some((0, d.canvas.source_len()));
                 let selected = d.canvas.selected_text().unwrap();
                 assert!(selected.contains("source"));
@@ -2914,6 +3238,7 @@ mod font_epoch_tests {
             font_size: opts.font_size,
             occurrence: None,
             resume: None,
+            projection: None,
             cache: ParagraphCache::default(),
         };
         assert!(published.matches(&snapshot, look, 320.0, &opts, 7));
@@ -2966,6 +3291,7 @@ mod font_epoch_tests {
             font_size: opts.font_size,
             occurrence: None,
             resume: None,
+            projection: None,
             cache: ParagraphCache::default(),
         };
         // Wide again after a narrow window: the published wide layout is current, and the

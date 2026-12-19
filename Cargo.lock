@@ -4602,6 +4602,7 @@ dependencies = [
  "chrono",
  "embed-resource",
  "fancy-regex",
+ "flate2",
  "hex",
  "image",
  "indexmap",

@@ -23,7 +23,7 @@ use super::host;
 #[cfg(not(target_arch = "wasm32"))]
 use super::html_preview::HtmlPreview;
 use super::i18n::{l, lf, t, ta};
-use super::images::{self, ImageSlot};
+use super::images::{self, ImageSlot, ImageUri};
 use super::kit::{self, Kit, rect, spec};
 use super::markdown::{ImageState, MarkdownLook, MarkdownPreview, PreviewEvent};
 use super::model::{Conflict, FileEditorStatus};
@@ -36,7 +36,7 @@ use super::resolve::{
     MARKDOWN_FILE_PANEL,
 };
 use super::session::TextView;
-use super::store::{self, Asset, OwnerEvent};
+use super::store::{self, OwnerEvent};
 use super::transfer::{TransferMode, TransferSource};
 use super::ui::{self, ButtonSize, ButtonVariant, Interaction, TOOLBAR_HEIGHT};
 
@@ -144,6 +144,8 @@ struct Zoom {
     offset: DVec2,
     drag: Option<(DVec2, DVec2)>,
     key: String,
+    // Hold the allocation identity, not the payload, across file revisions.
+    source: std::sync::Weak<Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +201,7 @@ pub struct FileView {
     location_applied: bool,
     observing: bool,
     /// Core-admitted web images, scoped to the selected host HTTP authority generation.
-    http_images: HashMap<String, Option<psess_gui_core::RequestId>>,
+    http_images: HashMap<String, Option<(psess_gui_core::RequestId, images::Fetch)>>,
     http_scope: String,
     http_host: String,
     http_generation: Option<u64>,
@@ -536,11 +538,12 @@ impl FileView {
 
     fn clear_http_images(&mut self) {
         for (source, request) in self.http_images.drain() {
-            if let Some(request) = request {
+            if let Some((request, fetch)) = request {
                 if let Some(core) = &self.http_core {
                     core.cancel_request(&request);
                 }
-                images::abandon_web_fetch(&format!("{}\0{source}", self.http_scope));
+                let key = images::web_key(&format!("{}\0{source}", self.http_scope));
+                images::abandon_fetch(&key, fetch);
             }
         }
     }
@@ -562,39 +565,40 @@ impl FileView {
     }
 
     /// Web images go through core origin admission; workspace paths use daemon reads.
-    fn request_markdown_images(&mut self, _cx: &mut Cx, ui: &mut UiContext) {
-        let Some(target) = self.target.clone() else {
+    fn request_markdown_images(&mut self, ui: &UiContext) {
+        let Some(target) = &self.target else {
             return;
         };
-        self.sync_http_scope(ui);
-        let sources: Vec<String> = self.markdown.image_keys().to_vec();
         let mut started_web_fetch = false;
-        for source in sources {
+        for uri in self.markdown.visible_images() {
+            if let Some(identity) = uri.inline_key() {
+                images::request_inline(&format!("{}\0inline\0{identity}", self.owner), uri);
+                continue;
+            }
+            if ImageUri::is_data(uri) {
+                continue; // Oversized; reported directly by markdown_image_state.
+            }
+            let source: &str = uri;
             if source.starts_with("http://") || source.starts_with("https://") {
-                let cache_key = format!("{}\0{source}", self.http_scope);
-                if self.http_images.contains_key(&source) || !images::begin_web_fetch(&cache_key) {
+                let cache_key = images::web_key(&format!("{}\0{source}", self.http_scope));
+                let retry = !self.http_images.contains_key(source);
+                let Some(fetch) = images::begin_fetch(&cache_key, retry) else {
                     continue;
-                }
+                };
                 let id = ui.core.host_http_get(
                     &target.host_id,
-                    &source,
+                    source,
                     crate::common::host_http::IMAGE_MAX_BYTES,
                 );
-                self.http_images.insert(source, Some(id));
+                self.http_images
+                    .insert(source.to_owned(), Some((id, fetch)));
                 started_web_fetch = true;
                 continue;
             }
-            let Some(path) = self.resolve_link_path(&target, &source) else {
-                continue;
-            };
-            let key = format!("{}\u{0}md\u{0}{path}", self.owner);
-            if images::slot(&key).is_some() {
-                continue;
-            }
-            let owner = self.owner.clone();
-            let asset = store::with(|s| s.asset(ui, &owner, &target.host_id, &target.cwd, &path));
-            if let Asset::Ready { bytes, mime } = asset {
-                images::request(&key, bytes, &mime, 0);
+            if let Some(path) = self.resolve_link_path(target, source) {
+                store::with(|s| {
+                    s.request_asset(ui, &self.owner, &target.host_id, &target.cwd, &path)
+                });
             }
         }
         if started_web_fetch {
@@ -630,27 +634,27 @@ impl FileView {
         Some(remote_absolute(&remote_parent(&file), &decoded))
     }
 
-    fn markdown_image_state(&self, target: &FileTarget, source: &str) -> ImageState {
+    fn markdown_image_state(&self, target: &FileTarget, uri: &ImageUri) -> ImageState {
+        if let Some(identity) = uri.inline_key() {
+            return slot_state(images::peek(&format!("{}\0inline\0{identity}", self.owner)));
+        }
+        if ImageUri::is_data(uri) {
+            return ImageState::Failed(images::TOO_LARGE.to_owned());
+        }
+        let source: &str = uri;
         if source.starts_with("http://") || source.starts_with("https://") {
-            return slot_state(images::slot(&images::web_key(&format!(
-                "{}\0{source}",
-                self.http_scope
-            ))));
+            let key = images::web_key(&format!("{}\0{source}", self.http_scope));
+            let slot = images::peek(&key);
+            if matches!(slot, Some(ImageSlot::Failed(_))) && !self.http_images.contains_key(source)
+            {
+                return ImageState::Loading;
+            }
+            return slot_state(slot);
         }
         let Some(path) = self.resolve_link_path(target, source) else {
             return ImageState::Failed(l("Unsupported image URI").to_owned());
         };
-        let key = format!("{}\u{0}md\u{0}{path}", self.owner);
-        match images::slot(&key) {
-            Some(slot) => slot_state(Some(slot)),
-            None => {
-                let failed = store::with(|s| s.asset_peek(&self.owner, &path));
-                match failed {
-                    Some(Asset::Failed(error)) => ImageState::Failed(error),
-                    _ => ImageState::Loading,
-                }
-            }
-        }
+        slot_state(images::peek(&store::asset_key(&self.owner, &path)))
     }
 
     /// Flutter `_link`.
@@ -1258,7 +1262,7 @@ impl FileView {
             let Some((source, request)) = self
                 .http_images
                 .iter_mut()
-                .find(|(_, id)| id.as_deref() == Some(request_id.as_str()))
+                .find(|(_, request)| request.as_ref().is_some_and(|(id, _)| id == request_id))
             else {
                 continue;
             };
@@ -1266,9 +1270,10 @@ impl FileView {
                 .as_ref()
                 .map_err(|error| error.message.clone())
                 .and_then(crate::common::host_http::image_body)
-                .map(|(bytes, _)| bytes);
-            *request = None;
-            images::finish_web_fetch(&format!("{}\0{source}", self.http_scope), body);
+                .map(images::Input::Http);
+            let (_, fetch) = request.take().unwrap();
+            let key = images::web_key(&format!("{}\0{source}", self.http_scope));
+            images::finish_fetch(&key, fetch, body);
             web_images_changed = true;
         }
         if web_images_changed {
@@ -1293,12 +1298,15 @@ impl FileView {
         changed |= self.handle_commands(cx, ui);
         changed |= self.handle_owner_events(ui);
         self.sync(cx, ui, observing);
+        if !observing {
+            self.markdown.hide_images();
+        }
         if matches!(event, Event::Signal) {
             if self.find_visible && self.editor_session == self.session_id {
                 changed |= self.poll_find();
             }
-            if !self.markdown.image_keys().is_empty() {
-                self.request_markdown_images(cx, ui);
+            if observing && !self.markdown.visible_images().is_empty() {
+                self.request_markdown_images(ui);
             }
         }
         if let Event::BackPressed { handled } = event
@@ -2418,10 +2426,9 @@ impl FileView {
             .map(|(session, editor)| ((session, editor.buffer.revision), editor.text()));
         if self.markdown.prepare(show_markdown, editor_source) {
             self.markdown_image_epochs = None;
-            if !self.markdown.image_keys().is_empty() {
-                // Draw has no dispatch context; start newly discovered image work on Signal.
-                SignalToUI::set_ui_signal();
-            }
+        }
+        if !show_markdown {
+            self.markdown.hide_images();
         }
         if show_markdown {
             let look = MarkdownLook {
@@ -2433,7 +2440,7 @@ impl FileView {
             let mut markdown = std::mem::take(&mut self.markdown);
             {
                 let this = &*self;
-                let resolver = |source: &str| this.markdown_image_state(target, source);
+                let resolver = |source: &ImageUri| this.markdown_image_state(target, source);
                 markdown.draw(cx, kit, area, &look, &resolver, images_epoch, widget_area);
             }
             self.markdown = markdown;
@@ -2524,19 +2531,25 @@ impl FileView {
         p: &Palette,
         ty: &Typography,
     ) {
-        let key = format!("{}\u{0}file\u{0}{:p}", self.owner, Arc::as_ptr(&bytes));
-        if self.zoom.key != key {
+        if self.zoom.source.as_ptr() != Arc::as_ptr(&bytes) {
             if !self.zoom.key.is_empty() {
                 images::forget_prefix(&self.zoom.key);
             }
             self.zoom = Zoom {
                 scale: 1.0,
-                key: key.clone(),
+                key: format!("{}\0file\0{:p}", self.owner, Arc::as_ptr(&bytes)),
+                source: Arc::downgrade(&bytes),
                 ..Zoom::default()
             };
-            images::request(&key, bytes, mime, 512);
         }
-        match images::slot(&key) {
+        // A texture can be evicted while the same file remains open. Reacquire
+        // independently of zoom state and keep the original full-size fit.
+        let key = &self.zoom.key;
+        let slot = images::slot(key).or_else(|| {
+            images::request_file(key, bytes, mime);
+            images::slot(key)
+        });
+        match slot {
             Some(ImageSlot::Ready {
                 texture,
                 width,
@@ -2558,6 +2571,7 @@ impl FileView {
                 self.hits.push(area, Hot::Image);
             }
             Some(ImageSlot::Failed(error)) => {
+                let error = images::display_error(&error).unwrap_or(error);
                 self.center_state(cx, kit, area, &[(error, p.danger)], &[], Look { p, ty })
             }
             _ => self.loading(cx, kit, area, p, ty),

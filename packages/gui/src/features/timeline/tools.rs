@@ -3,11 +3,14 @@
 //! tool-calls/presentation.ts) and the data side of `tool_call_details.dart`.
 
 use super::i18n::{t, ta};
+use super::images::ImageUri;
 use super::json::*;
+use crate::features::files::images::WeakImageUri;
 use psess_protocol::helpers::psess_tool_leaf_name;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::{Rc, Weak};
 
 // ---- summary-text.ts ----
 
@@ -1642,25 +1645,129 @@ impl<'a> EvalOutput<'a> {
     }
 }
 
+/// JSON entries are immutable while shared. The weak owner keeps an old
+/// allocation's identity distinct from replacements, without retaining a row.
+/// A part's address is only meaningful within that owner's lifetime.
+struct EvalEntry {
+    owner: Weak<Value>,
+    id: u64,
+    last_used: u64,
+    shared: WeakImageUri,
+    retained: Option<ImageUri>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum EvalImageError {
+    Unavailable,
+    TooLarge,
+}
+
+#[derive(Default)]
+struct EvalImages {
+    entries: HashMap<*const Value, EvalEntry>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl EvalImages {
+    fn get(&mut self, entry: &Rc<Value>, part: &Value) -> Result<ImageUri, EvalImageError> {
+        const MAX_BYTES: usize = 64 << 20;
+        const MAX_ENTRIES: usize = 500;
+        self.clock += 1;
+        let key = std::ptr::from_ref(part);
+        let mut id = self.clock;
+        if let Some(slot) = self.entries.get_mut(&key)
+            && slot.owner.as_ptr() == Rc::as_ptr(entry)
+        {
+            slot.last_used = self.clock;
+            if let Some(uri) = slot.shared.upgrade() {
+                return Ok(uri);
+            }
+            id = slot.id;
+        }
+        let uri = ImageUri::eval(eval_image_source(part)?.into_owned(), id);
+        self.entries.retain(|&ptr, slot| {
+            if ptr == key || slot.owner.strong_count() == 0 {
+                self.bytes -= slot.retained.as_ref().map_or(0, |uri| uri.len());
+                return false;
+            }
+            true
+        });
+        if self.entries.len() >= MAX_ENTRIES {
+            let oldest = self.entries.iter().min_by_key(|(_, slot)| slot.last_used);
+            if let Some((&oldest, _)) = oldest
+                && let Some(uri) = self.entries.remove(&oldest).unwrap().retained
+            {
+                self.bytes -= uri.len();
+            }
+        }
+        // Evict the extra strong reference, not the identity: a running
+        // worker, a visible hit or a lightbox may still hold these bytes.
+        while self.bytes + uri.len() > MAX_BYTES {
+            let oldest = self
+                .entries
+                .values_mut()
+                .filter(|slot| slot.retained.is_some())
+                .min_by_key(|slot| slot.last_used)
+                .unwrap();
+            self.bytes -= oldest.retained.take().unwrap().len();
+        }
+        self.bytes += uri.len();
+        self.entries.insert(
+            key,
+            EvalEntry {
+                owner: Rc::downgrade(entry),
+                id,
+                last_used: self.clock,
+                shared: uri.downgrade(),
+                retained: Some(uri.clone()),
+            },
+        );
+        Ok(uri)
+    }
+}
+
+pub(super) fn eval_image(entry: &Rc<Value>, part: &Value) -> Result<ImageUri, EvalImageError> {
+    thread_local! {
+        static IMAGES: std::cell::RefCell<EvalImages> = std::cell::RefCell::default();
+    }
+    IMAGES.with(|images| images.borrow_mut().get(entry, part))
+}
+
 /// Prefer the bytes Eval returned, never a provider's optional remote URL.
 /// Older timeline entries may still carry the inline base64 instead of a file.
-pub(super) fn eval_image_source(part: &Value) -> Option<Cow<'_, str>> {
+fn eval_image_source(part: &Value) -> Result<Cow<'_, str>, EvalImageError> {
+    use crate::features::files::images::MAX_URI_BYTES;
+    let is_inline = |uri: &str| {
+        uri.get(.."data:image/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+    };
     if let Some(data) = non_empty_str(&part["data"]) {
         if data.starts_with("blob:") {
-            return None;
+            return Err(EvalImageError::Unavailable);
         }
-        if data.starts_with("data:image/") {
-            return Some(Cow::Borrowed(data));
+        if data.len() > MAX_URI_BYTES {
+            return Err(EvalImageError::TooLarge);
+        }
+        if is_inline(data) {
+            return Ok(Cow::Borrowed(data));
         }
         let mime = part["mimeType"].as_str().unwrap_or("image/png");
-        if !mime.starts_with("image/") || mime.contains([';', ',']) {
-            return None;
+        if mime.len() + data.len() + "data:;base64,".len() > MAX_URI_BYTES {
+            return Err(EvalImageError::TooLarge);
         }
-        return Some(Cow::Owned(format!("data:{mime};base64,{data}")));
+        if !mime.starts_with("image/") || mime.contains([';', ',']) {
+            return Err(EvalImageError::Unavailable);
+        }
+        return Ok(Cow::Owned(format!("data:{mime};base64,{data}")));
     }
-    non_empty_str(&part["url"])
-        .filter(|url| url.starts_with("file:///") || url.starts_with("data:image/"))
-        .map(Cow::Borrowed)
+    let url = non_empty_str(&part["url"])
+        .filter(|url| url.starts_with("file:///") || is_inline(url))
+        .ok_or(EvalImageError::Unavailable)?;
+    if url.len() > MAX_URI_BYTES {
+        return Err(EvalImageError::TooLarge);
+    }
+    Ok(Cow::Borrowed(url))
 }
 
 /// One section of ToolCallDetailsContent, rendered by `details::draw_details`.
@@ -2054,6 +2161,28 @@ mod eval_tests {
     }
 
     #[test]
+    fn eval_image_hits_share_the_legacy_uri_until_the_entry_changes() {
+        let mut images = EvalImages::default();
+        let mut entry = Rc::new(json!({"content":[{"data":"AQIDBA=="}, {"data":"BAUGBw=="}]}));
+        let first = images.get(&entry, &entry["content"][0]).unwrap();
+        let hit = images.get(&entry, &entry["content"][0]).unwrap();
+        assert_eq!(first.as_ptr(), hit.as_ptr());
+        assert_eq!(first.inline_key(), hit.inline_key());
+        let second = images.get(&entry, &entry["content"][1]).unwrap();
+        assert_ne!(first.inline_key(), second.inline_key());
+        Rc::make_mut(&mut entry)["content"][0]["data"] = json!("BwgJCg==");
+        let replaced = images.get(&entry, &entry["content"][0]).unwrap();
+        assert_ne!(first.inline_key(), replaced.inline_key());
+        assert_eq!(images.bytes, replaced.len());
+        assert_eq!(&*first, "data:image/png;base64,AQIDBA==");
+        let prefixed = json!({"data":"DATA:IMAGE/PNG;BASE64,AQIDBA=="});
+        assert_eq!(
+            eval_image_source(&prefixed).as_deref(),
+            Ok("DATA:IMAGE/PNG;BASE64,AQIDBA==")
+        );
+    }
+
+    #[test]
     fn eval_images_follow_output_order_and_never_copy_payloads() {
         let file = json!({"type":"image","url":"file:///tmp/preview%20one.png"});
         let inline = json!({"type":"image","mimeType":"image/png","data":"AQIDBA==",
@@ -2085,11 +2214,11 @@ mod eval_tests {
         );
         assert_eq!(
             eval_image_source(first).as_deref(),
-            Some("file:///tmp/preview%20one.png")
+            Ok("file:///tmp/preview%20one.png")
         );
         assert_eq!(
             eval_image_source(second).as_deref(),
-            Some("data:image/png;base64,AQIDBA==")
+            Ok("data:image/png;base64,AQIDBA==")
         );
         assert_eq!(third, first);
         assert_eq!(error, "exit 1");
@@ -2176,7 +2305,7 @@ mod eval_tests {
             };
             assert_eq!(
                 eval_image_source(part).as_deref(),
-                Some("data:image/jpeg;base64,AA==")
+                Ok("data:image/jpeg;base64,AA==")
             );
         }
         let detail = json!({"type":"unknown","output":{"content":[
@@ -2194,7 +2323,8 @@ mod eval_tests {
         else {
             panic!("lost an output part")
         };
-        assert!(eval_image_source(missing).is_none() && eval_image_source(remote).is_none());
+        assert_eq!(eval_image_source(missing), Err(EvalImageError::Unavailable));
+        assert_eq!(eval_image_source(remote), Err(EvalImageError::Unavailable));
         assert_eq!(text, "still visible");
         assert_eq!(**last, image);
         assert!(!detail_copy_text(&blocks).unwrap().contains("blob:"));

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Long replies and image-heavy conversations do less work off screen. Background image, syntax and font processing no longer wakes every tab.
+- On Linux, a failed frame can recover without continuously repainting an unavailable window.
+
 ## 0.13.79 - 2026-12-19
 
 ### Added

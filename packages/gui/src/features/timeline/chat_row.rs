@@ -74,7 +74,7 @@ pub enum RowEventKind {
     /// The question card's primary button on its last question / dismiss.
     Answer { key: String, dismiss: bool },
     /// Content-signed edge movement while this row owns selection.
-    SelectionScroll { delta: f64 },
+    SelectionScroll { index: usize, delta: f64 },
     /// A wheel turn over the row's web view, which the page does not use (content-signed).
     Wheel { delta: f64 },
     /// The row's top edge should be brought on screen if it is above it.
@@ -85,6 +85,7 @@ pub enum RowEventKind {
 #[derive(Clone)]
 pub struct RowModel {
     pub panel: u64,
+    pub index: usize,
     pub item: RowItem,
     pub ctx: Rc<RowContext>,
     pub state: Rc<RefCell<RowState>>,
@@ -997,6 +998,18 @@ impl ChatRow {
         cx.text_selection_viewport(self.area, self.canvas.origin, viewport)
     }
 
+    fn post_selection_scroll(&self, cx: &mut Cx, delta: f64) {
+        if let Some(model) = &self.model {
+            self.post(
+                cx,
+                RowEventKind::SelectionScroll {
+                    index: model.index,
+                    delta,
+                },
+            );
+        }
+    }
+
     fn scroll_selection(&mut self, cx: &mut Cx, point: DVec2, delta: DVec2) {
         if delta == DVec2::default() {
             return;
@@ -1024,7 +1037,7 @@ impl ChatRow {
             let delta = row_scroll_delta(row, owner, delta.y);
             if delta != 0.0 {
                 timeline_y = Some(self.canvas.origin.y);
-                self.post(cx, RowEventKind::SelectionScroll { delta });
+                self.post_selection_scroll(cx, delta);
             }
             delta != 0.0
         };
@@ -1072,7 +1085,7 @@ impl ChatRow {
         self.touch_uid = None;
         self.handle_endpoint = Some(action.endpoint);
         if action.phase == TextHandlePhase::Start {
-            self.post(cx, RowEventKind::SelectionScroll { delta: 0.0 });
+            self.post_selection_scroll(cx, 0.0);
         }
         if action.phase != TextHandlePhase::Cancel {
             let (shift, viewport) = self.selection_geometry(cx);

@@ -15,7 +15,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use makepad_widgets::*;
 use psess_gui_core::CoreEvent;
@@ -91,10 +90,9 @@ enum Pending {
         action: EntryAction,
     },
     Asset {
-        owner: String,
         key: String,
         ticket: u64,
-        active: bool,
+        fetch: images::Fetch,
     },
     Transfer(u64),
 }
@@ -138,14 +136,6 @@ pub enum OwnerEvent {
     },
 }
 
-/// A markdown/HTML asset read for display.
-#[derive(Clone)]
-pub enum Asset {
-    Loading,
-    Ready { bytes: Arc<Vec<u8>>, mime: String },
-    Failed(String),
-}
-
 #[derive(Default)]
 pub struct Store {
     next: u64,
@@ -160,10 +150,9 @@ pub struct Store {
     /// Hosts whose connection was seen connected (re-list explorers on reconnect).
     connected: HashSet<String>,
     pub transfers: Vec<Transfer>,
-    progress: ToUIReceiver<Progress>,
+    progress: std::cell::OnceCell<ToUIReceiver<Progress>>,
     platform_pending: HashMap<u64, PlatformPending>,
     owner_events: HashMap<String, Vec<OwnerEvent>>,
-    assets: HashMap<String, Asset>,
     /// `expandedPathsByWorkspace` entries written by this client.
     expanded_written: HashMap<String, Value>,
     /// Bumps when anything a view shows changed (views redraw on change).
@@ -236,24 +225,11 @@ pub fn release(owner: &str) {
             Pending::List { owner: pending_owner, .. } | Pending::Entry { owner: pending_owner, .. }
                 if pending_owner == owner
         ));
-        // Keep binary requests until completion so their stashed payload is drained,
-        // but never publish an old asset into a newly mounted owner.
-        for pending in s.pending.values_mut() {
-            if let Pending::Asset {
-                owner: pending_owner,
-                active,
-                ..
-            } = pending
-                && pending_owner == owner
-            {
-                *active = false;
-            }
-        }
         s.busy.remove(owner);
         s.owner_events.remove(owner);
-        let prefix = format!("{owner}\u{0}");
-        s.assets.retain(|key, _| !key.starts_with(&prefix));
-        images::forget_prefix(&prefix);
+        // Keep binary requests until their payload is drained. Removing the
+        // slots invalidates their fetch IDs even if this owner is remounted.
+        images::forget_prefix(&format!("{owner}\0"));
     });
     SignalToUI::set_ui_signal();
 }
@@ -269,8 +245,12 @@ fn associations(ui: &UiContext) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn asset_key(owner: &str, path: &str) -> String {
-    format!("{owner}\u{0}{path}")
+pub(super) fn asset_key(owner: &str, path: &str) -> String {
+    format!("{owner}\0md\0{path}")
+}
+
+fn progress_mailbox() -> ToUIReceiver<Progress> {
+    ToUIReceiver::with_signal(crate::common::wake::FILES)
 }
 
 impl Store {
@@ -305,6 +285,7 @@ impl Store {
                     old.session.handle.resume_writes(hold);
                 }
                 old.session.release(&associations(ui));
+                images::forget_prefix(&format!("{owner}\0"));
             }
         }
         self.next += 1;
@@ -820,22 +801,23 @@ impl Store {
     // -----------------------------------------------------------------------------------------
     // Assets (Markdown images, HTML preview assets are read by the preview server itself)
 
-    /// A remote asset for display, read once per owner and path through the host connection.
-    pub fn asset(
+    /// A local Markdown image goes straight from the read stash to its
+    /// decoder. Only the byte-bounded texture cache retains settled images.
+    pub(super) fn request_asset(
         &mut self,
         ui: &UiContext,
         owner: &str,
         host_id: &str,
         cwd: &str,
         path: &str,
-    ) -> Asset {
-        let key = asset_key(owner, path);
-        if let Some(asset) = self.assets.get(&key) {
-            return asset.clone();
-        }
+    ) {
         if !host::connected(&ui.state, host_id) {
-            return Asset::Loading;
+            return;
         }
+        let key = asset_key(owner, path);
+        let Some(fetch) = images::begin_fetch(&key, false) else {
+            return;
+        };
         let (request, ticket) = service::read(
             &ui.core,
             &self.stash,
@@ -844,28 +826,8 @@ impl Store {
             path,
             service::PREVIEW_MAX_BYTES,
         );
-        self.pending.insert(
-            request,
-            Pending::Asset {
-                owner: owner.to_owned(),
-                key: key.clone(),
-                ticket,
-                active: true,
-            },
-        );
-        self.assets.insert(key, Asset::Loading);
-        Asset::Loading
-    }
-
-    /// The asset state without starting a read.
-    pub fn asset_peek(&self, owner: &str, path: &str) -> Option<Asset> {
-        self.assets.get(&asset_key(owner, path)).cloned()
-    }
-
-    /// The connection changed: failed reads of an owner's assets are read again.
-    fn forget_failed_assets(&mut self) {
-        self.assets
-            .retain(|_, asset| !matches!(asset, Asset::Failed(_)));
+        self.pending
+            .insert(request, Pending::Asset { key, ticket, fetch });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -901,7 +863,10 @@ impl Store {
             self.bump();
             return;
         }
-        transfer.run(&ui.core, self.progress.sender());
+        transfer.run(
+            &ui.core,
+            self.progress.get_or_init(progress_mailbox).sender(),
+        );
         if let Some(request) = transfer.request.clone() {
             self.pending.insert(request, Pending::Transfer(transfer.id));
         }
@@ -1074,7 +1039,10 @@ impl Store {
                     Ok(PlatformValue::SaveLocation(Some(destination))) => {
                         let transfer = &mut self.transfers[index];
                         transfer.destination = Some(destination);
-                        transfer.run(&ui.core, self.progress.sender());
+                        transfer.run(
+                            &ui.core,
+                            self.progress.get_or_init(progress_mailbox).sender(),
+                        );
                         if let Some(request) = transfer.request.clone() {
                             self.pending.insert(request, Pending::Transfer(id));
                         }
@@ -1217,11 +1185,13 @@ impl Store {
             }
         }
         if let Event::Signal = event {
-            while let Ok(progress) = self.progress.try_recv() {
-                if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == progress.id) {
-                    transfer.received = progress.received;
-                    transfer.total = progress.total;
-                    changed = true;
+            if let Some(progress) = self.progress.get() {
+                for update in progress.receiver.try_iter() {
+                    if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == update.id) {
+                        transfer.received = update.received;
+                        transfer.total = update.total;
+                        changed = true;
+                    }
                 }
             }
             changed |= images::poll(cx);
@@ -1346,7 +1316,7 @@ impl Store {
                 state.connection_restored();
             }
         }
-        self.forget_failed_assets();
+        images::forget_failed_reads();
     }
 
     fn on_response(
@@ -1472,32 +1442,13 @@ impl Store {
             Pending::Entry { owner, cwd, action } => {
                 self.on_entry(ui, &owner, &cwd, action, result)
             }
-            Pending::Asset {
-                owner,
-                key,
-                ticket,
-                active,
-            } => {
-                let asset = match result.and_then(|_| {
-                    self.stash
-                        .take(ticket)
-                        .ok_or_else(|| "File payload unavailable".to_owned())
-                }) {
-                    Ok(contents) => Asset::Ready {
-                        bytes: contents.bytes,
-                        mime: contents.mime_type,
-                    },
-                    Err(error) => Asset::Failed(error),
-                };
-                self.stash.discard(ticket);
-                // A released owner's late asset is dropped.
-                if active
-                    && (self.owners.contains_key(&owner)
-                        || self.explorers.contains_key(&owner)
-                        || self.assets.contains_key(&key))
-                {
-                    self.assets.insert(key, asset);
-                }
+            Pending::Asset { key, ticket, fetch } => {
+                let contents = self.stash.take(ticket);
+                let input = result.and_then(|_| {
+                    let contents = contents.ok_or_else(|| "File payload unavailable".to_owned())?;
+                    Ok(images::Input::Bytes(contents.bytes, contents.mime_type))
+                });
+                images::finish_fetch(&key, fetch, input);
             }
             Pending::Transfer(id) => self.on_transfer(ui, id, result),
         }
@@ -1615,13 +1566,14 @@ mod tests {
                     generation: 0,
                 },
             );
+            let key = asset_key(owner, "image.png");
+            let fetch = images::begin_fetch(&key, false).unwrap();
             s.pending.insert(
                 "old-asset".into(),
                 Pending::Asset {
-                    owner: owner.into(),
-                    key: asset_key(owner, "image.png"),
+                    key,
                     ticket: 1,
-                    active: true,
+                    fetch,
                 },
             );
         });
@@ -1629,12 +1581,17 @@ mod tests {
         with(|s| {
             assert!(!s.pending.contains_key("old-list"));
             assert!(s.pending.contains_key("other-list"));
+            let Some(Pending::Asset { key, fetch, .. }) = s.pending.remove("old-asset") else {
+                panic!("the stale payload still needs to be drained");
+            };
+            let next = images::begin_fetch(&key, false).unwrap();
+            images::finish_fetch(&key, fetch, Err("old error".into()));
             assert!(matches!(
-                s.pending.get("old-asset"),
-                Some(Pending::Asset { active: false, .. })
+                images::slot(&key),
+                Some(images::ImageSlot::Decoding)
             ));
+            images::abandon_fetch(&key, next);
             s.pending.remove("other-list");
-            s.pending.remove("old-asset");
         });
     }
 }

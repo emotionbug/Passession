@@ -6,6 +6,10 @@
 //! regions. Positions are stored relative to the widget rect so they stay
 //! valid after PortalList shifts its items.
 
+mod selection;
+
+pub(crate) use selection::SelectionRuns;
+
 use crate::common::paint::{draw_fixed_layout, fit_line, intersect};
 use crate::features::files::kit::DrawFilesImage;
 use crate::theme::DrawBox;
@@ -20,7 +24,7 @@ use makepad_widgets::makepad_draw::text::layouter::{
 };
 use makepad_widgets::makepad_draw::text::selection::{Cursor, Selection};
 use makepad_widgets::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -767,7 +771,7 @@ pub enum HitTarget {
         text: makepad_widgets::makepad_draw::text::substr::Substr,
     },
     Image {
-        key: String,
+        key: super::images::ImageUri,
     },
     UserImage {
         index: usize,
@@ -839,9 +843,10 @@ impl HitTarget {
 }
 
 /// A selectable run of laid-out text.
+#[derive(Clone)]
 pub struct TextRun {
     pub laidout: Rc<LaidoutText>,
-    /// Relative to the canvas origin (the widget rect's top-left).
+    /// Row-relative. Virtual tables apply the shared horizontal offset in `position`.
     pub origin: DVec2,
     /// Offset of this run in the logical concatenated source.
     pub offset: usize,
@@ -850,6 +855,16 @@ pub struct TextRun {
     pub clip: Option<Rect>,
     /// Separator inserted before this run, if any; not copied every paint.
     pub separator: Option<char>,
+    /// Shared by the rows of one virtualized table. Scrolling does not visit
+    /// offscreen cells, but their caret and handle positions still move.
+    table_scroll: Option<Rc<Cell<f64>>>,
+}
+
+impl TextRun {
+    fn position(&self) -> DVec2 {
+        let scroll = self.table_scroll.as_ref().map_or(0.0, |s| s.get());
+        dvec2(self.origin.x - scroll, self.origin.y)
+    }
 }
 
 /// Selectable text and hit regions recorded while drawing one widget.
@@ -857,9 +872,12 @@ pub struct TextRun {
 pub struct Canvas {
     /// Absolute position of the widget rect while drawing.
     pub origin: DVec2,
-    pub runs: Vec<TextRun>,
-    source_len: usize,
-    last_char: Option<char>,
+    pub(crate) runs: Rc<SelectionRuns>,
+    /// During projected paint update only the visible runs' geometry.
+    replay: Option<usize>,
+    /// Source-only traversal: collect runs but never clickable regions.
+    pub(crate) recording: bool,
+    pub(crate) table_scroll: Option<Rc<Cell<f64>>>,
     /// Final absolute viewport, supplied only after measurement/alignment.
     pub viewport: Option<Rect>,
     pub hits: Vec<(Rect, HitTarget)>,
@@ -873,11 +891,17 @@ pub struct Canvas {
 impl Canvas {
     pub fn begin(&mut self, origin: DVec2) {
         self.origin = origin;
-        self.runs.clear();
-        self.source_len = 0;
-        self.last_char = None;
+        if let Some(runs) = Rc::get_mut(&mut self.runs) {
+            runs.truncate(0);
+        } else {
+            self.runs = selection::empty();
+        }
         self.hits.clear();
         self.clip_stack.clear();
+    }
+
+    pub(crate) fn replay_runs(&mut self, first: Option<usize>) {
+        self.replay = first;
     }
 
     /// Registers a run drawn at absolute `pos`; returns its plain offset.
@@ -889,37 +913,34 @@ impl Canvas {
         separator: Option<char>,
     ) -> usize {
         if self.dry {
-            return self.source_len;
-        }
-        let separator = separator.filter(|sep| self.source_len > 0 && self.last_char != Some(*sep));
-        if let Some(sep) = separator {
-            self.source_len += sep.len_utf8();
-            self.last_char = Some(sep);
-        }
-        let offset = self.source_len;
-        let len = laidout.text.len();
-        self.source_len += len;
-        if let Some(last) = laidout.text.chars().next_back() {
-            self.last_char = Some(last);
+            return self.source_len();
         }
         let clip = self.clip_stack.last().copied();
-        self.runs.push(TextRun {
+        let origin = pos - self.origin;
+        let runs = Rc::make_mut(&mut self.runs);
+        if let Some(index) = &mut self.replay {
+            *index += 1;
+            return runs.place(*index - 1, origin.x);
+        }
+        let table_scroll = self.table_scroll.clone();
+        let scroll = table_scroll.as_ref().map_or(0.0, |s| s.get());
+        runs.push(TextRun {
+            len: laidout.text.len(),
             laidout,
-            origin: pos - self.origin,
-            offset,
-            len,
+            origin: dvec2(origin.x + scroll, origin.y),
+            offset: 0,
             clip,
             separator,
-        });
-        offset
+            table_scroll,
+        })
     }
 
     pub fn source_len(&self) -> usize {
-        self.source_len
+        self.runs.source_len()
     }
 
     fn source_boundary(&self, index: usize) -> usize {
-        let index = index.min(self.source_len);
+        let index = index.min(self.source_len());
         let next = self.runs.partition_point(|run| run.offset <= index);
         if let Some(run) = next.checked_sub(1).and_then(|index| self.runs.get(index))
             && index <= run.offset + run.len
@@ -959,7 +980,7 @@ impl Canvas {
     }
 
     pub fn add_hit(&mut self, r: Rect, target: HitTarget) {
-        if self.dry {
+        if self.dry || self.recording {
             return;
         }
         let mut r = Rect {
@@ -1079,40 +1100,7 @@ impl Canvas {
     }
 
     fn offset_at_impl(&self, rel: DVec2, handle: bool) -> Option<usize> {
-        let mut best: Option<(f64, &TextRun)> = None;
-        for run in &self.runs {
-            if let Some(clip) = run.clip
-                && !clip.contains(rel)
-                && !handle
-            {
-                continue;
-            }
-            let local = rel - run.origin;
-            let size = laidout_size(&run.laidout);
-            let dy = if local.y < 0.0 {
-                -local.y
-            } else if local.y > size.y {
-                local.y - size.y
-            } else {
-                0.0
-            };
-            let dx = if local.x < 0.0 {
-                -local.x
-            } else if local.x > size.x {
-                local.x - size.x
-            } else {
-                0.0
-            };
-            let distance = dy * 1000.0 + dx;
-            if best.is_some_and(|(d, _)| d <= distance) {
-                continue;
-            }
-            best = Some((distance, run));
-            if distance == 0.0 {
-                break;
-            }
-        }
-        let (_, run) = best?;
+        let run = self.runs.nearest(rel, handle)?;
         let size = laidout_size(&run.laidout);
         let visible = run
             .clip
@@ -1125,7 +1113,7 @@ impl Canvas {
                 )
             })
             .unwrap_or(rel)
-            - run.origin;
+            - run.position();
         let point = Point::new(
             visible.x.clamp(0.0, size.x) as f32,
             visible.y.clamp(0.0, size.y.max(0.0)) as f32,
@@ -1155,7 +1143,7 @@ impl Canvas {
         });
         let row = &run.laidout.rows[pos.row_index];
         let mut caret = Rect {
-            pos: run.origin
+            pos: run.position()
                 + dvec2(
                     pos.x_in_lpxs as f64,
                     (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64,
@@ -1171,7 +1159,7 @@ impl Canvas {
     pub fn selected_range(&self) -> Option<(usize, usize)> {
         let (a, b) = self.selection?;
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let end = end.min(self.source_len);
+        let end = end.min(self.source_len());
         (end > start).then_some((start, end))
     }
 
@@ -1188,33 +1176,7 @@ impl Canvas {
         // A mouse press already has a source anchor before it has a visible range.
         let (anchor, cursor) = self.selection?;
         let end = self.source_boundary(anchor.max(cursor));
-        let mut hash = 0u64;
-        for run in &self.runs {
-            if let Some(sep) = run.separator
-                && run.offset - sep.len_utf8() < end
-            {
-                let mut bytes = [0; 4];
-                for byte in sep.encode_utf8(&mut bytes).bytes() {
-                    hash = hash.wrapping_mul(257).wrapping_add(byte as u64 + 1);
-                }
-            }
-            let len = end.saturating_sub(run.offset).min(run.len);
-            let (mut power, mut base, mut exponent) = (1u64, 257u64, len);
-            while exponent != 0 {
-                if exponent & 1 != 0 {
-                    power = power.wrapping_mul(base);
-                }
-                base = base.wrapping_mul(base);
-                exponent >>= 1;
-            }
-            hash = hash
-                .wrapping_mul(power)
-                .wrapping_add(run.laidout.text_prefix_hash(len));
-            if run.offset + run.len >= end {
-                break;
-            }
-        }
-        Some(hash)
+        Some(self.runs.prefix_hash(end))
     }
 
     pub(crate) fn selection_span(&self, unit: TextSelectionUnit, offset: usize) -> (usize, usize) {
@@ -1251,13 +1213,13 @@ impl Canvas {
                 return (start, run.offset + after + index + 1);
             }
         }
-        (start, self.source_len)
+        (start, self.source_len())
     }
 
     /// Word around `offset` (double-tap / long-press selection).
     pub fn word_at(&self, offset: usize) -> (usize, usize) {
         let offset = self.source_boundary(offset);
-        let index = if offset == self.source_len {
+        let index = if offset == self.source_len() {
             self.runs.len().saturating_sub(1)
         } else {
             self.runs
@@ -1311,22 +1273,24 @@ impl Canvas {
         let first = self
             .runs
             .partition_point(|run| run.offset + run.len <= start);
-        for run in &self.runs[first..] {
-            if run.offset >= end {
-                break;
-            }
+        let last = self.runs.partition_point(|run| run.offset < end);
+        let viewport = self.viewport.map(|v| Rect {
+            pos: v.pos - self.origin,
+            size: v.size,
+        });
+        self.runs.for_visible(first..last, viewport, |run| {
             let a = start.max(run.offset);
             let b = end.min(run.offset + run.len);
             if a >= b {
-                continue;
+                return;
             }
-            let pos = self.origin + run.origin;
+            let pos = self.origin + run.position();
             let viewport = match (self.viewport, run.clip) {
                 (Some(outer), Some(inner)) => Some(intersect(outer, inner.translate(self.origin))),
                 (outer, inner) => outer.or_else(|| inner.map(|r| r.translate(self.origin))),
             };
             if viewport.is_some_and(|v| v.size.x <= 0.0 || v.size.y <= 0.0) {
-                continue;
+                return;
             }
             for r in
                 range_rects_visible(&run.laidout, a - run.offset, b - run.offset, pos, viewport)
@@ -1339,7 +1303,7 @@ impl Canvas {
                     out.push(rect);
                 }
             }
-        }
+        });
         out
     }
 }
@@ -1410,6 +1374,42 @@ mod selection_handle_tests {
         canvas.begin(DVec2::default());
         append(&mut canvas, "ONE\ntwo", None);
         assert_ne!(canvas.selection_source_hash(), source);
+    }
+
+    #[test]
+    fn indexed_prefix_preserves_utf8_separators_across_reverse_drag_and_tail_replacement() {
+        let mut canvas = Canvas::default();
+        let mut text = String::new();
+        for i in 0..72 {
+            let word = if i % 3 == 0 { "한글" } else { "text" };
+            append(&mut canvas, word, Some('→'));
+            if i != 0 {
+                text.push('→');
+            }
+            text.push_str(word);
+        }
+        let mut reference = source(&text);
+        for end in (0..=text.len()).rev() {
+            canvas.selection = Some((end, 0));
+            reference.selection = canvas.selection;
+            assert_eq!(
+                canvas.selection_source_hash(),
+                reference.selection_source_hash()
+            );
+        }
+        Rc::make_mut(&mut canvas.runs).truncate(70);
+        append(&mut canvas, "replacement", Some('→'));
+        canvas.selection = Some((canvas.source_len(), 0));
+        let mut expected = source(&format!(
+            "{}→replacement",
+            text.strip_suffix("→text→text").unwrap()
+        ));
+        expected.selection = canvas.selection;
+        assert_eq!(canvas.selected_text(), expected.selected_text());
+        assert_eq!(
+            canvas.selection_source_hash(),
+            expected.selection_source_hash()
+        );
     }
 
     #[test]
@@ -1525,6 +1525,59 @@ mod range_rect_tests {
 
     fn row_top(laidout: &LaidoutText, row: usize) -> f64 {
         (laidout.rows[row].origin_in_lpxs.y - laidout.rows[row].ascender_in_lpxs) as f64
+    }
+
+    #[test]
+    fn indexed_drag_respects_clips_overlaps_visual_reordering_and_source_ties() {
+        let mut layouter = Layouter::new(Settings::default());
+        let mut canvas = Canvas::default();
+        let line = layout(&mut layouter, "line", None);
+        let tall = layout(&mut layouter, &"wrapped\n".repeat(140), Some(55.0));
+        canvas.add_run(tall, dvec2(0.0, 0.0), None);
+        for i in 0..72 {
+            let y = (i % 24) as f64 * 30.0;
+            let x = if i < 24 { 0.0 } else { 120.0 };
+            if i < 48 {
+                canvas.push_clip(rect_xywh(x + 10.0, y, 20.0, 20.0));
+            }
+            canvas.add_run(line.clone(), dvec2(x, y), Some('\n'));
+            if i < 48 {
+                canvas.pop_clip();
+            }
+        }
+        // A tall early run covers many later leaves. A later column starts
+        // above its predecessor, with two runs at the very same origin.
+        let y = 21.0 * 30.0 + 4.0;
+        let first = canvas.runs[0].laidout.text.len();
+        assert!(canvas.offset_at(dvec2(15.0, y)).unwrap() < first);
+        assert_eq!(
+            canvas.offset_at(dvec2(120.0, y)),
+            Some(canvas.runs[70].offset)
+        );
+        assert_eq!(
+            canvas.offset_at_handle(dvec2(120.0, y)).unwrap(),
+            canvas.runs[46].offset + line.rows[0].x_in_lpxs_to_index(10.0)
+        );
+        canvas.selection = Some((0, canvas.source_len()));
+        let clip = rect_xywh(0.0, y, 160.0, 9.0);
+        let expected: Vec<_> = canvas
+            .selection_rects()
+            .into_iter()
+            .map(|rect| intersect(rect, clip))
+            .filter(|rect| rect.size.x > 0.0 && rect.size.y > 0.0)
+            .collect();
+        canvas.viewport = Some(clip);
+        assert_eq!(canvas.selection_rects(), expected);
+        assert!(canvas.selected_text().unwrap().ends_with("line\nline"));
+        // The next publication retains all but the old tail. Both queries
+        // must use the replacement geometry, not a retired spatial leaf.
+        Rc::make_mut(&mut canvas.runs).truncate(69);
+        let replacement = canvas.add_run(line.clone(), dvec2(220.0, y), Some('\n'));
+        assert_eq!(canvas.offset_at(dvec2(220.0, y)), Some(replacement));
+        assert_eq!(
+            canvas.offset_at_handle(dvec2(120.0, y)),
+            Some(canvas.runs[46].offset + line.rows[0].x_in_lpxs_to_index(10.0))
+        );
     }
 
     #[test]

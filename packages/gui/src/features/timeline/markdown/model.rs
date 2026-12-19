@@ -3,6 +3,7 @@
 //! http(s) URLs and file paths in prose, inline-code file links. Rendering is
 //! `widget.rs`; this module never touches the GPU.
 
+use super::super::images::ImageUri;
 use super::super::links::{
     FileLinkSourceType, is_inline_code_file_link, linkify_ranges, parse_inline_path_token,
 };
@@ -39,7 +40,7 @@ pub enum Inline {
         children: Vec<Inline>,
     },
     Image {
-        url: String,
+        url: ImageUri,
         alt: String,
         link: Option<(String, FileLinkSourceType)>,
     },
@@ -628,7 +629,7 @@ fn parse_markdown(
                 TagEnd::Image => {
                     if let Some((url, alt)) = b.image.take() {
                         b.push_inline(Inline::Image {
-                            url,
+                            url: url.into(),
                             alt,
                             link: None,
                         });
@@ -915,7 +916,7 @@ mod tests {
             if href == "guide.md" && inline_text(children) == "before "));
         assert!(
             matches!(&inlines[1], Inline::Image { url, alt, link: Some((href, FileLinkSourceType::Markdown)) }
-            if url == "image.png" && alt == "a code line" && href == "guide.md")
+            if &**url == "image.png" && alt == "a code line" && href == "guide.md")
         );
         assert!(matches!(&inlines[2], Inline::Link { href, children, .. }
             if href == "guide.md" && inline_text(children) == " after"));

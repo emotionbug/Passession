@@ -758,7 +758,7 @@ const TRACK_SCRIM_ALPHA: f64 = 115.0 / 255.0;
 
 enum LightboxSource {
     Assistant {
-        url: String,
+        url: images::ImageUri,
         row: String,
         // The sheet keeps its RowState while the lightbox owns the modal surface.
         sheet_kind: Option<String>,
@@ -4241,9 +4241,11 @@ impl ChatPanel {
     fn on_row_event(&mut self, cx: &mut Cx, ui: &mut UiContext, event: ChatRowEvent) {
         let row = event.row;
         match event.kind {
-            RowEventKind::SelectionScroll { delta } => {
+            RowEventKind::SelectionScroll { index, delta } => {
+                // The portal supplied this index when it bound the gesture
+                // owner. A recycled slot must not move its replacement.
                 if !self.input_is_modal()
-                    && self.items.iter().any(|item| item.id == row)
+                    && self.items.get(index).is_some_and(|item| item.id == row)
                     && self
                         .row_states
                         .get(&row)
@@ -6180,6 +6182,7 @@ impl Widget for ChatPanel {
                                 cx,
                                 RowModel {
                                     panel: self.uid,
+                                    index,
                                     item,
                                     ctx,
                                     state,
@@ -6519,7 +6522,7 @@ impl Widget for ChatPanel {
         if self.pending_background
             && !self.track_anchors[TrackPanel::Background as usize].is_empty()
         {
-            SignalToUI::set_ui_signal();
+            crate::common::wake::notify(cx.timer_owner());
         }
         // ── modal surfaces ──────────────────────────────────────────────
         if self.track_motion.panel.is_some() {
@@ -7989,7 +7992,7 @@ impl ChatPanel {
                             .map(|ui| ui.core.clone())
                             .or_else(|| self.core.clone());
                         let target = self.target.clone().unwrap_or_default();
-                        match images::image(
+                        match images::original_image(
                             cx,
                             core.as_ref(),
                             &target.host_id,
@@ -9040,6 +9043,31 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn selection_scroll_rejects_a_recycled_portal_slot_even_if_the_old_row_survives() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            panel.sticky = false;
+            panel.items = ["new", "selected"]
+                .into_iter()
+                .map(|id| RowItem {
+                    id: id.into(),
+                    kind: RowKind::Inset(50.0),
+                })
+                .collect();
+            panel.row_state("selected").borrow_mut().selection = Some((0, 2));
+            let event = |index| ChatRowEvent {
+                panel: 0,
+                row: "selected".into(),
+                kind: RowEventKind::SelectionScroll { index, delta: 10.0 },
+            };
+            panel.on_row_event(&mut cx, &mut ui, event(0));
+            assert!(!panel.reader_scrolled);
+            panel.on_row_event(&mut cx, &mut ui, event(1));
+            assert!(panel.reader_scrolled);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn touch_selection_can_quote_a_word_or_message_without_sending() {
         use makepad_widgets::makepad_draw::event::{
             LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent,
@@ -9680,7 +9708,7 @@ mod reading_hold_tests {
             let offset = panel.modal_state.scroll_y["sheet:y"];
             assert!(offset > 0.0);
             let image = HitTarget::Image {
-                key: format!("data:image/png;base64,{PNG}"),
+                key: format!("data:image/png;base64,{PNG}").into(),
             };
             tap(&mut cx, &mut panel, &mut ui, &image);
             paint(&mut cx, &mut panel, &mut ui);

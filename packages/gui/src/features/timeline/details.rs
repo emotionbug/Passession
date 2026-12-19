@@ -8,14 +8,14 @@
 use super::canvas::*;
 use super::highlight;
 use super::i18n::t;
-use super::images::{self, ImageState};
+use super::images::{self, ImageState, ImageUri};
 use super::markdown::view::code_spans;
 use super::paint::Draw;
 use super::rows::RowContext;
 use super::scrollbar;
-use super::tools::{DetailBlock, DiffKind, eval_image_source};
+use super::tools::{DetailBlock, DiffKind, EvalImageError, eval_image};
 use makepad_widgets::*;
-use std::borrow::Cow;
+use serde_json::Value;
 use std::rc::Rc;
 
 fn code_height(d: &Draw) -> f64 {
@@ -137,6 +137,7 @@ fn pad(l: f64, t: f64, r: f64, b: f64) -> Padding {
 pub struct ImageContext<'a> {
     pub ctx: &'a RowContext,
     pub row: &'a str,
+    pub entry: &'a Rc<Value>,
 }
 
 impl ImageContext<'_> {
@@ -144,12 +145,16 @@ impl ImageContext<'_> {
         self,
         cx: &mut Cx2d,
         d: &mut Draw,
-        source: Option<Cow<'_, str>>,
+        source: Result<ImageUri, EvalImageError>,
         bounds: Rect,
         read_file: bool,
     ) -> f64 {
-        let Some(source) = source else {
-            return unavailable(cx, d, bounds);
+        let source = match source {
+            Ok(source) => source,
+            Err(EvalImageError::Unavailable) => return unavailable(cx, d, bounds),
+            Err(EvalImageError::TooLarge) => {
+                return image_error(cx, d, bounds, &crate::features::files::images::too_large());
+            }
         };
         let state = images::fitted_image(
             cx,
@@ -173,12 +178,7 @@ impl ImageContext<'_> {
                 let r = rect_xywh(bounds.pos.x, bounds.pos.y, h * ratio, h);
                 d.kit.texture(cx, r, &texture, 6.0);
                 if !d.dry() {
-                    d.canvas.add_hit(
-                        r,
-                        HitTarget::Image {
-                            key: source.into_owned(),
-                        },
-                    );
+                    d.canvas.add_hit(r, HitTarget::Image { key: source });
                 }
                 h
             }
@@ -187,13 +187,17 @@ impl ImageContext<'_> {
                 bounds.size.y
             }
             _ if read_file => 0.0, // The row still opens the file.
-            _ => unavailable(cx, d, bounds),
+            ImageState::Error(error) => image_error(cx, d, bounds, &error),
+            ImageState::Failed => unavailable(cx, d, bounds),
         }
     }
 }
 
 fn unavailable(cx: &mut Cx2d, d: &mut Draw, bounds: Rect) -> f64 {
-    let text = t("message.attachments.imageUnavailable");
+    image_error(cx, d, bounds, &t("message.attachments.imageUnavailable"))
+}
+
+fn image_error(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, text: &str) -> f64 {
     let size = d.kit.label(
         cx,
         Font::Italic,
@@ -201,7 +205,7 @@ fn unavailable(cx: &mut Cx2d, d: &mut Draw, bounds: Rect) -> f64 {
         1.4,
         d.look.palette.muted,
         bounds.pos,
-        &text,
+        text,
         Some(bounds.size.x),
     );
     size.y
@@ -281,7 +285,7 @@ fn draw_block(
         DetailBlock::Image(part) => {
             let rect = rect_xywh(x + 12.0, y, (w - 24.0).max(1.0), 320.0);
             match images {
-                Some(images) => images.preview(cx, d, eval_image_source(part), rect, false),
+                Some(images) => images.preview(cx, d, eval_image(images.entry, part), rect, false),
                 None => unavailable(cx, d, rect),
             }
         }
