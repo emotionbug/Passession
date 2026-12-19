@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.81 - 2026-12-19
+
 ### Added
 
 - OMP sessions can switch to plan mode, open the full plan before approval, and show each advisor's status and model. The model picker also shows extended context, computer use and dictation availability.

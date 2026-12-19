@@ -1,0 +1,6 @@
+Added
+- OMP sessions can switch to plan mode, open the full plan before approval, and show each advisor's status and model. The model picker also shows extended context, computer use and dictation availability.
+- OMP Read results can open the original image, including SVGs, for a closer look.
+- Large text pastes in OMP can be attached as files. Set paste.autoFileThreshold to 0 to keep them inline.
+
+Full notes: https://github.com/emotionbug/Passession/releases
