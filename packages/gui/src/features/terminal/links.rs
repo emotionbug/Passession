@@ -3,7 +3,6 @@
 //! Ctrl/Cmd+click on desktop and a tap on touch screens.
 
 use psess_terminal::Line;
-use unicode_width::UnicodeWidthChar;
 
 use super::stream::Stream;
 
@@ -13,42 +12,32 @@ use crate::common::web_links;
 pub const MAX_WRAPPED_ROWS: usize = 32;
 
 /// Terminal cell mapping yields a character index; layout links use byte offsets.
-pub fn url_at(text: &str, offset: usize) -> Option<String> {
+fn url_at(text: &str, offset: usize) -> Option<String> {
     let (byte, _) = text.char_indices().nth(offset)?;
+    url_at_byte(text, byte)
+}
+
+fn url_at_byte(text: &str, byte: usize) -> Option<String> {
     let (start, end) = web_links::ranges(text).find(|(s, e)| (*s..*e).contains(&byte))?;
     Some(text[start..end].to_owned())
 }
 
-/// The char index of `line` drawn in cell column `col` (a wide glyph covers two columns).
-pub fn char_at_column(line: &Line, col: usize) -> Option<usize> {
-    let index = line.columns.partition_point(|c| *c <= col).checked_sub(1)?;
-    let start = line.columns[index];
-    let next = match line.columns.get(index + 1) {
-        Some(next) => *next,
-        None => {
-            start
-                + line
-                    .text
-                    .chars()
-                    .nth(index)
-                    .map(|ch| ch.width().unwrap_or(1))
-                    .unwrap_or(1)
-        }
-    };
-    (col < next.max(start + 1)).then_some(index)
-}
-
 /// The link under cell `col` of `rows[target]`, where `rows` are consecutive presented rows of
 /// one logical line (each but the last wrapping into the next).
-pub fn link_in_rows(rows: &[Line], target: usize, col: usize) -> Option<String> {
+fn link_in_rows(rows: &[&Line], target: usize, col: usize) -> Option<String> {
     let line = rows.get(target)?;
-    let index = char_at_column(line, col)?;
-    let before: usize = rows[..target]
-        .iter()
-        .map(|row| row.text.chars().count())
-        .sum();
-    let text: String = rows.iter().map(|row| row.text.as_str()).collect();
-    url_at(&text, before + index)
+    let (index, _) = line.cell_at_column(col)?;
+    if rows.len() == 1 {
+        return url_at(&line.text, index);
+    }
+    let (byte, _) = line.text.char_indices().nth(index)?;
+    let before: usize = rows[..target].iter().map(|row| row.text.len()).sum();
+    let mut text =
+        String::with_capacity(before + rows[target..].iter().map(|r| r.text.len()).sum::<usize>());
+    for row in rows {
+        text.push_str(&row.text);
+    }
+    url_at_byte(&text, before + byte)
 }
 
 /// The link at presented `row`, cell `col` of a stream, following the row's soft wraps.
@@ -71,11 +60,7 @@ pub fn link_at(stream: &mut Stream, row: usize, col: usize) -> Option<String> {
     while last + 1 < total && last - row < MAX_WRAPPED_ROWS && wraps(stream, last) {
         last += 1;
     }
-    let rows: Vec<Line> = stream
-        .read(first, last - first + 1)
-        .into_iter()
-        .cloned()
-        .collect();
+    let rows = stream.read(first, last - first + 1);
     link_in_rows(&rows, row - first, col)
 }
 
@@ -127,8 +112,8 @@ mod tests {
     #[test]
     fn links_span_soft_wrapped_rows_and_wide_cells() {
         let rows = [
-            line("open https://exa", true),
-            line("mple.com/x now", false),
+            &line("open https://exa", true),
+            &line("mple.com/x now", false),
         ];
         assert_eq!(
             link_in_rows(&rows, 1, 2).as_deref(),
@@ -145,8 +130,20 @@ mod tests {
             runs: Vec::new(),
             wraps_next: false,
         };
-        assert_eq!(char_at_column(&wide, 1), Some(0));
-        assert_eq!(char_at_column(&wide, 3), Some(2));
-        assert_eq!(link_in_rows(&[wide], 0, 5).as_deref(), Some("http://a.b"));
+        assert_eq!(wide.cell_at_column(1), Some((0, 2)));
+        assert_eq!(wide.cell_at_column(3), Some((2, 4)));
+        assert_eq!(link_in_rows(&[&wide], 0, 5).as_deref(), Some("http://a.b"));
+        assert_eq!(
+            link_in_rows(&[&wide, &line("/ok tail", false)], 1, 2).as_deref(),
+            Some("http://a.b/ok")
+        );
+
+        let mut joined = line("https://x.y/한\u{301}", false);
+        *joined.columns.last_mut().unwrap() = 12;
+        assert_eq!(
+            link_in_rows(&[&joined], 0, 13).as_deref(),
+            Some(joined.text.as_str())
+        );
+        assert_eq!(link_in_rows(&[&joined], 0, 14), None);
     }
 }

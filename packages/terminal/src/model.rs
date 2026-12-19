@@ -107,9 +107,32 @@ impl Line {
         self.text.trim().is_empty()
     }
 
+    /// Width in terminal columns, including the second half of a final wide glyph.
+    pub fn cell_count(&self) -> usize {
+        self.runs.iter().map(|run| run.cells).sum()
+    }
+
+    /// Exclusive end of the cell containing a character. A grapheme can have
+    /// several characters at the same column, and its width is the emulator's.
+    pub fn cell_end(&self, index: usize) -> usize {
+        let start = self.columns[index];
+        self.columns[index + 1..]
+            .iter()
+            .copied()
+            .find(|&col| col != start)
+            .unwrap_or_else(|| self.cell_count())
+    }
+
+    /// Last character and exclusive end of the cell under `col`, including
+    /// the trailing column of a wide grapheme.
+    pub fn cell_at_column(&self, col: usize) -> Option<(usize, usize)> {
+        let index = self.columns.partition_point(|&start| start <= col).checked_sub(1)?;
+        let end = self.cell_end(index);
+        (col < end).then_some((index, end))
+    }
+
     /// Trailing erased cells are trimmed unless the row soft-wraps; erased
-    /// interior cells read as spaces; wide-character spacers widen the run of
-    /// their glyph.
+    /// interior cells read as spaces.
     pub fn from_row(row: &Row) -> Self {
         let mut length = row.cells.len();
         if !row.wrapped {
@@ -125,9 +148,6 @@ impl Line {
         let mut current: Option<Run> = None;
         for (col, cell) in row.cells[..length].iter().enumerate() {
             if cell.width == CellWidth::Spacer {
-                if let Some(run) = current.as_mut() {
-                    run.cells += 1;
-                }
                 continue;
             }
             if current.as_ref().is_none_or(|run| run.style != cell.style) {
@@ -143,7 +163,9 @@ impl Line {
                 run.text.push(ch);
                 line.text.push(ch);
             }
-            run.cells += 1;
+            // Count a wide glyph at its head even if trimming removed its tail.
+            // A soft-wrap spacer, unlike a tail, belongs to no glyph.
+            run.cells += if cell.width == CellWidth::Wide { 2 } else { 1 };
         }
         if let Some(run) = current {
             line.runs.push(run);
@@ -197,6 +219,28 @@ mod tests {
         let wrapped = Line::from_row(&Row { wrapped: true, ..row });
         assert_eq!(wrapped.text, "a   ");
         assert!(wrapped.wraps_next);
+    }
+
+    #[test]
+    fn final_wide_glyph_keeps_its_tail_but_not_erased_or_soft_wrap_padding() {
+        let plain = CellStyle::default();
+        let mut row = Row {
+            cells: vec![cell("e\u{301}", CellWidth::Narrow, plain), cell("한", CellWidth::Wide, plain), cell("", CellWidth::Spacer, plain)],
+            wrapped: false,
+        };
+        let line = Line::from_row(&row);
+        assert_eq!(line.text, "e\u{301}한");
+        assert_eq!(line.columns, [0, 0, 1]);
+        assert_eq!(line.cell_end(0), 1);
+        assert_eq!(line.cell_end(2), 3);
+        assert_eq!(line.runs[0].cells, 3);
+        row.cells.push(cell("", CellWidth::Narrow, plain));
+        assert_eq!(Line::from_row(&row), line);
+        let wrapped = Row {
+            cells: vec![cell("a", CellWidth::Narrow, plain), cell("", CellWidth::Spacer, plain)],
+            wrapped: true,
+        };
+        assert_eq!(Line::from_row(&wrapped).cell_end(0), 1);
     }
 
     #[test]
