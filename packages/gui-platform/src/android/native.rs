@@ -8,6 +8,7 @@ use crate::{
     paths::AppPaths,
     platform::{Capabilities, Completion, PickFilesOptions, PlatformState, Shared},
 };
+use makepad_widgets::makepad_platform::ClipboardContent;
 use makepad_widgets::{Cx, Event};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -289,9 +290,13 @@ pub(crate) fn share_file(
     );
 }
 
-pub(crate) fn copy_text(shared: &Arc<Shared>, text: String, done: Completion) {
+pub(crate) fn copy_text(shared: &Arc<Shared>, content: ClipboardContent, done: Completion) {
     shared.complete_blocking(done, move || {
-        call("copyText", json!({"text": text})).and_then(none)
+        call(
+            "copyText",
+            json!({"text": content.text, "html": content.android_html()}),
+        )
+        .and_then(none)
     });
 }
 

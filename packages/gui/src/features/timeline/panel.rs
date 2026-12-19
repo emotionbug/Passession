@@ -4352,9 +4352,12 @@ impl ChatPanel {
                 };
                 let menu = match link {
                     Some(link) => ContextMenu::link(link, chat.cwd()),
-                    None => {
-                        ContextMenu::text(selection, self.entry_of(&row), self.aside_available())
-                    }
+                    None => ContextMenu::text(
+                        selection,
+                        self.entry_of(&row),
+                        self.aside_available(),
+                        chat.cwd.as_deref(),
+                    ),
                 };
                 if let Some(menu) = menu {
                     let id = menu.show(ui, at);
@@ -5267,7 +5270,15 @@ impl ChatPanel {
                     );
                 } else if let Some(call) = id.strip_prefix("aside:copy:") {
                     if let Some(turn) = self.aside.threads.find(call) {
-                        cx.copy_to_clipboard(turn.answer());
+                        cx.copy_html_to_clipboard(
+                            turn.answer(),
+                            &super::markdown::copy::document(
+                                turn.answer(),
+                                self.target
+                                    .as_ref()
+                                    .and_then(|target| target.cwd.as_deref()),
+                            ),
+                        );
                         self.aside
                             .state
                             .copied
@@ -9244,7 +9255,19 @@ mod reading_hold_tests {
             paint(&mut cx, &mut panel, &mut ui, dvec2(1560.0, 900.0));
             assert!(panel.aside.open && !panel.aside.sheet);
             assert!(!overlay::window_modal_open(&ui.window_id));
-            let menu = ContextMenu::text(Some("explain".into()), entry, true).unwrap();
+            let menu = ContextMenu::text(
+                Some(
+                    context_menu::CopiedSelection {
+                        text: "explain".into(),
+                        html: Some("<p>explain</p>".into()),
+                    }
+                    .into(),
+                ),
+                entry,
+                true,
+                None,
+            )
+            .unwrap();
             let id = menu.show(&mut ui, abs);
             panel.asks.insert(id, Ask::Context(menu));
             panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"ask-message"}));
@@ -9258,6 +9281,38 @@ mod reading_hold_tests {
             assert!(!overlay::window_modal_open(&ui.window_id));
             overlay::take_requests(&ui.window_id);
             with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chat_context_menu_copies_the_selected_fragment_or_the_full_assistant_source() {
+        with_native_panel(|_, _, mut ui| {
+            use crate::features::timeline::markdown;
+            let source = "# **Heading**";
+            let message = Rc::new(json!({"item":{"type":"assistant_message","text":source}}));
+            let mut selection = None;
+            markdown::view::font_epoch_tests::with_native_draw(|draw, d, opts| {
+                markdown::draw(draw, d, opts, source, 0.0, 0.0, 400.0, true, false);
+                d.canvas.selection = Some((1, 4));
+                selection = context_menu::CopiedSelection::capture(d.canvas);
+            });
+            for (action, expected_text, expected_html) in [
+                ("selection", "ead", "<h1><strong>ead</strong></h1>"),
+                (
+                    "message",
+                    "# **Heading**",
+                    "<h1><strong>Heading</strong></h1>",
+                ),
+            ] {
+                let menu = ContextMenu::text(selection.clone(), Some(message.clone()), false, None)
+                    .unwrap();
+                menu.select(&mut ui, action);
+                assert!(
+                    matches!(ui.effects.as_slice(), [UiEffect::CopyHtml { text, html }] if text == expected_text && html == expected_html)
+                );
+                ui.effects.clear();
+            }
         });
     }
 

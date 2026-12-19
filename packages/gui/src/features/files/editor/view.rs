@@ -511,7 +511,10 @@ impl SourceEditor {
         let row = self.row_of(offset);
         let (line, within_row) = self.row_to_line(row);
         let layout = self.layout_row(cx, kit, look, line, within_row, RowTarget::Offset(offset));
-        dvec2(layout.x_at(offset, self.buffer.selection), row as f64 * line_height)
+        dvec2(
+            layout.x_at(offset, self.buffer.selection),
+            row as f64 * line_height,
+        )
     }
 
     fn scroll_bounds(&self, look: &EditorLook) -> DVec2 {
@@ -1478,9 +1481,7 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut kit = Kit::new(&mut cx);
         let look = source_look();
-        let clip = TextClipboardEvent {
-            response: Rc::default(),
-        };
+        let clip = TextClipboardEvent::default();
         let cut = Hit::TextCut(clip.clone());
         for hit in [&cut, &paste("replacement")] {
             let result = editor.handle_hit(&mut cx, &mut kit, &look, hit);

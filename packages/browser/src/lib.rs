@@ -74,7 +74,7 @@ mod sys {
         );
         /// Aborts fetch `id`; it then reports nothing.
         pub fn fetch_abort(id: u32);
-        pub fn clipboard_write(text: *const u8, len: usize);
+        pub fn clipboard_write(text: *const u8, len: usize, html: *const u8, html_len: usize);
         pub fn open_url(url: *const u8, len: usize);
         /// Saves `data` as a download named `name`.
         pub fn download(
@@ -537,9 +537,10 @@ fn json_object(pairs: &[(&str, &str)]) -> String {
     out
 }
 
-/// Copies `text` to the system clipboard (asynchronous; the browser may refuse without focus).
-pub fn clipboard_write(text: &str) {
-    unsafe { sys::clipboard_write(text.as_ptr(), text.len()) };
+/// Copies plain text with an optional HTML representation. The browser may refuse without focus.
+pub fn clipboard_write(text: &str, html: Option<&str>) {
+    let (ptr, len) = html.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+    unsafe { sys::clipboard_write(text.as_ptr(), text.len(), ptr, len) };
 }
 
 /// Opens `url` in a new browser tab.

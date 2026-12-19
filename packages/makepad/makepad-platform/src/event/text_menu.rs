@@ -279,19 +279,15 @@ impl Cx {
         if command == SelectAll {
             self.call_event_handler(&Event::TextSelectAll);
         } else {
-            let response = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let clipboard = TextClipboardEvent {
-                response: response.clone(),
-            };
+            let clipboard = TextClipboardEvent::default();
             let event = if command == Cut {
-                Event::TextCut(clipboard)
+                Event::TextCut(clipboard.clone())
             } else {
-                Event::TextCopy(clipboard)
+                Event::TextCopy(clipboard.clone())
             };
             self.call_event_handler(&event);
-            if let Some(text) = response.take() {
-                self.platform_ops
-                    .push(crate::cx_api::CxOsOp::CopyToClipboard(text));
+            if let Some(content) = clipboard.take_content() {
+                self.platform_ops.push(crate::CxOsOp::CopyToClipboard(content));
             }
         }
     }

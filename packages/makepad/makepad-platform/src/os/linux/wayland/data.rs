@@ -36,6 +36,7 @@ pub(super) enum Transfer {
 }
 
 const TEXT: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT"];
+const HTML: &str = "text/html";
 const PNG: &str = "image/png";
 const URIS: &str = "text/uri-list";
 
@@ -57,6 +58,7 @@ impl Format {
 struct Payload {
     format: Format,
     bytes: Arc<Vec<u8>>,
+    html: Option<Arc<Vec<u8>>>,
 }
 
 type ReadReply = Box<dyn FnOnce(Result<Option<Vec<u8>>, String>) + Send>;
@@ -98,11 +100,11 @@ fn wait<T>(rx: Receiver<Result<T, String>>) -> Result<T, String> {
     rx.recv_timeout(TIMEOUT).map_err(|e| format!("Wayland clipboard: {e}"))?
 }
 
-fn copy(format: Format, bytes: Vec<u8>) -> Result<(), String> {
+fn copy(format: Format, bytes: Vec<u8>, html: Option<Vec<u8>>) -> Result<(), String> {
     if bytes.len() > MAX_BYTES {
         return Err("Wayland clipboard payload too large".into());
     }
-    let payload = Payload { format, bytes: Arc::new(bytes) };
+    let payload = Payload { format, bytes: Arc::new(bytes), html: html.map(Arc::new) };
     let endpoint = endpoint()?;
     if thread::current().id() == endpoint.ui {
         return endpoint.post(Request::Copy(payload, None));
@@ -112,12 +114,13 @@ fn copy(format: Format, bytes: Vec<u8>) -> Result<(), String> {
     wait(rx)
 }
 
-pub fn copy_text(text: String) -> Result<(), String> {
-    copy(Format::Text, text.into_bytes())
+pub fn copy_text(content: crate::ClipboardContent) -> Result<(), String> {
+    let (text, html) = content.into_utf8(MAX_BYTES);
+    copy(Format::Text, text.into_bytes(), html)
 }
 
 pub fn copy_png(bytes: Vec<u8>) -> Result<(), String> {
-    copy(Format::Png, bytes)
+    copy(Format::Png, bytes, None)
 }
 
 fn read(format: Format) -> Result<Option<Vec<u8>>, String> {
@@ -279,9 +282,9 @@ impl State {
         let seat = self.seats.first_mut().ok_or("No Wayland seat")?;
         let device = seat.device.as_ref().ok_or("No Wayland data device")?;
         let serial = seat.serial.ok_or("No Wayland input serial")?;
-        let types = payload.format.types();
+        let types = payload.format.types().iter().copied().chain(payload.html.is_some().then_some(HTML));
         let source = manager.create_data_source(qh, payload);
-        for &mime in types {
+        for mime in types {
             source.offer(mime.to_owned());
         }
         device.set_selection(Some(&source), serial);
@@ -326,7 +329,11 @@ impl Dispatch<wl_data_source::WlDataSource, Payload> for State {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if payload.format.types().contains(&mime_type.as_str()) {
+                if mime_type == HTML {
+                    if let Some(html) = &payload.html {
+                        state.pump.send(fd, html.clone());
+                    }
+                } else if payload.format.types().contains(&mime_type.as_str()) {
                     state.pump.send(fd, payload.bytes.clone());
                 }
             }

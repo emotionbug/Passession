@@ -6,6 +6,7 @@
 //! permission responses) is posted as a [`ChatRowEvent`].
 
 use super::canvas::*;
+use super::context_menu::CopiedSelection;
 use super::indicator::Indicators;
 use super::paint::{Draw, RowState, now_seconds};
 use super::permission;
@@ -69,7 +70,7 @@ pub enum RowEventKind {
     ContextMenu {
         at: DVec2,
         link: Option<HitTarget>,
-        selection: Option<std::sync::Arc<str>>,
+        selection: Option<std::sync::Arc<CopiedSelection>>,
     },
     /// The question card's primary button on its last question / dismiss.
     Answer { key: String, dismiss: bool },
@@ -238,7 +239,7 @@ pub(crate) fn row_scroll_delta(row: Rect, visible: Rect, delta: f64) -> f64 {
 /// The key painters compare `RowState.hover_hit` against.
 pub fn hover_key(target: &HitTarget) -> String {
     match target {
-        HitTarget::Copy { key, .. } => key.clone(),
+        HitTarget::Copy { key, .. } | HitTarget::CopyResponse { key, .. } => key.clone(),
         HitTarget::Toggle(key) if key.starts_with("stamp:") => key.clone(),
         HitTarget::RewindMenu => "rewind".into(),
         HitTarget::Chrome(id) => id.clone(),
@@ -713,8 +714,17 @@ impl ChatRow {
                 }
                 true
             }
-            HitTarget::Copy { key, text } => {
-                cx.copy_to_clipboard(text);
+            HitTarget::Copy { key, .. } | HitTarget::CopyResponse { key, .. } => {
+                match target {
+                    HitTarget::CopyResponse { response, .. } => {
+                        cx.copy_html_to_clipboard(
+                            &response.text,
+                            &response.html(model.ctx.cwd.as_deref()),
+                        );
+                    }
+                    HitTarget::Copy { text, .. } => cx.copy_to_clipboard(text),
+                    _ => unreachable!(),
+                }
                 model
                     .state
                     .borrow_mut()
@@ -849,7 +859,7 @@ impl ChatRow {
                 .offset_at(self.rel(cx, at))
                 .is_some_and(|i| (a..=b).contains(&i))
         {
-            self.canvas.selected_text().map(Into::into)
+            CopiedSelection::capture(&self.canvas)
         } else {
             None
         };
@@ -1489,10 +1499,8 @@ impl Widget for ChatRow {
                 self.drag = Drag::None;
             }
             Hit::FingerScroll(_) => self.touch_scroll.reset(),
-            Hit::TextCopy(ce) => {
-                if let Some(text) = self.canvas.selected_text() {
-                    *ce.response.borrow_mut() = Some(text);
-                }
+            Hit::TextCopy(ce) | Hit::TextCut(ce) => {
+                self.canvas.copy_selection(&ce);
             }
             Hit::KeyDown(ke)
                 if ke.key_code == KeyCode::KeyA && TextInteraction::shortcut(ke.modifiers) =>

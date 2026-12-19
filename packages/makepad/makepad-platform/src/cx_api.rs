@@ -163,6 +163,55 @@ pub trait CxOsApi {
     fn web_socket_send(&mut self, socket: WebSocket, data: Vec<u8>);*/
 }
 
+#[derive(Debug, PartialEq)]
+pub struct ClipboardContent {
+    pub text: String,
+    pub html: Option<String>,
+}
+
+impl ClipboardContent {
+    /// Apple and Linux clipboard readers need the encoding declared in the
+    /// HTML itself. Check the wire size before moving a potentially large fragment.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
+    pub fn into_utf8(self, html_limit: usize) -> (String, Option<Vec<u8>>) {
+        const META: &str = r#"<meta charset="utf-8">"#;
+        let html = self.html.filter(|s| s.len() + META.len() <= html_limit).map(|mut fragment| {
+            fragment.insert_str(0, META);
+            fragment.into_bytes()
+        });
+        (self.text, html)
+    }
+
+    /// Both strings share Binder's 1 MiB transaction buffer. Leave room for
+    /// ClipData metadata and avoid materializing an oversized HTML Java string.
+    #[cfg(any(target_os = "android", test))]
+    pub fn android_html(&self) -> Option<&str> {
+        const MAX_UNITS: usize = 480 * 1024;
+        let html = self.html.as_deref()?;
+        if self.text.len() + html.len() > MAX_UNITS
+            && self.text.encode_utf16().chain(html.encode_utf16()).nth(MAX_UNITS).is_some()
+        {
+            return None;
+        }
+        Some(html)
+    }
+
+    /// NUL-terminated Windows HTML Format. The offsets exclude the terminator
+    /// and count bytes from the start of the fixed-width ASCII header.
+    #[cfg(any(windows, test))]
+    pub fn cf_html(&self) -> Option<String> {
+        let fragment = self.html.as_deref()?;
+        const PREFIX: &str = "<html><body><!--StartFragment-->";
+        const SUFFIX: &str = "<!--EndFragment--></body></html>";
+        const HEADER: usize = "Version:0.9\r\nStartHTML:\r\nEndHTML:\r\nStartFragment:\r\nEndFragment:\r\n".len() + 4 * 10;
+        let start = HEADER + PREFIX.len();
+        let end = start + fragment.len();
+        let total = end + SUFFIX.len();
+        Some(format!("Version:0.9\r\nStartHTML:{HEADER:010}\r\nEndHTML:{total:010}\r\n\
+                      StartFragment:{start:010}\r\nEndFragment:{end:010}\r\n{PREFIX}{fragment}{SUFFIX}\0"))
+    }
+}
+
 #[derive(PartialEq)]
 pub enum CxOsOp {
     CreateWindow(WindowId),
@@ -192,7 +241,7 @@ pub enum CxOsOp {
 
     StartDragging(Vec<DragItem>),
     UpdateMacosMenu(MacosMenu),
-    CopyToClipboard(String),
+    CopyToClipboard(ClipboardContent),
 
     HttpRequest {
         request_id: LiveId,
@@ -528,9 +577,18 @@ impl Cx {
 
     /// Copies the given string to the clipboard.
     /// 
-    /// Due to lack of platform clipboard support, it does not work on Web or tvOS.
+    /// Not available on tvOS.
     pub fn copy_to_clipboard(&mut self, content: &str) {
-        self.platform_ops.push(CxOsOp::CopyToClipboard(content.to_owned()));
+        self.platform_ops.push(CxOsOp::CopyToClipboard(ClipboardContent {
+            text: content.to_owned(), html: None,
+        }));
+    }
+
+    /// Copies a body-level HTML fragment together with its plain-text equivalent.
+    pub fn copy_html_to_clipboard(&mut self, text: &str, html: &str) {
+        self.platform_ops.push(CxOsOp::CopyToClipboard(ClipboardContent {
+            text: text.to_owned(), html: Some(html.to_owned()),
+        }));
     }
 
     pub fn start_dragging(&mut self, items: Vec<DragItem>) {

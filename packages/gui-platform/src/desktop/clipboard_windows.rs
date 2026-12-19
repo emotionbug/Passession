@@ -31,8 +31,8 @@ fn native(error: Error) -> PlatformError {
     PlatformError::native(error.to_string())
 }
 
-fn png_format() -> Result<u32, PlatformError> {
-    let format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+fn registered_format(name: PCWSTR) -> Result<u32, PlatformError> {
+    let format = unsafe { RegisterClipboardFormatW(name) };
     if format == 0 {
         return Err(native(Error::from_thread()));
     }
@@ -174,7 +174,8 @@ impl Drop for Block {
     }
 }
 
-pub(super) fn copy_text(text: String) -> Result<(), PlatformError> {
+pub(super) fn copy_text(content: super::ClipboardContent) -> Result<(), PlatformError> {
+    let text = &content.text;
     let data = Block::new((text.encode_utf16().count() + 1) * 2, |bytes| {
         for (dst, unit) in bytes
             .as_chunks_mut::<2>()
@@ -185,7 +186,20 @@ pub(super) fn copy_text(text: String) -> Result<(), PlatformError> {
             *dst = unit.to_le_bytes();
         }
     })?;
-    Clipboard::open(true)?.publish(CF_UNICODETEXT.0.into(), data)
+    let html = if let Some(payload) = content.cf_html() {
+        let format = registered_format(w!("HTML Format"))?;
+        let block = Block::new(payload.len(), |bytes| {
+            bytes.copy_from_slice(payload.as_bytes())
+        })?;
+        Some((format, block))
+    } else {
+        None
+    };
+    let clipboard = Clipboard::open(true)?;
+    if let Some((format, block)) = html {
+        clipboard.publish(format, block)?;
+    }
+    clipboard.publish(CF_UNICODETEXT.0.into(), data)
 }
 
 pub(super) fn read_text() -> Result<Option<String>, PlatformError> {
@@ -204,7 +218,7 @@ pub(super) fn read_text() -> Result<Option<String>, PlatformError> {
 }
 
 pub(super) fn copy_png(bytes: Vec<u8>) -> Result<(), PlatformError> {
-    let format = png_format()?;
+    let format = registered_format(w!("PNG"))?;
     let (width, height, rgba) = decode_png_rgba(&bytes)?;
     let png = Block::new(bytes.len(), |out| out.copy_from_slice(&bytes))?;
     let bitmap = Block::new(dib::size(&rgba), |out| {
@@ -231,7 +245,9 @@ fn png_stream(bytes: &[u8]) -> Option<&[u8]> {
 
 pub(super) fn read_png() -> Result<Option<Vec<u8>>, PlatformError> {
     let clipboard = Clipboard::open(false)?;
-    let png = clipboard.read(png_format()?, |bytes| png_stream(bytes).map(<[u8]>::to_vec))?;
+    let png = clipboard.read(registered_format(w!("PNG"))?, |bytes| {
+        png_stream(bytes).map(<[u8]>::to_vec)
+    })?;
     if let Some(Some(bytes)) = png {
         return Ok(Some(bytes));
     }

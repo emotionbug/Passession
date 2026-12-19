@@ -1,9 +1,8 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use crate::event::LongPressEvent;
 
 use {
-    std::rc::Rc,
     std::ffi::CString,
     //std::os::raw::{c_void},
     std::time::{Duration, Instant},
@@ -1059,7 +1058,7 @@ impl Cx {
                     unsafe {android_jni::to_java_show_keyboard(false);}
                 },
                 CxOsOp::CopyToClipboard(content) => {
-                    unsafe {android_jni::to_java_copy_to_clipboard(content);}
+                    unsafe { android_jni::to_java_copy_to_clipboard(content); }
                 },
                 CxOsOp::HttpRequest {request_id, request} => {
                     unsafe {android_jni::to_java_http_request(request_id, request);}
@@ -1191,6 +1190,7 @@ pub(crate) struct AndroidTextInput {
 #[cfg(test)]
 mod android_ime_submit_tests {
     use super::*;
+    use std::{cell::RefCell, rc::Rc};
     use crate::area::{Area, RectArea};
     use super::super::super::android_input::{Edit, Inserted};
 
@@ -1367,16 +1367,14 @@ impl Cx {
         match action {
             0 => {}
             1 | 2 => {
-                let response = Rc::new(RefCell::new(None));
-                let clipboard = TextClipboardEvent { response: response.clone() };
+                let clipboard = TextClipboardEvent::default();
                 self.call_event_handler(&if action == 1 {
-                    Event::TextCopy(clipboard)
+                    Event::TextCopy(clipboard.clone())
                 } else {
-                    Event::TextCut(clipboard)
+                    Event::TextCut(clipboard.clone())
                 });
-                let selected = response.borrow_mut().take();
-                if let Some(text) = selected.filter(|text| !text.is_empty()) {
-                    unsafe { android_jni::to_java_copy_to_clipboard(text); }
+                if let Some(content) = clipboard.take_content().filter(|c| !c.text.is_empty() || c.html.is_some()) {
+                    unsafe { android_jni::to_java_copy_to_clipboard(content); }
                 }
             }
             3 => {

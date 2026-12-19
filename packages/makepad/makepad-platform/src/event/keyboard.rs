@@ -581,9 +581,20 @@ mod android_ime_tests {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TextClipboardEvent {
-    pub response: Rc<RefCell<Option<String>>>
+    pub response: Rc<RefCell<Option<String>>>,
+    /// Optional body fragment accompanying the plain text, without platform headers.
+    pub html_response: Rc<RefCell<Option<String>>>,
+}
+
+impl TextClipboardEvent {
+    pub(crate) fn take_content(&self) -> Option<crate::ClipboardContent> {
+        Some(crate::ClipboardContent {
+            text: self.response.take()?,
+            html: self.html_response.take(),
+        })
+    }
 }
 
 impl Default for KeyCode {

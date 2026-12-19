@@ -680,36 +680,15 @@ impl MacosApp {
                                 }
                             }
                         },
-                        KeyCode::KeyC => if modifiers.logo || modifiers.control {
-                            let pasteboard: ObjcId = with_macos_app(|app| app.pasteboard);
-                            let response = Rc::new(RefCell::new(None));
-                            MacosApp::do_callback(
-                                MacosEvent::TextCopy(window_id, TextClipboardEvent {
-                                    response: response.clone()
-                                })
-                            );
-                            let response = response.borrow();
-                            if let Some(response) = response.as_ref() {
-                                let nsstring = str_to_nsstring(&response);
-                                let array: ObjcId = msg_send![class!(NSArray), arrayWithObject: NSStringPboardType];
-                                let () = msg_send![pasteboard, declareTypes: array owner: nil];
-                                let () = msg_send![pasteboard, setString: nsstring forType: NSStringPboardType];
-                            }
-                        },
-                        KeyCode::KeyX => if modifiers.logo || modifiers.control {
-                            let pasteboard: ObjcId = with_macos_app(|app| app.pasteboard);
-                            let response = Rc::new(RefCell::new(None));
-                            MacosApp::do_callback(
-                                MacosEvent::TextCut(window_id, TextClipboardEvent {
-                                    response: response.clone()
-                                })
-                            );
-                            let response = response.borrow();
-                            if let Some(response) = response.as_ref() {
-                                let nsstring = str_to_nsstring(&response);
-                                let array: ObjcId = msg_send![class!(NSArray), arrayWithObject: NSStringPboardType];
-                                let () = msg_send![pasteboard, declareTypes: array owner: nil];
-                                let () = msg_send![pasteboard, setString: nsstring forType: NSStringPboardType];
+                        KeyCode::KeyC | KeyCode::KeyX if modifiers.logo || modifiers.control => {
+                            let clipboard = TextClipboardEvent::default();
+                            MacosApp::do_callback(if key_code == KeyCode::KeyC {
+                                MacosEvent::TextCopy(window_id, clipboard.clone())
+                            } else {
+                                MacosEvent::TextCut(window_id, clipboard.clone())
+                            });
+                            if let Some(content) = clipboard.take_content() {
+                                with_macos_app(|app| app.copy_to_clipboard(content));
                             }
                         },
                         _ => {}
@@ -1001,13 +980,21 @@ impl MacosApp {
         };
     }*/
 
-    pub fn copy_to_clipboard(&mut self, content: &str) {
+    pub fn copy_to_clipboard(&mut self, content: crate::ClipboardContent) {
+        let (text, html) = content.into_utf8(usize::MAX);
         unsafe {
-            let pasteboard: ObjcId = self.pasteboard;
-            let nsstring = str_to_nsstring(content);
-            let array: ObjcId = msg_send![class!(NSArray), arrayWithObject: NSStringPboardType];
-            let () = msg_send![pasteboard, declareTypes: array owner: nil];
-            let () = msg_send![pasteboard, setString: nsstring forType: NSStringPboardType];
+            let pasteboard = self.pasteboard;
+            let text = str_to_nsstring(&text);
+            if let Some(html) = html {
+                let _: isize = msg_send![pasteboard, clearContents];
+                let data: ObjcId = msg_send![class!(NSData), dataWithBytes: html.as_ptr() length: html.len()];
+                let _: BOOL = msg_send![pasteboard, setData: data forType: str_to_nsstring("public.html")];
+                let _: BOOL = msg_send![pasteboard, setString: text forType: str_to_nsstring("public.utf8-plain-text")];
+            } else {
+                let array: ObjcId = msg_send![class!(NSArray), arrayWithObject: NSStringPboardType];
+                let _: isize = msg_send![pasteboard, declareTypes: array owner: nil];
+                let _: BOOL = msg_send![pasteboard, setString: text forType: NSStringPboardType];
+            }
         }
     }
 

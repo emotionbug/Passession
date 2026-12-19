@@ -101,13 +101,11 @@ pub struct IosApp {
     layout_pending: bool,
     input_delegate: ObjcId,
     event_callback: Option<Box<dyn FnMut(IosEvent) -> EventFlow >>,
-    pasteboard: ObjcId
 }
 
 impl IosApp {
     pub fn new(event_callback: Box<dyn FnMut(IosEvent) -> EventFlow>) -> IosApp {
         unsafe {
-            let pasteboard: ObjcId = msg_send![class!(UIPasteboard), generalPasteboard];
             IosApp {
                 touches: TouchTracker::default(),
                 last_window_geom: WindowGeom::default(),
@@ -125,7 +123,6 @@ impl IosApp {
                 timers: Vec::new(),
                 executor_timer: nil,
                 event_callback: Some(event_callback),
-                pasteboard,
             }
         }
     }
@@ -445,11 +442,22 @@ impl IosApp {
         }
     }
     
-    pub fn copy_to_clipboard(&self, content: &str) {
+    /// Call on the main thread. setItems: replaces all representations at once.
+    pub fn copy_to_clipboard(content: crate::ClipboardContent) {
+        let (text, html) = content.into_utf8(usize::MAX);
         unsafe {
-            let nsstring = str_to_nsstring(content);
-            let pasteboard: ObjcId = self.pasteboard;
-            let _: () = msg_send![pasteboard, setString: nsstring];
+            let pasteboard: ObjcId = msg_send![class!(UIPasteboard), generalPasteboard];
+            let text = str_to_nsstring(&text);
+            if let Some(html) = html {
+                let item: ObjcId = msg_send![class!(NSMutableDictionary), dictionary];
+                let data: ObjcId = msg_send![class!(NSData), dataWithBytes: html.as_ptr() length: html.len()];
+                let _: () = msg_send![item, setObject: data forKey: str_to_nsstring("public.html")];
+                let _: () = msg_send![item, setObject: text forKey: str_to_nsstring("public.utf8-plain-text")];
+                let items: ObjcId = msg_send![class!(NSArray), arrayWithObject: item];
+                let _: () = msg_send![pasteboard, setItems: items];
+            } else {
+                let _: () = msg_send![pasteboard, setString: text];
+            }
         }
     }
 }

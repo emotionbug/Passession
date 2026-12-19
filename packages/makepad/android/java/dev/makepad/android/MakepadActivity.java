@@ -22,6 +22,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.TransactionTooLargeException;
 import android.util.Log;
 import android.view.ActionMode;
 import android.view.Display;
@@ -994,12 +995,33 @@ public class MakepadActivity
         });
     }
 
-    public void copyToClipboard(String content) {
+    public void copyToClipboard(String content, String html) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         // User-facing description of the clipboard content
         String clipLabel = getApplicationName() + " clip";
-        ClipData clip = ClipData.newPlainText(clipLabel, content);
-        clipboard.setPrimaryClip(clip);
+        try {
+            setClipboardText(clipboard, clipLabel, content, html);
+        } catch (RuntimeException failure) {
+            Log.e("Makepad", "Cannot write to the Android clipboard", failure);
+        }
+    }
+
+    public static void setClipboardText(ClipboardManager clipboard, String label, String text, String html) {
+        if (html != null) {
+            try {
+                clipboard.setPrimaryClip(ClipData.newHtmlText(label, text, html));
+                return;
+            } catch (RuntimeException failure) {
+                // Other in-flight transactions can reduce the space available
+                // even for a clip below Binder's nominal limit.
+                Throwable cause = failure;
+                while (cause != null && !(cause instanceof TransactionTooLargeException)) {
+                    cause = cause.getCause();
+                }
+                if (cause == null) throw failure;
+            }
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text));
     }
 
     private String getApplicationName() {

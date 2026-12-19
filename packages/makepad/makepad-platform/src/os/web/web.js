@@ -1,5 +1,17 @@
 import {WasmBridge} from "../makepad_wasm_bridge/wasm_bridge.js"
 
+export function writeClipboard(text, html) {
+    const clipboard = navigator.clipboard;
+    if (!clipboard) return;
+    const write = html !== undefined && clipboard.write && typeof ClipboardItem !== "undefined"
+        ? clipboard.write([new ClipboardItem({
+            "text/html": new Blob([html], {type: "text/html"}),
+            "text/plain": new Blob([text], {type: "text/plain"}),
+        })])
+        : clipboard.writeText(text);
+    write.catch(error => console.warn("Clipboard write refused", error));
+}
+
 export class WasmWebBrowser extends WasmBridge {
     constructor(wasm, dispatch, canvas) {
         super (wasm, dispatch);
@@ -237,12 +249,14 @@ export class WasmWebBrowser extends WasmBridge {
         document.body.style.cursor = web_cursor_map[args.web_cursor] || 'default'
     }
     
-    FromWasmTextCopyResponse({response}) {
-        if (response) this.clipboard_event?.clipboardData.setData("text/plain", response);
+    FromWasmTextCopyResponse({response, html}) {
+        const data = this.clipboard_event?.clipboardData;
+        if (html !== undefined) data?.setData("text/html", html);
+        if (response || html !== undefined) data?.setData("text/plain", response);
     }
 
-    FromWasmCopyToClipboard({text}) {
-        navigator.clipboard?.writeText(text).catch(error => console.warn("Clipboard write refused", error));
+    FromWasmCopyToClipboard({text, html}) {
+        writeClipboard(text, html);
     }
     
     FromWasmShowTextIME(args) {

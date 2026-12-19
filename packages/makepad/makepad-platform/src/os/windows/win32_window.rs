@@ -2,10 +2,7 @@
 
 use {
     std::{
-        cell::{
-            RefCell,
-            Cell,
-        },
+        cell::Cell,
         sync::Arc,
         sync::Mutex,
         rc::Rc,
@@ -14,7 +11,7 @@ use {
 
     crate::{
         windows::{
-            core::{PCWSTR, Error, Result as WinResult},
+            core::{w, PCWSTR, Error, Result as WinResult},
             Win32::{
                 Foundation::{
                     HWND,
@@ -55,6 +52,7 @@ use {
                         OpenClipboard,
                         EmptyClipboard,
                         GetClipboardData,
+                        RegisterClipboardFormatW,
                         SetClipboardData,
                         CloseClipboard,
                     },
@@ -325,19 +323,34 @@ impl Clipboard {
         }
     }
 
-    fn write_text(&self, text: &str) -> WinResult<()> {
-        let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    fn write_text(&self, content: &crate::ClipboardContent) -> WinResult<()> {
+        let text: Vec<u16> = content.text.encode_utf16().chain(Some(0)).collect();
+        if let Some(html) = content.cf_html() {
+            let format = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+            if format == 0 {
+                return Err(Error::from_thread());
+            }
+            self.publish(format, html.as_bytes(), true)?;
+            self.publish(CF_UNICODETEXT.0 as u32, &text, false)
+        } else {
+            self.publish(CF_UNICODETEXT.0 as u32, &text, true)
+        }
+    }
+
+    fn publish<T: Copy>(&self, format: u32, data: &[T], clear: bool) -> WinResult<()> {
         unsafe {
-            let memory = GlobalAlloc(GMEM_MOVEABLE, data.len() * mem::size_of::<u16>())?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, mem::size_of_val(data))?;
             let result = (|| {
-                let ptr = GlobalLock(memory).cast::<u16>();
+                let ptr = GlobalLock(memory).cast::<T>();
                 if ptr.is_null() {
                     return Err(Error::from_thread());
                 }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                 let _ = GlobalUnlock(memory);
-                EmptyClipboard()?;
-                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0)))?;
+                if clear {
+                    EmptyClipboard()?;
+                }
+                SetClipboardData(format, Some(HANDLE(memory.0)))?;
                 Ok(())
             })();
             if result.is_err() {
@@ -594,28 +607,15 @@ impl Win32Window {
                                 }
                             }
                         }
-                        KeyCode::KeyC => {
-                            let response = Rc::new(RefCell::new(None));
-                            window.do_callback(
-                                Win32Event::TextCopy(window.window_id, TextClipboardEvent {
-                                    response: response.clone()
-                                })
-                            );
-                            let response = response.borrow();
-                            if let Some(response) = response.as_ref() {
-                                Self::copy_to_clipboard(response);
-                            }
-                        },
-                        KeyCode::KeyX => {
-                            let response = Rc::new(RefCell::new(None));
-                            window.do_callback(
-                                Win32Event::TextCut(window.window_id, TextClipboardEvent {
-                                    response: response.clone()
-                                })
-                            );
-                            let response = response.borrow();
-                            if let Some(response) = response.as_ref() {
-                                Self::copy_to_clipboard(response);
+                        KeyCode::KeyC | KeyCode::KeyX => {
+                            let clipboard = TextClipboardEvent::default();
+                            window.do_callback(if key_code == KeyCode::KeyC {
+                                Win32Event::TextCopy(window.window_id, clipboard.clone())
+                            } else {
+                                Win32Event::TextCut(window.window_id, clipboard.clone())
+                            });
+                            if let Some(content) = clipboard.take_content() {
+                                Self::copy_to_clipboard(&content);
                             }
                         }
                         _ => ()
@@ -828,9 +828,9 @@ impl Win32Window {
         //run_catch_panic(-1, || callback_inner(window, msg, wparam, lparam))
     }
 
-    pub unsafe fn copy_to_clipboard(text: &String) {
+    pub unsafe fn copy_to_clipboard(content: &crate::ClipboardContent) {
         // A null clipboard owner cannot publish data after EmptyClipboard.
-        if let Err(error) = Clipboard::open(GetActiveWindow()).and_then(|clipboard| clipboard.write_text(text)) {
+        if let Err(error) = Clipboard::open(GetActiveWindow()).and_then(|clipboard| clipboard.write_text(content)) {
             crate::error!("Cannot copy text to the Windows clipboard: {}", error);
         }
     }

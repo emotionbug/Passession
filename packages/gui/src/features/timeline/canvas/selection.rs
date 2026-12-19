@@ -20,6 +20,8 @@ pub(super) fn empty() -> std::rc::Rc<SelectionRuns> {
 #[derive(Clone, Default)]
 pub(crate) struct SelectionRuns {
     runs: Vec<TextRun>,
+    pub(crate) paths: crate::common::rich_copy::Paths,
+    pub(crate) inserts: Vec<crate::common::rich_copy::Insert<super::super::images::ImageUri>>,
     last_char: Option<char>,
     geometry: OnceCell<Vec<Bounds>>,
     // Hash after each complete run, including its leading separator. Dragging
@@ -41,9 +43,15 @@ impl SelectionRuns {
 
     pub(super) fn push(&mut self, mut run: TextRun) -> usize {
         let len = self.source_len();
-        run.separator = run
-            .separator
-            .filter(|&c| len > 0 && self.last_char != Some(c));
+        // A separator represents a column even when the preceding cell is
+        // empty. Never coalesce consecutive tabs or drop a leading empty cell.
+        run.separator = self
+            .last()
+            .and_then(|prev| self.paths.cell_separator(run.path, prev.path))
+            .or_else(|| {
+                run.separator
+                    .filter(|&c| len > 0 && self.last_char != Some(c))
+            });
         let offset = len + run.separator.map_or(0, char::len_utf8);
         run.offset = offset;
         self.last_char = run

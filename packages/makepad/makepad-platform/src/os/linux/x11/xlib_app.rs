@@ -5,7 +5,7 @@ use {
         rc::Rc,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
-        cell::{Cell, RefCell},
+        cell::Cell,
         os::raw::{c_char, c_int, c_uint, c_ulong, c_void, c_long},
         ptr,
     },
@@ -521,18 +521,17 @@ impl XlibApp {
                                     }
                                 }
                                 KeyCode::KeyC | KeyCode::KeyX => {
-                                    let response = Rc::new(RefCell::new(None));
-                                    let clipboard = TextClipboardEvent { response: response.clone() };
+                                    let clipboard = TextClipboardEvent::default();
                                     self.do_callback(if key_code == KeyCode::KeyC {
-                                        XlibEvent::TextCopy(id, clipboard)
+                                        XlibEvent::TextCopy(id, clipboard.clone())
                                     } else {
-                                        XlibEvent::TextCut(id, clipboard)
+                                        XlibEvent::TextCut(id, clipboard.clone())
                                     });
                                     if self.display.is_null() || !self.window_map.contains_key(&key.window) {
                                         continue;
                                     }
-                                    if let Some(text) = response.take() {
-                                        self.clipboard.copy(text, key.window, key.time);
+                                    if let Some(content) = clipboard.take_content() {
+                                        self.clipboard.copy(content, key.window, key.time);
                                     }
                                 }
                                 _ => ()

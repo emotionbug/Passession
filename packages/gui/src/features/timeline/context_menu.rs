@@ -42,6 +42,21 @@ pub(super) fn destination(target: &HitTarget, cwd: &str) -> Resolution {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CopiedSelection {
+    pub text: String,
+    pub html: Option<String>,
+}
+
+impl CopiedSelection {
+    pub(super) fn capture(canvas: &super::canvas::Canvas) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            text: canvas.selected_text()?,
+            html: canvas.selected_html(),
+        }))
+    }
+}
+
 pub(super) enum ContextMenu {
     Link {
         href: Arc<str>,
@@ -49,8 +64,9 @@ pub(super) enum ContextMenu {
         destination: Resolution,
     },
     Text {
-        selection: Option<Arc<str>>,
+        selection: Option<Arc<CopiedSelection>>,
         message: Option<Rc<Value>>,
+        workspace_root: Option<String>,
         /// The conversation can be asked a side question about this text.
         ask: bool,
     },
@@ -82,9 +98,10 @@ impl ContextMenu {
     }
 
     pub(super) fn text(
-        selection: Option<Arc<str>>,
+        selection: Option<Arc<CopiedSelection>>,
         entry: Option<Rc<Value>>,
         ask: bool,
+        workspace_root: Option<&str>,
     ) -> Option<Self> {
         let message = entry.filter(|entry| {
             let item = &entry["item"];
@@ -93,10 +110,11 @@ impl ContextMenu {
                 Some("user_message" | "assistant_message")
             ) && item["text"].as_str().is_some_and(|text| !text.is_empty())
         });
-        (message.is_some() || selection.is_some()).then_some(Self::Text {
+        (message.is_some() || selection.is_some()).then(|| Self::Text {
             selection,
             message,
             ask,
+            workspace_root: workspace_root.map(str::to_owned),
         })
     }
 
@@ -139,6 +157,7 @@ impl ContextMenu {
                 selection,
                 message,
                 ask,
+                ..
             } => {
                 if selection.is_some() {
                     entries.push(item(
@@ -194,12 +213,12 @@ impl ContextMenu {
             (Self::Link { destination, .. }, "open") => return Some(Picked::Open(destination)),
             (
                 Self::Text {
-                    selection: Some(text),
+                    selection: Some(selection),
                     ask: true,
                     ..
                 },
                 "ask-selection",
-            ) => return Some(Picked::Ask(super::aside::excerpt(&text))),
+            ) => return Some(Picked::Ask(super::aside::excerpt(&selection.text))),
             (
                 Self::Text {
                     message: Some(entry),
@@ -232,14 +251,30 @@ impl ContextMenu {
                     ..
                 },
                 "selection",
-            ) => text.to_string(),
+            ) => {
+                let CopiedSelection { text, html } = Arc::unwrap_or_clone(text);
+                if let Some(html) = html {
+                    ui.push(UiEffect::CopyHtml { text, html });
+                    return None;
+                }
+                text
+            }
             (
                 Self::Text {
                     message: Some(entry),
+                    workspace_root,
                     ..
                 },
                 "message",
-            ) => entry["item"]["text"].as_str()?.to_owned(),
+            ) => {
+                let text = entry["item"]["text"].as_str()?.to_owned();
+                if entry["item"]["type"] == "assistant_message" {
+                    let html = super::markdown::copy::document(&text, workspace_root.as_deref());
+                    ui.push(UiEffect::CopyHtml { text, html });
+                    return None;
+                }
+                text
+            }
             _ => return None,
         };
         ui.push(UiEffect::CopyText { text, toast: None });

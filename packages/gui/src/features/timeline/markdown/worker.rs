@@ -837,7 +837,7 @@ fn collect_inlines(
     }
 }
 
-fn flatten(inlines: &[Inline]) -> SemanticParagraph {
+pub(super) fn flatten(inlines: &[Inline]) -> SemanticParagraph {
     #[derive(Default)]
     struct FlatBuilder {
         spans: Vec<SemanticSpan>,
@@ -866,7 +866,9 @@ fn flatten(inlines: &[Inline]) -> SemanticParagraph {
             link,
         };
         match rich.spans.last_mut() {
-            Some(last) if last.style == style && last.code == code && last.link == link => {
+            // Adjacent links can share a style but not a destination. Keep
+            // their spans distinct so a clipped selection has the right href.
+            Some(last) if !link && last.style == style && last.code == code && !last.link => {
                 last.len += value.len()
             }
             _ => rich.spans.push(span),
@@ -905,8 +907,7 @@ fn flatten(inlines: &[Inline]) -> SemanticParagraph {
                         ));
                     }
                 }
-                // A soft break uses the paragraph color, even inside a link.
-                Inline::Break => push(text, rich, "\n", Style::default(), false, false),
+                Inline::Break => push(text, rich, "\n", Style::default(), false, link),
                 Inline::Image { .. } => rich.contains_images = true,
             }
         }

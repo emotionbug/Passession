@@ -10,6 +10,7 @@ use crate::{
     platform::{Capabilities, Completion, PickFilesOptions, PlatformState, Shared},
 };
 use block2::RcBlock;
+use makepad_widgets::makepad_platform::{ClipboardContent, os::ios::ios_app::IosApp};
 use makepad_widgets::{Cx, Event, VirtualKeyboardEvent};
 use objc2::{
     class, msg_send,
@@ -977,9 +978,9 @@ fn pasteboard() -> Id {
     unsafe { msg_send![class!(UIPasteboard), generalPasteboard] }
 }
 
-pub(crate) fn copy_text(_shared: &Arc<Shared>, text: String, done: Completion) {
-    apple::on_main_queue(move || unsafe {
-        let _: () = msg_send![pasteboard(), setString: ns_string(&text)];
+pub(crate) fn copy_text(_shared: &Arc<Shared>, content: ClipboardContent, done: Completion) {
+    apple::on_main_queue(move || {
+        IosApp::copy_to_clipboard(content);
         done.ok(PlatformValue::None);
     });
 }

@@ -8,6 +8,7 @@ use crate::{
     platform::{Capabilities, Completion, PickFilesOptions, Shared},
 };
 use makepad_widgets::Cx;
+use makepad_widgets::makepad_platform::ClipboardContent;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -253,13 +254,13 @@ mod clipboard {
         wayland::data as wayland, x11::clipboard as x11,
     };
 
-    pub(super) fn copy_text(text: String) -> Result<(), PlatformError> {
+    pub(super) fn copy_text(content: super::ClipboardContent) -> Result<(), PlatformError> {
         let copy = if wayland::active() {
             wayland::copy_text
         } else {
             x11::copy_text
         };
-        copy(text).map_err(PlatformError::native)
+        copy(content).map_err(PlatformError::native)
     }
 
     pub(super) fn copy_png(bytes: Vec<u8>) -> Result<(), PlatformError> {
@@ -290,9 +291,9 @@ mod clipboard {
     }
 }
 
-pub(crate) fn copy_text(shared: &Arc<Shared>, text: String, done: Completion) {
+pub(crate) fn copy_text(shared: &Arc<Shared>, content: ClipboardContent, done: Completion) {
     shared.complete_blocking(done, move || {
-        clipboard::copy_text(text).map(|()| PlatformValue::None)
+        clipboard::copy_text(content).map(|()| PlatformValue::None)
     });
 }
 

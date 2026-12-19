@@ -148,7 +148,7 @@ pub use {
     },
     crate::{
         os::*,
-        cx_api::{CxOsApi,OpenUrlInPlace, CxOsOp, TimerOwner},
+        cx_api::{ClipboardContent, CxOsApi,OpenUrlInPlace, CxOsOp, TimerOwner},
         media_api::CxMediaApi,
         scope::*,
         draw_list::{

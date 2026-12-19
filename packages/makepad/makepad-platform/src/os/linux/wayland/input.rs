@@ -11,7 +11,6 @@ use crate::{
     os::linux::x11::xlib_event::XlibEvent as InputEvent,
     window::WindowId,
 };
-use std::{cell::RefCell, rc::Rc};
 #[derive(Default)]
 pub(super) struct Input {
     modifiers: KeyModifiers,
@@ -250,15 +249,14 @@ fn clipboard_shortcut(cx: &mut Cx, id: WindowId, key: &KeyEvent, data: &Data) {
             }
         }
         KeyCode::KeyC | KeyCode::KeyX => {
-            let response = Rc::new(RefCell::new(None));
-            let event = TextClipboardEvent { response: response.clone() };
+            let event = TextClipboardEvent::default();
             cx.linux_input(if key.key_code == KeyCode::KeyC {
-                InputEvent::TextCopy(id, event)
+                InputEvent::TextCopy(id, event.clone())
             } else {
-                InputEvent::TextCut(id, event)
+                InputEvent::TextCut(id, event.clone())
             });
-            if let Some(text) = response.take() {
-                if let Err(error) = data::copy_text(text) {
+            if let Some(content) = event.take_content() {
+                if let Err(error) = data::copy_text(content) {
                     crate::warning!("Wayland copy: {error}");
                 }
             }

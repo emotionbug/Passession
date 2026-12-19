@@ -4,6 +4,7 @@
 //! on a worker. Legacy callers retain their synchronous content-keyed block
 //! cache.
 
+pub(super) mod copy;
 mod directives;
 pub mod html;
 pub mod model;

@@ -1,9 +1,7 @@
 
 use {
     std::panic,
-    std::rc::Rc,
     std::sync::Arc,
-    std::cell::RefCell,
     self::super::{
         web_media::CxWebMedia,
         from_wasm::*,
@@ -174,17 +172,15 @@ impl Cx {
                 }
                 
                 live_id!(ToWasmTextCopy) | live_id!(ToWasmTextCut) => {
-                    let response = Rc::new(RefCell::new(None));
-                    let clipboard = TextClipboardEvent { response: response.clone() };
+                    let clipboard = TextClipboardEvent::default();
                     let event = if block_id == live_id!(ToWasmTextCut) {
-                        Event::TextCut(clipboard)
+                        Event::TextCut(clipboard.clone())
                     } else {
-                        Event::TextCopy(clipboard)
+                        Event::TextCopy(clipboard.clone())
                     };
                     self.call_event_handler(&event);
-                    let response = response.borrow_mut().take();
-                    if let Some(response) = response {
-                        self.os.from_wasm(FromWasmTextCopyResponse {response});
+                    if let Some(content) = clipboard.take_content() {
+                        self.os.from_wasm(FromWasmTextCopyResponse {response: content.text, html: content.html});
                     }
                 }
                 
@@ -445,8 +441,8 @@ impl Cx {
                 CxOsOp::HideTextIME => {
                     self.os.from_wasm(FromWasmHideTextIME {});
                 },
-                CxOsOp::CopyToClipboard(text) => {
-                    self.os.from_wasm(FromWasmCopyToClipboard {text});
+                CxOsOp::CopyToClipboard(content) => {
+                    self.os.from_wasm(FromWasmCopyToClipboard {text: content.text, html: content.html});
                 }
                 CxOsOp::SetCursor(cursor) => {
                     self.os.from_wasm(FromWasmSetMouseCursor::new(cursor));

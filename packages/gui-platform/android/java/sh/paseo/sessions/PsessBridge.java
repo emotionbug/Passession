@@ -75,6 +75,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import dev.makepad.android.MakepadActivity;
 import dev.makepad.android.MakepadNative;
 
 /**
@@ -610,9 +611,12 @@ final class PsessBridge {
                     return openUrl(args.getString("url"));
                 case "openPath":
                     return openPath(new File(args.getString("path")), args.optString("mime", "application/octet-stream"));
-                case "copyText":
-                    clipboard().setPrimaryClip(ClipData.newPlainText("PSESS", args.getString("text")));
+                case "copyText": {
+                    String text = args.getString("text");
+                    MakepadActivity.setClipboardText(clipboard(), "PSESS", text,
+                            args.isNull("html") ? null : args.getString("html"));
                     return ok(null);
+                }
                 case "readClipboardText": {
                     ClipData clip = clipboard().getPrimaryClip();
                     if (clip == null || clip.getItemCount() == 0) return ok(null);

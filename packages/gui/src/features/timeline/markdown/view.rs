@@ -24,6 +24,7 @@ use super::worker::{
     INTERACTIVE_SOURCE_BYTES, InlinePreparation, ParagraphKey, ParsedChunk, ParsedSnapshot,
     SemanticParagraph,
 };
+use crate::common::rich_copy::Element;
 use crate::features::files::images::metrics::Metrics;
 use makepad_widgets::makepad_draw::text::AsyncLayout;
 use makepad_widgets::makepad_draw::text::layouter::{LaidoutText, Span as FontSpan};
@@ -69,16 +70,6 @@ impl MdOpts<'_> {
 
 pub fn block_gap(compact: bool) -> f64 {
     if compact { 12.0 } else { 16.0 }
-}
-
-/// A paragraph under construction: text, styled spans and decorated ranges.
-#[derive(Clone, Default)]
-struct Rich {
-    text: String,
-    spans: Vec<RichSpan>,
-    codes: Vec<(usize, usize)>,
-    strikes: Vec<(usize, usize)>,
-    links: Vec<(usize, usize, String, FileLinkSourceType)>,
 }
 
 struct PreparedRich {
@@ -733,12 +724,11 @@ fn prepare_paragraph(
             find.seen -= prepared.rich.find_matches.len();
         }
     }
-    let mut rich = Rich::default();
-    build_inlines(&mut rich, inlines, d, para, None);
-    if rich.text.trim_matches('\n').is_empty() {
+    let rich = super::worker::flatten(inlines);
+    if rich.empty {
         return None;
     }
-    let prepared = prepare_legacy(cx, d, opts, rich, w, height);
+    let prepared = prepare_legacy(cx, d, opts, rich, para, w, height);
     if let Some(owner) = &d.state.markdown_paragraphs.owner {
         d.state.markdown_paragraphs.entries.borrow_mut().insert(
             key,
@@ -953,26 +943,6 @@ fn prepare_semantic(
     None
 }
 
-impl Rich {
-    fn push(&mut self, s: &str, font: Font, size: f64, color: Vec4) {
-        if s.is_empty() {
-            return;
-        }
-        self.text.push_str(s);
-        match self.spans.last_mut() {
-            Some(last) if last.font == font && last.size_px == size && last.color == color => {
-                last.len += s.len()
-            }
-            _ => self.spans.push(RichSpan {
-                len: s.len(),
-                font,
-                size_px: size,
-                color,
-            }),
-        }
-    }
-}
-
 /// Recolors bytes `start..end` (find highlight text).
 fn recolor_spans(spans: &mut Vec<RichSpan>, start: usize, end: usize, color: Vec4) {
     let mut offset = 0;
@@ -1027,99 +997,47 @@ struct Para {
     bold: bool,
 }
 
-fn build_inlines(
-    rich: &mut Rich,
-    inlines: &[Inline],
-    d: &Draw,
-    para: &Para,
-    link: Option<(String, FileLinkSourceType)>,
-) {
-    let p = d.look.palette;
-    for inline in inlines {
-        match inline {
-            Inline::Text { text, style } => {
-                let mut style = *style;
-                style.bold |= para.bold;
-                let start = rich.text.len();
-                let color = if link.is_some() {
-                    p.accent_bright
-                } else {
-                    para.color
-                };
-                rich.push(text, style_font(style), para.size, color);
-                if style.strike {
-                    rich.strikes.push((start, rich.text.len()));
-                }
-            }
-            Inline::Code { text, style } => {
-                let color = if link.is_some() {
-                    p.accent_bright
-                } else {
-                    para.color
-                };
-                rich.push(CHIP_PADDING, Font::Regular, para.size, color);
-                let start = rich.text.len();
-                rich.push(text, Font::Mono, d.look.code(), color);
-                rich.codes.push((start, rich.text.len()));
-                if style.strike {
-                    rich.strikes.push((start, rich.text.len()));
-                }
-                rich.push(CHIP_PADDING, Font::Regular, para.size, color);
-            }
-            Inline::Link {
-                href,
-                kind,
-                children,
-            } => {
-                let start = rich.text.len();
-                build_inlines(rich, children, d, para, Some((href.clone(), *kind)));
-                let end = rich.text.len();
-                if end > start {
-                    rich.links.push((start, end, href.clone(), *kind));
-                }
-            }
-            // Images are split out by the caller; alt text stays searchable.
-            Inline::Image { .. } => {}
-            Inline::Break => rich.push(
-                "\n",
-                style_font(Style {
-                    bold: para.bold,
-                    ..Style::default()
-                }),
-                para.size,
-                para.color,
-            ),
-        }
-    }
-}
-
-/// Draws a rich paragraph at (x, y) wrapped to `w`; returns its height.
-#[allow(clippy::too_many_arguments)]
-fn draw_rich(
-    cx: &mut Cx2d,
-    d: &mut Draw,
-    opts: &mut MdOpts,
-    rich: Rich,
-    x: f64,
-    y: f64,
-    w: f64,
-    height: f64,
-) -> f64 {
-    if rich.text.is_empty() {
-        return 0.0;
-    }
-    let prepared = prepare_legacy(cx, d, opts, rich, w, height);
-    draw_prepared(cx, d, opts, &prepared, x, y, w, height)
-}
-
+// Legacy layouts are synchronous, but use exactly the same run-local semantic
+// offsets as prepared worker chunks, including padding and link destinations.
 fn prepare_legacy(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    mut rich: Rich,
+    mut rich: SemanticParagraph,
+    para: &Para,
     w: f64,
     height: f64,
 ) -> Rc<PreparedRich> {
+    let mut spans = Vec::with_capacity(rich.spans.len());
+    for span in rich.spans.iter() {
+        let mut style = span.style;
+        style.bold |= para.bold;
+        let font = if span.code {
+            Font::Mono
+        } else {
+            style_font(style)
+        };
+        let size_px = if span.code { d.look.code() } else { para.size };
+        let color = if span.link {
+            d.look.palette.accent_bright
+        } else {
+            para.color
+        };
+        match spans.last_mut() {
+            Some(RichSpan {
+                len,
+                font: prev,
+                size_px: size,
+                color: tint,
+            }) if *prev == font && *size == size_px && *tint == color => *len += span.len,
+            _ => spans.push(RichSpan {
+                len: span.len,
+                font,
+                size_px,
+                color,
+            }),
+        }
+    }
     let matches: Arc<[(usize, usize)]> = opts
         .find
         .as_ref()
@@ -1133,52 +1051,14 @@ fn prepare_legacy(
         .unwrap_or_default();
     let found = find_in_matches(opts, &matches);
     if let Some((s, e)) = found {
-        recolor_spans(&mut rich.spans, s, e, d.look.palette.surface0);
+        recolor_spans(&mut spans, s, e, d.look.palette.surface0);
     }
-    let laidout = d.kit.layout_rich(
-        cx,
-        &rich.text,
-        &rich.spans,
-        w.is_finite().then_some(w),
-        height,
-    );
-    let mut links: Vec<_> = rich
-        .links
-        .into_iter()
-        .map(|(s, e, href, kind)| {
-            (
-                s,
-                e,
-                Arc::<str>::from(href),
-                kind,
-                Arc::<str>::from(rich.text[s..e].trim_matches(|c| CHIP_PADDING.contains(c))),
-            )
-        })
-        .collect();
-    links.sort_by_key(|link| (link.0, link.1));
-    let mut end = 0;
-    let link_max_ends = links
-        .iter()
-        .map(|link| {
-            end = end.max(link.1);
-            end
-        })
-        .collect::<Vec<_>>()
-        .into();
-    let copy_end = rich.text.trim_end_matches('\n').len();
+    let laidout = d
+        .kit
+        .layout_rich(cx, &rich.text, &spans, w.is_finite().then_some(w), height);
+    rich.find_matches = matches;
     Rc::new(PreparedRich {
-        rich: Arc::new(SemanticParagraph {
-            text: rich.text.into(),
-            empty: false,
-            contains_images: false,
-            copy_end,
-            spans: Arc::from([]),
-            codes: rich.codes.into(),
-            strikes: rich.strikes.into(),
-            links: links.into(),
-            link_max_ends,
-            find_matches: matches,
-        }),
+        rich: Arc::new(rich),
         laidout,
         found,
     })
@@ -1204,7 +1084,7 @@ fn draw_prepared(
     if d.dry() {
         if d.canvas.recording && !d.canvas.dry {
             paint_find(cx, d, &laidout, pos, found);
-            d.canvas.add_run(laidout, pos, Some('\n'));
+            d.canvas.add_paragraph(laidout, pos, rich);
         }
         return size.y;
     }
@@ -1221,7 +1101,7 @@ fn draw_prepared(
     if visible.is_empty() && found.is_none() {
         // A cross-block selection still includes offscreen paragraphs. A
         // find target also needs its absolute position before scrolling.
-        d.canvas.add_run(laidout, pos, Some('\n'));
+        d.canvas.add_paragraph(laidout, pos, rich);
         return size.y;
     }
     let visible_start = laidout
@@ -1305,7 +1185,7 @@ fn draw_prepared(
             );
         }
     }
-    d.canvas.add_run(laidout, pos, Some('\n'));
+    d.canvas.add_paragraph(laidout, pos, rich);
     size.y
 }
 
@@ -1441,25 +1321,27 @@ fn image(
             visible.size.x > 0.0 && visible.size.y > 0.0
         },
     );
+    if matches!(state, Metrics::Loading | Metrics::Ready(..)) {
+        d.canvas
+            .add_image(url, alt, link.map(|(href, _)| href.as_str()));
+    }
     match state {
         Metrics::Loading => 320.0,
-        Metrics::Alt => {
-            if alt.is_empty() {
+        Metrics::Alt | Metrics::Error(_) => {
+            let text = if let Metrics::Error(error) = state {
+                crate::common::tr_args("tailnet.imageFailed", &[("error", &error)])
+            } else {
+                alt.to_owned()
+            };
+            if text.is_empty() {
                 return 0.0;
             }
-            let mut rich = Rich::default();
-            rich.push(alt, Font::Regular, para.size, para.color);
-            draw_rich(cx, d, opts, rich, x, y, w, 1.4)
-        }
-        Metrics::Error(error) => {
-            let mut rich = Rich::default();
-            rich.push(
-                &crate::common::tr_args("tailnet.imageFailed", &[("error", &error)]),
-                Font::Regular,
-                para.size,
-                para.color,
-            );
-            draw_rich(cx, d, opts, rich, x, y, w, 1.4)
+            let rich = super::worker::flatten(&[Inline::Text {
+                text,
+                style: Style::default(),
+            }]);
+            let prepared = prepare_legacy(cx, d, opts, rich, para, w, 1.4);
+            draw_prepared(cx, d, opts, &prepared, x, y, w, 1.4)
         }
         Metrics::Ready(width, height) => {
             let r = image_bounds(width, height, x, y, w);
@@ -1608,7 +1490,19 @@ fn draw_block(
 ) -> f64 {
     let p = d.look.palette;
     let fs = opts.font_size;
-    match block {
+    if d.canvas.capturing() {
+        let element = match block {
+            Block::Paragraph(_) => Element::Paragraph,
+            Block::Heading { level, .. } => Element::Heading(*level),
+            Block::Quote(_) => Element::Quote,
+            Block::List { start, .. } => Element::List(*start),
+            Block::Table { .. } => Element::Table,
+            Block::Code { lang, .. } => d.canvas.pre(lang),
+            Block::Section { .. } | Block::Panels { .. } | Block::Rule => Element::Div,
+        };
+        d.canvas.enter(element);
+    }
+    let height = match block {
         Block::Paragraph(inlines) => paragraph(
             cx,
             d,
@@ -1645,6 +1539,7 @@ fn draw_block(
         }
         Block::Rule => {
             d.kit.rect(cx, rect_xywh(x, y + 8.0, w, 1.0), p.border, 0.0);
+            d.canvas.add_rule();
             17.0
         }
         Block::Code { lang, text, diff } => {
@@ -1670,13 +1565,14 @@ fn draw_block(
             // Only paint needs a preliminary pass for the background. A
             // second dry pass at every nesting level grows exponentially.
             if d.dry() {
-                return body(cx, d, opts) + 24.0;
+                body(cx, d, opts) + 24.0
+            } else {
+                let h = measured(cx, d, opts, body) + 24.0;
+                d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface1, 0.0);
+                d.kit.rect(cx, rect_xywh(x, y, 3.0, h), p.surface2, 0.0);
+                body(cx, d, opts);
+                h
             }
-            let h = measured(cx, d, opts, body) + 24.0;
-            d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface1, 0.0);
-            d.kit.rect(cx, rect_xywh(x, y, 3.0, h), p.surface2, 0.0);
-            body(cx, d, opts);
-            h
         }
         Block::Section {
             kind,
@@ -1697,7 +1593,9 @@ fn draw_block(
         Block::Table { aligns, head, rows } => {
             table(cx, d, opts, aligns, head, rows, x, y, w, color)
         }
-    }
+    };
+    d.canvas.leave();
+    height
 }
 
 /// A measuring pass that leaves the find and key counters untouched.
@@ -1832,6 +1730,8 @@ fn list(
         } else {
             color
         };
+        d.canvas
+            .enter(Element::Item(item.task, start.map(|n| n + index as u64)));
         let mut item_y = cursor;
         for (b, block) in item.blocks.iter().enumerate() {
             if b > 0 {
@@ -1850,6 +1750,7 @@ fn list(
                 Some(marker),
             );
         }
+        d.canvas.leave();
         cursor = item_y.max(cursor + line);
     }
     if let Some(mut series) = recording {
@@ -2114,6 +2015,12 @@ fn table(
         if let Some(series) = &mut recording {
             series.record(cy - y, y, d, opts);
         }
+        if r == 0 {
+            d.canvas.enter(Element::Head);
+        } else if r == 1 {
+            d.canvas.enter(Element::Body);
+        }
+        d.canvas.enter(Element::Row);
         let bold = r == 0;
         let cells = if bold { head } else { &rows[r - 1] };
         let rh = row_heights[r];
@@ -2143,6 +2050,11 @@ fn table(
         for (c, &col_w) in widths.iter().enumerate().take(columns) {
             if let Some(cell) = cells.get(c) {
                 let laid_w = col_w - 24.0;
+                d.canvas.enter(Element::Cell(
+                    bold,
+                    aligns.get(c).copied().unwrap_or(Alignment::None),
+                ));
+                let first = d.canvas.run_index();
                 if contains_images(d, cell) {
                     paragraph(
                         cx,
@@ -2189,6 +2101,10 @@ fn table(
                         height,
                     );
                 }
+                if first == d.canvas.run_index() {
+                    d.canvas.add_empty_cell(dvec2(cx_pos + 12.0, cy + 8.0));
+                }
+                d.canvas.leave();
             }
             if c > 0 {
                 d.kit
@@ -2198,6 +2114,10 @@ fn table(
         }
         if r > 0 {
             d.kit.rect(cx, rect_xywh(tx, cy, total, 1.0), p.border, 0.0);
+        }
+        d.canvas.leave();
+        if r == 0 || r == rows.len() {
+            d.canvas.leave();
         }
         cy += rh;
     }
@@ -2855,6 +2775,104 @@ pub(in crate::features::timeline) mod font_epoch_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn copy_preserves_empty_rows_ordinals_and_only_crossed_rules() {
+        use crate::features::timeline::markdown;
+        with_native_draw(|draw, d, opts| {
+            d.canvas.begin(DVec2::default());
+            markdown::draw(
+                draw,
+                d,
+                opts,
+                "| |\n| --- |\n| one |\n| |\n| |\n| two |\n| |",
+                0.0,
+                0.0,
+                400.0,
+                false,
+                false,
+            );
+            let end = d.canvas.source_len();
+            d.canvas.selection = Some((0, end));
+            assert_eq!(d.canvas.selected_text().unwrap(), "\none\n\n\ntwo\n");
+            assert_eq!(d.canvas.caret_rect(0, true), d.canvas.caret_rect(1, true));
+            assert_eq!(
+                d.canvas.caret_rect(end, false),
+                d.canvas.caret_rect(end - 1, false)
+            );
+            assert!(
+                d.canvas.caret_rect(0, true).is_some() && d.canvas.caret_rect(end, false).is_some()
+            );
+
+            d.canvas.begin(DVec2::default());
+            markdown::draw(
+                draw,
+                d,
+                opts,
+                "---\n\n3. first\n4. second\n\n---",
+                0.0,
+                0.0,
+                400.0,
+                false,
+                false,
+            );
+            let end = d.canvas.source_len();
+            d.canvas.selection = Some((0, 3));
+            assert!(!d.canvas.selected_html().unwrap().contains("<hr>"));
+            d.canvas.selection = Some((6, end));
+            let html = d.canvas.selected_html().unwrap();
+            assert!(
+                html.contains("<li value=\"4\"><p>second</p>") && !html.contains("<hr>"),
+                "{html}"
+            );
+            d.canvas.selection = Some((0, end));
+            assert_eq!(d.canvas.selected_html().unwrap().matches("<hr>").count(), 2);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copied_ranges_clip_styles_skip_chip_padding_and_keep_table_ancestors() {
+        use crate::features::timeline::markdown;
+        with_native_draw(|draw, d, opts| {
+            let source = "## Heading\n\n- **bold** and `code` [one](one.md)[two](two.md)\n\n| Name | Count |\n| --- | ---: |\n| alpha | 12 |\n| beta | 34 |\n| | 56 |";
+            d.canvas.begin(DVec2::default());
+            markdown::draw(draw, d, opts, source, 0.0, 0.0, 400.0, false, false);
+            d.canvas.selection = Some((0, d.canvas.source_len()));
+            assert_eq!(
+                d.canvas.selected_text().unwrap(),
+                "Heading\nbold and code onetwo\nName\tCount\nalpha\t12\nbeta\t34\n\t56"
+            );
+            let html = d.canvas.selected_html().unwrap();
+            assert!(
+                html.starts_with("<h2>Heading</h2><ul><li><p><strong>bold</strong> and <code "),
+                "{html}"
+            );
+            assert!(
+                html.contains(">code</code> <a href=\"one.md\">one</a><a href=\"two.md\">two</a>")
+            );
+            assert!(!html.contains(CHIP_PADDING));
+            let list = d.canvas.runs[1].offset;
+            d.canvas.selection = Some((list + 8, list + 1));
+            assert_eq!(
+                d.canvas.selected_html().unwrap(),
+                "<ul><li><p><strong>old</strong> and</p></li></ul>"
+            );
+            let alpha = d.canvas.runs[4].offset;
+            d.canvas.selection = Some((alpha + 2, alpha + "alpha\t1".len()));
+            let event = TextClipboardEvent::default();
+            d.canvas.copy_selection(&event).unwrap();
+            assert_eq!(event.response.take().as_deref(), Some("pha\t1"));
+            let html = event.html_response.take().unwrap();
+            assert!(
+                html.starts_with("<table style=\"border-collapse:collapse\"><tbody><tr><td "),
+                "{html}"
+            );
+            assert!(html.contains(">pha</td><td "));
+            assert!(html.ends_with("text-align:right\">1</td></tr></tbody></table>"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn rich_reply_controls_reflow_preserve_copy_and_survive_eviction() {
         use crate::features::timeline::markdown;
 
@@ -2869,6 +2887,9 @@ pub(in crate::features::timeline) mod font_epoch_tests {
             };
             let (_, first) = paint(d, 205.0);
             assert!(first.contains("first") && !first.contains("More evidence"));
+            let html = d.canvas.selected_html().unwrap();
+            assert!(html.contains("<strong>Rust</strong>") && html.contains("<p>first</p>"));
+            assert!(!html.contains("More evidence") && !html.contains("src/lib"));
             let (rect, key) = d
                 .canvas
                 .hits
@@ -2882,6 +2903,9 @@ pub(in crate::features::timeline) mod font_epoch_tests {
             d.state.select_markdown_tab(&key, 1);
             let (_, folded) = paint(d, 205.0);
             assert!(folded.contains("More evidence") && !folded.contains("src/lib"));
+            let html = d.canvas.selected_html().unwrap();
+            assert!(html.contains("<strong>More evidence</strong>"));
+            assert!(!html.contains("<p>first</p>") && !html.contains("src/lib"));
             let toggle = d
                 .canvas
                 .hits
@@ -3077,6 +3101,9 @@ pub(in crate::features::timeline) mod font_epoch_tests {
             d.canvas.selection = Some((d.canvas.source_len(), 0));
             let text = d.canvas.selected_text().unwrap();
             let hash = d.canvas.selection_source_hash();
+            let html = d.canvas.selected_html().unwrap();
+            assert!(html.contains("<tbody><tr><td ") && html.contains("https://example.org/t0"));
+            assert!(text.contains("head\tvalue\ntable 0\t한글"));
             let targets = ["paragraph 3", "list 17", "table 18", "paragraph 1"].map(|word| {
                 let offset = text.find(word).unwrap();
                 (offset, d.canvas.caret_rect(offset, true).unwrap())
@@ -3103,6 +3130,7 @@ pub(in crate::features::timeline) mod font_epoch_tests {
                 );
                 assert_eq!(d.canvas.selected_text().as_deref(), Some(text.as_str()));
                 assert_eq!(d.canvas.selection_source_hash(), hash);
+                assert_eq!(d.canvas.selected_html().as_deref(), Some(html.as_str()));
                 assert!(
                     d.canvas
                         .selection_rects()
@@ -3215,7 +3243,12 @@ pub(in crate::features::timeline) mod font_epoch_tests {
                 );
                 d.canvas.selection = Some((0, d.canvas.source_len()));
                 let selected = d.canvas.selected_text().unwrap();
-                assert!(selected.contains("source"));
+                assert!(selected.contains("needle\tpath\none\tsource"));
+                let html = d.canvas.selected_html().unwrap();
+                assert!(
+                    html.contains("<a href=\"src/lib.rs\">source</a></td></tr></tbody></table>")
+                );
+                assert!(html.contains("<code>needle</code></pre>"));
                 assert!(selected.ends_with(tail.replace("\n\n", "\n").as_str()));
                 previous = Some(doc);
             }

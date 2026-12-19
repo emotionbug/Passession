@@ -6,6 +6,7 @@ use crate::{
     action::post_event,
     platform::{Completion, Shared},
 };
+use makepad_widgets::makepad_platform::ClipboardContent;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 
@@ -35,8 +36,8 @@ pub(crate) fn open_external(_shared: &Arc<Shared>, url: String, done: Completion
     done.ok(PlatformValue::Submitted);
 }
 
-pub(crate) fn copy_text(_shared: &Arc<Shared>, text: String, done: Completion) {
-    psess_browser::clipboard_write(&text);
+pub(crate) fn copy_text(_shared: &Arc<Shared>, content: ClipboardContent, done: Completion) {
+    psess_browser::clipboard_write(&content.text, content.html.as_deref());
     done.ok(PlatformValue::Submitted);
 }
 

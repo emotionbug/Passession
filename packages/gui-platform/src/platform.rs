@@ -6,6 +6,7 @@ use crate::{
     native,
     notification_policy::NotificationRequest,
 };
+use makepad_widgets::makepad_platform::ClipboardContent;
 use makepad_widgets::{Cx, Event, SignalToUI};
 use psess_gui_core::{CoreEvent, CoreHandle};
 use serde_json::Value;
@@ -444,9 +445,21 @@ impl PlatformHandle {
 
     /// Browser calls complete with `Submitted`; clipboard permission may still be refused.
     pub fn copy_text(&self, text: String) -> PlatformRequestId {
+        self.copy_content(ClipboardContent { text, html: None })
+    }
+
+    /// Publish a single clipboard item with plain text and a body-level HTML fragment.
+    pub fn copy_html(&self, text: String, html: String) -> PlatformRequestId {
+        self.copy_content(ClipboardContent {
+            text,
+            html: Some(html),
+        })
+    }
+
+    fn copy_content(&self, content: ClipboardContent) -> PlatformRequestId {
         let done = self.0.completion();
         let id = done.id();
-        native::copy_text(self.shared(), text, done);
+        native::copy_text(self.shared(), content, done);
         id
     }
 

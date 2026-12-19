@@ -97,12 +97,14 @@ impl FromWasmSetMouseCursor {
 
 #[derive(FromWasm)]
 pub struct FromWasmTextCopyResponse {
-    pub response: String
+    pub response: String,
+    pub html: Option<String>,
 }
 
 #[derive(FromWasm)]
 pub struct FromWasmCopyToClipboard {
-    pub text: String
+    pub text: String,
+    pub html: Option<String>,
 }
 
 #[derive(FromWasm)]

@@ -49,7 +49,8 @@ fn heading(
             )
             .y;
     }
-    paragraph(
+    d.canvas.enter(Element::Title);
+    let height = paragraph(
         cx,
         d,
         opts,
@@ -59,7 +60,9 @@ fn heading(
         width,
         &Para { size, color, bold },
         1.4,
-    )
+    );
+    d.canvas.leave();
+    height
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,7 +414,9 @@ pub(super) fn panels(
                     d.kit.bordered(cx, bounds, p.surface1, 6.0, p.border, 1.0);
                 }
             }
+            d.canvas.enter(Element::Div);
             row_h = row_h.max(body(cx, d, opts));
+            d.canvas.leave();
         }
         cursor += row_h;
     }

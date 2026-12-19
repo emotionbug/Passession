@@ -34,8 +34,13 @@ impl TextTargets {
     }
 }
 
+enum Payload {
+    Text(crate::ClipboardContent),
+    Png(Vec<u8>),
+}
+
 enum Request {
-    Copy { png: bool, bytes: Vec<u8>, reply: Sender<Result<(), String>> },
+    Copy(Payload, Sender<Result<(), String>>),
     Read(Destination),
 }
 
@@ -97,12 +102,12 @@ fn request<T>(make: impl FnOnce(Sender<Result<T, String>>) -> Request) -> Result
         .map_err(|e| format!("X11 clipboard: {e}"))?
 }
 
-pub fn copy_text(text: String) -> Result<(), String> {
-    request(|reply| Request::Copy { png: false, bytes: text.into_bytes(), reply })
+pub fn copy_text(content: crate::ClipboardContent) -> Result<(), String> {
+    request(|reply| Request::Copy(Payload::Text(content), reply))
 }
 
 pub fn copy_png(bytes: Vec<u8>) -> Result<(), String> {
-    request(|reply| Request::Copy { png: true, bytes, reply })
+    request(|reply| Request::Copy(Payload::Png(bytes), reply))
 }
 
 pub fn read_text() -> Result<Option<String>, String> {
@@ -118,6 +123,7 @@ pub(super) struct Clipboard {
     selection: x::Atom,
     targets: x::Atom,
     text: TextTargets,
+    html: x::Atom,
     png: x::Atom,
     incr: x::Atom,
     chunk_size: usize,
@@ -132,6 +138,7 @@ struct Selection {
     owner: x::Window,
     target: x::Atom,
     bytes: Rc<Vec<u8>>,
+    html: Option<Rc<Vec<u8>>>,
 }
 
 struct Paste {
@@ -304,6 +311,7 @@ impl Clipboard {
                 plain: atom(c"text/plain"),
                 compound: atom(c"COMPOUND_TEXT"),
             },
+            html: atom(c"text/html"),
             png: atom(c"image/png"),
             incr: atom(c"INCR"),
             chunk_size,
@@ -322,27 +330,33 @@ impl Clipboard {
             }
             let time = x::CurrentTime as x::Time;
             match request {
-                Request::Copy { png, bytes, reply } => {
-                    let target = if png { self.png } else { self.text.utf8 };
-                    let _ = reply.send(self.claim(target, bytes, self.owner_window, time));
+                Request::Copy(payload, reply) => {
+                    let _ = reply.send(self.claim(payload, self.owner_window, time));
                 }
                 Request::Read(destination) => self.start_paste(destination, time, deadline),
             }
         }
     }
 
-    pub(super) unsafe fn copy(&mut self, text: String, window: x::Window, time: x::Time) {
-        let _ = self.claim(self.text.utf8, text.into_bytes(), window, time);
+    pub(super) unsafe fn copy(&mut self, content: crate::ClipboardContent, window: x::Window, time: x::Time) {
+        let _ = self.claim(Payload::Text(content), window, time);
     }
 
-    unsafe fn claim(&mut self, target: x::Atom, bytes: Vec<u8>, window: x::Window, time: x::Time) -> Result<(), String> {
+    unsafe fn claim(&mut self, payload: Payload, window: x::Window, time: x::Time) -> Result<(), String> {
         // An older keyboard timestamp can lose to a worker's CurrentTime claim.
         // Keep serving the previous selection until the server confirms the new owner.
         x::XSetSelectionOwner(self.display, self.selection, window, time);
         if x::XGetSelectionOwner(self.display, self.selection) != window {
             return Err("Failed to acquire the X11 clipboard".into());
         }
-        self.owned = Some(Selection { owner: window, target, bytes: Rc::new(bytes) });
+        let (target, (bytes, html)) = match payload {
+            Payload::Text(content) => {
+                let (text, html) = content.into_utf8(usize::MAX);
+                (self.text.utf8, (text.into_bytes(), html))
+            }
+            Payload::Png(bytes) => (self.png, (bytes, None)),
+        };
+        self.owned = Some(Selection { owner: window, target, bytes: Rc::new(bytes), html: html.map(Rc::new) });
         Ok(())
     }
 
@@ -474,8 +488,17 @@ impl Clipboard {
         }
         let display = self.display;
         let window = request.requestor;
-        let targets = [self.targets, selection.target, self.text.mime[0], self.text.mime[1]];
-        let targets = if selection.target == self.png { &targets[..2] } else { &targets[..] };
+        let targets = [
+            self.targets, selection.target, self.text.mime[0], self.text.mime[1],
+            self.text.plain, self.text.text, self.text.string, self.html,
+        ];
+        let targets = if selection.target == self.png {
+            &targets[..2]
+        } else if selection.html.is_some() {
+            &targets[..]
+        } else {
+            &targets[..4]
+        };
         if request.target == self.targets {
             return checked(display, || {
                 x::XChangeProperty(
@@ -487,9 +510,21 @@ impl Clipboard {
         if !targets[1..].contains(&request.target) {
             return false;
         }
-        let bytes = &selection.bytes;
+        // TEXT negotiates an encoding; STRING specifically requests Latin-1.
+        // Encode the legacy representation only if a client actually asks.
+        let target = if request.target == self.text.text { self.text.utf8 } else { request.target };
+        let latin1;
+        let bytes = if target == self.html {
+            selection.html.as_ref().unwrap()
+        } else if target == self.text.string && !selection.bytes.is_ascii() {
+            let text = std::str::from_utf8(&selection.bytes).unwrap();
+            latin1 = Rc::new(text.chars().map(|ch| u8::try_from(ch).unwrap_or(b'?')).collect());
+            &latin1
+        } else {
+            &selection.bytes
+        };
         if bytes.len() <= self.chunk_size {
-            return write_bytes(display, window, property, request.target, bytes);
+            return write_bytes(display, window, property, target, bytes);
         }
 
         // XSelectInput replaces this client's whole mask. Preserve it across
@@ -521,7 +556,7 @@ impl Clipboard {
             return false;
         }
         self.sends.push(Transfer {
-            requestor: window, property, previous_mask, target: request.target, bytes: Rc::clone(bytes),
+            requestor: window, property, previous_mask, target, bytes: Rc::clone(bytes),
             deadline: Instant::now() + IDLE_TIMEOUT, offset: 0,
         });
         true

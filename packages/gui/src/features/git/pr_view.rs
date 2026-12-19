@@ -1035,10 +1035,9 @@ impl PrView {
             Hit::FingerScroll(e) => self
                 .scroll_body(self.draw_point(cx, e.abs), e.scroll)
                 .then_some(true),
-            Hit::TextCopy(ce) => {
+            Hit::TextCopy(ce) | Hit::TextCut(ce) => {
                 let selection = self.selection.as_ref()?;
-                let text = self.bodies.get(&selection.key)?.canvas.selected_text()?;
-                *ce.response.borrow_mut() = Some(text);
+                self.bodies.get(&selection.key)?.canvas.copy_selection(ce)?;
                 Some(false)
             }
             Hit::KeyDown(ke)

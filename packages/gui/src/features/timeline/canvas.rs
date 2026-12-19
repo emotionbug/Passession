@@ -10,7 +10,9 @@ mod selection;
 
 pub(crate) use selection::SelectionRuns;
 
+use super::markdown::worker::SemanticParagraph;
 use crate::common::paint::{draw_fixed_layout, fit_line, intersect};
+use crate::common::rich_copy::{Element, Insert, Marks, Path, Plain, caret_run};
 use crate::features::files::kit::DrawFilesImage;
 use crate::theme::DrawBox;
 use makepad_widgets::makepad_draw::cx_draw::CxDraw;
@@ -765,7 +767,11 @@ pub enum HitTarget {
         kind: super::links::FileLinkSourceType,
         text: Arc<str>,
     },
-    /// Copy a code block / turn / message; `key` drives the 1.5s check glyph.
+    CopyResponse {
+        key: String,
+        response: Arc<super::layout::ResponseCopy>,
+    },
+    /// Copy a code block / user prompt; `key` drives the 1.5s check glyph.
     Copy {
         key: String,
         text: makepad_widgets::makepad_draw::text::substr::Substr,
@@ -862,6 +868,8 @@ pub struct TextRun {
     /// Shared by the rows of one virtualized table. Scrolling does not visit
     /// offscreen cells, but their caret and handle positions still move.
     table_scroll: Option<Rc<Cell<f64>>>,
+    path: Path,
+    paragraph: Option<Arc<SemanticParagraph>>,
 }
 
 impl TextRun {
@@ -897,6 +905,8 @@ impl Canvas {
         self.origin = origin;
         if let Some(runs) = Rc::get_mut(&mut self.runs) {
             runs.truncate(0);
+            runs.inserts.clear();
+            runs.paths.truncate((0, 0));
         } else {
             self.runs = selection::empty();
         }
@@ -915,6 +925,78 @@ impl Canvas {
         laidout: Rc<LaidoutText>,
         pos: DVec2,
         separator: Option<char>,
+    ) -> usize {
+        self.add_text(laidout, pos, separator, None)
+    }
+
+    pub(super) fn add_paragraph(
+        &mut self,
+        laidout: Rc<LaidoutText>,
+        pos: DVec2,
+        rich: &Arc<SemanticParagraph>,
+    ) {
+        self.add_text(laidout, pos, Some('\n'), Some(rich));
+    }
+
+    pub(super) fn run_index(&self) -> usize {
+        self.replay.unwrap_or(self.runs.len())
+    }
+
+    pub(super) fn add_rule(&mut self) {
+        if self.capturing() {
+            let runs = Rc::make_mut(&mut self.runs);
+            runs.inserts.push(Insert::rule(runs.len(), &runs.paths));
+        }
+    }
+
+    pub(super) fn add_image(
+        &mut self,
+        src: &super::images::ImageUri,
+        alt: &str,
+        link: Option<&str>,
+    ) {
+        if self.capturing() {
+            let runs = Rc::make_mut(&mut self.runs);
+            let image = Insert::image(runs.len(), &mut runs.paths, src.clone(), alt, link);
+            runs.inserts.push(image);
+        }
+    }
+
+    pub(super) fn add_empty_cell(&mut self, pos: DVec2) {
+        // Empty cells still delimit columns, but have no hit or paint geometry.
+        thread_local! {
+            static EMPTY_CELL: Rc<LaidoutText> = Rc::new(LaidoutText::from_rows("".into(), Vec::new()));
+        }
+        self.add_run(EMPTY_CELL.with(Clone::clone), pos, Some('\n'));
+    }
+
+    // During replay the immutable runs already carry their original paths.
+    pub(super) fn capturing(&self) -> bool {
+        !self.dry && self.replay.is_none()
+    }
+
+    pub(super) fn pre(&mut self, lang: &str) -> Element {
+        Rc::make_mut(&mut self.runs).paths.pre(lang)
+    }
+
+    pub(super) fn enter(&mut self, element: Element) {
+        if self.capturing() {
+            Rc::make_mut(&mut self.runs).paths.push(element);
+        }
+    }
+
+    pub(super) fn leave(&mut self) {
+        if self.capturing() {
+            Rc::make_mut(&mut self.runs).paths.pop();
+        }
+    }
+
+    fn add_text(
+        &mut self,
+        laidout: Rc<LaidoutText>,
+        pos: DVec2,
+        separator: Option<char>,
+        paragraph: Option<&Arc<SemanticParagraph>>,
     ) -> usize {
         if self.dry {
             return self.source_len();
@@ -936,6 +1018,8 @@ impl Canvas {
             clip,
             separator,
             table_scroll,
+            path: runs.paths.current(),
+            paragraph: paragraph.cloned(),
         })
     }
 
@@ -959,28 +1043,29 @@ impl Canvas {
 
     /// Materialize only on explicit copy/word operations, never during repaint.
     fn source_slice(&self, start: usize, end: usize) -> String {
+        self.slice(start, end, false)
+    }
+
+    fn slice(&self, start: usize, end: usize, clipboard: bool) -> String {
         let (start, end) = (self.source_boundary(start), self.source_boundary(end));
-        let mut text = String::with_capacity(end.saturating_sub(start));
+        let mut text = Plain::with_capacity(end.saturating_sub(start));
         let first = self
             .runs
             .partition_point(|run| run.offset + run.len <= start);
         for run in &self.runs[first..] {
-            if let Some(sep) = run.separator {
+            let separator = run.separator.filter(|sep| {
                 let at = run.offset - sep.len_utf8();
-                if at >= start && at < end {
-                    text.push(sep);
-                }
-            }
-            let a = start.max(run.offset);
-            let b = end.min(run.offset + run.len);
-            if a < b {
-                text.push_str(&run.laidout.text[a - run.offset..b - run.offset]);
-            }
+                at >= start && at < end
+            });
+            let a = start.saturating_sub(run.offset);
+            let b = end.saturating_sub(run.offset).min(run.len);
+            let path = if clipboard { run.path } else { Path::default() };
+            text.push(&self.runs.paths, path, separator, &run.laidout.text[a..b]);
             if run.offset + run.len >= end {
                 break;
             }
         }
-        text
+        text.finish()
     }
 
     pub fn add_hit(&mut self, r: Rect, target: HitTarget) {
@@ -1137,10 +1222,17 @@ impl Canvas {
                 .partition_point(|run| run.offset + run.len < offset)
         };
         let run = self.runs.get(index)?;
-        if offset < run.offset || offset > run.offset + run.len || run.laidout.rows.is_empty() {
+        if offset < run.offset || offset > run.offset + run.len {
             return None;
         }
-        let index = floor_char_boundary(&run.laidout.text, offset - run.offset);
+        let visible = caret_run(&self.runs, index, prefer_next, |run| {
+            !run.laidout.rows.is_empty()
+        })?;
+        let run = &self.runs[visible];
+        let index = floor_char_boundary(
+            &run.laidout.text,
+            offset.saturating_sub(run.offset).min(run.len),
+        );
         let pos = run.laidout.cursor_to_position(Cursor {
             index,
             prefer_next_row: prefer_next,
@@ -1169,9 +1261,67 @@ impl Canvas {
 
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selected_range()?;
-        let mut text = self.source_slice(start, end);
+        let mut text = self.slice(start, end, true);
         text.retain(|c| !CHIP_PADDING.contains(c));
         Some(text)
+    }
+
+    pub(crate) fn copy_selection(&self, event: &TextClipboardEvent) -> Option<()> {
+        let text = self.selected_text()?;
+        *event.response.borrow_mut() = Some(text);
+        *event.html_response.borrow_mut() = self.selected_html();
+        Some(())
+    }
+
+    pub fn selected_html(&self) -> Option<String> {
+        let (start, end) = self.selected_range()?;
+        let (start, end) = (self.source_boundary(start), self.source_boundary(end));
+        let whole = start == 0 && end == self.source_len();
+        let mut html = self.runs.paths.fragment();
+        let first = self
+            .runs
+            .partition_point(|run| run.offset + run.len < start);
+        if !self.runs[first..]
+            .iter()
+            .take_while(|run| run.offset <= end)
+            .any(|run| self.runs.paths.leaf(run.path).is_some())
+        {
+            return None;
+        }
+        let mut inserts = Insert::since(&self.runs.inserts, first + usize::from(!whole));
+        for (index, run) in self.runs[first..].iter().enumerate() {
+            if run.offset > end {
+                break;
+            }
+            let a = start.saturating_sub(run.offset);
+            let b = (end - run.offset).min(run.len);
+            if a >= b && run.len != 0 {
+                continue;
+            }
+            Insert::emit(&mut inserts, first + index, &mut html);
+            html.enter(run.path);
+            let text = &run.laidout.text[a..b];
+            match self.runs.paths.leaf(run.path) {
+                None => {
+                    html.element(Element::Paragraph, |h| {
+                        h.inline(text, Marks::default(), None)
+                    });
+                    continue;
+                }
+                Some(Element::Pre(_)) => html.verbatim(text),
+                _ => {
+                    if let Some(rich) = &run.paragraph {
+                        rich.write_html(&mut html, a..b);
+                    } else {
+                        html.inline(text, Marks::default(), None);
+                    }
+                }
+            }
+        }
+        if whole {
+            Insert::emit(&mut inserts, self.runs.len(), &mut html);
+        }
+        Some(html.finish())
     }
 
     /// Detect replacements before the selected endpoint, while allowing a streamed

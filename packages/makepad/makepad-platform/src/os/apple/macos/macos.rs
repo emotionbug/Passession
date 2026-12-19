@@ -686,7 +686,7 @@ impl Cx {
                     self.os.http_requests.cancel_http_request(request_id);
                 },
                 CxOsOp::CopyToClipboard(content) => {
-                    with_macos_app(|app| app.copy_to_clipboard(&content));
+                    with_macos_app(|app| app.copy_to_clipboard(content));
                 },
                 CxOsOp::SaveFileDialog(settings) => 
                 {

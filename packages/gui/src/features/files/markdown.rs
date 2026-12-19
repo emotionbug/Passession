@@ -11,9 +11,10 @@ use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
 use makepad_widgets::makepad_draw::text::selection::Cursor as TextCursor;
 use makepad_widgets::text_input::TextEditShortcut;
 use makepad_widgets::*;
-use pulldown_cmark::{CodeBlockKind, Event as MdEvent, Options, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event as MdEvent, Options, Tag, TagEnd};
 use serde_json::Value;
 
+use crate::common::rich_copy::{Element, Insert, Marks, Path, Paths, Plain, caret_run};
 use crate::features::timeline::canvas::{range_rects, range_rects_visible};
 use crate::features::timeline::markdown::parser::{Markdown, StyleDepth};
 use crate::theme::{Palette, Typography, with_alpha};
@@ -156,7 +157,10 @@ struct ListItem {
 enum Block {
     Paragraph(Inline),
     Heading(u8, Inline),
-    Code(String),
+    Code {
+        lang: String,
+        text: String,
+    },
     Quote(Vec<Block>),
     List {
         ordered: bool,
@@ -165,6 +169,7 @@ enum Block {
     },
     Rule,
     Table {
+        aligns: Vec<Alignment>,
         head: Vec<Inline>,
         rows: Vec<Vec<Inline>>,
     },
@@ -184,6 +189,7 @@ enum Frame {
         blocks: Vec<Block>,
     },
     Table {
+        aligns: Vec<Alignment>,
         head: Vec<Inline>,
         rows: Vec<Vec<Inline>>,
         row: Vec<Inline>,
@@ -203,7 +209,7 @@ struct Builder {
     inline: Option<(InlineKind, Inline)>,
     style: InlineStyle,
     links: Vec<String>,
-    code: Option<String>,
+    code: Option<(String, String)>,
     image: Option<(String, String)>,
     html: Option<String>,
 }
@@ -247,7 +253,7 @@ impl Builder {
     }
 
     fn text(&mut self, text: &str) {
-        if let Some(code) = self.code.as_mut() {
+        if let Some((_, code)) = self.code.as_mut() {
             code.push_str(text);
             return;
         }
@@ -303,8 +309,11 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
                 }
                 Tag::CodeBlock(kind) => {
                     b.flush_inline();
-                    let _ = matches!(kind, CodeBlockKind::Fenced(_));
-                    b.code = Some(String::new());
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info.into_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    b.code = Some((lang, String::new()));
                 }
                 Tag::HtmlBlock => {
                     b.flush_inline();
@@ -325,9 +334,10 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
                         blocks: Vec::new(),
                     });
                 }
-                Tag::Table(_) => {
+                Tag::Table(aligns) => {
                     b.flush_inline();
                     b.frames.push(Frame::Table {
+                        aligns,
                         head: Vec::new(),
                         rows: Vec::new(),
                         row: Vec::new(),
@@ -365,13 +375,13 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
                     }
                 }
                 TagEnd::CodeBlock => {
-                    if let Some(mut code) = b.code.take() {
+                    if let Some((lang, mut code)) = b.code.take() {
                         // Only the fence's final newline is structural; blank
                         // lines inside the code remain selectable and copyable.
                         if code.ends_with('\n') {
                             code.pop();
                         }
-                        b.push_block(Block::Code(code));
+                        b.push_block(Block::Code { lang, text: code });
                     }
                 }
                 TagEnd::HtmlBlock => {
@@ -418,8 +428,11 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
                     }
                 }
                 TagEnd::Table => {
-                    if let Some(Frame::Table { head, rows, .. }) = b.frames.pop() {
-                        b.push_block(Block::Table { head, rows });
+                    if let Some(Frame::Table {
+                        aligns, head, rows, ..
+                    }) = b.frames.pop()
+                    {
+                        b.push_block(Block::Table { aligns, head, rows });
                     }
                 }
                 TagEnd::Link => b.style.link = None,
@@ -509,8 +522,9 @@ fn parse(body: &str) -> (Vec<Block>, Vec<String>) {
 struct Run {
     laid: Rc<LaidoutText>,
     pos: DVec2,
-    /// Link ranges (bytes) and their hrefs.
-    links: Vec<(usize, usize, String)>,
+    path: Path,
+    /// Non-default styles, clipped to this run when images split a paragraph.
+    styles: Vec<(usize, usize, InlineStyle)>,
 }
 
 enum Item {
@@ -629,6 +643,8 @@ pub struct MarkdownPreview {
     links: Vec<String>,
     layout_key: Option<(u64, u64)>,
     runs: Vec<Run>,
+    paths: Paths,
+    inserts: Vec<Insert<ImageUri>>,
     items: Vec<(f64, f64, Item)>,
     paint_index: PaintIndex,
     #[cfg(test)]
@@ -663,6 +679,8 @@ impl Default for MarkdownPreview {
             links: Vec::new(),
             layout_key: None,
             runs: Vec::new(),
+            paths: Paths::default(),
+            inserts: Vec::new(),
             items: Vec::new(),
             paint_index: PaintIndex::default(),
             #[cfg(test)]
@@ -698,7 +716,7 @@ fn visit_images(blocks: &mut [Block], visit: &mut impl FnMut(&mut InlineImage)) 
                     visit(image);
                 }
             }
-            Block::Table { head, rows } => {
+            Block::Table { head, rows, .. } => {
                 for cell in head.iter_mut().chain(rows.iter_mut().flatten()) {
                     for (_, image) in &mut cell.images {
                         visit(image);
@@ -722,6 +740,8 @@ struct Ctx<'a> {
     images: &'a ImageResolver<'a>,
     changes: &'a Changes,
     runs: Vec<Run>,
+    inserts: Vec<Insert<ImageUri>>,
+    path: Paths,
     items: Vec<(f64, f64, Item)>,
     links: &'a [String],
 }
@@ -790,7 +810,7 @@ impl Ctx<'_> {
         let p = &self.look.palette;
         let code_size = (size - 1.0).max(9.0);
         let mut spans = Vec::new();
-        let mut links = Vec::new();
+        let mut styles = Vec::new();
         let mut code_ranges = Vec::new();
         while let Some((len, style)) = inline.spans.get(span_cursor.0) {
             let span_end = span_cursor.1 + len;
@@ -822,12 +842,8 @@ impl Ctx<'_> {
                 size: if style.code { code_size } else { size },
                 color: span_color,
             });
-            if let Some(link) = style.link {
-                links.push((
-                    start - range.start,
-                    end - range.start,
-                    self.links.get(link).cloned().unwrap_or_default(),
-                ));
+            if *style != InlineStyle::default() {
+                styles.push((start - range.start, end - range.start, *style));
             }
             if style.code {
                 code_ranges.push((start - range.start, end - range.start));
@@ -862,18 +878,23 @@ impl Ctx<'_> {
                 ));
             }
         }
-        self.add_run(laid, pos, links).y
+        self.add_run(laid, pos, styles).y
     }
 
     fn add_run(
         &mut self,
         laid: Rc<LaidoutText>,
         pos: DVec2,
-        links: Vec<(usize, usize, String)>,
+        styles: Vec<(usize, usize, InlineStyle)>,
     ) -> DVec2 {
         let size = laidout_size(&laid);
         let index = self.runs.len();
-        self.runs.push(Run { laid, pos, links });
+        self.runs.push(Run {
+            laid,
+            pos,
+            path: self.path.current(),
+            styles,
+        });
         self.items.push((pos.y, size.y, Item::Text(index)));
         size
     }
@@ -929,7 +950,6 @@ impl Ctx<'_> {
         let binding = image
             .resource
             .get_or_init(|| (self.images.resolve)(&image.src, self.changes));
-        let link = image.link.and_then(|index| self.links.get(index)).cloned();
         let measured = binding.as_ref().map_err(Rc::clone).and_then(|resource| {
             let (w, h) = match resource.metrics() {
                 Metrics::Ready(w, h) => (w, h),
@@ -944,6 +964,13 @@ impl Ctx<'_> {
         });
         let error = match measured {
             Ok((slot, bounds)) => {
+                self.inserts.push(Insert::image(
+                    self.runs.len(),
+                    &mut self.path,
+                    image.src.clone(),
+                    &image.alt,
+                    image.link.map(|index| self.links[index].as_str()),
+                ));
                 self.items.push((
                     bounds.pos.y,
                     bounds.size.y,
@@ -951,7 +978,7 @@ impl Ctx<'_> {
                         rect: bounds,
                         key: image.src.clone(),
                         slot,
-                        link,
+                        link: image.link.and_then(|index| self.links.get(index)).cloned(),
                     },
                 ));
                 return bounds.size.y;
@@ -974,10 +1001,17 @@ impl Ctx<'_> {
             Some(width),
             pos,
         );
-        if let Some(link) = link
+        if image.link.is_some()
             && let Some(run) = self.runs.last_mut()
         {
-            run.links.push((0, label.len(), link));
+            run.styles.push((
+                0,
+                label.len(),
+                InlineStyle {
+                    link: image.link,
+                    ..Default::default()
+                },
+            ));
         }
         measured.y
     }
@@ -990,6 +1024,17 @@ impl Ctx<'_> {
             if index > 0 {
                 y += size * 0.75;
             }
+            let element = match block {
+                Block::Paragraph(_) => Element::Paragraph,
+                Block::Heading(level, _) => Element::Heading(*level),
+                Block::Code { lang, .. } => self.path.pre(lang),
+                Block::Html(_) => self.path.pre("html"),
+                Block::Quote(_) => Element::Quote,
+                Block::List { ordered, start, .. } => Element::List(ordered.then_some(*start)),
+                Block::Table { .. } => Element::Table,
+                Block::Rule => Element::Div,
+            };
+            self.path.push(element);
             match block {
                 Block::Paragraph(inline) => {
                     y += self.rich(cx, inline, size, false, p.foreground, width, dvec2(x, y))
@@ -1019,7 +1064,7 @@ impl Ctx<'_> {
                         y += 1.0;
                     }
                 }
-                Block::Code(code) => {
+                Block::Code { text: code, .. } => {
                     let code_size = self.look.typography.code_font_size;
                     let measured = self.kit.layout_rich(
                         cx,
@@ -1074,6 +1119,10 @@ impl Ctx<'_> {
                             None => "•".to_owned(),
                         };
                         let marker_w = if *ordered { 24.0 } else { 18.0 };
+                        self.path.push(Element::Item(
+                            item.task,
+                            ordered.then_some(*start + number as u64),
+                        ));
                         self.plain(
                             cx,
                             &marker,
@@ -1084,26 +1133,38 @@ impl Ctx<'_> {
                             dvec2(x, y),
                         );
                         let end = self.blocks(cx, &item.blocks, x + marker_w, y, width - marker_w);
+                        self.path.pop();
                         y = end.max(y + size * 1.15);
                     }
                 }
                 Block::Rule => {
                     y += size * 0.5;
+                    self.inserts.push(Insert::rule(self.runs.len(), &self.path));
                     self.fill(rect(x, y, width, 1.0), p.border, 0.0);
                     y += 1.0 + size * 0.5;
                 }
-                Block::Table { head, rows } => {
+                Block::Table { aligns, head, rows } => {
                     let columns = head
                         .len()
                         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
                         .max(1);
                     let col_w = width / columns as f64;
                     let top = y;
-                    let mut all: Vec<(bool, &Vec<Inline>)> = vec![(true, head)];
-                    all.extend(rows.iter().map(|row| (false, row)));
-                    for (is_head, row) in all {
+                    self.path.push(Element::Head);
+                    for (index, row) in std::iter::once(head).chain(rows).enumerate() {
+                        let is_head = index == 0;
+                        if index == 1 {
+                            self.path.pop();
+                            self.path.push(Element::Body);
+                        }
+                        self.path.push(Element::Row);
                         let mut row_h: f64 = size * 1.15;
                         for (column, cell) in row.iter().enumerate() {
+                            self.path.push(Element::Cell(
+                                is_head,
+                                aligns.get(column).copied().unwrap_or(Alignment::None),
+                            ));
+                            let first = self.runs.len();
                             let h = self.rich(
                                 cx,
                                 cell,
@@ -1113,17 +1174,29 @@ impl Ctx<'_> {
                                 col_w - 16.0,
                                 dvec2(x + column as f64 * col_w + 8.0, y + 6.0),
                             );
+                            if first == self.runs.len() {
+                                self.runs.push(Run {
+                                    laid: Rc::new(LaidoutText::from_rows("".into(), Vec::new())),
+                                    pos: dvec2(x + column as f64 * col_w, y),
+                                    path: self.path.current(),
+                                    styles: Vec::new(),
+                                });
+                            }
+                            self.path.pop();
                             row_h = row_h.max(h);
                         }
+                        self.path.pop();
                         if is_head {
                             self.fill(rect(x, y, width, row_h + 12.0), p.surface2, 0.0);
                         }
                         y += row_h + 12.0;
                         self.fill(rect(x, y - 1.0, width, 1.0), p.border, 0.0);
                     }
+                    self.path.pop();
                     self.border(rect(x, top, width, y - top), p.border, 0.0);
                 }
             }
+            self.path.pop();
         }
         y
     }
@@ -1184,12 +1257,15 @@ impl MarkdownPreview {
         let frame = (width - outer * 2.0).clamp(0.0, t.content_max_width);
         let x = ((width - frame) / 2.0).max(0.0) + 8.0;
         let inner = (frame - 16.0).max(1.0);
+        self.paths.truncate((0, 0));
         let mut ctx = Ctx {
             kit,
             look,
             images,
             changes: &self.changes,
             runs: Vec::new(),
+            inserts: Vec::new(),
+            path: std::mem::take(&mut self.paths),
             items: Vec::new(),
             links: &self.links,
         };
@@ -1198,6 +1274,8 @@ impl MarkdownPreview {
             let key_w = (inner * 0.3).clamp(0.0, 180.0);
             let base = t.ui_base_font_size;
             let top = y;
+            ctx.path.push(Element::Table);
+            ctx.path.push(Element::Body);
             for (index, (key, value)) in self.front.iter().enumerate() {
                 let key = ctx.kit.layout_rich(
                     cx,
@@ -1228,15 +1306,25 @@ impl MarkdownPreview {
                     ctx.fill(rect(x, y, inner, 1.0), p.border, 0.0);
                 }
                 ctx.fill(rect(x, y, key_w, row_h), p.surface2, 0.0);
+                ctx.path.push(Element::Row);
+                ctx.path.push(Element::Cell(true, Alignment::Left));
                 ctx.add_run(key, dvec2(x + 12.0, y + 8.0), Vec::new());
+                ctx.path.pop();
+                ctx.path.push(Element::Cell(false, Alignment::Left));
                 ctx.add_run(value, dvec2(x + key_w + 12.0, y + 8.0), Vec::new());
+                ctx.path.pop();
+                ctx.path.pop();
                 y += row_h;
             }
+            ctx.path.pop();
+            ctx.path.pop();
             ctx.border(rect(x, top, inner, y - top), p.border, 8.0);
             y += 24.0;
         }
         y = ctx.blocks(cx, &self.blocks, x, y, inner);
         self.runs = ctx.runs;
+        self.paths = ctx.path;
+        self.inserts = ctx.inserts;
         self.items = ctx.items;
         self.paint_index.rebuild(&self.items);
         self.height = y + 16.0;
@@ -1412,10 +1500,14 @@ impl MarkdownPreview {
         Some(if a <= b { (a, b) } else { (b, a) })
     }
 
+    fn has_selectable_text(&self) -> bool {
+        self.runs.iter().any(|run| !run.laid.rows.is_empty())
+    }
+
     fn text_actions(&self) -> TextActionCapabilities {
         TextActionCapabilities {
             copy: self.ordered_selection().is_some(),
-            select_all: !self.runs.is_empty(),
+            select_all: self.has_selectable_text(),
             ..Default::default()
         }
     }
@@ -1425,6 +1517,9 @@ impl MarkdownPreview {
         let rel = abs - self.origin;
         let mut best: Option<(f64, usize)> = None;
         for (index, run) in self.runs.iter().enumerate() {
+            if run.laid.rows.is_empty() {
+                continue;
+            }
             let size = laidout_size(&run.laid);
             let dy = if rel.y < run.pos.y {
                 run.pos.y - rel.y
@@ -1455,12 +1550,16 @@ impl MarkdownPreview {
     }
 
     fn caret_rect(&self, point: RunPoint, prefer_next: bool) -> Option<Rect> {
-        let run = self.runs.get(point.0)?;
-        if run.laid.rows.is_empty() {
-            return None;
-        }
+        let index = caret_run(&self.runs, point.0, prefer_next, |run| {
+            !run.laid.rows.is_empty()
+        })?;
+        let run = &self.runs[index];
         let pos = run.laid.cursor_to_position(TextCursor {
-            index: point.1.min(run.laid.text.len()),
+            index: match index.cmp(&point.0) {
+                std::cmp::Ordering::Less => run.laid.text.len(),
+                std::cmp::Ordering::Greater => 0,
+                std::cmp::Ordering::Equal => point.1.min(run.laid.text.len()),
+            },
             prefer_next_row: prefer_next,
         });
         let row = &run.laid.rows[pos.row_index];
@@ -1606,7 +1705,7 @@ impl MarkdownPreview {
         }
         let pointer = rect(rel.x, rel.y, 0.0, 0.0);
         for run in &self.runs {
-            if run.links.is_empty() {
+            if run.styles.is_empty() {
                 continue;
             }
             let y = (rel.y - run.pos.y) as f32;
@@ -1615,12 +1714,15 @@ impl MarkdownPreview {
                 continue;
             };
             let start = run
-                .links
+                .styles
                 .partition_point(|(_, b, _)| *b <= first.text.start_in_parent());
-            for (a, b, href) in &run.links[start..] {
+            for (a, b, style) in &run.styles[start..] {
                 if *a >= last.text.end_in_parent() {
                     break;
                 }
+                let Some(href) = style.link.and_then(|index| self.links.get(index)) else {
+                    continue;
+                };
                 for r in range_rects_visible(&run.laid, *a, *b, run.pos, Some(pointer)) {
                     if r.translate(run.pos).contains(rel) {
                         return Some(href.clone());
@@ -1637,17 +1739,87 @@ impl MarkdownPreview {
 
     pub fn selected_text(&self) -> Option<String> {
         let ((sa, sb), (ea, eb)) = self.ordered_selection()?;
-        let mut out = String::new();
+        let mut out = Plain::default();
         for index in sa..=ea {
-            let text = self.runs.get(index)?.laid.text.as_str();
+            let run = self.runs.get(index)?;
+            let text = run.laid.text.as_str();
             let a = if index == sa { sb } else { 0 };
             let b = if index == ea { eb } else { text.len() };
-            if index > sa {
-                out.push('\n');
-            }
-            out.push_str(&text[a.min(text.len())..b.min(text.len())]);
+            let separator = (index > sa).then(|| {
+                self.paths
+                    .cell_separator(run.path, self.runs[index - 1].path)
+                    .unwrap_or('\n')
+            });
+            out.push(
+                &self.paths,
+                run.path,
+                separator,
+                &text[text.floor_char_boundary(a)..text.floor_char_boundary(b)],
+            );
         }
-        Some(out)
+        Some(out.finish())
+    }
+
+    fn selected_html(&self) -> Option<String> {
+        let ((sa, sb), (ea, eb)) = self.ordered_selection()?;
+        let whole =
+            (sa, sb) == (0, 0) && ea + 1 == self.runs.len() && eb == self.runs[ea].laid.text.len();
+        let mut html = self.paths.fragment();
+        let mut inserts = Insert::since(&self.inserts, sa + usize::from(!whole));
+        for index in sa..=ea {
+            let run = self.runs.get(index)?;
+            let text = run.laid.text.as_str();
+            let mut at = if index == sa {
+                text.floor_char_boundary(sb)
+            } else {
+                0
+            };
+            let end = if index == ea {
+                text.floor_char_boundary(eb)
+            } else {
+                text.len()
+            };
+            if at == end && !text.is_empty() {
+                continue;
+            }
+            Insert::emit(&mut inserts, index, &mut html);
+            html.enter(run.path);
+            match self.paths.leaf(run.path) {
+                // The painted marker is a plain-text run; HTML lists already
+                // supply their own marker or checkbox.
+                Some(Element::Item(..)) => continue,
+                Some(Element::Pre(_)) => {
+                    html.verbatim(&text[at..end]);
+                    continue;
+                }
+                _ => {}
+            }
+            for &(a, b, style) in &run.styles {
+                if b <= at {
+                    continue;
+                }
+                if a >= end {
+                    break;
+                }
+                if at < a {
+                    html.inline(&text[at..a], Marks::default(), None);
+                }
+                let marks = Marks {
+                    bold: style.bold,
+                    italic: style.italic,
+                    code: style.code,
+                    strike: style.strike,
+                };
+                let href = style.link.map(|link| (link, self.links[link].as_str()));
+                html.inline(&text[a.max(at)..b.min(end)], marks, href);
+                at = b.min(end);
+            }
+            html.inline(&text[at..end], Marks::default(), None);
+        }
+        if whole {
+            Insert::emit(&mut inserts, self.runs.len(), &mut html);
+        }
+        Some(html.finish())
     }
 
     pub fn animate_scroll(&mut self, cx: &mut Cx, event: &Event, enabled: bool) -> bool {
@@ -1751,7 +1923,7 @@ impl MarkdownPreview {
                     self.clear_selection(cx);
                 }
                 // A linked image can be the entire document, with no selectable run.
-                if (was_drag || fe.device.is_touch() || self.runs.is_empty())
+                if (was_drag || fe.device.is_touch() || !self.has_selectable_text())
                     && fe.is_over
                     && self.ordered_selection().is_none()
                     && let Some(href) = self.link_at(fe.abs)
@@ -1763,9 +1935,10 @@ impl MarkdownPreview {
                 self.touch_scroll.reset();
                 self.scroll_y += fe.scroll.y;
             }
-            Hit::TextCopy(ce) => {
+            Hit::TextCopy(ce) | Hit::TextCut(ce) => {
                 if let Some(text) = self.selected_text() {
                     *ce.response.borrow_mut() = Some(text);
+                    *ce.html_response.borrow_mut() = self.selected_html();
                 }
             }
             Hit::KeyDown(ke)
@@ -1774,7 +1947,8 @@ impl MarkdownPreview {
                     Some(TextEditShortcut::SelectAll)
                 ) =>
             {
-                if let Some(last) = self.runs.len().checked_sub(1) {
+                if self.has_selectable_text() {
+                    let last = self.runs.len() - 1;
                     self.drag.finish(cx);
                     self.selection = Some(((0, 0), (last, self.runs[last].laid.text.len())));
                     self.touch_selection = TextInteraction::is_mobile();
@@ -1949,14 +2123,14 @@ mod tests {
                 && inline.images[0].1.src == "img.png"
                 && inline.images[0].1.alt == "alt"));
         assert!(matches!(&blocks[2], Block::List { items, .. } if items[0].task == Some(true)));
-        assert!(matches!(&blocks[3], Block::Code(code) if code == "code"));
+        assert!(matches!(&blocks[3], Block::Code { text, .. } if text == "code"));
         assert_eq!(links, vec!["a.md".to_owned()]);
     }
 
     #[test]
     fn fenced_code_retains_authored_trailing_blank_lines() {
         let (blocks, _) = parse("```\nline\n\n\n```\n");
-        assert!(matches!(&blocks[0], Block::Code(code) if code == "line\n\n"));
+        assert!(matches!(&blocks[0], Block::Code { text, .. } if text == "line\n\n"));
     }
 
     #[test]
@@ -2216,16 +2390,161 @@ mod tests {
         panel.hit(select_all(false));
         let caps = panel.preview.text_actions();
         assert!(caps.copy && caps.select_all && !caps.cut && !caps.paste);
-        let response = Rc::default();
-        panel.hit(Hit::TextCopy(TextClipboardEvent {
-            response: Rc::clone(&response),
-        }));
-        assert_eq!(response.borrow().as_deref(), Some("한글 guide\ncode"));
+        let clip = TextClipboardEvent::default();
+        panel.hit(Hit::TextCopy(clip.clone()));
+        assert_eq!(clip.response.borrow().as_deref(), Some("한글 guide\ncode"));
+        let html = clip.html_response.take().unwrap();
+        assert!(html.starts_with("<p>한글 <a href=\"guide.md\">guide</a></p><p><code style="));
+        assert!(html.ends_with(">code</code></p>"));
         panel.hit(Hit::KeyDown(KeyEvent {
             key_code: KeyCode::Escape,
             ..Default::default()
         }));
         assert!(panel.preview.selected_text().is_none());
+    }
+
+    #[test]
+    fn copy_keeps_link_boundaries_and_original_list_number() {
+        let mut panel =
+            Panel::document("3. first\n4. [**bold** and *italic*](guide.md)[more](guide.md)");
+        panel.preview.selection = Some(((3, 1), (3, 18)));
+        let html = panel.preview.selected_html().unwrap();
+        assert!(html.contains("<li value=\"4\"><p><a href=\"guide.md\"><strong>old</strong> and <em>italic</em></a><a href=\"guide.md\">mor</a>"), "{html}");
+    }
+
+    #[test]
+    fn copy_does_not_capture_images_at_untouched_document_edges() {
+        let mut panel =
+            Panel::document("![front](https://example.org/a)text![back](https://example.org/b)");
+        for (start, end) in [(0, 2), (2, 4)] {
+            panel.preview.selection = Some(((0, start), (0, end)));
+            let html = panel.preview.selected_html().unwrap();
+            assert!(!html.contains("<img "), "{html}");
+        }
+        panel.preview.selection = Some(((0, 0), (0, 4)));
+        assert_eq!(
+            panel
+                .preview
+                .selected_html()
+                .unwrap()
+                .matches("<img ")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn image_only_table_does_not_capture_a_link_click_as_text() {
+        let mut panel = Panel::document("| [![one](a.png)](guide.md) |\n| --- |");
+        assert!(!panel.preview.text_actions().select_all);
+        let at = panel.preview.origin
+            + panel
+                .preview
+                .items
+                .iter()
+                .find_map(|(_, _, item)| match item {
+                    Item::Image { rect, .. } => Some(rect.center()),
+                    _ => None,
+                })
+                .unwrap();
+        let Hit::FingerDown(mut down) = touch_down(at, 0.0, 1) else {
+            unreachable!()
+        };
+        let Hit::FingerUp(mut up) = touch_up(at, at, 0.1) else {
+            unreachable!()
+        };
+        down.device = DigitDevice::Mouse {
+            button: MouseButton::PRIMARY,
+        };
+        up.device = down.device.clone();
+        up.tap_cancelled = false;
+        panel.hit(Hit::FingerDown(down));
+        let action = panel
+            .preview
+            .handle_hit(&mut panel.cx, panel.area, &Hit::FingerUp(up));
+        assert!(matches!(action, PreviewEvent::Link(href) if href == "guide.md"));
+    }
+
+    #[test]
+    fn selection_handles_use_real_text_while_tsv_keeps_empty_cells() {
+        let mut panel = Panel::document("| | Name |\n| --- | --- |\n| a![alt](x.png)b | |");
+        let preview = &mut panel.preview;
+        preview.selection = Some(((0, 0), (4, 0)));
+        assert_eq!(preview.selected_text().unwrap(), "\tName\n\"a\nb\"\t");
+        assert!(preview.caret_rect((0, 0), true).is_some());
+        assert_eq!(
+            preview.caret_rect((0, 0), true),
+            preview.caret_rect((1, 0), true)
+        );
+        assert!(preview.caret_rect((4, 0), false).is_some());
+        assert_eq!(
+            preview.caret_rect((4, 0), false),
+            preview.caret_rect((3, 1), false)
+        );
+    }
+
+    #[test]
+    fn read_only_copy_and_cut_offer_tabular_text_and_clipped_html() {
+        let mut panel = Panel::document(
+            "| Name | Description | Count |\n| :--- | --- | ---: |\n| **alpha** | | 12 |\n| beta | *more* | 34 |",
+        );
+        panel.preview.selection = Some(((0, 0), (8, 2)));
+        let clip = TextClipboardEvent::default();
+        panel.hit(Hit::TextCopy(clip.clone()));
+        assert_eq!(
+            clip.response.take().unwrap(),
+            "Name\tDescription\tCount\nalpha\t\t12\nbeta\tmore\t34"
+        );
+        let html = clip.html_response.take().unwrap();
+        assert!(html.contains("<thead><tr><th ") && html.contains("<em>more</em>"));
+        panel.preview.selection = Some(((5, 1), (3, 1)));
+        panel.hit(Hit::TextCut(clip.clone()));
+        assert_eq!(clip.response.take().unwrap(), "lpha\t\t1");
+        let html = clip.html_response.take().unwrap();
+        assert!(html.starts_with("<table style=\"border-collapse:collapse\"><tbody><tr>"));
+        assert_eq!(html.matches("<td ").count(), 3);
+        assert!(html.contains("text-align:left\"><strong>lpha</strong>"));
+        assert!(html.ends_with("text-align:right\">1</td></tr></tbody></table>"));
+    }
+
+    #[test]
+    fn spanning_copy_includes_non_text_content_without_changing_text_offsets() {
+        let mut panel = Panel::document(
+            "before [![a & b](https://example.org/x)](guide.md) after\n\n---\n\nend",
+        );
+        panel.preview.selection = Some(((0, 0), (2, 3)));
+        assert_eq!(
+            panel.preview.selected_text().unwrap(),
+            "before \n after\nend"
+        );
+        let html = panel.preview.selected_html().unwrap();
+        assert!(html.contains("before <a href=\"guide.md\"><img src=\"https://example.org/x\" alt=\"a &amp; b\"></a> after"));
+        assert!(html.contains("<hr>"));
+        panel.preview.selection = Some(((1, 1), (1, 5)));
+        assert_eq!(panel.preview.selected_html().unwrap(), "<p>afte</p>");
+    }
+
+    #[test]
+    fn copy_keeps_front_matter_lists_and_verbatim_code() {
+        let mut panel = Panel::document(
+            "---\ntitle: Sample\n---\n## Title\n\n- [x] **done**\n\n```rust\nlet x = 1 < 2;\nnext\n```",
+        );
+        let last = panel.preview.runs.len() - 1;
+        panel.preview.selection = Some(((0, 0), (last, panel.preview.runs[last].laid.text.len())));
+        assert_eq!(
+            panel.preview.selected_text().unwrap(),
+            "title\tSample\nTitle\n☑\ndone\nlet x = 1 < 2;\nnext"
+        );
+        let html = panel.preview.selected_html().unwrap();
+        assert!(
+            html.contains(
+                "</table><h2>Title</h2><ul><li><input type=\"checkbox\" disabled checked>"
+            )
+        );
+        assert!(!html.contains('☑'));
+        assert!(
+            html.ends_with("<code class=\"language-rust\">let x = 1 &lt; 2;\nnext</code></pre>")
+        );
     }
 
     #[test]

@@ -444,7 +444,7 @@ impl Cx {
                     self.os.http_requests.cancel_http_request(request_id);
                 },
                 CxOsOp::CopyToClipboard(content) => {
-                    with_ios_app(|app| app.copy_to_clipboard(&content));
+                    IosApp::copy_to_clipboard(content);
                 }
                 CxOsOp::SetCursor(_)=>{
                     // no need

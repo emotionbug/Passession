@@ -23,6 +23,10 @@ pub fn copy_text(text: String) -> Option<PlatformRequestId> {
     handle().map(|h| h.copy_text(text))
 }
 
+pub fn copy_html(text: String, html: String) -> Option<PlatformRequestId> {
+    handle().map(|h| h.copy_html(text, html))
+}
+
 /// Opens the system settings screen where `target` is turned on (completes `Err` where the
 /// OS has none).
 pub fn open_permission_settings(target: PermissionSettings) -> Option<PlatformRequestId> {

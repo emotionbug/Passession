@@ -517,8 +517,8 @@ impl App<'_> {
                 // Toplevel placement is exclusively compositor policy.
                 CxOsOp::RepositionWindow(..) => {}
                 CxOsOp::SetCursor(cursor) => self.cursor = cursor,
-                CxOsOp::CopyToClipboard(text) => {
-                    if let Err(error) = data::copy_text(text) {
+                CxOsOp::CopyToClipboard(content) => {
+                    if let Err(error) = data::copy_text(content) {
                         crate::warning!("Wayland copy: {error}");
                     }
                 }

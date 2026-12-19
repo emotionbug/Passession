@@ -1030,13 +1030,39 @@ pub unsafe fn to_java_show_keyboard(visible: bool) {
     ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "showKeyboard", "(Z)V", visible as i32);
 }
 
-pub unsafe fn to_java_copy_to_clipboard(content: String) {
+pub unsafe fn to_java_copy_to_clipboard(content: crate::ClipboardContent) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
-    let utf16: Vec<u16> = content.encode_utf16().collect();
-    let content = ((**env).v1_6.NewString)(env, utf16.as_ptr(), utf16.len() as i32);
-    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "copyToClipboard", "(Ljava/lang/String;)V", content);
-    ((**env).v1_6.DeleteLocalRef)(env, content);
+    let java_string = |value: &str| {
+        let utf16: Vec<u16> = value.encode_utf16().collect();
+        ((**env).v1_6.NewString)(env, utf16.as_ptr(), utf16.len() as i32)
+    };
+    // The render thread stays attached, so a pending exception would poison
+    // unrelated subsequent JNI calls rather than unwind to a Java caller.
+    let clear_exception = || {
+        let pending = ((**env).v1_6.ExceptionCheck)(env);
+        if pending {
+            ((**env).v1_6.ExceptionDescribe)(env);
+            ((**env).v1_6.ExceptionClear)(env);
+        }
+        pending
+    };
+    let text = java_string(&content.text);
+    if clear_exception() || text.is_null() {
+        crate::error!("Cannot allocate Android clipboard text");
+        return;
+    }
+    let mut html = content.android_html().map_or(std::ptr::null_mut(), java_string);
+    if clear_exception() {
+        html = std::ptr::null_mut();
+    }
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "copyToClipboard",
+        "(Ljava/lang/String;Ljava/lang/String;)V", text, html);
+    if clear_exception() {
+        crate::error!("Cannot write to the Android clipboard");
+    }
+    ((**env).v1_6.DeleteLocalRef)(env, text);
+    if !html.is_null() { ((**env).v1_6.DeleteLocalRef)(env, html); }
 }
 
 macro_rules! call_network {

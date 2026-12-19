@@ -777,7 +777,45 @@ mod outside_text_selection_tests {
     }
 
     #[test]
-    fn edit_menu_preserves_focus_and_rejects_delayed_paste_after_owner_change() {
+    fn clipboard_utf8_limit_includes_charset_and_preserves_plain_text() {
+        let content = || crate::ClipboardContent { text: "선택".into(), html: Some("<b>선택</b>".into()) };
+        let encoded = r#"<meta charset="utf-8"><b>선택</b>"#;
+        assert_eq!(content().into_utf8(encoded.len()).1.as_deref(), Some(encoded.as_bytes()));
+        assert_eq!(content().into_utf8(encoded.len() - 1), ("선택".into(), None));
+    }
+
+    #[test]
+    fn clipboard_android_limit_counts_both_representations_in_utf16() {
+        let mut content = crate::ClipboardContent {
+            text: "한".repeat(180_000), html: Some("한".repeat(180_000)),
+        };
+        assert!(content.android_html().is_some());
+        content.html = Some("a".repeat(400_000));
+        assert!(content.android_html().is_none());
+    }
+    #[test]
+    fn clipboard_cf_html_offsets_span_utf8_bytes_and_exclude_nul() {
+        let fragment = "<strong>선택 &amp; café</strong>";
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.copy_html_to_clipboard("선택 & café", fragment);
+        let Some(crate::CxOsOp::CopyToClipboard(content)) = cx.platform_ops.pop() else { panic!() };
+        let payload = content.cf_html().unwrap();
+        let mut lines = payload.split("\r\n");
+        assert_eq!(lines.next(), Some("Version:0.9"));
+        let [html_start, html_end, start, end] = ["StartHTML:", "EndHTML:", "StartFragment:", "EndFragment:"].map(|key| {
+            lines.next().unwrap().strip_prefix(key).unwrap().parse::<usize>().unwrap()
+        });
+        assert_eq!(&payload[html_start..start], "<html><body><!--StartFragment-->");
+        assert_eq!(&payload[start..end], fragment);
+        assert_eq!(&payload[end..html_end], "<!--EndFragment--></body></html>");
+        assert_eq!(&payload[html_end..], "\0");
+        cx.copy_to_clipboard("plain");
+        assert!(matches!(cx.platform_ops.pop(), Some(crate::CxOsOp::CopyToClipboard(c))
+            if c.text == "plain" && c.cf_html().is_none()));
+    }
+
+    #[test]
+    fn clipboard_menu_preserves_focus_and_rejects_delayed_paste_after_owner_change() {
         use crate::event::{KeyCode, KeyEvent, TextActionCapabilities};
         let copied = Rc::new(Cell::new(0));
         let count = copied.clone();
@@ -785,6 +823,7 @@ mod outside_text_selection_tests {
             if let Event::TextCopy(copy) = event {
                 count.set(count.get() + 1);
                 *copy.response.borrow_mut() = Some("선택".to_string());
+                *copy.html_response.borrow_mut() = Some("<strong>선택</strong>".to_string());
             }
         }));
         let handle = WindowHandle::new(&mut cx);
@@ -804,7 +843,8 @@ mod outside_text_selection_tests {
         assert_eq!(copied.get(), 1);
         assert!(cx.has_key_focus(owner));
         assert!(!cx.text_actions_active(owner));
-        assert!(cx.platform_ops.iter().any(|op| matches!(op, crate::cx_api::CxOsOp::CopyToClipboard(s) if s == "선택")));
+        assert!(cx.platform_ops.iter().any(|op| matches!(op, crate::CxOsOp::CopyToClipboard(s)
+            if s.text == "선택" && s.html.as_deref() == Some("<strong>선택</strong>"))));
 
         let paste = |cx: &mut Cx| {
             cx.show_text_context_menu(owner, at, TextActionCapabilities { paste: true, ..Default::default() });

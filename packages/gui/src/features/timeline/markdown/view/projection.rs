@@ -12,6 +12,8 @@ struct Position {
     counter: usize,
     seen: usize,
     first_run: usize,
+    first_insert: usize,
+    path_position: (usize, usize),
     nested: Option<Box<Nested>>,
 }
 
@@ -74,7 +76,10 @@ impl Projection {
     fn extend_from(&mut self, measured: PrefixMeasurement) {
         let n = self.blocks.partition_point(|p| p.chunk < measured.chunks);
         if let Some(first) = self.blocks.get(n) {
-            Rc::make_mut(&mut self.runs).truncate(first.first_run);
+            let runs = Rc::make_mut(&mut self.runs);
+            runs.truncate(first.first_run);
+            runs.inserts.truncate(first.first_insert);
+            runs.paths.truncate(first.path_position);
             self.blocks.truncate(n);
             self.diagrams.retain(|&i| i < n);
         }
@@ -227,6 +232,8 @@ impl DocumentLayout {
                     counter: projection.counter,
                     seen: projection.seen,
                     first_run: d.canvas.runs.len(),
+                    first_insert: d.canvas.runs.inserts.len(),
+                    path_position: d.canvas.runs.paths.position(),
                     nested: None,
                 };
                 d.state.markdown_paragraphs.diagram = false;

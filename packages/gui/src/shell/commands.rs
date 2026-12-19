@@ -2019,6 +2019,12 @@ pub fn apply_effect(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, eff
             let message = label.unwrap_or_else(|| tr("common.states.copied"));
             toast(shell, cx, message, false);
         }
+        UiEffect::CopyHtml { text, html } => {
+            if platform::copy_html(text.clone(), html.clone()).is_none() {
+                cx.copy_html_to_clipboard(&text, &html);
+            }
+            toast(shell, cx, tr("common.states.copied"), false);
+        }
         UiEffect::OpenHostDialog => host_dialog::open_flow(shell, cx, None, None),
         UiEffect::OpenHostConnectionDialog { connection } => {
             host_dialog::open_flow(shell, cx, None, Some(connection))

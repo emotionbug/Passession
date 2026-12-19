@@ -2403,12 +2403,11 @@ fn footer(
                 if hovered { p.foreground } else { p.muted },
             );
             if !d.dry() {
-                let text = d.state.response_copy.text(response);
                 d.canvas.add_hit(
                     r,
-                    HitTarget::Copy {
+                    HitTarget::CopyResponse {
                         key: copy_key,
-                        text,
+                        response: d.state.response_copy.payload(response),
                     },
                 );
             }

@@ -1,6 +1,7 @@
 // Starts the Passession web client: instantiates `app.wasm` (wasm32-wasip1) with Makepad's
 // `env` bridge, a browser WASI preview1 and the `psess` imports of `packages/browser/src/lib.rs`
 // (both files change together), then hands the instance to Makepad's WebGL front end.
+import {writeClipboard} from "./makepad_platform/web.js";
 import {WasmWebGL} from "./makepad_platform/web_gl.js";
 import {init_env} from "./makepad_wasm_bridge/wasm_bridge.js";
 
@@ -415,8 +416,8 @@ const psess = {
         fetches.delete(id);
         controller?.abort();
     },
-    clipboard_write(ptr, len) {
-        navigator.clipboard?.writeText(text(ptr, len)).catch((error) => console.warn("Clipboard write refused", error));
+    clipboard_write(ptr, len, htmlPtr, htmlLen) {
+        writeClipboard(text(ptr, len), htmlPtr ? text(htmlPtr, htmlLen) : undefined);
     },
     open_url(ptr, len) {
         window.open(text(ptr, len), "_blank", "noopener");

@@ -4,8 +4,8 @@ use objc2::{
     rc::{Retained, autoreleasepool},
 };
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeHTML,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
 };
 use objc2_foundation::{NSData, NSDictionary, NSString};
 use std::sync::Mutex;
@@ -28,10 +28,17 @@ fn with_pasteboard<T>(
     })
 }
 
-pub(super) fn copy_text(text: String) -> Result<(), PlatformError> {
+pub(super) fn copy_text(content: super::ClipboardContent) -> Result<(), PlatformError> {
     with_pasteboard(|board| {
+        let (text, html) = content.into_utf8(usize::MAX);
         let string = NSString::from_str(&text);
         board.clearContents();
+        if let Some(html) = html {
+            let data = NSData::with_bytes(&html);
+            if !board.setData_forType(Some(&data), unsafe { NSPasteboardTypeHTML }) {
+                return Err(PlatformError::native("Failed to write clipboard HTML."));
+            }
+        }
         if !board.setString_forType(&string, unsafe { NSPasteboardTypeString }) {
             return Err(PlatformError::native("Failed to write clipboard text."));
         }

@@ -15,6 +15,7 @@ pub mod layer;
 pub mod overlay;
 pub mod paint;
 pub mod provider_icon;
+pub(crate) mod rich_copy;
 pub mod state_delta;
 pub(crate) mod svg;
 pub mod transition;
@@ -628,6 +629,10 @@ pub enum UiEffect {
     CopyText {
         text: String,
         toast: Option<String>,
+    },
+    CopyHtml {
+        text: String,
+        html: String,
     },
     OpenHostDialog,
     /// Host dialog seeded with a connection: an existing one edits it, a fresh id adds one to that host.
