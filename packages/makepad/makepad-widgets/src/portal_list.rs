@@ -466,9 +466,7 @@ impl PortalList {
                     viewport.size.index(vi),
                     |item| (item.index, item.shift, item.size.index(vi)),
                 );
-                if !self.scroll_bar.animator_in_state(cx, id!(hover.pressed)){
-                    self.update_scroll_bar(cx);
-                }
+                self.update_scroll_bar(cx);
             }
         }
         else {
@@ -742,7 +740,7 @@ impl PortalList {
                     
                     if !did_draw || pos + rect.size.index(vi) > viewport.size.index(vi) {
                         // lets scan upwards
-                        if self.first_id>0 && !is_down_again {
+                        if self.first_id > self.range_start && !is_down_again {
                             self.draw_state.set(ListDrawState::Up {
                                 index: self.first_id - 1,
                                 pos: self.first_scroll,
@@ -987,19 +985,39 @@ impl PortalList {
         }
     }
     
+    // An empty range parks the anchor at its start until rows arrive.
+    fn last_id(&self) -> usize {
+        self.range_end.saturating_sub(1).max(self.range_start)
+    }
+
     pub fn set_item_range(&mut self, cx: &mut Cx, range_start: usize, range_end: usize) {
-        self.range_start = range_start;
-        if self.range_end != range_end {
-            self.range_end = range_end;
-            if self.tail_range{
-                self.first_id = self.range_end.max(1) - 1;
-                self.first_scroll = 0.0;
-            }
-            self.update_scroll_bar(cx);
+        if self.range_start == range_start && self.range_end == range_end {
+            return;
         }
+        // Callers can install a remapped reader anchor before publishing the new range.
+        let parked = self.range_start == self.range_end
+            && (self.first_id, self.first_scroll) == (self.range_start, 0.0);
+        self.range_start = range_start;
+        self.range_end = range_end;
+        if self.tail_range {
+            self.first_id = self.last_id();
+            self.first_scroll = 0.0;
+        } else if parked || self.first_id < range_start {
+            self.first_id = range_start;
+            self.first_scroll = 0.0;
+        } else if self.first_id >= range_end {
+            self.first_id = self.last_id();
+            self.first_scroll = 0.0;
+        }
+        self.update_scroll_bar(cx);
     }
     
     pub fn update_scroll_bar(&mut self, cx: &mut Cx) {
+        // During a drag the thumb owns its position. Syncing an estimated row
+        // back to it can clamp it to the end before the final move arrives.
+        if self.scroll_bar.is_area_captured(cx) {
+            return;
+        }
         let scroll_pos = ((self.first_id - self.range_start) as f64 / ((self.range_end - self.range_start).max(self.view_window + 1) - self.view_window) as f64) * self.scroll_bar.get_scroll_view_total();
         // move the scrollbar to the right 'top' position
         self.scroll_bar.set_scroll_pos_no_action(cx, scroll_pos);
@@ -1219,15 +1237,14 @@ impl Widget for PortalList {
         if let Some((scroll_to, at_end)) = scroll_to {
             self.touch_scroll.reset();
             self.scroll_state = ScrollState::Stopped;
-            if at_end && self.auto_tail{
-                self.first_id = self.range_end.max(1) - 1;
-                self.first_scroll = 0.0;
-                self.tail_range = true;
+            self.tail_range = at_end && self.auto_tail;
+            self.first_id = if self.tail_range {
+                // An estimated window can end before a tall final row is measured.
+                self.last_id()
             } else {
-                self.tail_range = false;
-            }
-
-            self.first_id = ((scroll_to / self.scroll_bar.get_scroll_view_visible()) * self.view_window as f64) as usize;
+                let offset = ((scroll_to / self.scroll_bar.get_scroll_view_visible()) * self.view_window as f64) as usize;
+                self.range_start.saturating_add(offset).min(self.last_id())
+            };
             self.first_scroll = 0.0;
             cx.widget_action(uid, &scope.path, PortalListAction::Scroll);
             self.was_scrolling = false;
@@ -1322,14 +1339,14 @@ impl Widget for PortalList {
                 
                 Hit::KeyDown(ke) => match ke.key_code {
                     KeyCode::Home => {
-                        self.first_id = 0;
+                        self.first_id = self.range_start;
                         self.first_scroll = 0.0;
                         self.tail_range = false;
                         self.update_scroll_bar(cx);
                         self.area.redraw(cx);
                     },
                     KeyCode::End => {
-                        self.first_id = self.range_end.max(1) - 1;
+                        self.first_id = self.last_id();
                         self.first_scroll = 0.0;
                         if self.auto_tail {
                             self.tail_range = true;
@@ -1338,27 +1355,21 @@ impl Widget for PortalList {
                         self.area.redraw(cx);
                     },
                     KeyCode::PageUp => {
-                        self.first_id = self.first_id.max(self.view_window) - self.view_window;
+                        self.first_id = self.first_id.saturating_sub(self.view_window).max(self.range_start);
                         self.first_scroll = 0.0;
                         self.tail_range = false;
                         self.update_scroll_bar(cx);
                         self.area.redraw(cx);
                     },
                     KeyCode::PageDown => {
-                        self.first_id += self.view_window;
+                        self.first_id = self.first_id.saturating_add(self.view_window).min(self.last_id());
                         self.first_scroll = 0.0;
-                        if self.first_id >= self.range_end.max(1) {
-                            self.first_id = self.range_end.max(1) - 1;
-                        }
                         self.detect_tail_in_draw = true;
                         self.update_scroll_bar(cx);
                         self.area.redraw(cx);
                     },
                     KeyCode::ArrowDown => {
-                        self.first_id += 1;
-                        if self.first_id >= self.range_end.max(1) {
-                            self.first_id = self.range_end.max(1) - 1;
-                        }
+                        self.first_id = self.first_id.saturating_add(1).min(self.last_id());
                         self.detect_tail_in_draw = true;
                         self.first_scroll = 0.0;
                         self.update_scroll_bar(cx);
@@ -1871,7 +1882,113 @@ mod item_event_tests {
 
 #[cfg(test)]
 mod scroll_anchor_tests {
-    use super::{end_overflow, final_alignment, fitting_shift, measured_scroll_anchor, rows_fit};
+    use super::*;
+
+    #[test]
+    fn filtering_keeps_valid_reader_offsets_and_discards_removed_ones() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = PortalList::new(&mut cx);
+        list.set_item_range(&mut cx, 0, 100);
+        list.first_id = 70;
+        list.first_scroll = -27.0;
+        list.set_item_range(&mut cx, 0, 71);
+        assert_eq!((list.first_id, list.first_scroll), (70, -27.0));
+        list.set_item_range(&mut cx, 0, 70);
+        assert_eq!((list.first_id, list.first_scroll), (69, 0.0));
+
+        // The picker's no-match state is a single row.
+        list.first_scroll = -15.0;
+        list.set_item_range(&mut cx, 0, 1);
+        assert_eq!((list.first_id, list.first_scroll), (0, 0.0));
+        list.first_scroll = -8.0;
+        list.set_item_range(&mut cx, 0, 0);
+        list.set_item_range(&mut cx, 0, 100);
+        assert_eq!((list.first_id, list.first_scroll), (0, 0.0));
+    }
+
+    #[test]
+    fn moving_range_start_and_repopulating_an_empty_range_rebase_the_anchor() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = PortalList::new(&mut cx);
+        list.set_item_range(&mut cx, 10, 40);
+        list.first_scroll = -18.0;
+        list.set_item_range(&mut cx, 20, 40);
+        assert_eq!((list.first_id, list.first_scroll), (20, 0.0));
+        list.set_item_range(&mut cx, 40, 40);
+        assert_eq!((list.first_id, list.first_scroll), (40, 0.0));
+        list.set_item_range(&mut cx, 25, 60);
+        assert_eq!((list.first_id, list.first_scroll), (25, 0.0));
+
+        list.tail_range = true;
+        list.set_item_range(&mut cx, 25, 25);
+        assert_eq!((list.first_id, list.first_scroll), (25, 0.0));
+        list.set_item_range(&mut cx, 25, 60);
+        assert_eq!((list.first_id, list.first_scroll), (59, 0.0));
+    }
+
+    #[test]
+    fn dragging_to_bottom_measures_the_last_row_even_after_short_rows() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::live_design(&mut cx);
+        PortalList::register_main_module(&mut cx);
+        cx.live_expand();
+        let mut list = PortalList::new_local(&mut cx);
+        list.auto_tail = true;
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(300.0, 300.0));
+        let mut layer = DrawList2d::new(&mut cx);
+        let mut paint = |cx: &mut Cx, list: &mut PortalList| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            draw.begin_pass(&pass, Some(1.0));
+            layer.begin_always(&mut draw);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass_sized_turtle(Layout::default());
+            let mut last_top = None;
+            while list.draw_walk(&mut cx, &mut Scope::empty(), Walk::fill()).is_step() {
+                list.set_item_range(&mut cx, 200, 300);
+                list.begin_measurement();
+                while let Some(index) = list.next_visible_item(&mut cx) {
+                    if index < 300 {
+                        cx.walk_turtle(Walk {
+                            height: Size::Fixed(if index < 295 { 20.0 } else { 600.0 }),
+                            ..Walk::fill()
+                        });
+                    }
+                }
+                while let Some((index, walk, viewport)) = list.next_final_item(&mut cx) {
+                    if index == 299 {
+                        last_top = Some(walk.abs_pos.unwrap().y - viewport.pos.y);
+                    }
+                }
+            }
+            cx.end_pass_sized_turtle();
+            layer.end(&mut cx);
+            cx.end_pass(&pass);
+            last_top
+        };
+
+        assert_eq!(paint(&mut cx, &mut list), None);
+        let window_id = WindowId(0, 0);
+        let button = MouseButton::PRIMARY;
+        cx.fingers.first_mouse_button = Some((button, window_id));
+        let mut scope = Scope::empty();
+        list.handle_event(&mut cx, &Event::MouseDown(MouseDownEvent {
+            abs: dvec2(290.0, 10.0), button, window_id, modifiers: Default::default(),
+            time: 1.0, handled: Default::default(),
+        }), &mut scope);
+        let drag = |y| Event::MouseMove(MouseMoveEvent {
+            abs: dvec2(290.0, y), window_id, modifiers: Default::default(),
+            time: 1.1, handled: Default::default(),
+        });
+        list.handle_event(&mut cx, &drag(245.0), &mut scope);
+        assert_eq!(paint(&mut cx, &mut list), None);
+        assert!(list.first_id > 200 && !list.is_at_end());
+        list.handle_event(&mut cx, &drag(295.0), &mut scope);
+        assert_eq!(paint(&mut cx, &mut list), Some(-300.0));
+        assert!(list.is_at_end());
+        assert_eq!(list.end_overflow(), Some(0.0));
+    }
 
     #[test]
     fn content_anchor_excludes_header_and_keeps_pending_drag_offset() {
