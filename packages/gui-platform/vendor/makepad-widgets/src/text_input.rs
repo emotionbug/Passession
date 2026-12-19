@@ -956,7 +956,9 @@ impl TextInput {
         if self.is_read_only != is_read_only {
             self.is_read_only = is_read_only;
             self.stop_blink(cx);
+            self.reveal_cursor = true;
             self.laidout_text = None;
+            self.previous_layout = None;
             self.draw_bg.redraw(cx);
         }
     }
@@ -982,6 +984,9 @@ impl TextInput {
     pub fn set_is_multiline(&mut self, cx: &mut Cx, is_multiline: bool) {
         if self.is_multiline != is_multiline {
             self.is_multiline = is_multiline;
+            self.reveal_cursor = true;
+            self.laidout_text = None;
+            self.previous_layout = None;
             self.draw_bg.redraw(cx);
         }
     }
@@ -1302,6 +1307,25 @@ impl TextInput {
         }
     }
 
+    // Selectable read-only paragraphs share TextInput but have no Return key.
+    fn single_line_field(&self) -> bool {
+        !self.is_multiline && !self.is_read_only
+    }
+
+    fn wrap_text(&self) -> bool {
+        self.layout.flow == Flow::RightWrap && !self.single_line_field()
+    }
+
+    // Preserve programmatic source and byte offsets if a multiline value is
+    // temporarily displayed in a single-line field (e.g. before reconfiguration).
+    fn display_lines(text: &str, single_line: bool) -> std::borrow::Cow<'_, str> {
+        if single_line && text.contains(['\n', '\r']) {
+            text.replace(['\n', '\r'], " ").into()
+        } else {
+            text.into()
+        }
+    }
+
     fn layout_text(&mut self, cx: &mut Cx2d) {
         let turtle_rect = cx.turtle().padded_rect();
         let max_width_in_lpxs = if !turtle_rect.size.x.is_nan() {
@@ -1309,8 +1333,7 @@ impl TextInput {
         } else {
             None
         };
-        let wrap = cx.turtle().layout().flow == Flow::RightWrap;
-        self.update_text_layout(cx, max_width_in_lpxs, wrap);
+        self.update_text_layout(cx, max_width_in_lpxs, self.wrap_text());
     }
 
     fn update_text_layout(&mut self, cx: &mut Cx, max_width_in_lpxs: Option<f32>, wrap: bool) {
@@ -1340,20 +1363,21 @@ impl TextInput {
     // the new text with the last viewport instead of using stale rows or dropping keys.
     fn ensure_text_layout(&mut self, cx: &mut Cx) -> Result<(), ()> {
         let metrics = self.layout_metrics.as_ref().ok_or(())?;
-        self.update_text_layout(cx, metrics.max_width, metrics.wrap);
+        self.update_text_layout(cx, metrics.max_width, self.wrap_text());
         Ok(())
     }
 
     /// Measures with the editor's font, alignment and wrapping. Width is in
     /// viewport logical pixels; returned layout coordinates precede font_scale.
     pub fn text_layout(&self, cx: &mut Cx, text: &str, width: Option<f32>) -> Rc<LaidoutText> {
-        self.layout_display_text(cx, text, width, self.layout.flow == Flow::RightWrap)
+        let display = Self::display_lines(text, self.single_line_field());
+        self.layout_display_text(cx, &display, width, self.wrap_text())
     }
 
     /// The current editor layout shared by measurement, navigation and painting.
     /// Refreshes the existing cache without changing text, selection or IME state.
     pub fn retained_text_layout(&mut self, cx: &mut Cx, width: Option<f32>) -> Rc<LaidoutText> {
-        self.update_text_layout(cx, width, self.layout.flow == Flow::RightWrap);
+        self.update_text_layout(cx, width, self.wrap_text());
         self.laidout_text.as_ref().expect("updated text layout").clone()
     }
 
@@ -1384,8 +1408,9 @@ impl TextInput {
         } else {
             &self.text
         };
+        let display = Self::display_lines(text, self.single_line_field());
         self.laidout_text = Some(self.draw_text.layout_editor(
-            cx, text, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
+            cx, &display, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
         ));
     }
 
@@ -1447,9 +1472,12 @@ impl TextInput {
         // advances are selectable source, not horizontal scroll extent: revealing
         // them would shift every wrapped row and clip its first visible glyph.
         let wrap = self.layout_metrics.as_ref().is_some_and(|metrics| metrics.wrap);
+        // The caret straddles the end of the last glyph. Include its right
+        // half so the trailing device pixel is not clipped when scrolled.
+        let end = content.x + self.draw_text.font_scale as f64;
         self.text_scroll_max = dvec2(
-            if wrap { 0.0 } else { (content.x - viewport.x).max(0.0) },
-            (content.y - viewport.y).max(0.0),
+            if wrap { 0.0 } else { (end - viewport.x).max(0.0) },
+            if self.single_line_field() { 0.0 } else { (content.y - viewport.y).max(0.0) },
         );
         self.text_scroll.x = self.text_scroll.x.clamp(0.0, self.text_scroll_max.x);
         self.text_scroll.y = self.text_scroll.y.clamp(0.0, self.text_scroll_max.y);
@@ -1723,6 +1751,13 @@ impl TextInput {
         }
         if self.is_numeric_only {
             input = self.filter_input(&input, false);
+        } else if self.single_line_field() && input.contains(['\r', '\n']) {
+            // Clipboard CRLF is one separator, unlike a native IME edit
+            // whose selection still indexes the original replacement.
+            if input.contains("\r\n") {
+                input = input.replace("\r\n", "\n");
+            }
+            input = input.replace(['\r', '\n'], " ");
         }
         if input.is_empty() {
             return false;
@@ -1777,6 +1812,9 @@ impl TextInput {
                     char => char.is_ascii_digit(),
                 }
             }).collect()
+        } else if !is_set_text && self.single_line_field() {
+            // IME selection offsets refer to the unfiltered replacement.
+            input.replace(['\n', '\r'], " ")
         } else {
             input.to_string()
         }
@@ -2751,6 +2789,7 @@ mod clipping_tests {
         input.draw_text.text_style.font_size = 12.0;
         input.draw_text.font_scale = 1.5;
         input.layout = Layout { flow: Flow::RightWrap, ..Layout::default() };
+        input.set_is_multiline(&mut cx, true);
         input.walk = Walk::fill_fit();
         let viewport = rect(42.0, 110.0, 120.0, 58.0);
         let pass = Pass::new(&mut cx);
@@ -2814,7 +2853,7 @@ mod clipping_tests {
         paint(&mut cx, &mut input, Layout::flow_down().with_align_y(1.0), Walk::fill_fit());
         assert_eq!(glyphs(&input), 256 * 5);
 
-        input.layout = Layout::flow_right();
+        input.set_is_multiline(&mut cx, false);
         input.draw_text.font_scale = 0.75;
         input.set_text(&mut cx, &"x".repeat(1024));
         input.set_cursor(&mut cx, cursor(1024), false);
@@ -2823,7 +2862,60 @@ mod clipping_tests {
         assert!(input.text_scroll.x > 0.0);
         assert!((input.draw_text.area().rect(&cx).pos.x + input.text_scroll.x - viewport.pos.x).abs() < 0.01);
         let caret = cx.get_ime_area_rect();
-        assert!((caret.pos.x + caret.size.x * 0.5 - (viewport.pos.x + 80.0)).abs() <= 0.5);
+        assert!((caret.pos.x + caret.size.x - (viewport.pos.x + 80.0)).abs() <= 0.5);
+        assert_eq!(input.laidout_text.as_ref().unwrap().rows.len(), 1);
+        native_key(&mut cx, &mut input, KeyCode::Home, KeyModifiers::default(), false);
+        paint(&mut cx, &mut input, Layout::flow_down(), Walk::fixed(80.0, 32.0));
+        assert_eq!(input.text_scroll.x, 0.0);
+        assert!(cx.get_ime_area_rect().pos.x < viewport.pos.x + 1.0);
+    }
+
+    #[test]
+    fn single_line_paste_scrolls_with_the_caret_and_read_only_paragraphs_reflow() {
+        for phrase in ["긴 한글 검색어 ", "a-long-branch-name/"] {
+            let (mut cx, mut input) = editor();
+            input.layout.flow = Flow::RightWrap;
+            let width = 76.0;
+            let text = phrase.repeat(8);
+            assert!(input.insert_text(&mut cx, text.clone(), true));
+            let hint = input.text_layout(&mut cx, &text, Some(width));
+            let layout = input.retained_text_layout(&mut cx, Some(width));
+            assert_eq!(layout.rows.len(), 1);
+            assert_eq!(layout.size_in_lpxs, hint.size_in_lpxs);
+            let content = dvec2(layout.size_in_lpxs.width as f64, layout.size_in_lpxs.height as f64);
+            let reveal = |input: &mut TextInput| {
+                input.update_text_scroll(dvec2(width as f64, 24.0), content, true);
+                let caret = input.caret_rect(input.cursor(), DVec2::default());
+                let center = caret.pos.x + caret.size.x * 0.5 - input.text_scroll.x;
+                assert!((0.0..=width as f64).contains(&center));
+                assert_eq!(input.text_scroll.y, 0.0);
+            };
+            reveal(&mut input);
+            assert!(input.text_scroll.x > 0.0);
+            for key in [KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+                for _ in text.chars() {
+                    native_key(&mut cx, &mut input, key, KeyModifiers::default(), false);
+                    reveal(&mut input);
+                }
+                if key == KeyCode::ArrowLeft {
+                    assert_eq!((input.cursor().index, input.text_scroll.x), (0, 0.0));
+                }
+            }
+            assert_eq!(input.cursor().index, text.len());
+            assert!(input.insert_text(&mut cx, "a\r\nb\nc".into(), true));
+            assert!(input.text_ref().ends_with("a b c"));
+            assert!(input.undo(&mut cx));
+            assert_eq!(input.text_ref(), text);
+            input.set_is_read_only(&mut cx, true);
+            assert!(input.retained_text_layout(&mut cx, Some(width)).rows.len() > 1);
+            input.set_is_read_only(&mut cx, false);
+            native_key(&mut cx, &mut input, KeyCode::Home, KeyModifiers::default(), false);
+            assert_eq!(input.cursor().index, 0);
+            input.set_is_multiline(&mut cx, true);
+            assert!(input.insert_text(&mut cx, "one\ntwo\n".into(), true));
+            assert!(input.text_ref().starts_with("one\ntwo\n"));
+            assert!(input.retained_text_layout(&mut cx, Some(width)).rows.len() > 3);
+        }
     }
 
     #[test]
@@ -2831,6 +2923,7 @@ mod clipping_tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         install_font(&mut cx);
         let mut input = TextInput::new(&mut cx);
+        input.set_is_multiline(&mut cx, true);
         input.draw_text.text_style.font_size = 12.0;
         input.draw_text.font_scale = 1.0;
         let text = "word   next";
@@ -3134,6 +3227,7 @@ mod keyboard_edit_tests {
     #[test]
     fn keyboard_viewport_resize_reveals_caret_without_resetting_draft_or_ime() {
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         let draft = "첫 번째 줄입니다\n두 번째 줄입니다\n세 번째 줄입니다\n마지막 줄입니다";
         input.set_text(&mut cx, draft);
         input.set_cursor(&mut cx, Cursor { index: draft.len(), prefer_next_row: false }, false);
@@ -3160,6 +3254,7 @@ mod keyboard_edit_tests {
     #[test]
     fn unchanged_editor_viewport_respects_manual_scroll_until_typing() {
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         input.set_text(&mut cx, "one\ntwo\nthree\nfour\nfive");
         input.set_cursor(&mut cx, Cursor { index: input.text.len(), prefer_next_row: false }, false);
         input.update_text_layout(&mut cx, Some(120.0), true);
@@ -3182,6 +3277,7 @@ mod keyboard_edit_tests {
     #[test]
     fn vertical_navigation_after_edit_uses_new_rows_before_paint() {
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         input.set_text(&mut cx, "ab\ncd");
         input.set_cursor(&mut cx, Cursor { index: 1, prefer_next_row: false }, false);
         input.create_or_extend_edit_group(EditKind::Other);
@@ -3203,6 +3299,7 @@ mod keyboard_edit_tests {
     #[test]
     fn multiline_edits_before_paint_reflow_with_current_viewport_and_undo_group() {
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         input.layout.flow = Flow::RightWrap;
         input.set_text(&mut cx, "head\nbody\ntrailing text");
         input.set_cursor(&mut cx, Cursor { index: 5, prefer_next_row: true }, false);
@@ -3227,6 +3324,7 @@ mod keyboard_edit_tests {
     #[test]
     fn scaled_editor_measurement_wrap_and_caret_hit_testing_agree() {
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         input.layout.flow = Flow::RightWrap;
         input.set_text(&mut cx, "ab cd ef gh ij kl");
         let unscaled = input.text_layout(&mut cx, &input.text, Some(40.0));
@@ -3322,6 +3420,7 @@ mod keyboard_edit_tests {
     fn native_line_document_selection_and_deletion() {
         for apple in [false, true] {
             let (mut cx, mut input) = editor();
+            input.set_is_multiline(&mut cx, true);
             input.set_text(&mut cx, "first\n한글 text\nlast");
             input.set_cursor(&mut cx, Cursor { index: "first\n한글".len(), prefer_next_row: false }, false);
             let line = KeyModifiers { logo: apple, ..Default::default() };
@@ -3340,6 +3439,7 @@ mod keyboard_edit_tests {
             assert_eq!(input.selected_text(), "first\n한글 text\nlast");
         }
         let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
         input.set_text(&mut cx, "first\n한글 text\nlast");
         input.set_cursor(&mut cx, Cursor { index: "first\n한글".len(), prefer_next_row: false }, false);
         let command = KeyModifiers { logo: true, ..Default::default() };

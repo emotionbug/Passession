@@ -131,6 +131,13 @@ navigation reuse those rows rather than shaping the same text again.
 `TextInput::text_ref` reads the editor text without cloning it; `text_layout`
 remains available for other text such as the placeholder.
 
+Single-line editable fields keep a single horizontal row for the hint, measurement,
+painting and pointer/keyboard navigation, even under `RightWrap`. Pasting line
+breaks inserts spaces. Wrapped multiline drafts and selectable read-only paragraphs
+retain their line breaks and do not scroll horizontally. Multiline edits can reuse
+rows on both sides of the changed paragraphs; a viewport, font or wrapping change
+invalidates that reuse.
+
 Cursor navigation and pointer placement rebuild an invalidated layout using the
 last viewport before resolving rows. Input events may arrive between an edit
 (including paste/undo/redo) and its paint; Arrow Down previously unwrapped the
