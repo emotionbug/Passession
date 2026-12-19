@@ -40,8 +40,8 @@ const ANDROID_NEWER_LIBRARIES: [(&str, u32); 5] = [
     ("libsync.so", 26),
 ];
 const ANDROID_NDK: &str = "28.2.13676358";
-const GRADLE_VERSION: &str = "9.9.0";
-const GRADLE_SHA256: &str = "0b00b0ffe07c4d4789c12d4935a44a7057d55774b7540bd4a3f76f336deb177a";
+const GRADLE_VERSION: &str = "9.9.4";
+const GRADLE_SHA256: &str = "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b";
 const UPDATE_REPOSITORY: &str = "emotionbug/Passession";
 pub(crate) const MACOS_MINIMUM: &str = "13.0";
 
