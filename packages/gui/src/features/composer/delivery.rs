@@ -165,7 +165,7 @@ impl ComposerService {
                 .keys()
                 .filter(|key| {
                     self.drafts.peek(key).is_none_or(|draft| {
-                        !list_ref(&draft["queue"])
+                        !list_ref(&draft.fields["queue"])
                             .iter()
                             .any(|q| q["state"] == "queued")
                     })
@@ -204,7 +204,7 @@ impl ComposerService {
             }
         }
         for key in keys {
-            let draft = self.drafts.draft_snapshot(&key);
+            let draft = self.drafts.draft(&key).fields.clone();
             if receipts {
                 let uncertain = std::iter::once(&draft["pending"]).chain(
                     list_ref(&draft["queue"])
@@ -447,7 +447,7 @@ impl ComposerService {
         let mut held = false;
         for key in self.drafts.delivery_keys(host, Some(agent_id)) {
             self.invalidate_drain(host, &key);
-            let mut queue = self.drafts.field(&key, "queue");
+            let mut queue = self.drafts.draft(&key).fields["queue"].clone();
             let Some(items) = queue.as_array_mut() else {
                 continue;
             };
@@ -472,7 +472,7 @@ impl ComposerService {
     }
 
     fn block_queue(&mut self, host: &str, key: &str, error: String) {
-        let mut queue = maps(&self.drafts.field(key, "queue"));
+        let mut queue = maps(&self.drafts.draft(key).fields["queue"]);
         if let Some(first) = queue.first_mut().filter(|q| q["state"] == "queued") {
             // A failed readiness/observation check sent nothing; preserve queue order.
             set(first, "state", json!("blocked"));
@@ -638,7 +638,7 @@ impl ComposerService {
     }
 
     fn send_head(&mut self, host: &str, key: &str) {
-        let draft = self.drafts.draft_snapshot(key);
+        let draft = self.drafts.draft(key).fields.clone();
         let Some(head) = ready_head(&draft) else {
             return self.release_drain(host, key);
         };
@@ -660,6 +660,7 @@ impl ComposerService {
         let mut queue = maps(&draft["queue"]);
         let sending = queued_message_for_delivery(head, behavior);
         queue[0] = merged(&sending, &json!({"state": "sending"}));
+        drop(draft);
         self.drafts.update(key, json!({"queue": queue}));
         self.start_send(SendJob {
             host: host.to_owned(),

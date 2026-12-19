@@ -285,13 +285,13 @@ fn available_for_native(agent: &Value) -> bool {
         && agent["pendingPermissionCount"].as_u64().unwrap_or(0) == 0
 }
 
-fn empty_composer(draft: &Value) -> bool {
-    j::text(draft, "text").is_empty()
-        && j::array(draft, "images").is_empty()
-        && j::array(draft, "attachments").is_empty()
-        && j::array(draft, "queue").is_empty()
-        && !draft["pending"].is_object()
-        && !draft["failedMessage"].is_object()
+fn empty_composer(draft: &composer::drafts::Draft) -> bool {
+    draft.text().is_empty()
+        && j::array(&draft.fields, "images").is_empty()
+        && j::array(&draft.fields, "attachments").is_empty()
+        && j::array(&draft.fields, "queue").is_empty()
+        && !draft.fields["pending"].is_object()
+        && !draft.fields["failedMessage"].is_object()
 }
 
 fn suggested_destination(
@@ -1064,13 +1064,17 @@ mod tests {
 
     #[test]
     fn native_commands_leave_failed_and_pending_messages_recoverable() {
-        assert!(!empty_composer(
-            &json!({"failedMessage":{"text":"restore this"}})
-        ));
-        assert!(!empty_composer(&json!({"pending":{"messageId":"sending"}})));
-        assert!(!empty_composer(&json!({"queue":[{"text":"next"}]})));
-        assert!(empty_composer(
-            &json!({"text":"","pending":null,"failedMessage":null})
+        let empty = |fields| {
+            let mut store = composer::drafts::DraftStore::default();
+            store.update("draft", fields);
+            empty_composer(store.draft("draft"))
+        };
+        assert!(!empty(json!({"text":"unsent"})));
+        assert!(!empty(json!({"failedMessage":{"text":"restore this"}})));
+        assert!(!empty(json!({"pending":{"messageId":"sending"}})));
+        assert!(!empty(json!({"queue":[{"text":"next"}]})));
+        assert!(empty(
+            json!({"text":"","pending":null,"failedMessage":null})
         ));
     }
 

@@ -14,6 +14,7 @@ use super::json::*;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const DRAFTS_STORAGE_KEY: &str = "paseo.chat.drafts.v1";
 /// A send that was in flight when the drafts were last saved (`sending` on load).
@@ -39,8 +40,72 @@ pub fn key_identity(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn default_draft() -> Value {
-    json!({"text": "", "attachments": [], "images": [], "queue": [], "config": {}})
+/// An editor revision is independent of the potentially large attachment and
+/// delivery records. Holding a preview or an older revision never makes typing
+/// copy those records. Only persistence and submission need owned JSON text.
+#[derive(Clone)]
+pub struct Draft {
+    pub fields: Rc<Value>,
+    text: Option<Arc<str>>,
+    generation: Option<i64>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            fields: Rc::new(json!({"attachments": [], "images": [], "queue": [], "config": {}})),
+            text: Some(Arc::default()),
+            generation: None,
+        }
+    }
+}
+
+impl Draft {
+    fn load(value: &Value) -> Self {
+        let text = value["text"].as_str().map(Arc::from);
+        let generation = value["editorGeneration"].as_i64();
+        // Keep unknown and unrecognized fields verbatim, including a missing
+        // text/generation, until an edit supplies their current values.
+        let fields = value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| match key.as_str() {
+                "text" => text.is_none(),
+                "editorGeneration" => generation.is_none(),
+                _ => true,
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Self {
+            fields: Rc::new(Value::Object(fields)),
+            text,
+            generation,
+        }
+    }
+
+    fn persisted(&self) -> Value {
+        let mut draft = self.fields.as_ref().clone();
+        if let Some(text) = &self.text {
+            draft["text"] = Value::String(text.to_string());
+        }
+        if let Some(generation) = self.generation {
+            draft["editorGeneration"] = generation.into();
+        }
+        draft
+    }
+
+    pub fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn text_snapshot(&self) -> Arc<str> {
+        self.text.clone().unwrap_or_default()
+    }
+
+    fn edited(&mut self) {
+        self.generation = Some(self.generation.unwrap_or_default() + 1);
+    }
 }
 
 fn tracks_message(draft: &Value, id: &str) -> bool {
@@ -152,7 +217,7 @@ pub fn agent_message_fields(agent_id: &str, message: &Value) -> Value {
 
 #[derive(Default)]
 pub struct DraftStore {
-    drafts: HashMap<String, Rc<Value>>,
+    drafts: HashMap<String, Draft>,
     /// Identities for the top-level image objects, in the order shown in the attachment tray.
     image_ids: HashMap<String, Vec<Option<Rc<ImageIdentity>>>>,
     inbox: BTreeMap<String, Vec<Value>>,
@@ -194,6 +259,7 @@ impl DraftStore {
             return;
         }
         if self.peek(key).is_some_and(|draft| {
+            let draft = &draft.fields;
             draft["draft"] != true
                 && (non_empty_obj(&draft["pending"])
                     || non_empty_obj(&draft["failedMessage"])
@@ -254,7 +320,8 @@ impl DraftStore {
                 if self.dirty_drafts.contains(key) {
                     continue;
                 }
-                let mut value = Value::Object(obj(value));
+                let mut draft = Draft::load(value);
+                let value = Rc::make_mut(&mut draft.fields);
                 if let Some(queue) = value["queue"].as_array_mut() {
                     for queued in queue {
                         if !queued.is_object() {
@@ -271,9 +338,9 @@ impl DraftStore {
                 } else {
                     value["queue"] = json!([]);
                 }
-                prune_receipts(&mut value);
-                self.replace_image_ids(key, get(&value, "images"));
-                self.drafts.insert(key.clone(), Rc::new(value));
+                prune_receipts(value);
+                self.replace_image_ids(key, get(value, "images"));
+                self.drafts.insert(key.clone(), draft);
                 self.changed = true;
                 self.refresh_delivery(key);
             }
@@ -302,34 +369,35 @@ impl DraftStore {
     }
 
     /// `draft(key)`: the draft, created with defaults when absent.
-    pub fn draft(&mut self, key: &str) -> &Value {
+    pub fn draft(&mut self, key: &str) -> &Draft {
         self.draft_entry(key)
     }
 
-    pub fn draft_snapshot(&mut self, key: &str) -> Rc<Value> {
-        if let Some(draft) = self.drafts.get(key) {
-            return draft.clone();
+    fn draft_entry(&mut self, key: &str) -> &mut Draft {
+        if self.drafts.contains_key(key) {
+            self.drafts.get_mut(key).unwrap()
+        } else {
+            self.drafts.entry(key.to_owned()).or_default()
         }
-        self.draft_entry(key).clone()
     }
 
-    fn draft_entry(&mut self, key: &str) -> &mut Rc<Value> {
-        self.drafts
-            .entry(key.to_owned())
-            .or_insert_with(|| Rc::new(default_draft()))
-    }
-
-    fn draft_mut(&mut self, key: &str) -> &mut Value {
-        Rc::make_mut(self.draft_entry(key))
+    fn fields_mut(&mut self, key: &str) -> &mut Value {
+        Rc::make_mut(&mut self.draft_entry(key).fields)
     }
 
     /// Read-only view; None when the draft was never touched.
-    pub fn peek(&self, key: &str) -> Option<&Value> {
-        self.drafts.get(key).map(Rc::as_ref)
+    pub fn peek(&self, key: &str) -> Option<&Draft> {
+        self.drafts.get(key)
     }
 
-    pub fn field(&mut self, key: &str, field: &str) -> Value {
-        get(self.draft(key), field).clone()
+    pub(super) fn edit_text(&mut self, key: &str, text: Arc<str>) {
+        let draft = match self.drafts.get_mut(key) {
+            Some(draft) => draft,
+            None => self.draft_entry(key),
+        };
+        draft.text = Some(text);
+        draft.edited();
+        self.save(Some(key), false);
     }
 
     pub fn image_identity(&self, key: &str, index: usize) -> Option<&Rc<ImageIdentity>> {
@@ -340,7 +408,7 @@ impl DraftStore {
         let previous = self.image_ids.get(key).into_iter().flatten();
         let current = self
             .peek(key)
-            .map_or(&Value::Null, |draft| get(draft, "images"));
+            .map_or(&Value::Null, |draft| get(&draft.fields, "images"));
         let previous = list_ref(current)
             .iter()
             .filter(|image| image.is_object())
@@ -367,9 +435,6 @@ impl DraftStore {
     }
 
     pub fn update(&mut self, key: &str, fields: Value) {
-        if !self.loaded {
-            self.dirty_drafts.insert(key.to_owned());
-        }
         let editor = ["text", "attachments", "images"]
             .iter()
             .any(|f| fields.get(*f).is_some());
@@ -385,20 +450,28 @@ impl DraftStore {
             || (fields.get("draft").is_some()
                 && self
                     .peek(key)
-                    .is_some_and(|draft| draft["draft"] != fields["draft"]));
+                    .is_some_and(|draft| draft.fields["draft"] != fields["draft"]));
         if let Some(images) = fields.get("images") {
             self.replace_image_ids(key, images);
         }
-        let current = self.draft_mut(key);
+        let draft = self.draft_entry(key);
         if editor {
-            let generation = get(current, "editorGeneration").as_i64().unwrap_or(0) + 1;
-            set(current, "editorGeneration", json!(generation));
+            draft.edited();
         }
-        if let (Some(target), Value::Object(source)) = (current.as_object_mut(), fields) {
-            target.extend(source);
-        }
-        if delivery {
-            prune_receipts(current);
+        if let Value::Object(mut source) = fields {
+            if let Some(text) = source.remove("text") {
+                draft.text = Some(Arc::from(s(&text)));
+            }
+            if let Some(generation) = source.remove("editorGeneration") {
+                draft.generation = generation.as_i64();
+            }
+            if !source.is_empty() {
+                let current = Rc::make_mut(&mut draft.fields);
+                current.as_object_mut().unwrap().extend(source);
+                if delivery {
+                    prune_receipts(current);
+                }
+            }
         }
         self.save(Some(key), delivery);
     }
@@ -411,7 +484,7 @@ impl DraftStore {
         expected: &Value,
         replacement: Value,
     ) -> bool {
-        let Some(images) = self.peek(key).and_then(|d| d["images"].as_array()) else {
+        let Some(images) = self.peek(key).and_then(|d| d.fields["images"].as_array()) else {
             return false;
         };
         if images.get(index) != Some(expected) {
@@ -435,17 +508,17 @@ impl DraftStore {
         images: Vec<Value>,
         attachments: Vec<Value>,
     ) {
-        let draft = self.draft_mut(key);
+        let draft = self.draft_entry(key);
         let mut fields = Map::new();
         if !text.is_empty() {
-            let combined = super::extension_draft_text(s(&draft["text"]), text);
+            let combined = super::extension_draft_text(draft.text(), text);
             fields.insert("text".into(), Value::String(combined));
         }
         for (field, items) in [("images", images), ("attachments", attachments)] {
             if items.is_empty() {
                 continue;
             }
-            let mut current = match draft[field].take() {
+            let mut current = match Rc::make_mut(&mut draft.fields)[field].take() {
                 Value::Array(current) => current,
                 _ => Vec::new(),
             };
@@ -491,7 +564,7 @@ impl DraftStore {
             }
             self.intents.push(intent.to_owned());
         }
-        let mut current = maps(get(self.draft(key), "attachments"));
+        let mut current = maps(&self.draft(key).fields["attachments"]);
         for attachment in attachments {
             if !current.contains(&attachment) {
                 current.push(attachment);
@@ -507,7 +580,7 @@ impl DraftStore {
         if pending.is_empty() {
             return;
         }
-        let mut current = maps(get(self.draft(draft_key), "attachments"));
+        let mut current = maps(&self.draft(draft_key).fields["attachments"]);
         for attachment in pending {
             if !current.contains(&attachment) {
                 current.push(attachment);
@@ -524,13 +597,13 @@ impl DraftStore {
 
     pub fn owns_pending(&mut self, key: &str, submitted: &Value) -> bool {
         let id = owned(get(submitted, "messageId"));
-        get(get(self.draft(key), "pending"), "messageId") == get(submitted, "messageId")
+        &self.draft(key).fields["pending"]["messageId"] == get(submitted, "messageId")
             && !self.is_dismissed(key, &id)
     }
 
     pub fn is_dismissed(&self, key: &str, id: &str) -> bool {
         self.drafts.get(key).is_some_and(|draft| {
-            list_ref(get(draft, "dismissedMessageIds"))
+            list_ref(&draft.fields["dismissedMessageIds"])
                 .iter()
                 .any(|v| v.as_str() == Some(id))
         })
@@ -541,22 +614,24 @@ impl DraftStore {
         if self.is_dismissed(key, &id) {
             return;
         }
-        let current = self.draft_mut(key);
-        let pending = get(current, "pending");
+        let draft = self.draft_entry(key);
+        let pending = &draft.fields["pending"];
         let acknowledged = s(get(pending, "messageId")) == id;
         if non_empty_obj(pending) && !acknowledged {
             return;
         }
         // Equality of content is not ownership: identical retyping is a new edit.
-        let submitted_generation = get(submitted, "editorGeneration");
-        let clears_editor = !submitted_generation.is_null()
-            && get(current, "editorGeneration") == submitted_generation;
+        let submitted_generation = submitted["editorGeneration"].as_i64();
+        let clears_editor =
+            submitted_generation.is_some() && draft.generation == submitted_generation;
         if clears_editor {
-            let generation = get(current, "editorGeneration").as_i64().unwrap_or(0) + 1;
-            set(current, "text", json!(""));
+            draft.text = Some(Arc::default());
+            draft.edited();
+        }
+        let current = Rc::make_mut(&mut draft.fields);
+        if clears_editor {
             set(current, "attachments", json!([]));
             set(current, "images", json!([]));
-            set(current, "editorGeneration", json!(generation));
         }
         if acknowledged && !id.is_empty() {
             remove(current, "pending");
@@ -575,12 +650,12 @@ impl DraftStore {
     /// newer edits, shared files or pending deliveries depend on it.
     pub(super) fn discard_empty_fork(&mut self, key: &str) -> bool {
         let draft = self.draft(key);
-        if !s(&draft["text"]).is_empty()
-            || non_empty_list(&draft["attachments"])
-            || non_empty_list(&draft["images"])
-            || non_empty_list(&draft["queue"])
-            || non_empty_obj(&draft["pending"])
-            || non_empty_obj(&draft["failedMessage"])
+        if !draft.text().is_empty()
+            || non_empty_list(&draft.fields["attachments"])
+            || non_empty_list(&draft.fields["images"])
+            || non_empty_list(&draft.fields["queue"])
+            || non_empty_obj(&draft.fields["pending"])
+            || non_empty_obj(&draft.fields["failedMessage"])
         {
             return false;
         }
@@ -592,7 +667,7 @@ impl DraftStore {
 
     /// A local tombstone also guards legacy hosts, but never claims remote cancel.
     pub fn dismiss(&mut self, key: &str, id: &str) {
-        let current = self.draft_mut(key);
+        let current = self.fields_mut(key);
         let mut dismissed: Vec<Value> = list_ref(get(current, "dismissedMessageIds"))
             .iter()
             .filter(|v| v.is_string())
@@ -627,6 +702,7 @@ impl DraftStore {
         let (Some(current), Some(revision)) = (self.peek(key), receipt["revision"].as_i64()) else {
             return false;
         };
+        let current = &current.fields;
         if id.is_empty()
             || !tracks_message(current, id)
             || key_identity(key).get(2).map(String::as_str) != receipt["agentId"].as_str()
@@ -649,7 +725,7 @@ impl DraftStore {
                 let pending = current["pending"].clone();
                 self.acknowledge(key, &pending);
             }
-            let current = self.draft_mut(key);
+            let current = self.fields_mut(key);
             if current["failedMessage"]["messageId"] == id {
                 remove(current, "failedMessage");
                 if current["sendErrorMessageId"] == id {
@@ -664,7 +740,7 @@ impl DraftStore {
                 remove(receipts, id);
             }
         } else {
-            let current = self.draft_mut(key);
+            let current = self.fields_mut(key);
             current["receipts"][id] = receipt.clone();
             if matches!(s(&receipt["phase"]), "rejected" | "not_delivered") {
                 if current["pending"]["messageId"] == id {
@@ -692,7 +768,7 @@ impl DraftStore {
             return false;
         }
         let id = owned(get(submitted, "messageId"));
-        let current = self.draft_mut(key);
+        let current = self.fields_mut(key);
         let receipt = get(get(current, "receipts"), &id).clone();
         if receipt_resolved(&receipt) || get(&receipt, "dismissed") == &Value::Bool(true) {
             return false;
@@ -712,18 +788,18 @@ impl DraftStore {
         let draft = self.draft(key);
         json!({
             "messageId": uuid::Uuid::new_v4().to_string(),
-            "editorGeneration": get(draft, "editorGeneration").as_i64().unwrap_or(0),
-            "text": s(get(draft, "text")).trim(),
-            "attachments": list_ref(get(draft, "attachments")),
-            "images": list_ref(get(draft, "images")),
+            "editorGeneration": draft.generation.unwrap_or_default(),
+            "text": draft.text().trim(),
+            "attachments": list_ref(&draft.fields["attachments"]),
+            "images": list_ref(&draft.fields["images"]),
         })
     }
 
     /// Commit only against the snapshot shown by the editor. Returns whether the queue entry
     /// itself was edited; otherwise the edited content lands in the composer for review.
     pub fn edit_queued_message(&mut self, key: &str, original: &Value, text: &str) -> bool {
-        let current = self.draft(key).clone();
-        let mut queue = maps(get(&current, "queue"));
+        let current = self.draft(key);
+        let mut queue = maps(&current.fields["queue"]);
         let index = queue
             .iter()
             .position(|item| get(item, "messageId") == get(original, "messageId"));
@@ -745,18 +821,16 @@ impl DraftStore {
                 return true;
             }
         }
-        let mut parts = Vec::new();
-        let existing = s(get(&current, "text"));
-        if !existing.is_empty() {
-            parts.push(existing.to_owned());
-        }
-        if !text.is_empty() {
-            parts.push(text.to_owned());
-        }
+        let existing = current.text();
+        let combined = match (existing.is_empty(), text.is_empty()) {
+            (true, _) => text.to_owned(),
+            (_, true) => existing.to_owned(),
+            _ => format!("{existing}\n\n{text}"),
+        };
         let mut fields = Map::new();
-        fields.insert("text".into(), json!(parts.join("\n\n")));
+        fields.insert("text".into(), Value::String(combined));
         for field in ["attachments", "images"] {
-            let mut values = list(get(&current, field));
+            let mut values = list(&current.fields[field]);
             for value in list_ref(get(original, field)) {
                 if !values.contains(value) {
                     values.push(value.clone());
@@ -771,6 +845,9 @@ impl DraftStore {
     fn save(&mut self, key: Option<&str>, delivery: bool) {
         self.revision += 1;
         if let Some(key) = key {
+            if !self.loaded {
+                self.dirty_drafts.insert(key.to_owned());
+            }
             self.changed = true;
             if delivery {
                 self.outgoing_revision += 1;
@@ -788,7 +865,7 @@ impl DraftStore {
         let drafts: Map<String, Value> = self
             .drafts
             .iter()
-            .map(|(k, v)| (k.clone(), v.as_ref().clone()))
+            .map(|(k, v)| (k.clone(), v.persisted()))
             .collect();
         let mut payload = json!({"inbox":self.inbox, "intents":self.intents});
         payload["drafts"] = Value::Object(drafts);
@@ -826,6 +903,7 @@ impl DraftStore {
             }
         };
         for draft in self.drafts.values() {
+            let draft = &draft.fields;
             collect(get(draft, "images"));
             collect(get(get(draft, "pending"), "images"));
             collect(get(get(draft, "failedMessage"), "images"));
@@ -863,12 +941,13 @@ mod image_tests {
         store.append_shared(&chosen, "", vec![incoming.clone()], Vec::new());
 
         let draft = store.draft(&chosen);
-        assert_eq!(draft["text"], "unsent draft");
+        assert_eq!(draft.text(), "unsent draft");
+        let draft = &draft.fields;
         assert_eq!(draft["images"], json!([previous, incoming]));
         assert_eq!(draft["attachments"], json!([{"id": "file"}]));
         assert_eq!(draft["queue"], json!([{"messageId": "existing"}]));
         assert!(draft.get("pending").is_none());
-        assert_eq!(store.draft(&other)["images"], json!([]));
+        assert_eq!(store.draft(&other).fields["images"], json!([]));
     }
 
     #[test]
@@ -895,11 +974,14 @@ mod image_tests {
         assert!(store.replace_preview_image("key", 0, &original, edited.clone()));
         assert!(!store.replace_preview_image("key", 0, &original, other.clone()));
         assert!(!store.replace_preview_image("key", 2, &original, other.clone()));
-        assert_eq!(store.draft("key")["text"], "typing");
-        assert_eq!(store.draft("key")["images"], json!([edited, other]));
+        assert_eq!(store.draft("key").text(), "typing");
+        assert_eq!(store.draft("key").fields["images"], json!([edited, other]));
         assert!(store.referenced_blobs().contains("original"));
         assert!(store.replace_preview_image("key", 0, &edited, original.clone()));
-        assert_eq!(store.draft("key")["images"], json!([original, other]));
+        assert_eq!(
+            store.draft("key").fields["images"],
+            json!([original, other])
+        );
         assert!(!store.referenced_blobs().contains("edited"));
     }
 
@@ -973,7 +1055,7 @@ mod image_tests {
             json!({"text":"existing", "attachments":[{"id":"old"}]}),
         );
         let submitted = json!({
-            "messageId":"before-share", "editorGeneration":store.draft(&key)["editorGeneration"]
+            "messageId":"before-share", "editorGeneration":store.draft(&key).generation
         });
         store.update(&key, json!({"pending":submitted}));
         store.append_shared(
@@ -982,10 +1064,11 @@ mod image_tests {
             vec![json!({"blobId":"image"})],
             vec![json!({"id":"document"})],
         );
-        assert_eq!(store.draft(&key)["pending"], submitted);
+        assert_eq!(store.draft(&key).fields["pending"], submitted);
         store.acknowledge(&key, &submitted);
         let draft = store.draft(&key);
-        assert_eq!(draft["text"], "existing\n\nhttps://example.org");
+        assert_eq!(draft.text(), "existing\n\nhttps://example.org");
+        let draft = &draft.fields;
         assert_eq!(draft["images"][0]["blobId"], "image");
         assert_eq!(
             draft["attachments"],
@@ -996,21 +1079,56 @@ mod image_tests {
     }
 
     #[test]
+    fn edits_before_load_survive_switch_retyping_and_late_ack() {
+        let mut store = DraftStore::default();
+        let key = draft_key("host", "work", "agent");
+        let other = draft_key("host", "other", "agent");
+        let text: Arc<str> = "  한글\n초안  ".into();
+        store.edit_text(&key, text.clone());
+        store.load(&json!({"drafts": {
+            (&key): {"text":"old"},
+            (&other): {"text":"another workspace", "future":true}
+        }}));
+        let submitted = store.snapshot(&key);
+        assert_eq!(submitted["text"], "한글\n초안");
+        store.update(&key, json!({"pending":submitted}));
+        let before = store.take_save().unwrap();
+        store.edit_text(&key, Arc::default());
+        assert!(store.peek(&key).unwrap().text().is_empty());
+        store.edit_text(&key, text.clone());
+        store.acknowledge(&key, &submitted);
+
+        assert_eq!(before["drafts"][&key]["pending"], submitted);
+        let after = store.take_save().unwrap();
+        let saved = &after["drafts"][&key];
+        assert!(saved["pending"].is_null());
+        assert_eq!(saved["text"], text.as_ref());
+        assert_ne!(saved["editorGeneration"], submitted["editorGeneration"]);
+        assert_eq!(after["drafts"][&other]["future"], true);
+        let mut restored = DraftStore::default();
+        restored.load(&after);
+        assert_eq!(restored.draft(&key).text(), text.as_ref());
+        assert_eq!(restored.draft(&other).text(), "another workspace");
+    }
+
+    #[test]
     fn inline_identity_survives_typing_and_attachment_reordering() {
         let mut store = DraftStore::default();
         let image = json!({"data": "A".repeat(128 * 1024), "mimeType": "image/png"});
         let blob = json!({"blobId": "other"});
         store.load(&json!({"drafts":{"key":{"images":[blob, image]}}}));
-        let snapshot = store.draft_snapshot("key");
+        let snapshot = store.draft("key").clone();
         let identity = store.image_identity("key", 1).unwrap().clone();
-        assert!(Rc::ptr_eq(&snapshot, &store.draft_snapshot("key")));
 
-        store.update("key", json!({"text":"new"}));
+        let text: Arc<str> = "새 초안\n".repeat(4096).into();
+        store.edit_text("key", text.clone());
+        assert!(Rc::ptr_eq(&snapshot.fields, &store.draft("key").fields));
+        assert!(Arc::ptr_eq(&text, &store.draft("key").text_snapshot()));
         assert!(Rc::ptr_eq(
             &identity,
             store.image_identity("key", 1).unwrap()
         ));
-        assert!(get(&snapshot, "text").is_null());
+        assert!(snapshot.text().is_empty());
         drop(snapshot);
 
         store.update("key", json!({"images":[image, blob]}));
@@ -1021,6 +1139,6 @@ mod image_tests {
         let submitted = store.snapshot("key");
         store.acknowledge("key", &submitted);
         assert!(store.image_identity("key", 0).is_none());
-        assert!(list_ref(get(store.draft("key"), "images")).is_empty());
+        assert!(list_ref(&store.draft("key").fields["images"]).is_empty());
     }
 }

@@ -10493,16 +10493,16 @@ mod reading_hold_tests {
             composer.set_target(&mut ui, target.clone());
             let draft = composer.draft();
             assert_eq!(
-                draft["config"],
+                draft.fields["config"],
                 json!({"provider":"omp","cwd":"/project","model":"original","modeId":"plan",
                 "thinkingOptionId":"high","featureValues":{"fast":true}})
             );
-            assert_eq!(draft["attachments"], json!([attachment]));
-            assert_eq!(draft["text"], "");
+            assert_eq!(draft.fields["attachments"], json!([attachment]));
+            assert_eq!(draft.text(), "");
             composer.remove_attachment(0);
             let mut reopened = Controller::new(2);
             reopened.set_target(&mut ui, target);
-            assert_eq!(reopened.draft()["attachments"], json!([]));
+            assert_eq!(reopened.draft().fields["attachments"], json!([]));
             with_store(|store| store.release_view(&mut cx, panel.uid));
         });
     }

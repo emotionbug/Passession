@@ -26,6 +26,9 @@ space uses the visible row edge for the caret, including touch and IME anchors.
 
 ## Window input ownership
 
+Known untouched windows can skip draw setup. Non-window roots, invalidated
+children and unresolved ancestry still take the normal dispatch path.
+
 `TextInput::insert_text` gives picker and drop results the same selection replacement
 and undo grouping as typing or pasting, without routing input through the clipboard.
 
@@ -134,6 +137,9 @@ current editor's cached rows to composer sizing and caret reveal; painting and
 navigation reuse those rows rather than shaping the same text again.
 `TextInput::text_ref` reads the editor text without cloning it; `text_layout`
 remains available for other text such as the placeholder.
+Change actions and layout share one immutable text revision. A new editor
+owner resets composition and undo state even for identical text. Hosts can
+retain a revision without copying attachments or reserializing a draft.
 
 Single-line editable fields keep a single horizontal row for the hint, measurement,
 painting and pointer/keyboard navigation, even under `RightWrap`. Pasting line

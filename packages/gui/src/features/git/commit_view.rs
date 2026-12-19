@@ -1266,7 +1266,7 @@ impl CommitView {
                 && let Some(TextInputAction::Changed(value)) =
                     action.action.downcast_ref::<TextInputAction>()
             {
-                self.message.clone_from(value);
+                value.as_ref().clone_into(&mut self.message);
                 self.message_generation = self.message_generation.wrapping_add(1);
                 self.feedback = None;
                 return true;

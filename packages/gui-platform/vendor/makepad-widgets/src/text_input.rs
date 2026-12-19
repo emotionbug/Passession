@@ -818,8 +818,7 @@ pub struct TextInput {
     #[live(false)] return_key_submits: bool,
     #[live] empty_text: String,
     #[rust] text: String,
-    /// Share the immutable draft with the action owner and the next layout.
-    #[live] shared_changes: bool,
+    /// One immutable revision for notification, layout and the editor's owner.
     #[rust] shared_text: Option<Arc<str>>,
     /// Seconds between opacity toggles; omit to use the platform default.
     /// Zero holds the caret visible.
@@ -1045,7 +1044,7 @@ impl TextInput {
             if !self.is_multiline {
                 cx.hide_text_ime();
             }
-            cx.widget_action(uid, &scope.path, TextInputAction::Returned(self.text.clone(), modifiers));
+            cx.widget_action(uid, &scope.path, TextInputAction::Returned(self.text_snapshot(), modifiers));
         }
     }
 
@@ -1422,12 +1421,16 @@ impl TextInput {
         self.shared_text.get_or_insert_with(|| Arc::from(self.text.as_str())).clone()
     }
 
+    /// Replace the editor (including history and composition) with an owner's revision.
+    pub fn set_text_snapshot(&mut self, cx: &mut Cx, text: Arc<str>) {
+        self.set_text(cx, &text);
+        if !self.is_numeric_only || self.text == text.as_ref() {
+            self.shared_text = Some(text);
+        }
+    }
+
     fn notify_changed(&mut self, cx: &mut Cx, scope: &Scope) {
-        let action = if self.shared_changes {
-            TextInputAction::SharedChanged(self.text_snapshot())
-        } else {
-            TextInputAction::Changed(self.text.clone())
-        };
+        let action = TextInputAction::Changed(self.text_snapshot());
         cx.widget_action(self.widget_uid(), &scope.path, action);
     }
 
@@ -1441,7 +1444,7 @@ impl TextInput {
     }
 
     fn rebuild_text_layout(&mut self, cx: &mut Cx, max_width_in_lpxs: Option<f32>, wrap: bool) {
-        let text = if self.is_password {
+        let source = if self.is_password {
             self.password_text.clear();
             for grapheme in self.text.graphemes(true) {
                 self.password_text.push(if grapheme == "\n" {
@@ -1450,15 +1453,12 @@ impl TextInput {
                     '•'
                 });
             }
-            &self.password_text
+            Arc::from(Self::display_lines(&self.password_text, !self.is_multiline).as_ref())
         } else {
-            &self.text
-        };
-        let display = Self::display_lines(text, !self.is_multiline);
-        let source = if !self.is_password && matches!(display, std::borrow::Cow::Borrowed(_)) {
-            self.shared_text.get_or_insert_with(|| Arc::from(display.as_ref())).clone()
-        } else {
-            Arc::from(display.as_ref())
+            match Self::display_lines(&self.text, !self.is_multiline) {
+                std::borrow::Cow::Borrowed(_) => self.text_snapshot(),
+                std::borrow::Cow::Owned(display) => Arc::from(display),
+            }
         };
         self.laidout_text = Some(self.draw_text.layout_editor(
             cx, source, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
@@ -2593,7 +2593,7 @@ impl TextInputRef {
     pub fn returned(&self, actions: &Actions) -> Option<(String, KeyModifiers)> {
         for action in actions.filter_widget_actions(self.widget_uid()){
             if let TextInputAction::Returned(text, modifiers) = action.cast_ref() {
-                return Some((text.clone(), *modifiers));
+                return Some((text.to_string(), *modifiers));
             }
         }
         None
@@ -2614,8 +2614,7 @@ impl TextInputRef {
 
     pub fn changed_ref<'a>(&self, actions: &'a Actions) -> Option<&'a str> {
         actions.filter_widget_actions(self.widget_uid()).find_map(|action| match action.cast_ref() {
-            TextInputAction::Changed(text) => Some(text.as_str()),
-            TextInputAction::SharedChanged(text) => Some(text.as_ref()),
+            TextInputAction::Changed(text) => Some(text.as_ref()),
             _ => None,
         })
     }
@@ -2670,10 +2669,9 @@ pub enum TextInputAction {
     None,
     KeyFocus,
     KeyFocusLost,
-    Returned(String, KeyModifiers),
+    Returned(Arc<str>, KeyModifiers),
     Escaped,
-    Changed(String),
-    SharedChanged(Arc<str>),
+    Changed(Arc<str>),
     KeyDownUnhandled(KeyEvent),
 }
 
@@ -3355,6 +3353,34 @@ mod keyboard_edit_tests {
     }
 
     #[test]
+    fn shared_revisions_follow_filtered_replacement_and_ime_commit() {
+        let (mut cx, mut input) = editor();
+        input.set_is_numeric_only(&mut cx, true);
+        input.set_text_snapshot(&mut cx, "1한2".into());
+        assert_eq!(input.text_snapshot().as_ref(), "12");
+        input.set_is_numeric_only(&mut cx, false);
+        input.set_text_snapshot(&mut cx, Arc::default());
+        let preedit = TextImeEvent::new(1, 1, "하".into(), (1, 1), Some((0, 1)));
+        assert!(input.apply_ime(&mut cx, &preedit));
+        let marked = input.text_snapshot();
+        let next = TextImeEvent::new(1, 2, "한".into(), (1, 1), Some((0, 1)));
+        assert!(input.apply_ime(&mut cx, &next));
+        let committed = input.text_snapshot();
+        let finish = TextImeEvent::new(1, 3, "한".into(), (1, 1), None);
+        assert!(!input.apply_ime(&mut cx, &finish));
+        assert!(Arc::ptr_eq(&committed, &input.text_snapshot()));
+        let actions = enter(&mut cx, &mut input, false, false);
+        assert!(matches!(actions.as_slice(), [TextInputAction::Returned(text, _)]
+            if Arc::ptr_eq(text, &committed)));
+        assert!(input.undo(&mut cx));
+        assert!(input.text_snapshot().is_empty());
+        assert_eq!(marked.as_ref(), "하");
+        assert_eq!(committed.as_ref(), "한");
+        input.set_text_snapshot(&mut cx, committed);
+        assert!(!input.redo(&mut cx));
+    }
+
+    #[test]
     fn rejected_ime_keeps_the_typing_group_and_redo() {
         let (mut cx, mut input) = editor();
         input.set_is_numeric_only(&mut cx, true);
@@ -3428,7 +3454,7 @@ mod keyboard_edit_tests {
             });
             input.ime_composing = true;
             let actions = enter(&mut cx, &mut input, true, shift);
-            assert!(matches!(actions.as_slice(), [TextInputAction::Changed(text)] if text == "앞 \n 뒤"));
+            assert!(matches!(actions.as_slice(), [TextInputAction::Changed(text)] if text.as_ref() == "앞 \n 뒤"));
             assert_eq!(input.text, "앞 \n 뒤");
             assert_eq!(input.selection.anchor.index, "앞 \n".len());
             assert_eq!(input.selection.cursor.index, "앞 \n".len());
@@ -3449,7 +3475,7 @@ mod keyboard_edit_tests {
                 input.set_cursor(&mut cx, Cursor { index: 2, prefer_next_row: false }, false);
                 let actions = enter(&mut cx, &mut input, mobile, shift);
                 assert!(matches!(actions.as_slice(), [TextInputAction::Returned(text, modifiers)]
-                    if text == "draft" && modifiers.shift == shift));
+                    if text.as_ref() == "draft" && modifiers.shift == shift));
                 assert_eq!(input.text, "draft");
                 assert_eq!(input.selection.cursor.index, 2);
                 assert!(!input.undo(&mut cx));
@@ -3468,11 +3494,11 @@ mod keyboard_edit_tests {
                 input.set_cursor(&mut cx, Cursor { index: 5, prefer_next_row: false }, false);
                 let actions = enter(&mut cx, &mut input, false, shift);
                 if submit && !shift {
-                    assert!(matches!(actions.as_slice(), [TextInputAction::Returned(text, _)] if text == "draft"));
+                    assert!(matches!(actions.as_slice(), [TextInputAction::Returned(text, _)] if text.as_ref() == "draft"));
                     assert_eq!(input.text, "draft");
                     assert_eq!(input.selection.cursor.index, 5);
                 } else {
-                    assert!(matches!(actions.as_slice(), [TextInputAction::Changed(text)] if text == "draft\n"));
+                    assert!(matches!(actions.as_slice(), [TextInputAction::Changed(text)] if text.as_ref() == "draft\n"));
                     assert_eq!(input.text, "draft\n");
                     assert_eq!(input.selection.cursor.index, 6);
                 }
@@ -3609,13 +3635,14 @@ mod keyboard_edit_tests {
         let (mut cx, mut input) = editor();
         input.set_is_multiline(&mut cx, true);
         input.layout.flow = Flow::RightWrap;
-        input.shared_changes = true;
-        let draft = "first line\nwrapped text\n".repeat(8);
-        input.set_text(&mut cx, &draft);
+        let draft: Arc<str> = "first line\nwrapped text\n".repeat(8).into();
+        input.set_text_snapshot(&mut cx, draft.clone());
         input.set_cursor(&mut cx, Cursor { index: draft.len(), prefer_next_row: true }, false);
-        input.retained_text_layout(&mut cx, Some(65.0));
+        let layout = input.retained_text_layout(&mut cx, Some(65.0));
+        assert!(Arc::ptr_eq(&draft, layout.text.parent()));
+        drop(layout);
         let actions = enter(&mut cx, &mut input, false, true);
-        let [TextInputAction::SharedChanged(line)] = actions.as_slice() else { panic!("missing shared edit") };
+        let [TextInputAction::Changed(line)] = actions.as_slice() else { panic!("missing shared edit") };
         let layout = input.retained_text_layout(&mut cx, Some(65.0));
         assert!(Arc::ptr_eq(line, layout.text.parent()));
         assert_eq!(line.as_ref(), format!("{draft}\n"));

@@ -1081,13 +1081,13 @@ impl LogView {
             match action.action.downcast_ref::<TextInputAction>() {
                 Some(TextInputAction::Changed(text)) => {
                     if search {
-                        self.search_text.clone_from(text);
+                        text.as_ref().clone_into(&mut self.search_text);
                         self.state.cancel_goto();
                         self.reveal_after_load = None;
                         cx.stop_timer(self.search_timer);
                         self.search_timer = cx.start_timeout(SEARCH_DEBOUNCE);
                     } else {
-                        self.branch_query.clone_from(text);
+                        text.as_ref().clone_into(&mut self.branch_query);
                         self.branches.offset = 0.0;
                     }
                     redraw = true;

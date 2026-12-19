@@ -169,7 +169,7 @@ impl Widget for CreationPanel {
             && ctl.sending()
             && let Some(ui) = scope.data.get::<UiContext>()
         {
-            let draft = ctl.draft();
+            let draft = ctl.draft_fields();
             let mut stage = rect;
             stage.size.y -= composer.area().rect(cx).size.y;
             StartingChat::from_message(&draft["pending"]).draw(

@@ -164,7 +164,7 @@ pub enum EditorInsert {
 #[derive(Default)]
 pub struct Outputs {
     /// Replace the editor text and put the caret at this byte offset.
-    pub set_editor: Option<(String, usize)>,
+    pub set_editor: Option<(Arc<str>, usize)>,
     /// Insert text at the caret.
     pub insert: Option<EditorInsert>,
     pub focus: bool,
@@ -218,7 +218,6 @@ pub struct Controller {
     pub blob_tokens: HashMap<u64, bool>,
     /// The editor text the controller last synced (Flutter `_syncingEditor` guard).
     pub editor_text: Arc<str>,
-    pub editor_generation_seen: Option<i64>,
     pub fullscreen_open: bool,
     pub usage_reports: Vec<Value>,
     usage_seen: Vec<Value>,
@@ -285,7 +284,6 @@ impl Controller {
             platform_requests: HashMap::new(),
             blob_tokens: HashMap::new(),
             editor_text: Arc::default(),
-            editor_generation_seen: None,
             fullscreen_open: false,
             usage_reports: Vec::new(),
             usage_seen: Vec::new(),
@@ -331,8 +329,12 @@ impl Controller {
         service::with(|svc| svc.supports(&self.target.host_id, feature))
     }
 
-    pub fn draft(&self) -> Rc<Value> {
-        service::with(|svc| svc.drafts.draft_snapshot(&self.key))
+    pub fn draft(&self) -> Draft {
+        service::with(|svc| svc.drafts.draft(&self.key).clone())
+    }
+
+    pub(super) fn draft_fields(&self) -> Rc<Value> {
+        service::with(|svc| svc.drafts.draft(&self.key).fields.clone())
     }
 
     pub fn sending(&self) -> bool {
@@ -595,9 +597,15 @@ impl Controller {
         self.autocomplete = ComposerAutocomplete::new();
         self.autocomplete.is_draft = self.is_draft();
         self.autocomplete.can_load_files = !self.target.cwd.trim().is_empty();
-        self.editor_generation_seen = None;
         self.error = None;
         self.initialize(ui, &mut out);
+        if !self.initialized {
+            self.sync_editor(&mut out);
+        }
+        // Equal bytes in another workspace must not carry over selection,
+        // composition or an undo group owned by the previous editor.
+        out.set_editor
+            .get_or_insert_with(|| (self.editor_text.clone(), self.editor_text.len()));
         out
     }
 
@@ -607,8 +615,9 @@ impl Controller {
         if !loaded {
             return;
         }
-        let draft = self.draft();
-        if self.is_draft() && get(&draft, "draft") != &Value::Bool(true) {
+        let initial = self.draft();
+        let draft = &initial.fields;
+        if self.is_draft() && get(draft, "draft") != &Value::Bool(true) {
             // Only seed a new draft; reopening a deliberately cleared editor must
             // not resurrect the reviewed handoff text kept in the layout target.
             let mut fields = json!({"draft": true});
@@ -620,10 +629,10 @@ impl Controller {
             }
             self.update_draft(fields);
         }
-        if !non_empty_obj(get(&draft, "config")) && get(&self.target.data, "config").is_object() {
+        if !non_empty_obj(get(draft, "config")) && get(&self.target.data, "config").is_object() {
             self.update_draft(json!({"config": get(&self.target.data, "config")}));
         }
-        if s(get(&draft, "text")).is_empty()
+        if initial.text().is_empty()
             && let Some(prompt) = get(&self.target.data, "initialPrompt").as_str()
         {
             self.update_draft(json!({"text": prompt}));
@@ -649,7 +658,7 @@ impl Controller {
         self.reload_providers(ui);
         // An unresolved draft will request commands with the selected model
         // when its catalog arrives, not once before and once after resolution.
-        if !self.is_draft() || self.draft()["configResolved"] == true {
+        if !self.is_draft() || self.draft_fields()["configResolved"] == true {
             self.load_commands(ui);
         }
         if self.remote_url.is_none() {
@@ -702,31 +711,35 @@ impl Controller {
     /// Flutter `_draftChanged`: the editor follows external draft changes (restore, ACK,
     /// queued edit), never its own keystrokes.
     pub fn sync_editor(&mut self, out: &mut Outputs) {
-        let draft = self.draft();
-        let text = s(get(&draft, "text"));
-        if text != self.editor_text.as_ref() {
+        let text = service::with(|svc| svc.drafts.draft(&self.key).text_snapshot());
+        if Arc::ptr_eq(&text, &self.editor_text) {
+            return;
+        }
+        if text != self.editor_text {
             // An external replacement (including send) invalidates both
             // command and file completion ranges from the previous draft.
             self.autocomplete.update("", 0);
-            self.editor_text = Arc::from(text);
-            out.set_editor = Some((text.to_owned(), text.len()));
+            out.set_editor = Some((text.clone(), text.len()));
             out.redraw = true;
         }
-        self.editor_generation_seen = get(&draft, "editorGeneration").as_i64();
+        self.editor_text = text;
+    }
+
+    fn record_editor(&mut self, text: Arc<str>) {
+        self.editor_text = text;
+        service::with(|svc| {
+            svc.drafts.edit_text(&self.key, self.editor_text.clone());
+            svc.after_mutation();
+        });
     }
 
     /// Flutter `_editorChanged`: the user's own edit.
-    pub fn editor_changed(&mut self, text: &str, cursor: usize) -> Outputs {
-        self.editor_changed_shared(Arc::from(text), cursor)
-    }
-
-    pub(super) fn editor_changed_shared(&mut self, text: Arc<str>, cursor: usize) -> Outputs {
-        if text == self.editor_text {
+    pub fn editor_changed(&mut self, text: Arc<str>, cursor: usize) -> Outputs {
+        if Arc::ptr_eq(&text, &self.editor_text) || text == self.editor_text {
             return self.cursor_moved(cursor);
         }
-        self.editor_text = text;
+        self.record_editor(text);
         let mut out = self.cursor_moved(cursor);
-        self.update_draft(json!({"text": self.editor_text.as_ref()}));
         self.sync_forge_auto_attach(&mut out);
         out
     }
@@ -745,7 +758,7 @@ impl Controller {
     /// Flutter `_config`.
     pub fn config(&self) -> Value {
         if self.is_draft() {
-            let draft = self.draft();
+            let draft = self.draft_fields();
             return merged(get(&draft, "config"), &json!({"cwd": self.target.cwd}));
         }
         let agent = &*self.agent.agent;
@@ -880,7 +893,7 @@ impl Controller {
 
     /// use-agent-form-state.ts: a draft's selection resolves once the catalog is known.
     fn resolve_draft_config(&mut self, ui: &mut UiContext) {
-        let draft = self.draft();
+        let draft = self.draft_fields();
         if draft["configResolved"] == true {
             return;
         }
@@ -1241,7 +1254,7 @@ impl Controller {
         ui: &mut UiContext,
         option: &AutocompleteOption,
     ) -> Outputs {
-        let draft = self.draft();
+        let draft = self.draft_fields();
         let has_attachments =
             non_empty_list(get(&draft, "attachments")) || non_empty_list(get(&draft, "images"));
         if option.client_command && !has_attachments && !self.is_draft() {
@@ -1250,9 +1263,8 @@ impl Controller {
         let mut out = Outputs::default();
         if let Some((next, caret)) = self.autocomplete.applied(&self.editor_text, option) {
             self.autocomplete.update("", 0);
-            self.update_draft(json!({"text": next}));
-            out.set_editor = Some((next.clone(), caret));
-            self.editor_text = next.into();
+            self.record_editor(next.into());
+            out.set_editor = Some((self.editor_text.clone(), caret));
             self.sync_forge_auto_attach(&mut out);
             out.focus = true;
             out.redraw = true;
@@ -1292,7 +1304,7 @@ impl Controller {
         if self.is_subagent() || !self.initialized {
             return;
         }
-        let draft = self.draft();
+        let draft = self.draft_fields();
         let effects = self.forge_auto.update(ForgeInput {
             text: &self.editor_text,
             remote_url: self.remote_url.as_deref(),
@@ -1319,7 +1331,7 @@ impl Controller {
 
     /// forge-auto-attach.ts drainOutcomes → toggleForgeAttachment.
     fn auto_attach_forge(&mut self, item: &Value) {
-        let current = maps(get(&self.draft(), "attachments"));
+        let current = maps(get(&self.draft_fields(), "attachments"));
         let key = forge_item_key(item);
         if current
             .iter()
@@ -1384,7 +1396,7 @@ impl Controller {
     /// handleToggleGithubItem: choosing an attached item removes it, otherwise attaches.
     pub fn toggle_forge_item(&mut self, item: &Value) -> Outputs {
         let key = forge_item_key(item);
-        let mut current = maps(get(&self.draft(), "attachments"));
+        let mut current = maps(get(&self.draft_fields(), "attachments"));
         let index = current
             .iter()
             .position(|a| forge_labels(a).is_some() && forge_item_key(a) == key);
@@ -1407,7 +1419,7 @@ impl Controller {
     }
 
     pub fn attached_forge_keys(&self) -> Vec<String> {
-        list_ref(&self.draft()["attachments"])
+        list_ref(&self.draft_fields()["attachments"])
             .iter()
             .filter(|a| forge_labels(a).is_some())
             .map(forge_item_key)
@@ -1417,7 +1429,7 @@ impl Controller {
     // ----- attachments -----
 
     pub fn remove_image(&mut self, index: usize) {
-        let mut images = maps(get(&self.draft(), "images"));
+        let mut images = maps(get(&self.draft_fields(), "images"));
         if index < images.len() {
             images.remove(index);
             self.update_draft(json!({"images": images}));
@@ -1425,7 +1437,7 @@ impl Controller {
     }
 
     pub fn remove_attachment(&mut self, index: usize) {
-        let mut attachments = maps(get(&self.draft(), "attachments"));
+        let mut attachments = maps(get(&self.draft_fields(), "attachments"));
         if index < attachments.len() {
             // markForgeAttachmentRemoved: a removed reference never re-attaches.
             let removed = attachments.remove(index);
@@ -1438,7 +1450,7 @@ impl Controller {
         if images.is_empty() {
             return;
         }
-        let mut current = maps(get(&self.draft(), "images"));
+        let mut current = maps(get(&self.draft_fields(), "images"));
         current.extend(images);
         self.update_draft(json!({"images": current}));
     }
@@ -1585,14 +1597,16 @@ impl Controller {
             self.not_ready_notice = true;
             return out;
         }
-        let draft = self.draft();
+        let current = self.draft();
+        let stale = retry.is_none() && self.editor_text.as_ref() != current.text();
+        let draft = current.fields;
         let empty = self.editor_text.trim().is_empty()
             && !non_empty_list(get(&draft, "attachments"))
             && !non_empty_list(get(&draft, "images"));
         if retry.is_none() && empty {
             return out;
         }
-        if retry.is_none() && self.editor_text.as_ref() != s(&draft["text"]) {
+        if stale {
             // Another view submitted or changed this draft before our next draw.
             self.sync_editor(&mut out);
             return out;
@@ -1657,10 +1671,12 @@ impl Controller {
         self.not_ready_notice = false;
         if self.running() && !retrying && (choice == "queue" || self.can_follow_send(&draft)) {
             let queue = enqueue(&draft, message, choice != "queue");
+            drop(draft);
             self.update_draft(json!({"queue": queue, "text": "", "attachments": [], "images": []}));
             self.sync_editor(&mut out);
             return out;
         }
+        drop(draft);
         // Submitted content stays with its exact request, separate from later edits.
         let mut fields = json!({
             "pending": merged(&message, &json!({"createdAt": super::ops::now_rfc3339()})),
@@ -1747,7 +1763,7 @@ impl Controller {
             || self.cancelling()
             || !self.connected()
             || self.checking
-            || non_empty_obj(&self.draft()["pending"])
+            || non_empty_obj(&self.draft_fields()["pending"])
         {
             return out;
         }
@@ -1765,7 +1781,7 @@ impl Controller {
                 "sending" | "unacknowledged" | "rejected"
             );
         if attempted && self.supports("agentMessageReceipts") {
-            let receipt = get(get(&self.draft(), "receipts"), &id).clone();
+            let receipt = get(get(&self.draft_fields(), "receipts"), &id).clone();
             if !receipt_can_retry(&receipt) {
                 // Check the exact outcome first; continue only when the host says the
                 // message was not delivered and may be retried.
@@ -1774,7 +1790,7 @@ impl Controller {
                 return out;
             }
         }
-        let mut queue = maps(get(&self.draft(), "queue"));
+        let mut queue = maps(get(&self.draft_fields(), "queue"));
         let Some(index) = queue.iter().position(|q| s(get(q, "messageId")) == id) else {
             return out;
         };
@@ -1811,7 +1827,7 @@ impl Controller {
             focus: true,
             ..Default::default()
         };
-        let mut queue = maps(get(&self.draft(), "queue"));
+        let mut queue = maps(get(&self.draft_fields(), "queue"));
         let Some(index) = queue
             .iter()
             .position(|q| get(q, "messageId") == get(message, "messageId"))
@@ -1880,7 +1896,7 @@ impl Controller {
             redraw: true,
             ..Default::default()
         };
-        let draft = self.draft();
+        let draft = self.draft_fields();
         let failed = get(&draft, "failedMessage").clone();
         self.update_draft(json!({
             "text": get(&failed, "text"),
@@ -2340,7 +2356,7 @@ impl Controller {
                 let key = std::mem::take(&mut self.upload_key);
                 if !uploaded.is_empty() {
                     service::with(|svc| {
-                        let mut current = maps(get(svc.drafts.draft(&key), "attachments"));
+                        let mut current = maps(&svc.drafts.draft(&key).fields["attachments"]);
                         current.extend(uploaded);
                         svc.drafts.update(&key, json!({"attachments": current}));
                         svc.after_mutation();
@@ -2451,7 +2467,7 @@ impl Controller {
                         None => {
                             if let Some((message, _)) = resume {
                                 let receipt =
-                                    get(get(&self.draft(), "receipts"), &message_id).clone();
+                                    get(get(&self.draft_fields(), "receipts"), &message_id).clone();
                                 if receipt_can_retry(&receipt) {
                                     let next = self.queue_now(ui, &message);
                                     out.redraw |= next.redraw;
@@ -2532,7 +2548,7 @@ impl Controller {
 
     /// Whether the composer has content to send (input.tsx hasLiveText or attachments).
     pub fn has_message(&self) -> bool {
-        let draft = self.draft();
+        let draft = self.draft_fields();
         !self.editor_text.trim().is_empty()
             || non_empty_list(get(&draft, "attachments"))
             || non_empty_list(get(&draft, "images"))
@@ -2598,17 +2614,53 @@ mod tests {
         composer.target.id = "agent".into();
         composer.key = composer.target.draft_key();
         let draft: Arc<str> = Arc::from("head\n한글 draft");
-        let mut out = composer.editor_changed_shared(draft.clone(), "head\n한".len());
+        let mut out = composer.editor_changed(draft.clone(), "head\n한".len());
         assert!(Arc::ptr_eq(&composer.editor_text, &draft));
-        let generation = composer.draft()["editorGeneration"].clone();
+        let saved = composer.draft();
+        assert!(Arc::ptr_eq(&saved.text_snapshot(), &draft));
+        let revision = service::with(|svc| svc.drafts.revision());
         composer.sync_editor(&mut out);
         assert!(out.set_editor.is_none());
-        composer.editor_changed_shared(draft.clone(), draft.len());
-        assert_eq!(composer.draft()["editorGeneration"], generation);
+        composer.editor_changed(draft.clone(), draft.len());
+        assert_eq!(service::with(|svc| svc.drafts.revision()), revision);
         composer.update_draft(json!({"text": "restored"}));
         composer.sync_editor(&mut out);
         assert_eq!(out.set_editor, Some(("restored".into(), 8)));
-        assert_eq!(draft.as_ref(), "head\n한글 draft");
+        assert!(Arc::ptr_eq(
+            &composer.editor_text,
+            &composer.draft().text_snapshot()
+        ));
+        assert_eq!(saved.text(), "head\n한글 draft");
+    }
+
+    #[test]
+    fn workspace_switch_restores_each_unsaved_revision_even_for_equal_text() {
+        let (dir, core, mut ui) = test_ui();
+        let first = ComposerTarget {
+            host_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: "first".into(),
+            id: "agent".into(),
+            ..Default::default()
+        };
+        let second = ComposerTarget {
+            workspace_id: "second".into(),
+            ..first.clone()
+        };
+        let mut composer = Controller::new(1);
+        composer.set_target(&mut ui, first.clone());
+        let text: Arc<str> = "하".into();
+        composer.editor_changed(text.clone(), text.len());
+        let out = composer.set_target(&mut ui, second.clone());
+        assert_eq!(out.set_editor, Some(("".into(), 0)));
+        composer.editor_changed("하".into(), text.len());
+        let out = composer.set_target(&mut ui, first);
+        assert!(Arc::ptr_eq(&out.set_editor.unwrap().0, &text));
+        composer.editor_changed("한".into(), text.len());
+        let out = composer.set_target(&mut ui, second);
+        assert_eq!(out.set_editor, Some((text.clone(), text.len())));
+        drop(ui);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2620,7 +2672,7 @@ mod tests {
         composer
             .autocomplete
             .set_commands(vec![json!({"name":"btw-stop"})], false, None);
-        composer.editor_changed("/btw-stop", 9);
+        composer.editor_changed("/btw-stop".into(), 9);
         let mut out = Outputs::default();
         composer.sync_editor(&mut out);
         assert!(composer.autocomplete.visible());
@@ -2762,11 +2814,11 @@ mod tests {
         );
         let entry = json!({"provider":"custom","status":"ready","models":[{"id":"one"}]});
         ctl.set_providers(&mut ui, vec![entry.clone()]);
-        assert!(!ctl.submission_blocked(&ui, &ctl.draft()));
+        assert!(!ctl.submission_blocked(&ui, &ctl.draft_fields()));
         ctl.update_draft(
             json!({"config":{"provider":"custom","model":"one","featureValues":{"fast":true}}}),
         );
-        assert!(ctl.submission_blocked(&ui, &ctl.draft()));
+        assert!(ctl.submission_blocked(&ui, &ctl.draft_fields()));
         let request_id = ctl
             .requests
             .iter()
@@ -2782,12 +2834,12 @@ mod tests {
             &mut ui,
             vec![entry, json!({"provider":"other","status":"ready"})],
         );
-        assert!(!ctl.submission_blocked(&ui, &ctl.draft()));
+        assert!(!ctl.submission_blocked(&ui, &ctl.draft_fields()));
         ctl.set_providers(
             &mut ui,
             vec![json!({"provider":"custom","status":"loading"})],
         );
-        assert!(ctl.submission_blocked(&ui, &ctl.draft()));
+        assert!(ctl.submission_blocked(&ui, &ctl.draft_fields()));
         service::with(|svc| svc.hosts.remove(&host));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2898,7 +2950,7 @@ mod tests {
 
         assert!(!composer.uploading());
         assert_eq!(
-            maps(get(&composer.draft(), "attachments")),
+            maps(get(&composer.draft_fields(), "attachments")),
             vec![first, last]
         );
         assert!(ui.effects.iter().any(|effect| matches!(

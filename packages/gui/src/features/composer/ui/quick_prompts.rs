@@ -5,6 +5,7 @@ use crate::common::overlay::{self, MenuEntry, MenuItem, SelectOption, SelectRequ
 use crate::common::{UiContext, UiEffect};
 use crate::features::composer::agent_form::provider_entry;
 use crate::features::composer::controller::Outputs;
+use crate::features::composer::drafts::Draft;
 use crate::features::composer::i18n::{t, t_args};
 use crate::features::composer::json::{get, non_empty_list, non_empty_obj, s};
 use crate::features::composer::suggestions::{
@@ -62,7 +63,7 @@ fn has_attachments(draft: &Value) -> bool {
 }
 
 impl ComposerPanel {
-    pub(super) fn reply_options(&self, draft: &Value) -> &'static [Reply] {
+    pub(super) fn reply_options(&self, draft: &Draft) -> &'static [Reply] {
         let ctl = self.ctl_ref();
         let Some(activity) = ctl.agent.reply_activity else {
             return &[];
@@ -74,11 +75,11 @@ impl ComposerPanel {
             && !ctl.agent.has_pending_permissions
             && !ctl.autocomplete.visible()
             && ctl.editor_text.is_empty()
-            && s(get(draft, "text")).is_empty()
-            && !has_attachments(draft)
-            && !non_empty_obj(get(draft, "pending"))
-            && !non_empty_obj(get(draft, "failedMessage"))
-            && !non_empty_list(get(draft, "queue"))
+            && draft.text().is_empty()
+            && !has_attachments(&draft.fields)
+            && !non_empty_obj(&draft.fields["pending"])
+            && !non_empty_obj(&draft.fields["failedMessage"])
+            && !non_empty_list(&draft.fields["queue"])
             && !ctl.sending()
             && !ctl.uploading()
         {
@@ -121,10 +122,11 @@ impl ComposerPanel {
         let scope = self.quick_scope(ui);
         let ctl = self.ctl_ref();
         let draft = ctl.draft();
-        let has_text = !ctl.editor_text.is_empty() || !s(get(&draft, "text")).is_empty();
+        let has_text = !ctl.editor_text.is_empty() || !draft.text().is_empty();
         let draft_is_command = ctl.editor_text.trim_start().starts_with('/');
         let editable = ctl.initialized && !ctl.sending() && !self.input.is_read_only();
-        let command_enabled = editable && !has_text && !has_attachments(&draft) && !ctl.uploading();
+        let command_enabled =
+            editable && !has_text && !has_attachments(&draft.fields) && !ctl.uploading();
         let mut entries = Vec::new();
         let replies = self.reply_options(&draft);
         if let Some(&first) = replies.first()
@@ -491,14 +493,16 @@ impl ComposerPanel {
             return Outputs::default();
         }
         let draft = ctl.draft();
-        let persisted = s(get(&draft, "text"));
+        let persisted = draft.text();
         if self.input.text_ref() != persisted {
             ui.toast(t("quickPrompts.draftChanged"), true);
             return Outputs::default();
         }
-        let Some(next) =
-            quick_prompt_text(persisted, has_attachments(&draft) || ctl.uploading(), text)
-        else {
+        let Some(next) = quick_prompt_text(
+            persisted,
+            has_attachments(&draft.fields) || ctl.uploading(),
+            text,
+        ) else {
             ui.toast(t("quickPrompts.commandNeedsEmpty"), true);
             return Outputs::default();
         };
@@ -507,8 +511,9 @@ impl ComposerPanel {
 
     fn replace_quick_text(&mut self, next: String) -> Outputs {
         let cursor = next.len();
-        let mut out = self.ctl().editor_changed(&next, cursor);
-        out.set_editor = Some((next, cursor));
+        let ctl = self.ctl();
+        let mut out = ctl.editor_changed(next.into(), cursor);
+        out.set_editor = Some((ctl.editor_text.clone(), cursor));
         out.focus = true;
         out
     }

@@ -1709,7 +1709,7 @@ impl ComposerPanel {
         }
         self.painter.icon(cx, minimize, "minimize-2", 16.0, p.muted);
         self.st.ohits.push(minimize, OItem::Close);
-        let error = get(&self.ctl_ref().draft(), "sendError")
+        let error = get(&self.ctl_ref().draft_fields(), "sendError")
             .as_str()
             .map(str::to_owned);
         let error_h = match &error {

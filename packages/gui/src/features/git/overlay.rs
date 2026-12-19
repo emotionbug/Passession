@@ -599,7 +599,7 @@ impl<P> OverlayHost<P> {
                 };
                 match action.action.downcast_ref::<TextInputAction>() {
                     Some(TextInputAction::Changed(text)) => {
-                        self.text = text.clone();
+                        text.as_ref().clone_into(&mut self.text);
                         self.confirm_discard = false;
                         self.changed = true;
                     }

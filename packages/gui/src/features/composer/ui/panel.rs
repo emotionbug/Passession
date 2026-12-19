@@ -70,7 +70,7 @@ live_design! {
         }
         draw_image: <DrawComposerImage> {}
         draw_mark: <DrawSegment> {}
-        input: <ComposerInput> { is_multiline: true, shared_changes: true }
+        input: <ComposerInput> { is_multiline: true }
         profile_editor: <SettingsSheetHost> {}
         search: <ComposerInput> { draw_text: { text_style: { line_spacing: 1.2 } } }
     }
@@ -786,10 +786,9 @@ impl ComposerPanel {
         out: Outputs,
     ) {
         if let Some((text, caret)) = out.set_editor {
-            if self.input.text_ref() != text {
-                self.input.set_text(cx, &text);
-            }
-            let caret = caret.min(text.len());
+            let len = text.len();
+            self.input.set_text_snapshot(cx, text);
+            let caret = caret.min(len);
             self.input.set_cursor(
                 cx,
                 Cursor {
@@ -800,7 +799,7 @@ impl ComposerPanel {
             );
             self.st.last_cursor = caret;
             self.st.input_manual_scroll = false;
-            if caret == text.len() {
+            if caret == len {
                 self.st.input_scroll = f64::MAX;
             } else if self.st.input_scroll == f64::MAX {
                 self.st.input_scroll = 0.0;
@@ -857,7 +856,7 @@ impl ComposerPanel {
             .ctl
             .as_mut()
             .unwrap()
-            .editor_changed_shared(self.input.text_snapshot(), caret);
+            .editor_changed(self.input.text_snapshot(), caret);
         let path = HeapLiveIdPath::default();
         let uid = self.widget_uid();
         self.apply(cx, ui, &path, uid, out);
@@ -872,10 +871,10 @@ impl ComposerPanel {
         actions: &ActionsBuf,
     ) {
         let input_uid = self.input.widget_uid();
-        let mut changed = false;
+        let mut changed = None;
         for action in actions.filter_widget_actions(input_uid) {
             match action.cast_ref::<TextInputAction>() {
-                TextInputAction::Changed(_) | TextInputAction::SharedChanged(_) => changed = true,
+                TextInputAction::Changed(text) => changed = Some(text),
                 TextInputAction::KeyFocus | TextInputAction::KeyFocusLost => {
                     let focused = !self.st.hidden
                         && self.input.area().is_valid(cx)
@@ -891,11 +890,10 @@ impl ComposerPanel {
             }
         }
         let cursor = self.input.cursor().index;
-        if changed {
+        if let Some(text) = changed {
             self.st.input_manual_scroll = false;
             self.st.last_cursor = cursor;
-            let text = self.input.text_snapshot();
-            let out = self.ctl().editor_changed_shared(text, cursor);
+            let out = self.ctl().editor_changed(text.clone(), cursor);
             self.apply(cx, ui, path, uid, out);
         } else if cursor != self.st.last_cursor {
             if !self.input.is_dragging_selection() {
@@ -913,7 +911,7 @@ impl ComposerPanel {
             match action.cast_ref::<TextInputAction>() {
                 TextInputAction::Changed(text) => {
                     self.st.cancel_gestures();
-                    self.st.search_text.clone_from(text);
+                    text.as_ref().clone_into(&mut self.st.search_text);
                     self.st.sheet_scroll = 0.0;
                     if matches!(self.st.overlay(), Overlay::Forge) {
                         self.ctl().start_forge_picker();
@@ -1031,7 +1029,7 @@ impl ComposerPanel {
         if ke.is_repeat
             || self
                 .ctl_ref()
-                .submission_blocked(ui, &self.ctl_ref().draft())
+                .submission_blocked(ui, &self.ctl_ref().draft_fields())
         {
             return true;
         }
@@ -1613,7 +1611,7 @@ impl ComposerPanel {
             Item::Image(index) => {
                 if !sending {
                     let ctl = self.ctl_ref();
-                    let draft = ctl.draft();
+                    let draft = ctl.draft_fields();
                     let image_index = list_ref(get(&draft, "images"))
                         .iter()
                         .enumerate()
@@ -1655,7 +1653,7 @@ impl ComposerPanel {
             }
             Item::Attachment(index) => {
                 if !sending {
-                    let draft = self.ctl_ref().draft();
+                    let draft = self.ctl_ref().draft_fields();
                     if let Some(attachment) = list_ref(&draft["attachments"])
                         .iter()
                         .filter(|a| a.is_object())
@@ -1728,7 +1726,7 @@ impl ComposerPanel {
             }
             Item::Restore => self.ctl().restore_failed(),
             Item::RetryFailed => {
-                let failed = get(&self.ctl_ref().draft(), "failedMessage").clone();
+                let failed = get(&self.ctl_ref().draft_fields(), "failedMessage").clone();
                 self.ctl().submit(ui, Some(failed), None)
             }
             Item::Discard => {
@@ -1792,13 +1790,13 @@ impl ComposerPanel {
     }
 
     fn queue_item(&self, id: &str) -> Option<Value> {
-        maps(get(&self.ctl_ref().draft(), "queue"))
+        maps(get(&self.ctl_ref().draft_fields(), "queue"))
             .into_iter()
             .find(|q| s(get(q, "messageId")) == id)
     }
 
     fn delivery_message(&self, id: &str) -> Option<Value> {
-        let draft = self.ctl_ref().draft();
+        let draft = self.ctl_ref().draft_fields();
         let pending = get(&draft, "pending");
         if s(get(pending, "messageId")) == id {
             return Some(pending.clone());
@@ -2014,7 +2012,12 @@ impl ComposerPanelRef {
 
     pub fn set_target(&self, cx: &mut Cx, target: ComposerTarget) {
         if let Some(mut inner) = self.borrow_mut()
-            && inner.st.ctl.as_ref().map(|c| &c.target) != Some(&target)
+            && inner
+                .st
+                .pending_target
+                .as_ref()
+                .or_else(|| inner.st.ctl.as_ref().map(|c| &c.target))
+                != Some(&target)
         {
             inner.st.pending_target = Some(target);
             inner.draw_bg.redraw(cx);

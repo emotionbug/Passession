@@ -60,12 +60,12 @@ pub(super) fn draft_key(target: &PanelTarget) -> String {
     )
 }
 
-fn empty(draft: &Value) -> bool {
-    j::text(draft, "text").is_empty()
-        && j::array(draft, "images").is_empty()
-        && j::array(draft, "attachments").is_empty()
-        && draft["pending"].is_null()
-        && draft["failedMessage"].is_null()
+fn empty(draft: &composer::drafts::Draft) -> bool {
+    draft.text().is_empty()
+        && j::array(&draft.fields, "images").is_empty()
+        && j::array(&draft.fields, "attachments").is_empty()
+        && draft.fields["pending"].is_null()
+        && draft.fields["failedMessage"].is_null()
 }
 
 pub(super) fn can_restore(target: &PanelTarget) -> bool {
@@ -82,11 +82,11 @@ pub(super) fn capture(target: &PanelTarget) -> Result<String, String> {
     let key = draft_key(target);
     composer::service::with(|svc| {
         let draft = svc.drafts.peek(&key).ok_or_else(|| label("noDraft"))?;
-        let text = j::text(draft, "text");
+        let text = draft.text();
         if !svc.drafts.is_loaded()
             || svc.is_sending(&key)
             || svc.handoff_active(&target.server_id, target.id.as_deref().unwrap_or_default())
-            || !draft["pending"].is_null()
+            || !draft.fields["pending"].is_null()
             || text.trim().is_empty()
         {
             Err(label("noDraft"))
@@ -214,7 +214,9 @@ mod tests {
     use super::*;
     #[test]
     fn field_restore_preserves_local_whitespace_pending_work_and_imports() {
-        assert!(empty(&json!({"text":"","queue":[{"text":"later"}]})));
+        let mut store = composer::drafts::DraftStore::default();
+        store.update("draft", json!({"text":"","queue":[{"text":"later"}]}));
+        assert!(empty(store.draft("draft")));
         for occupied in [
             json!({"text":" "}),
             json!({"pending":{"messageId":"a"}}),
@@ -222,7 +224,9 @@ mod tests {
             json!({"images":[{}]}),
             json!({"attachments":[{}]}),
         ] {
-            assert!(!empty(&occupied));
+            let mut store = composer::drafts::DraftStore::default();
+            store.update("draft", occupied);
+            assert!(!empty(store.draft("draft")));
         }
     }
     #[test]

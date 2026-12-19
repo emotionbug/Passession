@@ -88,6 +88,7 @@ pub fn outgoing_rows(
         let Some(draft) = svc.drafts.peek(&key) else {
             return Vec::new();
         };
+        let draft = &draft.fields;
         let outgoing = std::iter::once(&draft["pending"]).chain(
             list_ref(&draft["queue"])
                 .iter()
@@ -135,8 +136,8 @@ pub fn has_pending_delivery(host_id: &str, workspace_id: &str, agent_id: &str) -
     let key = drafts::draft_key(host_id, workspace_id, agent_id);
     service::with(|svc| {
         svc.drafts.peek(&key).is_some_and(|draft| {
-            non_empty_obj(get(draft, "pending"))
-                || list_ref(&draft["queue"])
+            non_empty_obj(&draft.fields["pending"])
+                || list_ref(&draft.fields["queue"])
                     .iter()
                     .any(|q| matches!(s(&q["state"]), "sending" | "unacknowledged"))
         })
@@ -153,10 +154,10 @@ pub fn restore_text_if_empty(
 ) {
     let key = drafts::draft_key(host_id, workspace_id, agent_id);
     let restored = service::with(|svc| {
-        if !s(&svc.drafts.field(&key, "text")).is_empty() {
+        if !svc.drafts.draft(&key).text().is_empty() {
             return false;
         }
-        svc.drafts.update(&key, json!({"text": text}));
+        svc.drafts.edit_text(&key, text.into());
         svc.after_mutation();
         true
     });

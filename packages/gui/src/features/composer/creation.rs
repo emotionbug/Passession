@@ -154,7 +154,7 @@ impl ComposerService {
         message: Value,
         config: Value,
     ) {
-        let draft = self.drafts.draft(draft_key);
+        let draft = &self.drafts.draft(draft_key).fields;
         let workspace_id = if target.workspace_id.is_empty() {
             owned(get(draft, "creationWorkspaceId"))
         } else {
@@ -219,9 +219,9 @@ impl ComposerService {
         let recovering = creation.recovering;
         match creation.stage {
             Stage::FlushWorkspaceKey => {
-                let creation_key = self.drafts.field(draft_key, "creationKey");
+                let creation_key = &self.drafts.draft(draft_key).fields["creationKey"];
                 let fields = json!({
-                    "idempotencyKey": format!("{}:workspace", s(&creation_key)),
+                    "idempotencyKey": format!("{}:workspace", s(creation_key)),
                     "source": {"kind": "directory", "path": creation.cwd},
                     "subscribe": false,
                 });
@@ -229,7 +229,7 @@ impl ComposerService {
             }
             Stage::FlushRequest => {
                 // `recovering` now records whether a frozen request existed before this attempt.
-                let original = self.drafts.field(draft_key, "creationRequest");
+                let original = self.drafts.draft(draft_key).fields["creationRequest"].clone();
                 self.start_run(draft_key, RunKind::Agent, original, recovering);
             }
             Stage::Workspace | Stage::Agent => {}
@@ -242,12 +242,10 @@ impl ComposerService {
         };
         // Keep the original request in the draft on recovery, even if the editor
         // has since changed. Do not copy and rewrite a potentially large fork.
-        creation.recovering = self
-            .drafts
-            .peek(draft_key)
-            .is_some_and(|draft| non_empty_obj(&draft["creationRequest"]));
+        let draft = &self.drafts.draft(draft_key).fields;
+        creation.recovering = non_empty_obj(&draft["creationRequest"]);
         if !creation.recovering {
-            let key = self.drafts.field(draft_key, "creationKey");
+            let key = &draft["creationKey"];
             let message = &creation.message;
             let mut fields = json!({
                 "idempotencyKey": key,
@@ -265,7 +263,7 @@ impl ComposerService {
                     .map(wire_attachment)
                     .collect(),
             );
-            if let Some(source) = self.drafts.field(draft_key, "handoffFrom").as_str() {
+            if let Some(source) = draft["handoffFrom"].as_str() {
                 fields["labels"] = json!({"passession.handoff-from":source});
             }
             let mut update = json!({});
@@ -785,7 +783,7 @@ impl ComposerService {
         let mut replace = None;
         if !prompt_error.is_null() {
             let created_key = draft_key_for(&creation.host, &workspace_id, &agent_id);
-            if s(&self.drafts.field(&created_key, "text")).is_empty() {
+            if self.drafts.draft(&created_key).text().is_empty() {
                 self.drafts.update(
                     &created_key,
                     json!({

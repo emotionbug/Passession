@@ -129,7 +129,9 @@ impl ComposerPanel {
         let content_width = (full_width - 32.0).min(look.t.content_max_width).max(0.0);
         let left = viewport.pos.x + (full_width - content_width) * 0.5;
 
-        let draft = self.ctl_ref().draft();
+        let current = self.ctl_ref().draft();
+        let replies = self.reply_options(&current);
+        let draft = current.fields;
         let blocks = self.blocks(&draft);
         let block_heights: Vec<f64> = blocks
             .iter()
@@ -137,7 +139,6 @@ impl ComposerPanel {
             .collect();
         self.st.input_cap = None;
         self.st.tray_cap = None;
-        let replies = self.reply_options(&draft);
         let (mut card_height, input_visible) = self.card_height(cx, look, &draft, content_width);
         let gaps = blocks.len() as f64 * 12.0;
         let mut total = block_heights.iter().sum::<f64>() + gaps + card_height + 16.0;
@@ -452,7 +453,7 @@ impl ComposerPanel {
             && ctl.connected()
             && !ctl.checking
             && !ctl.execution_blocked()
-            && !non_empty_obj(&ctl.draft()["pending"]);
+            && !non_empty_obj(&ctl.draft_fields()["pending"]);
         self.circle_button(cx, send, p.accent, "arrow-up", p.on_tertiary, can_send);
         if can_send {
             self.st.hits.push(send, Item::QueueSend(id));
@@ -499,7 +500,7 @@ impl ComposerPanel {
         let ctl = self.ctl_ref();
         let id = owned(get(message, "messageId"));
         let remote = !ctl.is_draft() && ctl.supports("agentMessageReceipts");
-        let draft = ctl.draft();
+        let draft = ctl.draft_fields();
         let receipt = get(get(&draft, "receipts"), &id).clone();
         let phase = s(get(&receipt, "phase"));
         let active = ctl.active_send().as_deref() == Some(id.as_str());
@@ -570,7 +571,7 @@ impl ComposerPanel {
     /// Flutter `_failedDelivery`.
     fn draw_failed(&mut self, cx: &mut Cx2d, look: &Look, message: &Value, r: Rect) {
         let ctl = self.ctl_ref();
-        let draft = ctl.draft();
+        let draft = ctl.draft_fields();
         let can_restore = ctl.editor_text.is_empty()
             && !non_empty_list(get(&draft, "attachments"))
             && !non_empty_list(get(&draft, "images"));
@@ -1330,7 +1331,7 @@ impl ComposerPanel {
             (true, "steer") => ("corner-up-right", "composer.input.sendAndSteer"),
             _ => ("arrow-up", "composer.input.send"),
         };
-        let disabled = !has_message || ctl.submission_blocked(ui, &ctl.draft());
+        let disabled = !has_message || ctl.submission_blocked(ui, &ctl.draft_fields());
         // Never turn a second press on Send into Stop while admission is pending.
         // Keep the two targets distinct even when the editor has just cleared.
         if running {

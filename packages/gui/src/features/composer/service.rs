@@ -938,8 +938,9 @@ impl ComposerService {
                 continue;
             }
             self.active_sends.remove(key);
-            let previously_attempted = self.drafts.draft(key)["receipts"][id].is_object();
-            let mut queue = maps(&self.drafts.field(key, "queue"));
+            let draft = &self.drafts.draft(key).fields;
+            let previously_attempted = draft["receipts"][id].is_object();
+            let mut queue = maps(&draft["queue"]);
             let mut fields = json!({});
             match job.origin {
                 SendOrigin::Pending if self.drafts.owns_pending(key, &job.message) => {
@@ -994,7 +995,7 @@ impl ComposerService {
         // Dismissal or a receipt can settle this exact message during the
         // flush. A callback for that write must not dispatch it a second time.
         let id = &job.message["messageId"];
-        let draft = self.drafts.draft(&job.key);
+        let draft = &self.drafts.draft(&job.key).fields;
         let current = match job.origin {
             SendOrigin::Pending => draft["pending"]["messageId"] == *id,
             SendOrigin::Queue { .. } => list_ref(&draft["queue"])
@@ -1054,7 +1055,7 @@ impl ComposerService {
             SendOrigin::Queue { .. } => {
                 if receipts {
                     self.apply_receipt_everywhere(&job.host, get(payload, "receipt"));
-                    let mut queue = maps(&self.drafts.field(&job.key, "queue"));
+                    let mut queue = maps(&self.drafts.draft(&job.key).fields["queue"]);
                     if let Some(entry) = queue.iter_mut().find(|q| s(get(q, "messageId")) == id)
                         && s(get(entry, "state")) == "sending"
                     {
@@ -1062,7 +1063,7 @@ impl ComposerService {
                         self.drafts.update(&job.key, json!({"queue": queue}));
                     }
                 } else {
-                    let queue: Vec<Value> = maps(&self.drafts.field(&job.key, "queue"))
+                    let queue: Vec<Value> = maps(&self.drafts.draft(&job.key).fields["queue"])
                         .into_iter()
                         .filter(|q| s(get(q, "messageId")) != id)
                         .collect();
@@ -1105,7 +1106,7 @@ impl ComposerService {
                 }
             }
             SendOrigin::Queue { .. } => {
-                let mut queue = maps(&self.drafts.field(&job.key, "queue"));
+                let mut queue = maps(&self.drafts.draft(&job.key).fields["queue"]);
                 if let Some(entry) = queue.iter_mut().find(|q| s(get(q, "messageId")) == id) {
                     let was_rejected = s(get(entry, "state")) == "rejected";
                     let state = if was_rejected || !unknown {
@@ -1294,7 +1295,7 @@ mod queue_recovery_tests {
         svc.drafts
             .update(&key, json!({"draft":true,"pending":message}));
         svc.start_creation(&target, &key, None, message, json!({"provider":"custom"}));
-        let saved = svc.drafts.draft_snapshot(&key);
+        let saved = svc.drafts.draft(&key).fields.clone();
         let frozen = &saved["creationRequest"];
         assert!(saved["creationKey"].is_string());
         assert_eq!(frozen["idempotencyKey"], saved["creationKey"]);
@@ -1315,9 +1316,9 @@ mod queue_recovery_tests {
                 ..
             }
         )));
-        let after = svc.drafts.draft_snapshot(&key);
-        assert_eq!(after["creationRequest"], *frozen);
-        assert_eq!(after["text"], "later edit");
+        let after = svc.drafts.draft(&key);
+        assert_eq!(after.fields["creationRequest"], *frozen);
+        assert_eq!(after.text(), "later edit");
         drop(svc);
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1341,12 +1342,15 @@ mod queue_recovery_tests {
                 .apply_receipt_everywhere("host", &receipt(&format!("other-{i}"), 1, "accepted"));
         }
         assert_eq!(service.drafts.revision(), before);
-        let draft = service.drafts.draft_snapshot(&key);
+        let draft = service.drafts.draft(&key).fields.clone();
         assert_eq!(draft["receipts"].as_object().unwrap().len(), 1);
         assert_eq!(draft["queue"][0]["state"], "unacknowledged");
         assert_eq!(draft["queue"][1]["state"], "blocked");
         service.apply_receipt_everywhere("host", &receipt("mine", 2, "rejected"));
-        assert_eq!(service.drafts.draft(&key)["pending"]["messageId"], "mine");
+        assert_eq!(
+            service.drafts.draft(&key).fields["pending"]["messageId"],
+            "mine"
+        );
         let job = SendJob {
             host: "host".into(),
             key: key.clone(),
@@ -1362,15 +1366,19 @@ mod queue_recovery_tests {
         let saved = service.drafts.take_save().unwrap();
         let mut recovered = DraftStore::default();
         recovered.load(&saved);
-        assert_eq!(recovered.draft(&key)["queue"][0]["state"], "unacknowledged");
+        assert_eq!(
+            recovered.draft(&key).fields["queue"][0]["state"],
+            "unacknowledged"
+        );
         assert!(!receipt_can_retry(
-            &recovered.draft(&key)["receipts"]["second"]
+            &recovered.draft(&key).fields["receipts"]["second"]
         ));
         assert!(recovered.apply_receipt(&key, &receipt("mine", 5, "accepted")));
         assert!(recovered.apply_receipt(&key, &receipt("second", 5, "accepted")));
         assert!(!recovered.apply_receipt(&key, &receipt("mine", 4, "rejected")));
         let draft = recovered.draft(&key);
-        assert_eq!(draft["text"], "newer edit");
+        assert_eq!(draft.text(), "newer edit");
+        let draft = &draft.fields;
         assert!(draft["pending"].is_null() && draft["failedMessage"].is_null());
         assert_eq!(draft["queue"][0]["messageId"], "next");
         assert!(draft["receipts"].as_object().is_none_or(|r| r.is_empty()));
@@ -1413,14 +1421,15 @@ mod queue_recovery_tests {
         // A readiness check already in flight still cannot auto-drain.
         service.drain_fetch_result("host", &key, Ok(json!({"agent":{"status":"idle"}})));
         let draft = service.drafts.draft(&key);
-        assert_eq!(draft["text"], "draft");
+        assert_eq!(draft.text(), "draft");
+        let draft = &draft.fields;
         assert_eq!(draft["queue"][1], uncertain);
         for (index, original) in [(0, &first), (2, &second)] {
             assert_eq!(draft["queue"][index]["state"], "blocked");
             assert_eq!(draft["queue"][index]["text"], original["text"]);
         }
-        assert_eq!(service.drafts.draft(&other)["queue"][0], first);
-        assert_eq!(service.drafts.draft(&other_host)["queue"][0], first);
+        assert_eq!(service.drafts.draft(&other).fields["queue"][0], first);
+        assert_eq!(service.drafts.draft(&other_host).fields["queue"][0], first);
     }
 
     #[test]
@@ -1492,14 +1501,15 @@ mod queue_recovery_tests {
         service.on_response(&mut cx, "host", "write", write, Ok(json!({})));
         assert!(!service.is_sending(&key));
         let draft = service.drafts.draft(&key);
-        assert_eq!(draft["text"], "still editing");
+        assert_eq!(draft.text(), "still editing");
+        let draft = &draft.fields;
         assert!(draft["pending"].is_null());
         assert_eq!(draft["queue"][0]["text"], "change direction");
         assert_eq!(draft["queue"][0]["state"], "blocked");
         assert_eq!(draft["queue"][1]["messageId"], "later");
         assert_eq!(draft["queue"][1]["state"], "blocked");
         assert_eq!(draft["queue"][2], uncertain);
-        assert_eq!(service.drafts.draft(&other)["queue"][0], later);
+        assert_eq!(service.drafts.draft(&other).fields["queue"][0], later);
     }
 
     #[test]
@@ -1544,14 +1554,14 @@ mod queue_recovery_tests {
             ("second", "interrupt"),
             ("third", "steer"),
         ] {
-            ctl.editor_changed(text, text.len());
+            ctl.editor_changed(text.into(), text.len());
             ctl.submit(&mut ui, None, Some(mode));
         }
         // A duplicate click does not re-submit the previous editor generation.
         ctl.submit(&mut ui, None, None);
         let mut service = SERVICE.with(|slot| slot.replace(previous).unwrap());
         let key = &ctl.key;
-        let draft = service.drafts.draft(key);
+        let draft = &service.drafts.draft(key).fields;
         assert_eq!(draft["pending"]["text"], "first");
         assert_eq!(draft["pending"]["activeTurnBehavior"], "steer");
         assert_eq!(draft["queue"].as_array().unwrap().len(), 3);
@@ -1584,18 +1594,18 @@ mod queue_recovery_tests {
             );
         };
         acknowledge(&mut service, &first);
-        let draft = service.drafts.draft(key);
+        let draft = &service.drafts.draft(key).fields;
         assert_eq!(draft["queue"][0]["state"], "sending");
         assert_eq!(draft["queue"][0]["activeTurnBehavior"], "interrupt");
         assert_eq!(draft["queue"][1]["state"], "queued");
         acknowledge(&mut service, &second);
-        let draft = service.drafts.draft(key);
+        let draft = &service.drafts.draft(key).fields;
         assert_eq!(draft["queue"][0]["text"], "third");
         assert_eq!(draft["queue"][0]["activeTurnBehavior"], "steer");
         assert_eq!(draft["queue"][0]["state"], "sending");
         assert_eq!(draft["queue"][1]["state"], "queued");
         service.pause_delivery("host", "agent");
-        let draft = service.drafts.draft(key);
+        let draft = &service.drafts.draft(key).fields;
         assert_eq!(draft["queue"][0]["state"], "blocked");
         assert_eq!(draft["queue"][1]["state"], "blocked");
         drop(service);
@@ -1667,7 +1677,7 @@ mod draft_save_tests {
         let start = Instant::now();
         let key = draft_key("host", "workspace", "agent");
         for edit in 0..100 {
-            drafts.update(&key, json!({"text": format!("edit {edit}")}));
+            drafts.edit_text(&key, format!("edit {edit}").into());
             timer.schedule(drafts.revision(), start + Duration::from_millis(edit * 20));
             assert!(!drafts.flushed());
         }
@@ -1676,7 +1686,7 @@ mod draft_save_tests {
         assert_eq!(payload["drafts"][&key]["text"], "edit 99");
         assert!(drafts.take_save().is_none());
         timer.cancel();
-        drafts.update(&key, json!({"text": "last edit"}));
+        drafts.edit_text(&key, "last edit".into());
         timer.schedule(drafts.revision(), start + Duration::from_secs(3));
         assert_eq!(timer.due, Some(start + Duration::from_millis(3500)));
         assert_eq!(
