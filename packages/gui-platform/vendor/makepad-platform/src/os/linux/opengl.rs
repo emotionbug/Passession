@@ -97,7 +97,7 @@ impl GlDrawState {
 impl Cx {
     /// Invalidate GL names without deleting them: the old context already owns
     /// their destruction and the new context may reuse the same numeric names.
-    #[cfg(target_os = "android")]
+    #[cfg(not(any(linux_direct, target_env = "ohos")))]
     pub(crate) fn invalidate_gl_resources(&mut self) {
         self.textures.1.clear();
         self.passes.1.clear();
@@ -1555,8 +1555,7 @@ fn supports_es3_storage(gl: &LibGl) -> bool {
 impl CxTexture {
 
     fn update_vec_texture(&mut self, gl: &LibGl, trace: Option<&crate::frame_trace::FrameTrace>) -> bool {
-        let updated = self.updated();
-        if updated.is_empty() {
+        if self.format.updated().is_empty() {
             return false;
         }
 
@@ -1568,8 +1567,7 @@ impl CxTexture {
         let reallocate = self.alloc.as_ref() != Some(&alloc)
             || self.os.gl_texture.is_none()
             || self.os.vec_mip_level.is_some() != mip_level.is_some();
-        let Some(upload) = self.format.vec_upload(updated, reallocate) else { return false };
-        let rect = upload.rect;
+        let Some(uploads) = self.format.vec_uploads(reallocate) else { return false };
         let supports_row_length = supports_es3_storage(gl);
         let swap_bgra = cfg!(ohos_sim) && alloc.pixel == TexturePixel::BGRAu8;
         let (internal_format, format, data_type) = match alloc.pixel {
@@ -1585,28 +1583,10 @@ impl CxTexture {
             _ => unreachable!(),
         };
 
-        let row_bytes = rect.size.width * upload.bytes_per_pixel;
-        let has_row_padding = rect.size.height > 1 && upload.row_stride != row_bytes;
-        // GLES2 has no core UNPACK_ROW_LENGTH. The OHOS simulator also needs
-        // BGRA converted to RGBA without ever mutating the retained CPU atlas.
-        let use_row_length = has_row_padding && supports_row_length && !swap_bgra;
-        let mut scratch;
-        let bytes = if swap_bgra || (has_row_padding && !use_row_length) {
-            scratch = gl.upload_scratch.borrow_mut();
-            scratch.clear();
-            scratch.reserve(row_bytes * rect.size.height);
-            for row in upload.bytes.chunks(upload.row_stride) {
-                scratch.extend_from_slice(&row[..row_bytes]);
-            }
-            if swap_bgra {
-                for pixel in scratch.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-            }
-            scratch.as_slice()
-        } else {
-            upload.bytes
-        };
+        // All regions share the same original pitch. Set and restore the
+        // unpack state only once, and generate mipmaps after the last write.
+        let use_row_length = supports_row_length && !swap_bgra && uploads.rects().iter()
+            .any(|rect| rect.size.height > 1 && rect.size.width != uploads.row_length);
 
         unsafe {
             if self.os.gl_texture.is_none() {
@@ -1616,27 +1596,53 @@ impl CxTexture {
             }
             (gl.glBindTexture)(gl_sys::TEXTURE_2D, self.os.gl_texture.unwrap());
 
-            let unaligned = upload.bytes_per_pixel < 4;
+            let unaligned = uploads.bytes_per_pixel < 4;
             if unaligned {
                 (gl.glPixelStorei)(gl_sys::UNPACK_ALIGNMENT, 1);
             }
             if use_row_length {
-                let row_length = i32::try_from(upload.row_length).expect("GL texture row too wide");
+                let row_length = i32::try_from(uploads.row_length).expect("GL texture row too wide");
                 (gl.glPixelStorei)(gl_sys::UNPACK_ROW_LENGTH, row_length);
             }
 
-            if reallocate {
-                (gl.glTexImage2D)(
-                    gl_sys::TEXTURE_2D, 0, internal_format as i32,
-                    rect.size.width as i32, rect.size.height as i32,
-                    0, format, data_type, bytes.as_ptr().cast(),
-                );
-            } else {
-                (gl.glTexSubImage2D)(
-                    gl_sys::TEXTURE_2D, 0, rect.origin.x as i32, rect.origin.y as i32,
-                    rect.size.width as i32, rect.size.height as i32,
-                    format, data_type, bytes.as_ptr().cast(),
-                );
+            for (rect, source) in uploads.regions() {
+                let row_bytes = rect.size.width * uploads.bytes_per_pixel;
+                let has_row_padding = rect.size.height > 1 && uploads.row_stride != row_bytes;
+                // GLES2 lacks UNPACK_ROW_LENGTH. The OHOS simulator needs
+                // BGRA converted to RGBA without mutating the CPU image.
+                let mut scratch;
+                let bytes = if swap_bgra || (has_row_padding && !use_row_length) {
+                    scratch = gl.upload_scratch.borrow_mut();
+                    scratch.clear();
+                    scratch.reserve(row_bytes * rect.size.height);
+                    for row in source.chunks(uploads.row_stride) {
+                        scratch.extend_from_slice(&row[..row_bytes]);
+                    }
+                    if swap_bgra {
+                        for pixel in scratch.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+                    }
+                    scratch.as_slice()
+                } else {
+                    source
+                };
+                if reallocate {
+                    (gl.glTexImage2D)(
+                        gl_sys::TEXTURE_2D, 0, internal_format as i32,
+                        rect.size.width as i32, rect.size.height as i32,
+                        0, format, data_type, bytes.as_ptr().cast(),
+                    );
+                } else {
+                    (gl.glTexSubImage2D)(
+                        gl_sys::TEXTURE_2D, 0, rect.origin.x as i32, rect.origin.y as i32,
+                        rect.size.width as i32, rect.size.height as i32,
+                        format, data_type, bytes.as_ptr().cast(),
+                    );
+                }
+                if let Some(trace) = trace {
+                    trace.texture_upload(rect.size.width, rect.size.height, uploads.bytes_per_pixel);
+                }
             }
 
             if use_row_length {
@@ -1662,13 +1668,9 @@ impl CxTexture {
             }
             (gl.glBindTexture)(gl_sys::TEXTURE_2D, 0);
         }
-        if let Some(trace) = trace {
-            trace.texture_upload(rect.size.width, rect.size.height, upload.bytes_per_pixel);
-        }
-
         self.os.vec_mip_level = mip_level;
         self.alloc = Some(alloc);
-        self.take_updated();
+        self.clear_updated();
         true
     }
     

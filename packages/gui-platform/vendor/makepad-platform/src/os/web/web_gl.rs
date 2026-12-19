@@ -410,8 +410,7 @@ impl Cx {
 
 impl CxTexture {
     fn update_vec_texture(&mut self, os: &mut CxOs, texture_id: usize, trace: Option<&crate::frame_trace::FrameTrace>) {
-        let updated = self.updated();
-        if updated.is_empty() {
+        if self.format.updated().is_empty() {
             return;
         }
         match &self.format {
@@ -420,24 +419,25 @@ impl CxTexture {
         }
         let alloc = self.format.as_vec_alloc().unwrap();
         let allocate = self.alloc.as_ref() != Some(&alloc);
-        let Some(upload) = self.format.vec_upload(updated, allocate) else { return };
-        let rect = upload.rect;
-        os.from_wasm(FromWasmUploadTextureImage2D {
-            texture_id,
-            allocate,
-            x: rect.origin.x,
-            y: rect.origin.y,
-            width: rect.size.width,
-            height: rect.size.height,
-            bytes_per_pixel: upload.bytes_per_pixel,
-            row_stride: upload.row_stride,
-            data: WasmPtrU8::new(upload.bytes)
-        });
-        if let Some(trace) = trace {
-            trace.texture_upload(rect.size.width, rect.size.height, upload.bytes_per_pixel);
+        let Some(uploads) = self.format.vec_uploads(allocate) else { return };
+        for (rect, bytes) in uploads.regions() {
+            os.from_wasm(FromWasmUploadTextureImage2D {
+                texture_id,
+                allocate,
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+                bytes_per_pixel: uploads.bytes_per_pixel,
+                row_stride: uploads.row_stride,
+                data: WasmPtrU8::new(bytes)
+            });
+            if let Some(trace) = trace {
+                trace.texture_upload(rect.size.width, rect.size.height, uploads.bytes_per_pixel);
+            }
         }
         self.alloc = Some(alloc);
-        self.take_updated();
+        self.clear_updated();
     }
 }
 

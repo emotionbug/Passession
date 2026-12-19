@@ -81,56 +81,37 @@ impl<'a> GlyphRasterImage<'a> {
 
     pub(super) fn decode_with_buffer(&self, image: &mut SubimageMut<Bgra>, buffer: &mut Vec<u8>) {
         match self.format {
-            Format::Png => self.decode_png(image, buffer),
+            Format::Png => {
+                if let Err(error) = self.decode_png(image, buffer) {
+                    makepad_platform::error!("invalid glyph PNG: {error}");
+                }
+            }
         }
     }
 
-    fn decode_png(&self, image: &mut SubimageMut<Bgra>, buffer: &mut Vec<u8>) {
-        let decoder = png::Decoder::new(std::io::Cursor::new(self.data));
-        let mut reader = decoder.read_info().unwrap();
-        buffer.resize(reader.output_buffer_size().expect("glyph PNG output size fits usize"), 0);
-        let output_info = reader.next_frame(buffer).unwrap();
-        let info = reader.info();
-        let height = info.height as usize;
-        let width = info.width as usize;
-        match output_info.color_type {
-            png::ColorType::Indexed => {
-                let palette = info.palette.as_ref().unwrap();
-                let trns = info.trns.as_ref();
-                let mut set_pixel = |x, y, index| {
-                    let base = index * 3;
-                    let r = palette[base + 0];
-                    let g = palette[base + 1];
-                    let b = palette[base + 2];
-                    let a = trns.map_or(255, |trns| trns.get(index).copied().unwrap_or(255));
-                    image[Point::new(x, y)] = Bgra::new(b, g, r, a);
+    fn decode_png(
+        &self, image: &mut SubimageMut<Bgra>, buffer: &mut Vec<u8>,
+    ) -> Result<(), png::DecodingError> {
+        // Let the decoder validate and expand all palette depths and tRNS.
+        // A bad bitmap must not terminate the worker processing other faces.
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(self.data));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info()?;
+        buffer.resize(reader.output_buffer_size().ok_or(png::DecodingError::LimitsExceeded)?, 0);
+        let info = reader.next_frame(buffer)?;
+        let channels = info.color_type.samples();
+        for (y, row) in buffer[..info.buffer_size()].chunks_exact(info.line_size).enumerate() {
+            for (x, pixel) in row.chunks_exact(channels).enumerate() {
+                image[Point::new(x, y)] = match pixel {
+                    &[r, g, b, a] => Bgra::new(b, g, r, a),
+                    &[r, g, b] => Bgra::new(b, g, r, 255),
+                    &[v, a] => Bgra::new(v, v, v, a),
+                    &[v] => Bgra::new(v, v, v, 255),
+                    _ => unreachable!(),
                 };
-                match output_info.bit_depth {
-                    png::BitDepth::Four => {
-                        let bytes_per_row = (width + 1) / 2;
-                        for y in 0..height {
-                            for x in 0..width {
-                                let byte = buffer[y * bytes_per_row + x / 2];
-                                set_pixel(
-                                    x,
-                                    y,
-                                    if x % 2 == 0 { byte >> 4 } else { byte & 0x0F } as usize,
-                                );
-                            }
-                        }
-                    }
-                    png::BitDepth::Eight => {
-                        for y in 0..height as usize {
-                            for x in 0..width as usize {
-                                set_pixel(x, y, buffer[y * width + x] as usize);
-                            }
-                        }
-                    }
-                    _ => println!("WARNING: encountered rasterized glyph with unsupported bit depth"),
-                }
             }
-            _ => println!("WARNING: encountered rasterized glyph with unsupported color type"),
         }
+        Ok(())
     }
 }
 

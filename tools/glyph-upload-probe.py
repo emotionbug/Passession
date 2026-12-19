@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Makepad's partial glyph uploads with full atlas uploads on the same X11 EGL renderer."""
+"""Compare full, sparse and worker-completed glyph uploads on the same X11 EGL renderer."""
 
 import argparse
 import array
@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import time
+from typing import NamedTuple
 
 TITLE = "Makepad glyph upload probe"
 TRACE = re.compile(r"\btexture_uploads=(\d+) texture_upload_bytes=(\d+)\b")
@@ -45,7 +46,13 @@ def capture():
         lib.XCloseDisplay(display)
 
 
-def run(binary, emoji, profile, reference):
+class Frame(NamedTuple):
+    image: tuple[int, int, array.array]
+    uploads: int
+    size: int
+
+
+def run(binary, emoji, profile, *, direct, reference=False):
     with tempfile.TemporaryDirectory(prefix="glyph-probe-", dir="target") as temporary:
         state = Path(temporary).resolve()
         env = os.environ.copy()
@@ -60,6 +67,9 @@ def run(binary, emoji, profile, reference):
         env["PSESS_FRAME_TRACE"] = "1"
         env["GLYPH_PROBE_EMOJI"] = str(emoji)
         env.pop("GLYPH_PROBE_FULL", None)
+        env.pop("GLYPH_PROBE_DIRECT", None)
+        if direct:
+            env["GLYPH_PROBE_DIRECT"] = "1"
         if reference:
             env["GLYPH_PROBE_FULL"] = "1"
         if profile:
@@ -70,9 +80,10 @@ def run(binary, emoji, profile, reference):
             process = subprocess.Popen(["dbus-run-session", "--", str(binary)], env=env, stdout=stderr, stderr=stderr)
             try:
                 frames = {}
+                stages = set(range(4 if direct else 3))
                 stage = None
                 deadline = time.monotonic() + 12
-                while len(frames) != 3 and time.monotonic() < deadline:
+                while time.monotonic() < deadline:
                     line = stream.readline()
                     if not line:
                         if process.poll() is not None:
@@ -84,9 +95,14 @@ def run(binary, emoji, profile, reference):
                     if match := TRACE.search(line):
                         uploads, count = map(int, match.groups())
                         if uploads:
-                            assert stage not in frames, "unexpected further upload at the same stage"
-                            frames[stage] = (capture(), uploads, count)
-                assert set(frames) == {0, 1, 2}, "missing probe stages"
+                            assert stage in stages, f"unexpected upload at stage {stage}"
+                            # A completion can cross the one-second reporting
+                            # boundary. Keep its pixels and charge both transfers.
+                            if previous := frames.get(stage):
+                                uploads += previous.uploads
+                                count += previous.size
+                            frames[stage] = Frame(capture(), uploads, count)
+                assert frames.keys() == stages, f"missing probe stages: {stages - frames.keys()}"
                 assert process.wait(timeout=4) == 0, "probe did not exit normally"
                 return frames, log.read_text()
             except Exception:
@@ -109,31 +125,56 @@ def main():
     parser.add_argument("--emoji-font", type=Path, default=Path("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"))
     parser.add_argument("--mesa-gles", choices=("2.0", "3.2"))
     args = parser.parse_args()
-    sets = [run(args.binary.resolve(), args.emoji_font.resolve(), args.mesa_gles, reference)
-            for reference in (True, False)]
-    (reference, _), (actual, log) = sets
+    config = args.binary.resolve(), args.emoji_font.resolve(), args.mesa_gles
+    reference, _ = run(*config, direct=True, reference=True)
+    actual, log = run(*config, direct=True)
+    deferred, _ = run(*config, direct=False)
+
     # The two draws use different samplers. Their unused slots share one
     # transparent texture, not a second reference to a large atlas page.
     assert reference[0][1:] == actual[0][1:], "initial uploads differ"
-    assert actual[0][1] == 3, "expected both pages and one shared placeholder"
-    assert reference[1][1] == reference[2][1] == actual[1][1] == actual[2][1] == 1
-    full_gray, full_color = reference[1][2], reference[2][2]
-    assert actual[1][2] < full_gray < 16 * 1024 * 1024, "expected a smaller initial grayscale page"
-    assert actual[2][2] < full_color < 16 * 1024 * 1024, "expected a smaller initial color page"
-    placeholder = actual[0][2] - full_gray - full_color
+    assert actual[0].uploads == 3, "expected both pages and one shared placeholder"
+    assert [reference[i].uploads for i in (1, 2, 3)] == [1, 1, 1]
+    assert [actual[i].uploads for i in (1, 2, 3)] == [1, 1, 2]
+    full_gray, full_color = reference[1].size, reference[2].size
+    assert actual[1].size < full_gray < 16 * 1024 * 1024, "expected a smaller initial grayscale page"
+    assert actual[2].size < full_color < 16 * 1024 * 1024, "expected a smaller initial color page"
+    placeholder = actual[0].size - full_gray - full_color
     assert 0 < placeholder <= 1024, "first upload must populate both pages and a small placeholder"
-    assert 0 < actual[1][2] < 16 * 1024, "new grayscale glyph did not use a small region"
-    assert 0 < actual[2][2] < 256 * 1024, "new color glyph did not use a small region"
-    for stage in range(3):
-        assert actual[stage][0] == reference[stage][0], f"pixel mismatch in stage {stage}"
-    frames = [actual[stage][0][2] for stage in range(3)]
-    assert len(set(frames[0])) > 10, "initial text and emoji must be visible"
-    for stage, label in [(1, "grayscale Q"), (2, "color 🤓")]:
-        changed = sum(a != b for a, b in zip(frames[stage - 1], frames[stage], strict=True))
+    assert 0 < actual[1].size < 16 * 1024, "new grayscale glyph did not use a small region"
+    assert 0 < actual[2].size < 256 * 1024, "new color glyph did not use a small region"
+
+    # The fixture measures the two source glyphs before upload planning.
+    # Their opposite-edge row wrap must not transfer the space between them.
+    wrap = re.search(r"^GLYPH_PROBE_WRAP_BYTES=(\d+)$", log, re.MULTILINE)
+    assert wrap, "missing wrapped glyph bounds"
+    assert reference[3].size == full_gray
+    assert 0 < actual[3].size == int(wrap[1]) < full_gray, "wrapped dirty area amplified"
+
+    # Initial writes that finish before the first sample are part of the full
+    # allocation. Later writes must each cost exactly one glyph-sized patch.
+    initial = re.search(r"^GLYPH_PROBE_INITIAL_BYTES=(\d+),(\d+)$", log, re.MULTILINE)
+    assert initial, "missing initial glyph bounds"
+    gray, color = map(int, initial.groups())
+    assert 0 < gray < full_gray and 0 < color < full_color
+    extra = deferred[0].uploads - actual[0].uploads, deferred[0].size - actual[0].size
+    assert extra in {(0, 0), (1, gray), (1, color), (2, gray + color)}, f"unexpected initial patches: {extra}"
+    for stage in (1, 2):
+        assert deferred[stage][1:] == actual[stage][1:], f"deferred upload amplified at stage {stage}"
+    for stage, frame in deferred.items():
+        assert frame.image == reference[stage].image, f"deferred pixel mismatch in stage {stage}"
+    for stage, frame in actual.items():
+        assert frame.image == reference[stage].image, f"direct pixel mismatch in stage {stage}"
+    assert len(set(actual[0].image[2])) > 10, "initial text and emoji must be visible"
+    for stage, label in [(1, "grayscale Q"), (2, "color 🤓"), (3, "wrapped grayscale pair")]:
+        before, after = actual[stage - 1].image[2], actual[stage].image[2]
+        changed = sum(a != b for a, b in zip(before, after, strict=True))
         assert changed > 30, f"new glyph not visible: {label}"
-        print(f"{label}: {changed} changed pixels, full {reference[stage][2]:,} B, partial {actual[stage][2]:,} B; exact pixel match")
+        print(f"{label}: {changed} changed pixels, full {reference[stage].size:,} B, "
+              f"partial {actual[stage].size:,} B; exact pixel match")
+    print(f"Deferred glyphs: exact pixel match; {extra[0]} initial patches, {extra[1]:,} B")
     for line in log.splitlines():
-        if "GPU renderer:" in line or "texture_uploads=1 " in line:
+        if "GPU renderer:" in line or "texture_uploads=1 " in line or "texture_uploads=2 " in line:
             print(line)
 
 

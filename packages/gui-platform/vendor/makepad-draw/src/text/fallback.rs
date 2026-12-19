@@ -101,7 +101,7 @@ impl FallbackRequests {
         }
         if was_empty && !pending.queue.is_empty() {
             drop(pending);
-            makepad_platform::SignalToUI::set_ui_signal();
+            makepad_platform::UiSignal::FONTS.raise();
         }
         retry_after
     }

@@ -196,8 +196,8 @@ impl Cx {
                                         
                     // lets set up our render pass target
                     let window = &mut self.windows[CxWindowPool::from_usize(window_id)];
-                    let pass = &mut self.passes[window.main_pass_id.unwrap()];
-                    if let Some(swapchain) = &stdin_window.swapchain {
+                    let pass = window.main_pass_id.and_then(|id| self.passes.checked_index_mut(id));
+                    if let (Some(pass), Some(swapchain)) = (pass, &stdin_window.swapchain) {
                         pass.color_textures = vec![CxPassColorTexture {
                             clear_color: PassClearColor::ClearWith(vec4(1.0,1.0,0.0,1.0)),
                             //clear_color: PassClearColor::ClearWith(pass.clear_color),

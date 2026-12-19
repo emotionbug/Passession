@@ -196,8 +196,7 @@ impl Area {
         };
         while let Some(list) = cx.draw_lists.checked_index(id) {
             let Some(parent_id) = list.codeflow_parent_id else {
-                return list.pass_id.is_some_and(|pass| {
-                    let pass = &cx.passes[pass];
+                return list.pass_id.and_then(|pass| cx.passes.checked_index(pass)).is_some_and(|pass| {
                     pass.main_draw_list_id == Some(id)
                         && match pass.parent {
                             CxPassParent::Window(window) => cx.windows.is_created(window),
@@ -339,9 +338,7 @@ impl Area {
                 if !cx.draw_lists.update_inputs(inst, |buf, _| {
                     (update_rect_fields(buf, inst.instance_offset, 1, mapping, rect), false)
                 }) { return; }
-                if let Some(pass_id) = cx.draw_lists[inst.draw_list_id].pass_id {
-                    cx.passes[pass_id].paint_dirty = true;
-                }
+                cx.passes.mark_dirty(cx.draw_lists[inst.draw_list_id].pass_id);
             },
             Area::Rect(ra) => {
                 if ra.resolve(cx).is_some_and(|(_, area)| area.rect != *rect) {
@@ -372,7 +369,7 @@ impl Area {
             }
         });
         if changed {
-            if let Some(pass) = cx.draw_lists[inst.draw_list_id].pass_id { cx.passes[pass].paint_dirty = true; }
+            cx.passes.mark_dirty(cx.draw_lists[inst.draw_list_id].pass_id);
         }
         true
     }
@@ -425,7 +422,7 @@ impl Area {
                         panic!("get_write_ref {} wrong uniform type, expected {:?} got: {:?}!", name, input.ty, ty);
                     }
                     
-                    cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
+                    cx.passes.mark_dirty(draw_list.pass_id);
                     let draw_call = draw_list.draw_items[inst.draw_item_id].kind.draw_call_mut().unwrap();
                     draw_call.mark_uniforms_changed();
                     
@@ -442,7 +439,7 @@ impl Area {
                         panic!("get_write_ref {} wrong instance type, expected {:?} got: {:?}!", name, input.ty, ty);
                     }
                     
-                    cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
+                    cx.passes.mark_dirty(draw_list.pass_id);
                     let (_, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let stride = sh.mapping.instances.total_slots;
                     let start = inst.instance_offset + input.offset;

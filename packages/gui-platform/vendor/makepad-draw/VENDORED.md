@@ -234,10 +234,9 @@ makepad-vector and the GUI's resvg. `src/cx_draw.rs`, `src/text/{font,font_face,
 glyph_outline,glyph_raster_image,shaper}.rs` and `psess_font_tests.rs` drop the
 `makepad_rustybuzz as rustybuzz` alias or name `rustybuzz::` directly.
 
-`png` moves from 0.17 to the 0.18 the GUI uses. In `src/text/glyph_raster_image.rs`,
-`Decoder::new` takes a `Cursor` over the glyph bytes, and `output_buffer_size`
-now returns `Option`; a bitmap glyph whose decoded size does not fit `usize`
-panics with a message, as other glyph PNG decode failures already do.
+`png` moves from 0.17 to the 0.18 the GUI uses. Bitmap glyphs expand palettes
+and transparency before conversion to BGRA. A malformed PNG reports an error
+without stopping the worker or blocking other glyphs.
 
 ## Text working set
 
@@ -250,18 +249,20 @@ candidates, keyed by the exact face, direction, script and language. Plans
 are independent of text and do not keep a replaced font alive. Fallback runs
 share the shape budget and rebase byte offsets when used in another line.
 
-On native targets, bounded lookahead queues visible outline glyphs ahead of
-drawing. Shared workers and the drawing thread cooperate on distance fields.
-The drawing thread alone reserves positions and writes the atlas. Direct reads
-wait for the requested glyph; presentation synchronizes pending atlas writes.
-Bitmap glyphs cache strike metrics and preserve identical padded bounds on hits.
+Native window layouts prepare a bounded prefix of cold glyphs without reserving
+atlas space. Drawing reserves stable coordinates for visible glyphs, including
+bitmap strikes. When workers are full, unready slots keep their identities,
+not a backlog of outlines or pixels. Presentation never waits for distance
+fields or PNG decoding. Completed batches wake the UI to patch live slots and
+repaint their retained passes and captures, even if no widget draws again.
+Direct reads, standalone offscreen rendering and WebAssembly remain synchronous.
 
 ## Glyph-atlas dirty rectangles
 
-Each atlas page accumulates a bounding box beginning at the first glyph added
-since the last upload, not at `(0, 0)`. Taking that box resets it to empty.
-Later uploads of a single glyph touch only its region, even on a partially
-filled page; texture creation still initializes the full page.
+Each atlas page accumulates a bounded set of dirty regions. Reserving space
+does not upload empty pixels. Publishing pixels marks the affected region
+and invalidates retained readers even when the draw instances and UVs are
+unchanged. New textures still initialize the full page.
 
 ## Cached lists that missed a full redraw
 

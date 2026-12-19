@@ -205,8 +205,8 @@ the wait into the event loop and does not by itself measure GPU work.
 On GL, D3D11, and Metal, `texture_uploads` and `texture_upload_bytes` count
 CPU-backed texture transfers and submitted texel bytes (not row padding,
 driver staging, mip generation, or render-target allocation). A new glyph
-atlas page is still initialized in full; later glyphs upload the page's
-combined dirty rectangle.
+atlas page is still initialized in full. Later glyphs can update separate
+rectangles so that distant changes need not upload the pixels between them.
 
 Use the Linux X11 glyph probe to compare newly rendered grayscale and color
 glyphs against full atlas updates and report bytes per glyph. It uses a private
@@ -219,7 +219,8 @@ xvfb-run -a python3 tools/glyph-upload-probe.py target/debug/examples/glyph_uplo
 
 Pass `--mesa-gles 2.0` to exercise the scratch-row path, and `--emoji-font PATH`
 if Noto Color Emoji is not installed at the default path. Omit `xvfb-run` to
-check the active X11 display; two short-lived probe windows appear in sequence.
+check the active X11 display. The probe opens three short-lived windows
+in sequence: full uploads, direct sparse uploads and deferred rasterization.
 
 ### Window damage verification
 

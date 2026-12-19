@@ -21,24 +21,67 @@ use crate::{
     }
 };
 
+use std::{cell::RefCell, rc::Rc};
+
 #[derive(Debug)]
-pub struct Pass(PoolId);
+pub struct Pass(PoolId, Rc<RefCell<LivePasses>>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PassId(pub (crate) usize);
+pub struct PassId(pub(crate) usize, u64);
 
-impl Pass {
+// Handles can disappear between Draw and the next render-thread cleanup.
+// Keep the live set dense immediately, independently of resource retirement.
+#[derive(Default, Debug)]
+struct LivePasses {
+    ids: Vec<PassId>,
+    positions: Vec<usize>,
+}
+
+impl LivePasses {
+    fn insert(&mut self, id: PassId) {
+        if id.0 == self.positions.len() {
+            self.positions.push(self.ids.len());
+        } else {
+            self.positions[id.0] = self.ids.len();
+        }
+        self.ids.push(id);
+    }
+
+    fn contains(&self, id: PassId) -> bool {
+        self.positions.get(id.0).and_then(|&i| self.ids.get(i)) == Some(&id)
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut live = self.1.borrow_mut();
+        let index = live.positions[self.0.id];
+        live.ids.swap_remove(index);
+        if let Some(&moved) = live.ids.get(index) {
+            live.positions[moved.0] = index;
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct CxPassPool(
     pub(crate) IdPool<CxPass>,
     #[cfg(any(target_os = "linux", target_os = "android"))] pub(crate) Vec<CxOsPass>,
+    PassGraph,
 );
 impl CxPassPool {
     fn alloc(&mut self) -> Pass {
         self.release_unused();
-        Pass(self.0.alloc())
+        let Self(pool, .., graph) = self;
+        let pass = Pass(pool.alloc(), graph.live.clone());
+        let id = pass.pass_id();
+        graph.live.borrow_mut().insert(id);
+        if id.0 == graph.links.nodes.len() {
+            graph.links.nodes.push(PassNode::default());
+        }
+        // A replacement may restore the same live count with different edges.
+        graph.order.clear();
+        pass
     }
 
     pub(crate) fn release_unused(&mut self) {
@@ -52,40 +95,230 @@ impl CxPassPool {
     }
     
     pub fn id_iter(&self) -> PassIterator {
-        PassIterator {
-            cur: 0,
-            len: self.0.pool.len()
+        let Self(_, .., graph) = self;
+        PassIterator { live: graph.live.clone(), cur: 0 }
+    }
+
+    pub(crate) fn live_count(&self) -> usize {
+        let Self(_, .., graph) = self;
+        graph.live.borrow().ids.len()
+    }
+
+    // Window and retained draw-list links can outlive their pass handle.
+    pub fn checked_index(&self, id: PassId) -> Option<&CxPass> {
+        let Self(pool, .., graph) = self;
+        graph.live.borrow().contains(id).then(|| &pool.pool[id.0].item)
+    }
+
+    #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
+    pub(crate) fn checked_index_mut(&mut self, id: PassId) -> Option<&mut CxPass> {
+        self.checked_index(id)?;
+        Some(&mut self[id])
+    }
+
+    pub(crate) fn mark_dirty(&mut self, id: Option<PassId>) {
+        let Self(pool, .., graph) = self;
+        if let Some(id) = id.filter(|&id| graph.live.borrow().contains(id)) {
+            pool.pool[id.0].paint_dirty = true;
+        }
+    }
+
+    pub(crate) fn any_dirty(&self) -> bool {
+        let Self(pool, .., graph) = self;
+        graph.live.borrow().ids.iter().any(|id| pool.pool[id.0].paint_dirty)
+    }
+
+    pub(crate) fn visit(
+        &mut self,
+        root: PassId,
+        direction: PassWalk,
+        mut visit: impl FnMut(Option<DrawListId>, &mut bool),
+    ) {
+        let Self(pool, .., graph) = self;
+        if !graph.live.borrow().contains(root) { return; }
+        graph.refresh(&mut pool.pool);
+        graph.links.visit += 1;
+        graph.links.walk(root, direction, |id| {
+            let pass = &mut pool.pool[id.0].item;
+            visit(pass.main_draw_list_id, &mut pass.paint_dirty);
+        });
+    }
+
+    pub(crate) fn repaint_order(&mut self, demo: bool, out: &mut Vec<PassId>) {
+        let Self(pool, .., graph) = self;
+        graph.refresh(&mut pool.pool);
+        let passes = &mut pool.pool;
+        out.clear();
+        for &id in &graph.order {
+            if demo && passes[id.0].main_draw_list_id.is_some() {
+                passes[id.0].paint_dirty = true;
+            }
+            if !passes[id.0].paint_dirty { continue; }
+            // Postorder lets us propagate one edge and emit in the same pass.
+            if !graph.cyclic { out.push(id); }
+            let mut current = id;
+            while let CxPassParent::Pass(parent) = passes[current.0].parent {
+                let target = &mut passes[parent.0];
+                if target.paint_dirty || target.main_draw_list_id.is_none() { break; }
+                target.paint_dirty = true;
+                if !graph.cyclic { break; }
+                current = parent;
+            }
+        }
+        // A back edge can dirty an earlier pass. Each clean parent is claimed
+        // only once, so even a malformed graph has linear work.
+        if graph.cyclic {
+            out.extend(graph.order.iter().copied().filter(|id| passes[id.0].paint_dirty));
         }
     }
 }
 
 pub struct PassIterator {
+    live: Rc<RefCell<LivePasses>>,
     cur: usize,
-    len: usize
 }
 
 impl Iterator for PassIterator {
     type Item = PassId;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cur >= self.len {
-            return None;
-        }
-        let cur = self.cur;
+        let id = *self.live.borrow().ids.get(self.cur)?;
         self.cur += 1;
-        Some(PassId(cur))
+        Some(id)
+    }
+}
+
+#[derive(Default)]
+struct PassGraph {
+    live: Rc<RefCell<LivePasses>>,
+    changed: Vec<usize>,
+    links: PassLinks,
+    order: Vec<PassId>,
+    cyclic: bool,
+}
+
+#[derive(Default)]
+struct PassNode {
+    parent: CxPassParent,
+    first_child: Option<PassId>,
+    next_sibling: Option<PassId>,
+    changed: bool,
+    visit: u64,
+}
+
+#[derive(Default)]
+struct PassLinks {
+    nodes: Vec<PassNode>,
+    stack: Vec<(PassId, bool)>,
+    visit: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PassWalk {
+    Parents,
+    Children,
+    Paint,
+}
+
+impl PassGraph {
+    fn refresh(&mut self, pool: &mut [IdPoolItem<CxPass>]) {
+        let live = self.live.borrow();
+        let nodes = &mut self.links.nodes;
+        let mut rebuild = self.order.len() != live.ids.len();
+        // IndexMut also covers direct parent writes from CxDraw and overlays.
+        // Changing only uniforms, damage or dirty bits keeps the traversal.
+        for slot in self.changed.drain(..) {
+            nodes[slot].changed = false;
+            rebuild |= nodes[slot].parent != pool[slot].parent;
+        }
+        if !rebuild { return; }
+
+        for &id in &live.ids {
+            let pass = &mut pool[id.0];
+            if matches!(pass.parent, CxPassParent::Pass(parent) if !live.contains(parent)) {
+                pass.parent = CxPassParent::None;
+            }
+            nodes[id.0] = PassNode { parent: pass.parent.clone(), ..Default::default() };
+        }
+        // Prepend children; the LIFO walk then visits siblings in live order.
+        for &id in &live.ids {
+            if let CxPassParent::Pass(parent) = nodes[id.0].parent {
+                nodes[id.0].next_sibling = nodes[parent.0].first_child.replace(id);
+            }
+        }
+
+        self.order.clear();
+        self.links.visit += 1;
+        // Standalone textures (atlases) precede window/XR trees. A component
+        // with no root is cyclic; still schedule each member exactly once.
+        for &id in live.ids.iter().rev() {
+            if matches!(pool[id.0].parent, CxPassParent::None) {
+                self.links.walk(id, PassWalk::Paint, |id| self.order.push(id));
+            }
+        }
+        for &id in &live.ids {
+            if matches!(pool[id.0].parent, CxPassParent::Window(_) | CxPassParent::Xr) {
+                self.links.walk(id, PassWalk::Paint, |id| self.order.push(id));
+            }
+        }
+        self.cyclic = self.order.len() != live.ids.len();
+        if self.cyclic {
+            for &id in &live.ids {
+                self.links.walk(id, PassWalk::Paint, |id| self.order.push(id));
+            }
+        }
+    }
+}
+
+impl PassLinks {
+    fn walk(&mut self, root: PassId, direction: PassWalk, mut emit: impl FnMut(PassId)) {
+        self.stack.push((root, false));
+        while let Some((id, finish)) = self.stack.pop() {
+            if finish {
+                emit(id);
+                continue;
+            }
+            let node = &mut self.nodes[id.0];
+            if node.visit == self.visit { continue; }
+            node.visit = self.visit;
+            match direction {
+                PassWalk::Paint => self.stack.push((id, true)),
+                PassWalk::Children => emit(id),
+                PassWalk::Parents => {
+                    emit(id);
+                    if let CxPassParent::Pass(parent) = node.parent {
+                        self.stack.push((parent, false));
+                    }
+                    continue;
+                }
+            }
+            let mut child = node.first_child;
+            while let Some(id) = child {
+                self.stack.push((id, false));
+                child = self.nodes[id.0].next_sibling;
+            }
+        }
     }
 }
 
 impl std::ops::Index<PassId> for CxPassPool {
     type Output = CxPass;
     fn index(&self, index: PassId) -> &Self::Output {
-        &self.0.pool[index.0].item
+        let slot = &self.0.pool[index.0];
+        assert_eq!(slot.generation, index.1, "recycled pass id");
+        &slot.item
     }
 }
 
 impl std::ops::IndexMut<PassId> for CxPassPool {
     fn index_mut(&mut self, index: PassId) -> &mut Self::Output {
-        &mut self.0.pool[index.0].item
+        let Self(pool, .., graph) = self;
+        let slot = &mut pool.pool[index.0];
+        assert_eq!(slot.generation, index.1, "recycled pass id");
+        if !graph.order.is_empty() && !graph.links.nodes[index.0].changed {
+            graph.links.nodes[index.0].changed = true;
+            graph.changed.push(index.0);
+        }
+        &mut slot.item
     }
 }
 
@@ -148,7 +381,7 @@ impl Pass {
         pass
     }
     
-    pub fn pass_id(&self) -> PassId {PassId(self.0.id)}
+    pub fn pass_id(&self) -> PassId {PassId(self.0.id, self.0.generation)}
     
         
     pub fn set_as_xr_pass(&self, cx: &mut Cx) {
@@ -347,11 +580,12 @@ impl Default for CxPass {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum CxPassParent {
     Xr,
     Window(WindowId),
     Pass(PassId),
+    #[default]
     None
 }
 
@@ -383,5 +617,175 @@ impl CxPass {
         );
         self.pass_uniforms.camera_projection = ortho;
         self.pass_uniforms.camera_view = Mat4::identity();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pass_graph_tests {
+    use super::*;
+    use crate::{draw_list::DrawList, window::WindowHandle};
+
+    fn drawable(cx: &mut Cx) -> (Pass, DrawList) {
+        let pass = Pass::new(cx);
+        let list = DrawList::new(cx);
+        cx.passes[pass.pass_id()].main_draw_list_id = Some(list.id());
+        cx.draw_lists[list.id()].pass_id = Some(pass.pass_id());
+        (pass, list)
+    }
+
+    #[test]
+    fn nested_producers_precede_consumers_regardless_of_slot_order() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = WindowHandle::new(&mut cx);
+        let (root, _root_list) = drawable(&mut cx);
+        let (leaf, _leaf_list) = drawable(&mut cx);
+        let (middle, _middle_list) = drawable(&mut cx);
+        window.set_pass(&mut cx, &root);
+        leaf.set_pass_parent(&mut cx, &middle);
+        middle.set_pass_parent(&mut cx, &root);
+        let (root, leaf, middle) = (root.pass_id(), leaf.pass_id(), middle.pass_id());
+        let mut order = Vec::new();
+        cx.repaint_pass(leaf);
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [leaf, middle, root]);
+        assert!(cx.passes[root].paint_dirty && cx.passes[middle].paint_dirty);
+
+        cx.passes[root].paint_dirty = false;
+        cx.passes[middle].paint_dirty = false;
+        cx.passes[middle].main_draw_list_id = None;
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [leaf], "a clean, unbound parent stops propagation");
+        cx.repaint_pass(middle);
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [leaf, middle, root], "explicit dirtiness still propagates");
+    }
+
+    #[test]
+    fn demo_repaints_bound_passes_once_and_keeps_atlases_first() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (xr, _xr_list) = drawable(&mut cx);
+        xr.set_as_xr_pass(&mut cx);
+        let (atlas, _atlas_list) = drawable(&mut cx);
+        let _unbound = Pass::new(&mut cx);
+        let mut order = Vec::new();
+        cx.demo_time_repaint = true;
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [atlas.pass_id(), xr.pass_id()]);
+        for &id in &order {
+            cx.passes[id].paint_dirty = false;
+        }
+        cx.compute_pass_repaint_order(&mut order);
+        assert!(order.is_empty());
+    }
+
+    #[test]
+    fn subtree_invalidation_follows_reparenting_and_detachment() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (first, a) = drawable(&mut cx);
+        let (second, b) = drawable(&mut cx);
+        let (branch, c) = drawable(&mut cx);
+        let (leaf, d) = drawable(&mut cx);
+        branch.set_pass_parent(&mut cx, &first);
+        leaf.set_pass_parent(&mut cx, &branch);
+        cx.redraw_pass_and_child_passes(first.pass_id());
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), [a.id(), c.id(), d.id()]);
+
+        cx.new_draw_event.clear();
+        cx.passes[branch.pass_id()].parent = CxPassParent::Pass(second.pass_id());
+        cx.redraw_pass_and_parent_passes(leaf.pass_id());
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), [d.id(), c.id(), b.id()]);
+        cx.repaint_pass_and_child_passes(first.pass_id());
+        assert!(cx.passes[first.pass_id()].paint_dirty);
+        assert!(!cx.passes[branch.pass_id()].paint_dirty);
+        cx.repaint_pass_and_child_passes(second.pass_id());
+        assert!(cx.passes[branch.pass_id()].paint_dirty && cx.passes[leaf.pass_id()].paint_dirty);
+
+        cx.new_draw_event.clear();
+        cx.passes[branch.pass_id()].parent = CxPassParent::None;
+        cx.redraw_pass_and_child_passes(second.pass_id());
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), [b.id()]);
+    }
+
+    #[test]
+    fn dropped_slots_leave_the_live_set_before_cleanup_and_never_rebind() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = WindowHandle::new(&mut cx);
+        let (parent, _parent_list) = drawable(&mut cx);
+        window.set_pass(&mut cx, &parent);
+        let retired: Vec<_> = (0..128).map(|_| Pass::new(&mut cx)).collect();
+        let (child, _child_list) = drawable(&mut cx);
+        child.set_pass_parent(&mut cx, &parent);
+        let stale = cx.windows[window.window_id()].main_pass_id.unwrap();
+        let mut order = Vec::new();
+        cx.repaint_pass(stale);
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [stale]);
+        drop(retired);
+        drop(parent);
+        assert!(!cx.any_passes_dirty());
+        assert!(cx.passes.id_iter().eq([child.pass_id()]));
+        assert_eq!(cx.get_pass_window_id(child.pass_id()), None);
+
+        let (replacement, _replacement_list) = drawable(&mut cx);
+        assert_eq!(replacement.pass_id().0, stale.0);
+        assert_ne!(replacement.pass_id(), stale);
+        cx.repaint_pass(stale);
+        cx.repaint_pass_and_child_passes(stale);
+        cx.redraw_pass_and_child_passes(stale);
+        assert!(!cx.any_passes_dirty());
+        assert!(!cx.new_draw_event.will_redraw());
+        cx.repaint_pass_and_child_passes(replacement.pass_id());
+        assert!(!cx.passes[child.pass_id()].paint_dirty);
+        cx.passes[replacement.pass_id()].paint_dirty = false;
+        cx.repaint_pass(child.pass_id());
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [child.pass_id()]);
+    }
+
+    #[test]
+    fn cycles_visit_each_reachable_pass_once_without_losing_dirty_branches() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (first, a) = drawable(&mut cx);
+        let (second, b) = drawable(&mut cx);
+        let (leaf, c) = drawable(&mut cx);
+        let (other, _other_list) = drawable(&mut cx);
+        first.set_pass_parent(&mut cx, &second);
+        second.set_pass_parent(&mut cx, &first);
+        leaf.set_pass_parent(&mut cx, &second);
+        other.set_pass_parent(&mut cx, &other);
+        cx.redraw_pass_and_parent_passes(leaf.pass_id());
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), [c.id(), b.id(), a.id()]);
+        cx.new_draw_event.clear();
+        cx.redraw_pass_and_child_passes(first.pass_id());
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), [a.id(), b.id(), c.id()]);
+        cx.repaint_pass(first.pass_id());
+        let mut order = Vec::new();
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [second.pass_id(), first.pass_id()]);
+        cx.repaint_pass_and_child_passes(second.pass_id());
+        cx.repaint_pass_and_child_passes(other.pass_id());
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [leaf.pass_id(), second.pass_id(), first.pass_id(), other.pass_id()]);
+        assert_eq!(cx.get_pass_window_id(leaf.pass_id()), None);
+    }
+
+    #[test]
+    fn deep_chains_share_the_same_window_dpi_and_invalidation_path() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = WindowHandle::new(&mut cx);
+        cx.windows[window.window_id()].is_created = true;
+        cx.windows[window.window_id()].window_geom.dpi_factor = 2.0;
+        let chain: Vec<_> = (0..256).map(|_| drawable(&mut cx)).collect();
+        window.set_pass(&mut cx, &chain[0].0);
+        for pair in chain.windows(2) {
+            pair[1].0.set_pass_parent(&mut cx, &pair[0].0);
+        }
+        let leaf = chain.last().unwrap().0.pass_id();
+        assert_eq!(cx.get_pass_window_id(leaf), Some(window.window_id()));
+        assert_eq!(cx.get_delegated_dpi_factor(leaf), 2.0);
+        cx.repaint_pass_and_child_passes(chain[0].0.pass_id());
+        let mut order = Vec::new();
+        cx.compute_pass_repaint_order(&mut order);
+        assert!(order.iter().copied().eq(chain.iter().rev().map(|(pass, _)| pass.pass_id())));
     }
 }

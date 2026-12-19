@@ -828,12 +828,22 @@ coordinates, so `Drag`/`Drop` are dispatched through `call_window_event_handler`
 other windows from hit-testing them. X11 now cycles `drag_hits`
 state after each drag event like the other desktops.
 
-## Scoped timer delivery
+## Scoped timer and worker delivery
 
 `Cx` records the destination of timers created inside an app-defined owner
 scope, including timers created by stock widgets during a root's draw or
 event handling. A one-shot is removed on lookup; stopping a timer removes its
 registration too. This does not change the platform event payload or scheduling.
+
+`UiSignal` coalesces worker mailbox flags into a single platform wake. The
+event loop takes the flags before delivering `Event::Signal`, so an arrival
+during dispatch schedules a fresh wake. Unscoped senders still broadcast.
+The tagged and priority pools wait on a condition variable rather than
+spinning or polling for jobs; dropping a pool closes it after queued work.
+
+Parked window focus and revert targets are indexed by `Area`. Replacing
+an area updates only matching inactive windows, including when a target
+moves between draw lists. Resuming or closing a window retires its entries.
 
 ## Build-warning fixes
 
@@ -883,8 +893,8 @@ The disabled path relied on GLES3 unpack row/skip enums even in GLES2, assumed
 rows were as wide as the texture, and used bytes per pixel as unpack alignment
 (16 is not a legal alignment). It also left the unpack state changed.
 
-`texture.rs` now computes a validated source range and row pitch for a dirty
-rectangle, or the entire texture for a new allocation. GL allocates with
+`texture.rs` computes validated source ranges and row pitches for a bounded
+set of dirty rectangles, or the entire texture for a new allocation. GL allocates with
 `glTexImage2D`, then uses `glTexSubImage2D` at unchanged dimensions and format.
 It aligns byte textures to 1, restores unpack state, and uses row length only
 on profiles that support it. GLES2 packs strided rows into reusable scratch.
@@ -927,6 +937,10 @@ writer, a pending or failed Metal submission, depth or load-existing semantics
 require a full render. `PSESS_FULL_REDRAW=1` also disables native layer repair.
 
 ## Retained window damage
+
+Pass dependencies refer to live slot generations. Child-first ordering is
+cached across repaints, not across graph changes. Iterative traversal
+avoids recursion on deep graphs and rejects stale edges after slot reuse.
 
 Instance buffers retain initialized slots across rebuilds. Damage stages
 changed spans against the last presented inputs, not the last upload. Large
@@ -973,6 +987,8 @@ repair region; `eglSwapBuffersWithDamageKHR/EXT` instead receives the delta
 from the immediately preceding presentation. Age zero, an insufficient
 history, resize, expose/recreation, failed binding or presentation never
 use assumed backbuffer contents. Culling preserves depth-bias order.
+X11 and Wayland bound retries after failed EGL operations. Surface recovery
+belongs to the affected window; context loss invalidates shared GL state.
 
 Idle draw-item and instance storage is budgeted across lists (4 MiB total,
 512 KiB per list). GL deletion waits for a current context; context loss

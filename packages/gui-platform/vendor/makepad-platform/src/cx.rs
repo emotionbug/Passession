@@ -125,6 +125,7 @@ pub struct Cx {
     pub os: CxOs,
     // (cratethis cuts the compiletime of an end-user application in half
     pub (crate) event_handler: Option<Box<dyn FnMut(&mut Cx, &Event) >>,
+    pub(crate) ui_signal_handlers: Vec<fn(&mut Cx)>,
     
     pub (crate) globals: Vec<(TypeId, Box<dyn Any>)>,
 
@@ -253,6 +254,13 @@ impl OsType {
 }
 
 impl Cx {
+    /// A worker completion need not depend on a widget receiving the signal.
+    pub fn add_ui_signal_handler(&mut self, handler: fn(&mut Cx)) {
+        if !self.ui_signal_handlers.iter().any(|&f| std::ptr::fn_addr_eq(f, handler)) {
+            self.ui_signal_handlers.push(handler);
+        }
+    }
+
     pub fn new(event_handler: Box<dyn FnMut(&mut Cx, &Event)>) -> Self {
         //#[cfg(any(target_arch = "wasm32", target_os = "android"))]
         //crate::makepad_error_log::set_panic_hook();
@@ -339,6 +347,7 @@ impl Cx {
             os: CxOs::default(),
             
             event_handler: Some(event_handler),
+            ui_signal_handlers: Vec::new(),
             
             debug: Default::default(),
             

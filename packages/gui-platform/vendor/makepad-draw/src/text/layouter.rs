@@ -109,9 +109,11 @@ impl Layouter {
         spans: &[Span],
         options: LayoutOptions,
     ) -> LaidoutText {
-        immediate(LayoutContext::new(text, options).layout(
+        let layout = immediate(LayoutContext::new(text, options).layout(
             spans, |id| self.loader.get_or_load_font_family(id).clone(), &Budget::unlimited(),
-        ))
+        ));
+        self.rasterizer().borrow_mut().prepare_rows(layout.rows.iter());
+        layout
     }
 
     pub(super) async fn layout_cooperative(
@@ -148,6 +150,7 @@ impl Layouter {
             ));
             (Pages::default(), 0..0)
         };
+        self.rasterizer().borrow_mut().prepare_rows(context.rows.iter());
         self.editor_shaped = self.editor_shaped.saturating_add(context.rows.len());
         self.editor_reused = self.editor_reused.saturating_add(pages.len() - replaced.len());
         pages.splice(&context.text, replaced, context.rows, context.breaks);
@@ -1020,6 +1023,12 @@ impl LaidoutText {
 
     pub fn word_at(&self, byte: usize) -> (usize, usize) {
         self.source_index.word_at(byte, &self.text)
+    }
+
+    /// Vertical ink and line extents for immutable layouts, including glyph
+    /// overhangs. Empty and paged editor layouts have no flat row index.
+    pub fn paint_y_bounds(&self) -> Option<(f32, f32)> {
+        self.source_index.paint_y_bounds()
     }
 
     pub fn visible_row_range(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {

@@ -203,7 +203,11 @@ impl CxDrawListPool {
         (cpu, gpu, self.idle_bytes)
     }
 
-    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+    #[cfg(any(
+        target_os = "android",
+        target_arch = "wasm32",
+        all(target_os = "linux", not(any(linux_direct, target_env = "ohos")))
+    ))]
     pub(crate) fn invalidate_gl_resources(&mut self) {
         self.retired.clear();
         for list in &mut self.pool.pool {

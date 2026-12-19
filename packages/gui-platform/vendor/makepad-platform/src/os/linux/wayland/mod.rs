@@ -203,6 +203,11 @@ impl ApplicationHandler<Message> for App<'_> {
         };
         let mut cx = self.cx.borrow_mut();
         let id = view.id;
+        if matches!(&event, WindowEvent::Focused(true) | WindowEvent::Occluded(false)
+            | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. })
+        {
+            view.egl.retry.resume(&mut cx, id);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 let accept_close = Rc::new(Cell::new(true));
@@ -228,10 +233,7 @@ impl ApplicationHandler<Message> for App<'_> {
             WindowEvent::ScaleFactorChanged { .. } => {
                 view.resize(&mut cx, view.native.inner_size())
             }
-            WindowEvent::RedrawRequested => {
-                view.ready = true;
-                view.requested = false;
-            }
+            WindowEvent::RedrawRequested => view.frame.granted(),
             // Input from the previous focus can still be queued in this
             // dispatch batch. Install the new target only at about_to_wait.
             WindowEvent::Ime(_) if !view.accepts_ime(&cx) => {}
@@ -278,8 +280,8 @@ impl App<'_> {
             let Some(due) = cx.linux_frame_deadline(start, animation_floor) else {
                 // An unsolicited notification for an idle surface must not
                 // consume the next frame slot for an unrelated surface.
-                for view in self.views.iter_mut().filter(|v| v.ready) {
-                    view.ready = false;
+                for view in self.views.iter_mut().filter(|v| v.frame.ready) {
+                    view.frame.ready = false;
                 }
                 return None;
             };
@@ -288,7 +290,7 @@ impl App<'_> {
                 // input wake before the deadline must not request it again.
                 return Some(due);
             }
-            if self.views.iter().any(|v| v.ready) {
+            if self.views.iter().any(|v| v.frame.ready) {
                 cx.frame_pacer.record(start);
                 self.draw(cx, start);
                 self.platform_ops(cx, event_loop);
@@ -297,19 +299,25 @@ impl App<'_> {
                 continue;
             }
             let mut scheduled = false;
-            for view in &mut self.views {
-                if redraw || cx.windows[view.id].main_pass_id.is_some_and(|p| cx.passes[p].paint_dirty)
+            for view in self.views.iter_mut().filter(|v| !v.egl.retry.parked()) {
+                if redraw || cx.windows[view.id].main_pass_id
+                    .and_then(|p| cx.passes.checked_index(p))
+                    .is_some_and(|pass| pass.paint_dirty)
                 {
                     view.request_frame();
                     scheduled = true;
                 }
             }
             if !scheduled {
-                let clock =
-                    self.views.iter().position(|v| Some(v.id) == cx.keyboard_window).unwrap_or(0);
-                self.views[clock].request_frame();
+                let clock = self.views.iter_mut().filter(|v| !v.egl.retry.parked())
+                    .min_by_key(|v| Some(v.id) != cx.keyboard_window)?;
+                clock.request_frame();
             }
-            break;
+            // A retry can reuse this surface's uncommitted frame slot without
+            // receiving another RedrawRequested from the compositor.
+            if !self.views.iter().any(|v| v.frame.ready) {
+                break;
+            }
         }
         None
     }
@@ -319,31 +327,27 @@ impl App<'_> {
         if !cx.new_next_frames.is_empty() {
             cx.call_next_frame_event(now);
         }
-        if cx.need_redrawing() {
-            cx.call_draw_event();
-            if cx.os.opengl_cx.as_ref().unwrap().make_current() {
-                cx.opengl_compile_shaders();
+        let result = cx.linux_repaint(now, |cx, pass, id| {
+            if let Some(view) = self.views.iter_mut().find(|view| view.id == id) {
+                if view.egl.retry.parked() {
+                    cx.passes[pass].paint_dirty = false;
+                } else if view.frame.ready {
+                    return view.draw(cx, pass);
+                }
+            } else {
+                // A hidden logical window has no buffer. Reopening redraws it.
+                cx.passes[pass].paint_dirty = false;
+            }
+            Ok(false)
+        });
+        for view in &mut self.views {
+            view.frame.ready = false;
+            if let Err(error) = result {
+                view.egl.context_failed(error);
             }
         }
-        let mut drew = false;
-        if cx.demo_time_repaint || cx.any_passes_dirty() {
-            cx.linux_repaint(now, |cx, pass, id| {
-                if let Some(view) = self.views.iter_mut().find(|view| view.id == id) {
-                    if view.ready {
-                        view.draw(cx, pass);
-                        drew = true;
-                    }
-                } else {
-                    // A hidden logical window has no buffer. Reopening redraws it.
-                    cx.passes[pass].paint_dirty = false;
-                }
-            });
-        }
-        for view in &mut self.views {
-            view.ready = false;
-        }
         // No swap means no wl_surface.frame to pace an animation-only tick.
-        self.idle_frame = (!drew && !cx.new_next_frames.is_empty())
+        self.idle_frame = (result != Ok(true) && !cx.new_next_frames.is_empty())
             .then(|| start + Duration::from_secs_f64(1. / 60.));
     }
 

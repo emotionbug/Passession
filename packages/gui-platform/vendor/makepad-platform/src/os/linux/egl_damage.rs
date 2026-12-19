@@ -329,8 +329,7 @@ impl EglWindowDamage {
             }
         } != 0;
         if !result {
-            self.invalidate();
-            if damage_swap.is_some() { self.disabled = true; }
+            self.reject_swap(damage_swap.is_some());
             return false;
         }
         if frame.tracked {
@@ -341,6 +340,13 @@ impl EglWindowDamage {
             self.report_frame(&frame);
         }
         true
+    }
+
+    fn reject_swap(&mut self, used_damage: bool) {
+        // Do not swap a second time with only a partial repair in the buffer.
+        // The scheduler will repaint the entire scene before the ordinary swap.
+        self.invalidate();
+        self.disabled |= used_damage;
     }
 
     fn report_frame(&mut self, frame: &Frame) {
@@ -360,6 +366,37 @@ impl EglWindowDamage {
         log_oracle(format_args!("psess_damage frame={} result={} age={} egl_fallback={} logical_full={:?} size={}x{} repair={:?} logical={:?}",
             self.frame, frame.oracle_result.label(), frame.age, frame.egl_fallback, frame.logical_full,
             frame.size[0], frame.size[1], frame.repair.egl(), frame.logical.egl()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{draw_list::DrawList, pass::Pass};
+
+    #[test]
+    fn egl_rejected_swap_discards_the_baseline_and_only_disables_rejected_damage() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = Pass::new_with_name(&mut cx, "present");
+        let root = DrawList::new(&mut cx);
+        let size = [64, 64];
+        let full = DamageRegion::full(size);
+        for used_damage in [false, true] {
+            let mut damage = EglWindowDamage::default();
+            let collect = |damage: &mut EglWindowDamage| {
+                damage.scene.collect_detailed(&cx, pass.pass_id(), root.id(), size, [0; 5])
+            };
+            assert_eq!(collect(&mut damage).0, full);
+            damage.scene.commit();
+            damage.history.push(full);
+            assert!(matches!(collect(&mut damage).1, Some(FullDamageReason::EmptyDamage)));
+            damage.reject_swap(used_damage);
+            assert_eq!(damage.disabled, used_damage);
+            assert!(damage.history.repair(2, full).is_none());
+            let (logical, reason) = collect(&mut damage);
+            assert!(matches!(reason, Some(FullDamageReason::NoBaseline)));
+            assert_eq!(logical, full);
+        }
     }
 }
 

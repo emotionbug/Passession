@@ -120,7 +120,7 @@ impl Cx {
             return None;
         }
         let window = &self.windows[window_id];
-        let root = self.passes[window.main_pass_id?].main_draw_list_id?;
+        let root = self.passes.checked_index(window.main_pass_id?)?.main_draw_list_id?;
         Some(HoverFrame {
             root,
             redraw_id: self.draw_lists.checked_index(root)?.redraw_id,

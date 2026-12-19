@@ -4,6 +4,7 @@ use {
         cx::Cx,
         makepad_math::*,
         os::CxOsTexture,
+        SmallVec,
     },
     std::rc::Rc,
 };
@@ -204,48 +205,129 @@ impl PartialEq for TextureCategory{
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum TextureUpdated {
+    #[default]
     Empty,
-    Partial(RectUsize),
+    Partial(TextureRegions),
     Full,
+}
+
+// Keep the common cases (one run, or a run wrapping onto the next row) inline.
+#[derive(Clone, Debug)]
+pub struct TextureRegions(SmallVec<[RectUsize; 2]>);
+
+impl TextureRegions {
+    const LIMIT: usize = 8;
+
+    pub fn rects(&self) -> &[RectUsize] {
+        &self.0
+    }
+
+    fn add(&mut self, mut rect: RectUsize, bytes_per_pixel: usize) {
+        let area = |r: RectUsize| r.size.width * r.size.height;
+        let extra = |a: RectUsize, b: RectUsize| {
+            area(a.union(b)).saturating_sub(area(a) + area(b))
+        };
+        // Trade one driver call for at most 1 KiB of additional transfer,
+        // and never more than half the separate uploads for tiny patches.
+        // Reconsider the union: a new run can bridge two previous runs.
+        while let Some(i) = self.0.iter().position(|&other| {
+            let waste = extra(rect, other);
+            waste * bytes_per_pixel <= 1024 && waste <= (area(rect) + area(other)) / 2
+        }) {
+            rect = rect.union(self.0.swap_remove(i));
+        }
+        if self.0.len() == Self::LIMIT {
+            // No cheap merge. Compare *all* pairs, including old islands,
+            // before committing more bytes to stay within the call budget.
+            let mut best = (usize::MAX, 0, None);
+            for (i, &a) in self.0.iter().enumerate() {
+                best = best.min((extra(a, rect), i, None));
+                for (j, &b) in self.0[..i].iter().enumerate() {
+                    best = best.min((extra(a, b), i, Some(j)));
+                }
+            }
+            let (_, i, j) = best;
+            let a = self.0.swap_remove(i);
+            if let Some(j) = j {
+                self.0[j] = self.0[j].union(a);
+            } else {
+                rect = rect.union(a);
+            }
+        }
+        self.0.push(rect);
+    }
 }
 
 impl TextureUpdated {
     pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn update(&mut self, dirty_rect: Option<RectUsize>, bytes_per_pixel: usize) {
+        let Some(rect) = dirty_rect else {
+            *self = Self::Full;
+            return;
+        };
+        if rect.size.width == 0 || rect.size.height == 0 {
+            return;
+        }
         match self {
-            TextureUpdated::Empty => true,
-            _ => false,
+            Self::Empty => *self = Self::Partial(TextureRegions(SmallVec::from_elem(rect, 1))),
+            Self::Partial(regions) => regions.add(rect, bytes_per_pixel),
+            Self::Full => {}
         }
     }
 
-    pub fn update(self, dirty_rect: Option<RectUsize>) -> Self {
-        match dirty_rect {
-            Some(rect) if rect.size.width == 0 || rect.size.height == 0 => self,
-            Some(dirty_rect) => match self {
-                TextureUpdated::Empty => TextureUpdated::Partial(dirty_rect),
-                TextureUpdated::Partial(rect) => 
-                    TextureUpdated::Partial(rect.union(dirty_rect)),
-                TextureUpdated::Full => TextureUpdated::Full,
-            },
-            None => TextureUpdated::Full,
+    // A page can pass through several draw frames before a pass samples it.
+    fn include(&mut self, other: Self, bytes_per_pixel: usize) {
+        if self.is_empty() || matches!(other, Self::Full) {
+            *self = other;
+        } else if let (Self::Partial(dst), Self::Partial(src)) = (self, other) {
+            for rect in src.0 {
+                dst.add(rect, bytes_per_pixel);
+            }
         }
     }
 }
 
-/// A borrowed rectangle from a CPU-backed texture, with the original row pitch.
-/// `bytes` starts at the first dirty pixel and ends at the last one.
-pub(crate) struct VecTextureUpload<'a> {
-    pub rect: RectUsize,
-    pub bytes: &'a [u8],
+/// All regions borrow the same CPU image and retain its original row pitch.
+pub(crate) struct VecTextureUploads<'a> {
+    full: RectUsize,
+    partial: &'a [RectUsize],
+    bytes: &'a [u8],
     pub bytes_per_pixel: usize,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub row_length: usize,
     pub row_stride: usize,
 }
 
+impl<'a> VecTextureUploads<'a> {
+    pub fn rects(&self) -> &[RectUsize] {
+        if self.partial.is_empty() { std::slice::from_ref(&self.full) } else { self.partial }
+    }
+
+    pub fn regions(&self) -> impl Iterator<Item = (RectUsize, &'a [u8])> + '_ {
+        self.rects().iter().map(move |&rect| {
+            let PointUsize { x, y } = rect.origin;
+            let SizeUsize { width: w, height: h } = rect.size;
+            let SizeUsize { width, height } = self.full.size;
+            assert!(x <= width && w <= width - x && y <= height && h <= height - y,
+                "texture upload rectangle is out of bounds");
+
+            // Validate each range before handing a pointer and stride to a driver.
+            let end = (y + h - 1).checked_mul(self.row_stride)
+                .and_then(|last_row| last_row.checked_add((x + w) * self.bytes_per_pixel))
+                .expect("texture too large");
+            let start = y * self.row_stride + x * self.bytes_per_pixel;
+            (rect, &self.bytes[start..end])
+        })
+    }
+}
+
 impl TextureFormat {
-    pub(crate) fn vec_upload(&self, updated: TextureUpdated, reallocate: bool) -> Option<VecTextureUpload<'_>> {
+    pub(crate) fn vec_uploads(&self, reallocate: bool) -> Option<VecTextureUploads<'_>> {
         // Only called with slices of initialized primitive pixels (u8, u32 or f32).
         unsafe fn bytes<T>(pixels: &[T]) -> &[u8] {
             unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), std::mem::size_of_val(pixels)) }
@@ -265,33 +347,32 @@ impl TextureFormat {
         };
         assert!(row_length >= width, "texture row length is smaller than its width");
 
-        let rect = match updated {
-            TextureUpdated::Empty => return None,
-            TextureUpdated::Partial(rect) if !reallocate => rect,
-            _ => RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(width, height)),
-        };
-        let PointUsize { x, y } = rect.origin;
-        let SizeUsize { width: w, height: h } = rect.size;
-        assert!(x <= width && w <= width - x && y <= height && h <= height - y,
-            "texture upload rectangle is out of bounds");
-        if w == 0 || h == 0 {
+        if width == 0 || height == 0 {
             return None;
         }
-
-        // Validate the range before handing a pointer and stride to a driver.
-        let row_stride = row_length.checked_mul(bytes_per_pixel).expect("texture row too wide");
-        let end = (y + h - 1).checked_mul(row_stride)
-            .and_then(|last_row| last_row.checked_add((x + w) * bytes_per_pixel))
-            .expect("texture too large");
-        let start = y * row_stride + x * bytes_per_pixel;
-        Some(VecTextureUpload {
-            rect,
-            bytes: &bytes[start..end],
+        let partial = match self.updated() {
+            TextureUpdated::Empty => return None,
+            TextureUpdated::Partial(regions) if !reallocate => regions.rects(),
+            _ => &[],
+        };
+        Some(VecTextureUploads {
+            full: RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(width, height)),
+            partial,
+            bytes,
             bytes_per_pixel,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             row_length,
-            row_stride,
+            row_stride: row_length.checked_mul(bytes_per_pixel).expect("texture row too wide"),
         })
+    }
+
+    pub(crate) fn updated(&self) -> &TextureUpdated {
+        match self {
+            Self::VecBGRAu8_32 { updated, .. } | Self::VecMipBGRAu8_32 { updated, .. }
+            | Self::VecRGBAf32 { updated, .. } | Self::VecRu8 { updated, .. }
+            | Self::VecRGu8 { updated, .. } | Self::VecRf32 { updated, .. } => updated,
+            _ => panic!("expected vector texture"),
+        }
     }
 }
 
@@ -310,17 +391,6 @@ pub(crate) enum TexturePixel{
 }
 
 impl CxTexture{
-    pub(crate) fn updated(&self) -> TextureUpdated {
-        match self.format {
-            TextureFormat::VecBGRAu8_32 { updated, .. } => updated,
-            TextureFormat::VecMipBGRAu8_32{ updated, .. } => updated,
-            TextureFormat::VecRGBAf32 { updated, .. } => updated,
-            TextureFormat::VecRu8 { updated, .. } => updated,
-            TextureFormat::VecRGu8 { updated, .. } => updated,
-            TextureFormat::VecRf32 { updated, .. } => updated,
-            _ => panic!(),
-        }
-    }
     
     #[allow(unused)]
     pub(crate) fn initial(&mut self) -> bool {
@@ -357,10 +427,8 @@ impl CxTexture{
         } = initial;
     }
 
-    pub(crate) fn take_updated(&mut self) -> TextureUpdated {
-        let updated = self.updated();
+    pub(crate) fn clear_updated(&mut self) {
         self.set_updated(TextureUpdated::Empty);
-        updated
     }
     #[allow(unused)]
     pub(crate) fn take_initial(&mut self) -> bool {
@@ -622,28 +690,32 @@ impl Texture {
         &cx.textures[self.texture_id()].format
     }
 
-    /// Only for a font page whose allocator never overwrites live UVs.
-    /// New draws referencing new glyphs carry their own paint revisions.
+    /// New glyph draws carry their own paint revisions. A delayed write to
+    /// already sampled UVs also invalidates retained readers of the page.
     /// Recycling a page requires a new Texture, not this operation.
     #[doc(hidden)]
-    pub fn append_atlas_u32(&self, cx: &mut Cx, pixels: Vec<u32>, dirty: RectUsize) {
-        let TextureFormat::VecBGRAu8_32 { data, updated, .. } = &mut cx.textures[self.texture_id()].format else {
+    pub fn put_atlas_u32(&self, cx: &mut Cx, pixels: Vec<u32>, dirty: TextureUpdated, overwrite: bool) {
+        let texture = &mut cx.textures[self.texture_id()];
+        let TextureFormat::VecBGRAu8_32 { data, updated, .. } = &mut texture.format else {
             panic!("expected BGRA atlas");
         };
         assert!(data.is_none());
         *data = Some(pixels);
-        *updated = updated.update(Some(dirty));
+        updated.include(dirty, 4);
+        if overwrite { texture.mark_content_changed(); }
     }
 
-    /// Grayscale counterpart to `append_atlas_u32`.
+    /// Grayscale counterpart to `put_atlas_u32`.
     #[doc(hidden)]
-    pub fn append_atlas_u8(&self, cx: &mut Cx, pixels: Vec<u8>, dirty: RectUsize) {
-        let TextureFormat::VecRu8 { data, updated, .. } = &mut cx.textures[self.texture_id()].format else {
+    pub fn put_atlas_u8(&self, cx: &mut Cx, pixels: Vec<u8>, dirty: TextureUpdated, overwrite: bool) {
+        let texture = &mut cx.textures[self.texture_id()];
+        let TextureFormat::VecRu8 { data, updated, .. } = &mut texture.format else {
             panic!("expected grayscale atlas");
         };
         assert!(data.is_none());
         *data = Some(pixels);
-        *updated = updated.update(Some(dirty));
+        updated.include(dirty, 1);
+        if overwrite { texture.mark_content_changed(); }
     }
 
     pub fn take_vec_u32(&self, cx: &mut Cx) -> Vec<u32> {
@@ -667,7 +739,7 @@ impl Texture {
         if let Some(data) = data{
             std::mem::swap(data, vec)
         }
-        *updated = updated.update(None);
+        *updated = TextureUpdated::Full;
         cx_texture.mark_content_changed();
     }
 
@@ -677,9 +749,8 @@ impl Texture {
             TextureFormat::VecBGRAu8_32 { data, updated, .. } => (data, updated),
             _ => panic!("incorrect texture format for u32 image data"),
         };
-        //assert!(data.is_none(), "image data not taken or already put back");
         *data = Some(new_data);
-        *updated = updated.update(dirty_rect);
+        updated.update(dirty_rect, 4);
         if dirty_rect.is_none_or(|rect| rect.size.width != 0 && rect.size.height != 0) {
             cx_texture.mark_content_changed();
         }
@@ -697,14 +768,14 @@ impl Texture {
 
     pub fn put_back_vec_u8(&self, cx: &mut Cx, new_data: Vec<u8>, dirty_rect: Option<RectUsize>) {
         let cx_texture = &mut cx.textures[self.texture_id()];
-        let (data, updated) = match &mut cx_texture.format {
-            TextureFormat::VecRu8 { data, updated, .. } => (data, updated),
-            TextureFormat::VecRGu8 { data,updated, .. } => (data, updated),
+        let (data, updated, bytes_per_pixel) = match &mut cx_texture.format {
+            TextureFormat::VecRu8 { data, updated, .. } => (data, updated, 1),
+            TextureFormat::VecRGu8 { data, updated, .. } => (data, updated, 2),
             _ => panic!("incorrect texture format for u8 image data"),
         };
         assert!(data.is_none(), "image data not taken or already put back");
         *data = Some(new_data);
-        *updated = updated.update(dirty_rect);
+        updated.update(dirty_rect, bytes_per_pixel);
         if dirty_rect.is_none_or(|rect| rect.size.width != 0 && rect.size.height != 0) {
             cx_texture.mark_content_changed();
         }
@@ -722,14 +793,14 @@ impl Texture {
 
     pub fn put_back_vec_f32(&self, cx: &mut Cx, new_data: Vec<f32>, dirty_rect: Option<RectUsize>) {
         let cx_texture = &mut cx.textures[self.texture_id()];
-        let (data, updated) = match &mut cx_texture.format {
-            TextureFormat::VecRf32 { data, updated, .. } => (data, updated),
-            TextureFormat::VecRGBAf32 { data, updated, .. } => (data, updated),
+        let (data, updated, bytes_per_pixel) = match &mut cx_texture.format {
+            TextureFormat::VecRf32 { data, updated, .. } => (data, updated, 4),
+            TextureFormat::VecRGBAf32 { data, updated, .. } => (data, updated, 16),
             _ => panic!("incorrect texture format for f32 image data"),
         };
         assert!(data.is_none(), "image data not taken or already put back");
         *data = Some(new_data);
-        *updated = updated.update(dirty_rect);
+        updated.update(dirty_rect, bytes_per_pixel);
         if dirty_rect.is_none_or(|rect| rect.size.width != 0 && rect.size.height != 0) {
             cx_texture.mark_content_changed();
         }
@@ -809,7 +880,9 @@ mod attachment_tests {
         { cx.passes[id].os.gl_framebuffer = Some(37); }
         drop(pass);
         let next = Pass::new_with_name(&mut cx, "new");
-        assert_eq!(next.pass_id(), id);
+        assert_eq!(next.pass_id().0, id.0);
+        assert!(cx.passes.checked_index(id).is_none());
+        let id = next.pass_id();
         assert!(target.is_unique() && z.is_unique());
         assert!(!cx.passes[id].paint_dirty);
         assert!(matches!(cx.passes[id].parent, crate::pass::CxPassParent::None));
@@ -886,55 +959,145 @@ mod attachment_tests {
 mod upload_tests {
     use super::*;
 
+    fn rect(x: usize, y: usize, w: usize, h: usize) -> RectUsize {
+        RectUsize::new(PointUsize::new(x, y), SizeUsize::new(w, h))
+    }
+
+    fn dirty(rect: RectUsize) -> TextureUpdated {
+        let mut updated = TextureUpdated::Empty;
+        updated.update(Some(rect), 1);
+        updated
+    }
+
     #[test]
     fn texture_upload_uses_strided_rg_rows_and_full_bytes_on_reallocation() {
-        let dirty = TextureUpdated::Partial(RectUsize::new(
-            PointUsize::new(2, 1),
-            SizeUsize::new(3, 2),
-        ));
+        let mut updated = dirty(rect(2, 1, 3, 2));
+        updated.update(Some(rect(0, 0, 1, 2)), 2);
         let format = TextureFormat::VecRGu8 {
             width: 5,
             height: 3,
             data: Some((0..34).collect()),
             unpack_row_length: Some(6),
-            updated: dirty,
+            updated,
         };
-        let partial = format.vec_upload(dirty, false).unwrap();
+        let partial = format.vec_uploads(false).unwrap();
         assert_eq!(partial.row_stride, 12);
         assert_eq!(partial.bytes_per_pixel, 2);
-        assert_eq!(partial.bytes, (16..34).collect::<Vec<_>>());
-        let full = format.vec_upload(dirty, true).unwrap();
-        assert_eq!(full.rect.size, SizeUsize::new(5, 3));
-        assert_eq!(full.bytes, (0..34).collect::<Vec<_>>());
+        let mut regions = partial.regions();
+        assert_eq!(regions.next().unwrap().1, (16..34).collect::<Vec<_>>());
+        assert_eq!(regions.next().unwrap().1, (0..14).collect::<Vec<_>>());
+        assert!(regions.next().is_none());
+        let full = format.vec_uploads(true).unwrap();
+        assert_eq!(full.rects().len(), 1);
+        assert_eq!(full.rects()[0].size, SizeUsize::new(5, 3));
+        assert_eq!(full.regions().next().unwrap().1, (0..34).collect::<Vec<_>>());
     }
 
     #[test]
-    fn atlas_appends_upload_without_invalidating_previous_uvs_but_overwrites_do() {
+    fn atlas_appends_merge_across_draws_and_only_overwrites_invalidate_retained_uvs() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let page = cx.textures.alloc(TextureFormat::VecRu8 {
-            width: 2, height: 1, data: None, unpack_row_length: None, updated: TextureUpdated::Empty,
+            width: 8, height: 1, data: None, unpack_row_length: None, updated: TextureUpdated::Empty,
         });
         let id = page.texture_id();
         let original = cx.textures[id].visual_revision;
-        let dirty = RectUsize::new(PointUsize::new(1, 0), SizeUsize::new(1, 1));
-        page.append_atlas_u8(&mut cx, vec![2, 5], dirty);
+        page.put_atlas_u8(&mut cx, vec![2, 0, 0, 0, 0, 0, 0, 5], dirty(rect(7, 0, 1, 1)), false);
+        let pixels = page.take_vec_u8(&mut cx);
+        page.put_atlas_u8(&mut cx, pixels, dirty(rect(0, 0, 1, 1)), false);
+        let pixels = page.take_vec_u8(&mut cx);
+        page.put_atlas_u8(&mut cx, pixels, TextureUpdated::Empty, false);
         assert_eq!(cx.textures[id].visual_revision, original);
-        let pending = cx.textures[id].take_updated();
-        assert_eq!(cx.textures[id].format.vec_upload(pending, false).unwrap().bytes, &[5]);
-        let mut data = page.take_vec_u8(&mut cx);
-        data[1] = 6;
-        page.put_back_vec_u8(&mut cx, data, Some(dirty));
+        let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
+        assert_eq!(uploads.regions().map(|(_, b)| b[0]).collect::<Vec<_>>(), [5, 2]);
+        cx.textures[id].clear_updated();
+        assert!(page.get_format(&cx).vec_uploads(false).is_none());
+
+        let mut pixels = page.take_vec_u8(&mut cx);
+        pixels[7] = 6;
+        page.put_atlas_u8(&mut cx, pixels, dirty(rect(7, 0, 1, 1)), true);
         assert_ne!(cx.textures[id].visual_revision, original);
+        let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
+        assert_eq!(uploads.regions().next().unwrap().1, &[6]);
+
+        let patched = cx.textures[id].visual_revision;
+        let mut pixels = page.take_vec_u8(&mut cx);
+        pixels[7] = 7;
+        page.put_back_vec_u8(&mut cx, pixels, Some(rect(7, 0, 1, 1)));
+        assert_ne!(cx.textures[id].visual_revision, patched);
+    }
+
+    #[test]
+    fn full_replacement_dominates_partial_writes_before_and_after_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let page = cx.textures.alloc(TextureFormat::VecBGRAu8_32 {
+            width: 4, height: 2, data: None, updated: TextureUpdated::Empty,
+        });
+        page.put_atlas_u32(&mut cx, vec![1; 8], dirty(rect(3, 0, 1, 1)), false);
+        page.put_back_vec_u32(&mut cx, vec![2; 8], None);
+        let mut pixels = page.take_vec_u32(&mut cx);
+        pixels[4] = 3;
+        page.put_atlas_u32(&mut cx, pixels, dirty(rect(0, 1, 1, 1)), false);
+        let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
+        assert_eq!(uploads.rects().len(), 1);
+        let (region, bytes) = uploads.regions().next().unwrap();
+        assert_eq!(region.size, SizeUsize::new(4, 2));
+        assert_eq!(&bytes[0..4], &2u32.to_ne_bytes());
+        assert_eq!(&bytes[16..20], &3u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn bounded_uploads_cover_every_patch_and_merge_nearby_islands_before_distant_ones() {
+        let mut updated = TextureUpdated::Empty;
+        let mut patches = vec![rect(0, 0, 1, 1), rect(3, 0, 1, 1)];
+        for i in 1..TextureRegions::LIMIT {
+            patches.push(rect(i * 48, i * 48, 1, 1));
+        }
+        for &patch in &patches {
+            updated.update(Some(patch), 4);
+        }
+        let TextureUpdated::Partial(regions) = &updated else { panic!() };
+        let area = |r: &RectUsize| r.size.width * r.size.height;
+        assert_eq!(regions.rects().iter().map(area).sum::<usize>(), TextureRegions::LIMIT + 3);
+
+        for i in 0..96 {
+            let patch = rect(i * 127 % 512, i * 197 % 512, 4 + i % 8, 7);
+            patches.push(patch);
+            updated.update(Some(patch), 4);
+            let TextureUpdated::Partial(regions) = &updated else { panic!() };
+            assert!(regions.rects().len() <= TextureRegions::LIMIT);
+            assert!(patches.iter().all(|p| regions.rects().iter().any(|r| {
+                r.origin.x <= p.origin.x && r.origin.y <= p.origin.y
+                    && r.max().x >= p.max().x && r.max().y >= p.max().y
+            })));
+        }
+    }
+
+    #[test]
+    fn upload_cost_accounts_for_pixel_size_and_a_later_patch_can_bridge_two_runs() {
+        let mut gray = dirty(rect(0, 0, 32, 32));
+        let mut color = gray.clone();
+        let right = rect(48, 0, 32, 32);
+        gray.update(Some(right), 1);
+        color.update(Some(right), 4);
+        let TextureUpdated::Partial(gray) = gray else { panic!() };
+        assert_eq!(gray.rects().len(), 1);
+        assert_eq!(gray.rects()[0].size, SizeUsize::new(80, 32));
+        let TextureUpdated::Partial(separate) = &color else { panic!() };
+        assert_eq!(separate.rects().len(), 2);
+        color.update(Some(rect(32, 0, 16, 32)), 4);
+        let TextureUpdated::Partial(bridged) = color else { panic!() };
+        assert_eq!(bridged.rects().len(), 1);
+        assert_eq!(bridged.rects()[0].size, SizeUsize::new(80, 32));
     }
 
     #[test]
     fn texture_upload_empty_rectangle_does_not_expand_pending_dirty_bounds() {
-        let rect = RectUsize::new(PointUsize::new(2, 3), SizeUsize::new(1, 2));
-        let zero = RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(0, 4));
-        let TextureUpdated::Partial(updated) = TextureUpdated::Empty.update(Some(rect)).update(Some(zero)) else {
-            panic!("a pending upload was lost");
-        };
+        let mut updated = dirty(rect(2, 3, 1, 2));
+        updated.update(Some(rect(0, 0, 0, 4)), 1);
+        let TextureUpdated::Partial(regions) = updated else { panic!("a pending upload was lost") };
+        assert_eq!(regions.rects().len(), 1);
+        let updated = regions.rects()[0];
         assert_eq!((updated.origin.x, updated.origin.y), (2, 3));
-        assert_eq!(updated.size, rect.size);
+        assert_eq!(updated.size, SizeUsize::new(1, 2));
     }
 }

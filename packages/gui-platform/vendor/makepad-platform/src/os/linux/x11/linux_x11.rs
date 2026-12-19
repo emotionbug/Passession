@@ -1,6 +1,6 @@
 use {
     std::cell::RefCell,
-    std::time::Instant,
+    std::time::{Duration, Instant},
     std::rc::Rc,
     self::super::opengl_x11::{
         OpenglWindow,
@@ -28,10 +28,109 @@ use {
     }
 };
 
+/// Failed EGL calls provide no swap backpressure. Allow two autonomous
+/// retries, then keep the repaint parked until a native recovery event.
+#[derive(Default)]
+pub(in crate::os::linux) struct EglRetry(u8);
+
+impl EglRetry {
+    fn failed(&mut self) -> bool {
+        self.0 += 1;
+        !self.parked()
+    }
+
+    pub(in crate::os::linux) fn parked(&self) -> bool {
+        self.0 >= 3
+    }
+
+    pub(in crate::os::linux) fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    pub(super) fn window_failed(&mut self, cx: &mut Cx, pass: crate::pass::PassId, now: Instant) {
+        cx.passes[pass].paint_dirty = self.failed();
+        cx.os.defer_egl_frame(now);
+    }
+
+    pub(in crate::os::linux) fn resume(&mut self, cx: &mut Cx, id: crate::window::WindowId) {
+        cx.os.context_retry.reset();
+        if self.parked() {
+            if let Some(pass) = cx.windows[id].main_pass_id.and_then(|p| cx.passes.checked_index_mut(p)) {
+                pass.paint_dirty |= pass.main_draw_list_id.is_some();
+            }
+        }
+        self.reset();
+    }
+}
+
 #[cfg(test)]
 mod linux_frame_tests {
-    use super::Cx;
+    use super::{Cx, EglRetry};
+    use crate::{draw_list::DrawList, live_traits::LiveNew, pass::Pass, window::WindowHandle};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn egl_repaints_only_the_failed_window_without_another_draw_or_input() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let first = WindowHandle::new(&mut cx);
+        let second = WindowHandle::new(&mut cx);
+        let one = Pass::new(&mut cx);
+        let two = Pass::new(&mut cx);
+        first.set_pass(&mut cx, &one);
+        second.set_pass(&mut cx, &two);
+        let list = DrawList::new(&mut cx);
+        let id = two.pass_id();
+        cx.passes[id].main_draw_list_id = Some(list.id());
+        cx.new_draw_event = Default::default();
+        let now = Instant::now();
+        let mut retry = EglRetry::default();
+        retry.window_failed(&mut cx, id, now);
+        let due = cx.linux_frame_deadline(now, None).unwrap();
+        assert!(due > now);
+        assert_eq!(cx.linux_frame_deadline(due, None), Some(due));
+        let mut order = Vec::new();
+        cx.compute_pass_repaint_order(&mut order);
+        assert_eq!(order, [id]);
+        assert!(!cx.need_redrawing());
+        cx.passes[id].paint_dirty = false;
+        retry.reset();
+        assert_eq!(cx.linux_frame_deadline(due, None), None);
+    }
+
+    #[test]
+    fn egl_persistent_failure_parks_the_repaint_until_native_recovery() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = WindowHandle::new(&mut cx);
+        let pass = Pass::new(&mut cx);
+        window.set_pass(&mut cx, &pass);
+        let list = DrawList::new(&mut cx);
+        let id = pass.pass_id();
+        cx.passes[id].main_draw_list_id = Some(list.id());
+        cx.new_draw_event = Default::default();
+        let mut now = Instant::now();
+        let mut retry = EglRetry::default();
+        for _ in 0..3 {
+            retry.window_failed(&mut cx, id, now);
+            let Some(next) = cx.linux_frame_deadline(now, None) else { break };
+            assert!(next > now);
+            now = next;
+        }
+        now += Duration::from_secs(5);
+        assert_eq!(cx.linux_frame_deadline(now, None), None);
+        retry.resume(&mut cx, window.window_id());
+        assert_eq!(cx.linux_frame_deadline(now, None), Some(now));
+
+        // A surfaceless make-current failure happens before any pass is
+        // consumed. Keep that work, but do not spin even with an animation.
+        let _ = cx.new_next_frame();
+        for _ in 0..3 {
+            cx.os.context_retry.failed();
+        }
+        assert_eq!(cx.linux_frame_deadline(now, None), None);
+        retry.resume(&mut cx, window.window_id());
+        assert!(cx.passes[id].paint_dirty);
+        assert_eq!(cx.linux_frame_deadline(now, None), Some(now));
+    }
 
     #[test]
     fn idle_has_no_deadline_and_damage_does_not_wait_for_an_animation() {
@@ -146,7 +245,10 @@ impl Cx {
         match event {
             XlibEvent::AppGotFocus(window_id) => {
                 self.set_window_keyboard_focus(window_id, true);
-                for window in opengl_windows.iter_mut() {
+                for window in opengl_windows.iter_mut().filter(|w| !w.hidden) {
+                    if window.window_id == window_id {
+                        window.surface.retry.resume(self, window_id);
+                    }
                     if let Some(main_pass_id) = self.windows[window.window_id].main_pass_id {
                         self.repaint_pass(main_pass_id);
                     }
@@ -165,11 +267,12 @@ impl Cx {
                         re.new_geom.dpi_factor = dpi_override;
                     }
                     
-                    window.damage.invalidate();
+                    window.surface.damage.invalidate();
                     window.window_geom = re.new_geom.clone();
                     self.windows[re.window_id].window_geom = re.new_geom.clone();
                     // redraw just this windows root draw list
                     if re.old_geom.inner_size != re.new_geom.inner_size || re.old_geom.dpi_factor != re.new_geom.dpi_factor {
+                        window.surface.retry.resume(self, re.window_id);
                         if let Some(main_pass_id) = self.windows[re.window_id].main_pass_id {
                             self.redraw_pass_and_child_passes(main_pass_id);
                         }
@@ -179,13 +282,8 @@ impl Cx {
                 self.call_event_handler(&Event::WindowGeomChange(re));
             }
             XlibEvent::Expose(window_id) => {
-                if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id) {
-                    window.damage.invalidate();
-                    if let Some(pass_id) = self.windows[window_id].main_pass_id {
-                        if self.passes[pass_id].main_draw_list_id.is_some() {
-                            self.passes[pass_id].paint_dirty = true;
-                        }
-                    }
+                if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id && !w.hidden) {
+                    window.expose(self);
                 }
             }
             XlibEvent::WindowClosed(wc) => {
@@ -194,7 +292,7 @@ impl Cx {
                 // lets remove the window from the set
                 self.windows[window_id].is_created = false;
                 if let Some(index) = opengl_windows.iter().position( | w | w.window_id == window_id) {
-                    opengl_windows[index].damage.release_oracle(self.os.gl());
+                    opengl_windows[index].surface.release(self);
                     opengl_windows.remove(index);
                     if opengl_windows.len() == 0 {
                         xlib_app.terminate_event_loop();
@@ -208,26 +306,37 @@ impl Cx {
                 if !xlib_app.frame_due(self, start) {
                     return EventFlow::Wait;
                 }
+                if !opengl_windows.is_empty() && opengl_windows.iter().all(|w| w.hidden || w.surface.retry.parked()) {
+                    return EventFlow::Wait;
+                }
                 // Count draw and swap time towards the interval. A cap change
                 // inside a callback must be able to reset this deadline.
                 self.frame_pacer.record(start);
-                if !self.new_next_frames.is_empty() {
-                    xlib_app.record_animation_frame(start);
+                let animation = !self.new_next_frames.is_empty();
+                if animation {
                     self.call_next_frame_event(xlib_app.time_now());
                 }
-                if self.need_redrawing() {
-                    self.call_draw_event();
-                    if self.os.opengl_cx.as_ref().unwrap().make_current() {
-                        self.opengl_compile_shaders();
+                let result = self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
+                    let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id && !w.hidden) else {
+                        cx.passes[pass_id].paint_dirty = false;
+                        return Ok(false);
+                    };
+                    window.resize_buffers();
+                    let presented = cx.draw_pass_to_window(pass_id, window);
+                    if window.surface.swap_interval == Some(false)
+                        || cx.gpu_info.native_renderer.as_ref().is_some_and(|gpu| gpu.software)
+                    {
+                        xlib_app.enable_frame_rate_fallback();
+                    }
+                    presented
+                });
+                if let Err(error) = result {
+                    for window in opengl_windows.iter_mut() {
+                        window.surface.context_failed(error);
                     }
                 }
-                if self.demo_time_repaint || self.any_passes_dirty() {
-                    self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
-                        if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id) {
-                            window.resize_buffers();
-                            cx.draw_pass_to_window(pass_id, window);
-                        }
-                    });
+                if animation {
+                    xlib_app.record_animation_frame(start, result == Ok(true));
                 }
                 // Process ops queued by Draw immediately. Otherwise select on
                 // the X connection, worker wake, timers and any pending frame.
@@ -235,7 +344,20 @@ impl Cx {
                     return EventFlow::Wait;
                 }
             }
-            input => self.linux_input(input),
+            input => {
+                let target = match &input {
+                    XlibEvent::MouseDown(e) => Some(e.window_id),
+                    XlibEvent::Scroll(e) => Some(e.window_id),
+                    XlibEvent::KeyDown(id, _) => Some(*id),
+                    _ => None,
+                };
+                if let Some(id) = target {
+                    if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == id && !w.hidden) {
+                        window.surface.retry.resume(self, id);
+                    }
+                }
+                self.linux_input(input);
+            }
         }
         EventFlow::Poll
     }
@@ -351,43 +473,85 @@ impl Cx {
         now: Instant,
         animation_floor: Option<Instant>,
     ) -> Option<Instant> {
-        if self.new_next_frames.is_empty()
+        if self.os.context_retry.parked() || (self.new_next_frames.is_empty()
             && !self.need_redrawing()
             && !self.demo_time_repaint
-            && !self.any_passes_dirty()
+            && !self.any_passes_dirty())
         {
             return None;
         }
         let due = now + self.frame_pacer.delay(now);
+        let due = self.os.egl_retry_at.map_or(due, |retry| due.max(retry));
         Some(match animation_floor {
             Some(floor) if !self.new_next_frames.is_empty() => due.max(floor),
             _ => due,
         })
     }
 
+    // Ok(true) means at least one swap succeeded. Only display-wide errors
+    // escape; a bad window must not prevent its siblings from presenting.
     pub(in crate::os::linux) fn linux_repaint(
         &mut self,
         now: f64,
-        mut draw_window: impl FnMut(&mut Self, crate::pass::PassId, crate::window::WindowId),
-    ) {
-        let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
-        if !self.os.opengl_cx.as_ref().unwrap().make_current() { return; }
+        mut draw_window: impl FnMut(&mut Self, crate::pass::PassId, crate::window::WindowId) -> Result<bool, egl_sys::EGLint>,
+    ) -> Result<bool, egl_sys::EGLint> {
+        self.os.egl_retry_at = None;
+        if self.need_redrawing() {
+            self.call_draw_event();
+        }
+        if !self.demo_time_repaint && !self.any_passes_dirty() {
+            return Ok(false);
+        }
+        let trace_start = self.frame_trace.as_ref().map(|_| Instant::now());
+        let gl = self.os.opengl_cx.as_mut().unwrap();
+        if let Err(error) = gl.begin_frame() {
+            return self.linux_context_failed(error);
+        }
+        gl.record_renderer(&mut self.gpu_info);
+        // Draw may already have run before a failed bind. Compile the pending
+        // shaders with the recovered context even on a repaint without Draw.
+        if !self.draw_shaders.compile_set.is_empty() {
+            self.opengl_compile_shaders();
+        }
+        let mut presented = false;
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
-            self.passes[*pass_id].set_time(now as f32);
-            match self.passes[*pass_id].parent.clone() {
+        for &pass_id in &passes_todo {
+            self.passes[pass_id].set_time(now as f32);
+            match self.passes[pass_id].parent {
                 CxPassParent::Xr => {}
-                CxPassParent::Window(window_id) => draw_window(self, *pass_id, window_id),
+                CxPassParent::Window(window_id) => match draw_window(self, pass_id, window_id) {
+                    Ok(swapped) => presented |= swapped,
+                    Err(egl_sys::EGL_CONTEXT_LOST) => return self.linux_context_failed(egl_sys::EGL_CONTEXT_LOST),
+                    Err(error) => {
+                        crate::warning!("EGL window presentation failed: {error:#x}");
+                    }
+                },
                 CxPassParent::Pass(_) | CxPassParent::None => {
-                    self.draw_pass_to_texture(*pass_id, None);
+                    self.draw_pass_to_texture(pass_id, None);
                 }
             }
+        }
+        if presented {
+            self.os.context_retry.reset();
         }
         if let (Some(trace), Some(start)) = (&self.frame_trace, trace_start) {
             trace.render(passes_todo.len(), start.elapsed());
         }
+        Ok(presented)
+    }
+
+    fn linux_context_failed(&mut self, error: egl_sys::EGLint) -> Result<bool, egl_sys::EGLint> {
+        crate::warning!("EGL context unavailable: {error:#x}");
+        if error == egl_sys::EGL_CONTEXT_LOST {
+            self.os.opengl_cx.as_mut().unwrap().destroy_context();
+            self.invalidate_gl_resources();
+            self.call_event_handler(&Event::ClearAtlasses);
+        }
+        self.os.context_retry.failed();
+        self.os.defer_egl_frame(Instant::now());
+        Err(error)
     }
     
     fn handle_platform_ops(&mut self, opengl_windows: &mut Vec<OpenglWindow>, xlib_app: &mut XlibApp) -> EventFlow {
@@ -404,12 +568,7 @@ impl Cx {
                         window.create_position,
                         &window.create_title,
                     );
-                    self.os.opengl_cx.as_ref().unwrap().record_renderer(&mut self.gpu_info);
-                    if !opengl_window.swap_interval_set
-                        || self.gpu_info.native_renderer.as_ref().is_some_and(|gpu| gpu.software)
-                    {
-                        xlib_app.enable_frame_rate_fallback();
-                    }
+                    self.os.context_retry.reset();
                     window.window_geom = opengl_window.window_geom.clone();
                     opengl_windows.push(opengl_window);
                     window.is_created = true;
@@ -423,7 +582,7 @@ impl Cx {
                     self.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
                     if let Some(index) = opengl_windows.iter().position( | w | w.window_id == window_id) {
                         self.windows[window_id].is_created = false;
-                        opengl_windows[index].damage.release_oracle(self.os.gl());
+                        opengl_windows[index].surface.release(self);
                         opengl_windows[index].xlib_window.close_window();
                         opengl_windows.remove(index);
                         if opengl_windows.len() == 0 {
@@ -442,11 +601,14 @@ impl Cx {
                 // PSESS: upstream `todo!()`; Deminiaturize maps a hidden or iconified window.
                 CxOsOp::Deminiaturize(window_id) => {
                     if let Some(window) = opengl_windows.iter_mut().find( | w | w.window_id == window_id) {
+                        window.hidden = false;
+                        window.expose(self);
                         window.xlib_window.show();
                     }
                 },
                 CxOsOp::HideWindow(window_id) => {
                     if let Some(window) = opengl_windows.iter_mut().find( | w | w.window_id == window_id) {
+                        window.hidden = true;
                         window.xlib_window.hide();
                     }
                 },
@@ -538,12 +700,18 @@ pub struct CxOs {
     pub (crate) stdin_timers: PollTimers,
     pub (crate) start_time: Option<Instant>,
     pub(in crate::os::linux) opengl_cx: Option<OpenglCx>,
+    pub(in crate::os::linux) context_retry: EglRetry,
+    egl_retry_at: Option<Instant>,
     pub(in crate::os::linux) ime: super::super::ime::LinuxIme,
     pub(crate) focus_generation: u64,
     pub(crate) dark_appearance: Option<bool>,
 }
 
 impl CxOs{
+    fn defer_egl_frame(&mut self, now: Instant) {
+        self.egl_retry_at = Some(now + Duration::from_secs_f64(1. / 60.));
+    }
+
     pub(crate) fn gl(&self)->&LibGl{
         &self.opengl_cx.as_ref().unwrap().libgl
     }

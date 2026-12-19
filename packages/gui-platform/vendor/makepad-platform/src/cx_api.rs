@@ -14,7 +14,7 @@ use {
         event::xr::XrAnchor,
         makepad_math::{DVec2, Mat4, Rect},
         SmallVec,
-        pass::{CxPassParent, CxPassRect, PassId},
+        pass::{CxPassParent, CxPassRect, PassId, PassWalk},
         texture::Texture,
         window::WindowId,
         dvec2,
@@ -575,6 +575,9 @@ impl Cx {
         self.fingers.sweep_unlock(value);
     }
 
+    /// Stable recipient for deferred work created in this dispatch/draw scope.
+    pub fn timer_owner(&self) -> Option<TimerOwner> { self.timer_owner }
+
     /// Set the destination inherited by timers created in this dispatch/draw scope.
     pub fn set_timer_owner(&mut self, owner: Option<TimerOwner>) -> Option<TimerOwner> {
         std::mem::replace(&mut self.timer_owner, owner)
@@ -677,65 +680,30 @@ impl Cx {
         return 1.0;
     }
     
-    pub fn get_pass_window_id(&self, pass_id: PassId) -> Option<WindowId> {
-         let mut pass_id_walk = pass_id;
-         for _ in 0..25 {
-             match self.passes[pass_id_walk].parent {
-                 CxPassParent::Window(window_id) => {
-                     return Some(window_id)
-                 }
-                 CxPassParent::Pass(next_pass_id) => {
-                     pass_id_walk = next_pass_id;
-                 }
-                 _ => {
-                     break;
-                 }
-             }
-         }
-         None
-     }
-    
-    pub fn get_delegated_dpi_factor(&mut self, pass_id: PassId) -> f64 {
-        let mut pass_id_walk = pass_id;
-        for _ in 0..25 {
-            match self.passes[pass_id_walk].parent {
-                CxPassParent::Window(window_id) => {
-                    if !self.windows[window_id].is_created {
-                        return 1.0;
-                    }
-                    return self.windows[window_id].window_geom.dpi_factor;
-                }
-                CxPassParent::Pass(next_pass_id) => {
-                    pass_id_walk = next_pass_id;
-                }
-                _ => {
-                    break;
-                }
+    pub fn get_pass_window_id(&self, mut pass_id: PassId) -> Option<WindowId> {
+        for _ in 0..self.passes.live_count() {
+            match self.passes.checked_index(pass_id)?.parent {
+                CxPassParent::Window(window_id) => return Some(window_id),
+                CxPassParent::Pass(parent) => pass_id = parent,
+                _ => return None,
             }
         }
-        1.0
+        None
+    }
+
+    pub fn get_delegated_dpi_factor(&mut self, pass_id: PassId) -> f64 {
+        self.get_pass_window_id(pass_id)
+            .filter(|&window| self.windows.is_created(window))
+            .map_or(1.0, |window| self.windows[window].window_geom.dpi_factor)
     }
 
     #[track_caller]
     pub fn redraw_pass_and_parent_passes(&mut self, pass_id: PassId) {
-        let mut walk_pass_id = pass_id;
-        loop {
-            if let Some(main_list_id) = self.passes[walk_pass_id].main_draw_list_id {
-                self.redraw_list_and_children(main_list_id);
-            }
-            match self.passes[walk_pass_id].parent.clone() {
-                CxPassParent::Pass(next_pass_id) => {
-                    walk_pass_id = next_pass_id;
-                }
-                _ => {
-                    break;
-                }
-            }
-        }
+        self.redraw_pass_tree(pass_id, PassWalk::Parents);
     }
 
     pub fn get_pass_rect(&self, pass_id: PassId, dpi: f64) -> Option<Rect> {
-        match self.passes[pass_id].pass_rect {
+        match self.passes.checked_index(pass_id)?.pass_rect {
             Some(CxPassRect::Area(area)) => {
                 let rect = area.rect(self);
                 Some(Rect {
@@ -782,40 +750,33 @@ impl Cx {
         if let Some(trace) = &self.frame_trace {
             trace.redraw(std::panic::Location::caller());
         }
-        let cxpass = &mut self.passes[pass_id];
-        cxpass.paint_dirty = true;
+        self.passes.mark_dirty(Some(pass_id));
     }
 
     #[track_caller]
     pub fn repaint_pass_and_child_passes(&mut self, pass_id: PassId) {
-        if let Some(trace) = &self.frame_trace {
-            trace.redraw(std::panic::Location::caller());
-        }
-        let cxpass = &mut self.passes[pass_id];
-        cxpass.paint_dirty = true;
-        for sub_pass_id in self.passes.id_iter() {
-            if let CxPassParent::Pass(dep_pass_id) = self.passes[sub_pass_id].parent.clone() {
-                if dep_pass_id == pass_id {
-                    self.repaint_pass_and_child_passes(sub_pass_id);
-                }
-            }
-        }
+        let caller = std::panic::Location::caller();
+        self.passes.visit(pass_id, PassWalk::Children, |_, dirty| {
+            if let Some(trace) = &self.frame_trace { trace.redraw(caller); }
+            *dirty = true;
+        });
     }
 
     #[track_caller]
     pub fn redraw_pass_and_child_passes(&mut self, pass_id: PassId) {
-        let cxpass = &self.passes[pass_id];
-        if let Some(main_list_id) = cxpass.main_draw_list_id {
-            self.redraw_list_and_children(main_list_id);
-        }
-        // lets redraw all subpasses as well
-        for sub_pass_id in self.passes.id_iter() {
-            if let CxPassParent::Pass(dep_pass_id) = self.passes[sub_pass_id].parent.clone() {
-                if dep_pass_id == pass_id {
-                    self.redraw_pass_and_child_passes(sub_pass_id);
-                }
+        self.redraw_pass_tree(pass_id, PassWalk::Children);
+    }
+
+    #[track_caller]
+    fn redraw_pass_tree(&mut self, pass_id: PassId, direction: PassWalk) {
+        if self.in_draw_event { return; }
+        let caller = std::panic::Location::caller();
+        self.passes.visit(pass_id, direction, |list, _| {
+            if let Some(list) = list {
+                if let Some(trace) = &self.frame_trace { trace.redraw(caller); }
+                self.new_draw_event.redraw_list_and_children(list);
             }
-        }
+        });
     }
 
     #[track_caller]

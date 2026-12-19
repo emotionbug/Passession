@@ -18,7 +18,7 @@ use {
         source_index::{GlyphIndex, SourceIndex},
         substr::Substr,
     },
-    makepad_platform::SignalToUI,
+    makepad_platform::UiSignal,
     std::{
         cell::{Cell, RefCell},
         collections::{HashMap, VecDeque},
@@ -109,7 +109,7 @@ pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>, row_allocations: usize) {
         let wake = pending.batches.is_empty();
         pending.bytes += bytes;
         pending.batches.push_back((std::mem::take(rows), bytes));
-        if wake { SignalToUI::set_ui_signal(); }
+        if wake { UiSignal::RETIRED_LAYOUTS.raise(); }
     });
 }
 
@@ -424,7 +424,6 @@ impl Worker {
                 Poll::Ready(Some(result)) if active.mailbox.accepts(active.key) => {
                     let old = active.mailbox.result.lock().unwrap().replace(result);
                     drop(old);
-                    SignalToUI::set_ui_signal();
                     return metrics;
                 }
                 Poll::Ready(_) => (),
@@ -475,7 +474,6 @@ impl Service {
                     (worker.take_job(&mut queue), std::mem::take(&mut queue.garbage), queue.catalog)
                 };
                 drop(garbage);
-                if job.is_some() { SignalToUI::set_ui_signal(); }
                 metrics = worker.advance(job, catalog, WORK_QUANTUM);
             }
         }).expect("failed to start exact text layout worker");
@@ -500,7 +498,6 @@ impl Service {
         let metrics = worker.advance(job, catalog, quantum);
         let mut queue = self.state.0.lock().unwrap();
         queue.account(metrics);
-        if !queue.jobs.is_empty() || !worker.active.is_empty() { SignalToUI::set_ui_signal(); }
     }
 
     pub(super) fn take_metrics(&self) -> (usize, usize, u64, u64) {
@@ -517,7 +514,6 @@ impl Service {
         drop(queue);
         #[cfg(target_arch = "wasm32")]
         self.worker.borrow_mut().active.clear();
-        SignalToUI::set_ui_signal();
     }
 
     fn submit(&self, job: Job) -> Result<(), Job> {
@@ -539,13 +535,7 @@ impl Service {
     fn withdraw(&self, owner: u64) {
         #[cfg(target_arch = "wasm32")]
         self.worker.borrow_mut().active.retain(|job| job.owner != owner);
-        let opened_slot = {
-            let mut queue = self.state.0.lock().unwrap();
-            let previous_len = queue.jobs.len();
-            queue.jobs.retain(|job| job.owner != owner);
-            queue.jobs.len() != previous_len
-        };
-        if opened_slot { SignalToUI::set_ui_signal(); }
+        self.state.0.lock().unwrap().jobs.retain(|job| job.owner != owner);
     }
 
     fn retire(&self, transfer: Transfer) {
@@ -729,7 +719,9 @@ impl AsyncLayout {
 
     /// Convert no more than these glyph/row counts on the UI thread. Returns true
     /// only when a fully hydrated, exactly current snapshot replaces `completed`.
-    /// Call during measurement/event processing, not again for painting.
+    /// Poll once per preparation frame while `is_pending()`. The row's own
+    /// animation clock covers admission, worker progress and hydration; none
+    /// of these transitions should wake unrelated windows or hidden rows.
     pub fn poll(&mut self, fonts: &mut Fonts, max_glyphs: usize, max_rows: usize) -> bool {
         if self.requested.is_some_and(|key| key.fonts != fonts.catalog.revision) {
             self.withdraw();
@@ -752,7 +744,6 @@ impl AsyncLayout {
         }
         let Some(hydration) = &mut self.hydration else { return false };
         if !hydration.advance(|id| fonts.load_font(id), &mut glyphs, &mut rows) {
-            SignalToUI::set_ui_signal();
             return false;
         }
         let hydration = self.hydration.take().unwrap();

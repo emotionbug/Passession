@@ -100,14 +100,12 @@ impl Cx {
             let previous = if self.area_window_id(previous) == Some(owner) {
                 previous
             } else { Area::Empty };
-            self.windows[owner].keyboard_focus = pending;
-            self.windows[owner].keyboard_previous_focus = previous;
+            self.windows.park_focus(owner, pending, previous);
         }
         self.keyboard_window = focused.then_some(window_id);
         self.keyboard.keys_down.clear();
         let (focus, previous) = if focused {
-            let window = &self.windows[window_id];
-            (window.keyboard_focus, window.keyboard_previous_focus)
+            self.windows.resume_focus(window_id)
         } else { (Area::Empty, Area::Empty) };
         let belongs = |area: Area| area.is_valid(self)
             && self.area_window_id(area) == Some(window_id);
@@ -134,77 +132,13 @@ impl Cx {
     
     #[allow(unused)]
     pub (crate) fn any_passes_dirty(&self) -> bool {
-        for pass_id in self.passes.id_iter() {
-            if self.passes[pass_id].paint_dirty {
-                return true
-            }
-        }
-        false
+        self.passes.any_dirty()
     }
     
     pub (crate) fn compute_pass_repaint_order(&mut self, passes_todo: &mut Vec<PassId>) {
-        passes_todo.clear();
         // Repaints can run without Draw, including after a pass was dropped.
         self.release_idle_textures();
-        
-        // we need this because we don't mark the entire deptree of passes dirty every small paint
-        loop { // loop untill we don't propagate anymore
-            let mut altered = false;
-            for pass_id in self.passes.id_iter(){
-                if self.demo_time_repaint {
-                    if self.passes[pass_id].main_draw_list_id.is_some(){
-                        self.passes[pass_id].paint_dirty = true;
-                    }
-                }
-                if self.passes[pass_id].paint_dirty {
-                    let other = match self.passes[pass_id].parent {
-                        CxPassParent::Pass(parent_pass_id) => {
-                            Some(parent_pass_id)
-                        }
-                        _ => None
-                    };
-                    if let Some(other) = other {
-                        if !self.passes[other].paint_dirty && self.passes[other].main_draw_list_id.is_some() {
-                            self.passes[other].paint_dirty = true;
-                            altered = true;
-                        }
-                    }
-                }
-            }
-            if !altered {
-                break
-            }
-        }
-        
-        for pass_id in self.passes.id_iter(){
-            if self.passes[pass_id].paint_dirty {
-                let mut inserted = false;
-                match self.passes[pass_id].parent {
-                    CxPassParent::Window(_) | CxPassParent::Xr=> {
-                    },
-                    CxPassParent::Pass(dep_of_pass_id) => {
-                        if pass_id == dep_of_pass_id {
-                            panic!()
-                        }
-                        for insert_before in 0..passes_todo.len() {
-                            if passes_todo[insert_before] == dep_of_pass_id {
-                                passes_todo.insert(insert_before, pass_id);
-                                inserted = true;
-                                break;
-                            }
-                        }
-                    },
-                    CxPassParent::None => { // we need to be first
-                        passes_todo.insert(0, pass_id);
-                        inserted = true;
-                    },
-                }
-                if !inserted {
-                    passes_todo.push(pass_id);
-                }
-            }
-        }
-        self.demo_time_repaint = false;
+        self.passes.repaint_order(std::mem::take(&mut self.demo_time_repaint), passes_todo);
     }
     
     pub (crate) fn need_redrawing(&self) -> bool {
@@ -305,14 +239,18 @@ impl Cx {
     }
     
     pub (crate) fn call_event_handler(&mut self, event: &Event) {
+        if matches!(event, Event::Signal) {
+            for index in 0..self.ui_signal_handlers.len() {
+                let handler = self.ui_signal_handlers[index];
+                handler(self);
+            }
+        }
         if let Event::WindowClosed(closed) = event {
             let window_id = closed.window_id;
             if self.windows.is_valid(window_id) {
                 self.set_window_keyboard_focus(window_id, false);
-                let window = &mut self.windows[window_id];
-                window.is_created = false;
-                window.keyboard_focus = Area::Empty;
-                window.keyboard_previous_focus = Area::Empty;
+                self.windows[window_id].is_created = false;
+                self.windows.park_focus(window_id, Area::Empty, Area::Empty);
             }
         }
         if event.is_keyboard_input() && self.uses_window_keyboard_routing()
@@ -654,6 +592,28 @@ mod window_keyboard_tests {
             (Some(a.window_id()), "one:한".into(), None),
             (Some(a.window_id()), "one:한ㄱ".into(), Some((5, 6))),
         ]);
+    }
+
+    #[test]
+    fn parked_editor_and_revert_target_can_move_to_other_draw_lists() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let a = window(&mut cx);
+        let b = window(&mut cx);
+        let (_p, _l, old) = editor(&mut cx, a.window_id());
+        let (_q, _m, new) = editor(&mut cx, a.window_id());
+        let (_r, _n, previous) = editor(&mut cx, a.window_id());
+        cx.windows.park_focus(a.window_id(), old, previous);
+        cx.update_area_refs(old, new);
+        cx.update_area_refs(previous, old);
+        cx.set_window_keyboard_focus(a.window_id(), true);
+        assert!(cx.has_key_focus(new));
+        cx.revert_key_focus();
+        cx.call_event_handler(&Event::Signal);
+        assert!(cx.has_key_focus(old));
+        cx.set_window_keyboard_focus(b.window_id(), true);
+        cx.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id: a.window_id() }));
+        cx.update_area_refs(old, previous);
+        assert_eq!(cx.windows.resume_focus(a.window_id()), (Area::Empty, Area::Empty));
     }
 
     #[test]

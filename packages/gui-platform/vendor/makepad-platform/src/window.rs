@@ -29,10 +29,17 @@ impl WindowHandle {
 }
 
 #[derive(Default)]
-pub struct CxWindowPool(IdPool<CxWindow>);
+pub struct CxWindowPool(
+    IdPool<CxWindow>,
+    // Only parked editors need remapping. Use the exact old area, not the
+    // current pass of its draw list: a redraw can move an editor between lists.
+    std::collections::BTreeSet<(Area, usize)>,
+);
 impl CxWindowPool {
     fn alloc(&mut self) -> WindowHandle {
-        WindowHandle(self.0.alloc())
+        let window = WindowHandle(self.0.alloc());
+        self.park_focus(window.window_id(), Area::Empty, Area::Empty);
+        window
     }
     
     pub fn window_id_contains(&self, pos:DVec2)->(WindowId, DVec2){
@@ -84,10 +91,33 @@ impl CxWindowPool {
         Some(WindowId(index, entry.generation))
     }
 
+    pub(crate) fn park_focus(&mut self, id: WindowId, focus: Area, previous: Area) {
+        let window = &mut self.0.pool[id.0].item;
+        for area in [window.keyboard_focus, window.keyboard_previous_focus] {
+            if area != Area::Empty { self.1.remove(&(area, id.0)); }
+        }
+        window.keyboard_focus = focus;
+        window.keyboard_previous_focus = previous;
+        for area in [focus, previous] {
+            if area != Area::Empty { self.1.insert((area, id.0)); }
+        }
+    }
+
+    pub(crate) fn resume_focus(&mut self, id: WindowId) -> (Area, Area) {
+        let window = &self[id];
+        let saved = (window.keyboard_focus, window.keyboard_previous_focus);
+        self.park_focus(id, Area::Empty, Area::Empty);
+        saved
+    }
+
     pub(crate) fn update_keyboard_focus_area(&mut self, old: Area, new: Area) {
-        for entry in &mut self.0.pool {
-            if entry.item.keyboard_focus == old { entry.item.keyboard_focus = new; }
-            if entry.item.keyboard_previous_focus == old { entry.item.keyboard_previous_focus = new; }
+        if self.1.is_empty() || old == new { return; }
+        while let Some(&(_, slot)) = self.1.range((old, 0)..=(old, usize::MAX)).next() {
+            let window = &mut self.0.pool[slot].item;
+            if window.keyboard_focus == old { window.keyboard_focus = new; }
+            if window.keyboard_previous_focus == old { window.keyboard_previous_focus = new; }
+            self.1.remove(&(old, slot));
+            if new != Area::Empty { self.1.insert((new, slot)); }
         }
     }
     
@@ -128,8 +158,6 @@ impl LiveNew for WindowHandle {
         let window = cx.windows.alloc();
         let cxwindow = &mut cx.windows[window.window_id()];
         cxwindow.is_created = false;
-        cxwindow.keyboard_focus = Area::Empty;
-        cxwindow.keyboard_previous_focus = Area::Empty;
         cxwindow.create_title = "Makepad".to_string();
         cxwindow.create_inner_size = None;
         cxwindow.create_position = None;
@@ -281,8 +309,8 @@ pub struct CxWindow {
     pub is_created: bool,
     pub window_geom: WindowGeom,
     pub main_pass_id: Option<PassId>,
-    pub(crate) keyboard_focus: Area,
-    pub(crate) keyboard_previous_focus: Area,
+    keyboard_focus: Area,
+    keyboard_previous_focus: Area,
 }
 
 impl CxWindow {

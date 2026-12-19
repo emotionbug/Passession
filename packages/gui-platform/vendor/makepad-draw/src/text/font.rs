@@ -6,7 +6,7 @@ use {
         glyph_outline::GlyphOutline,
         glyph_raster_image::{GlyphRasterImage, RasterMetrics, COLOR_PADDING},
         intern::Intern,
-        rasterizer::{RasterizedGlyph, Rasterizer},
+        rasterizer::{DrawOwner, RasterizedGlyph, Rasterizer},
     },
     rustybuzz::ttf_parser,
     std::{
@@ -14,6 +14,7 @@ use {
         collections::HashMap,
         hash::{Hash, Hasher},
         rc::Rc,
+        sync::Arc,
     },
 };
 
@@ -36,7 +37,7 @@ impl From<&str> for FontId {
 pub struct Font {
     id: FontId,
     rasterizer: Rc<RefCell<Rasterizer>>,
-    face: FontFace,
+    face: Arc<FontFace>,
     ascender_fudge_in_ems: f32,
     descender_fudge_in_ems: f32,
     cached_glyph_outline_bounds_in_ems: RefCell<HashMap<GlyphId, Option<Rect<f32>>>>,
@@ -69,7 +70,7 @@ impl Font {
             },
             bitmap_strikes: bitmap_strikes(face.as_ttf_parser_face()),
             rasterizer,
-            face,
+            face: Arc::new(face),
             ascender_fudge_in_ems,
             descender_fudge_in_ems,
             cached_glyph_outline_bounds_in_ems: RefCell::new(HashMap::new()),
@@ -158,14 +159,12 @@ impl Font {
         bounds
     }
 
+    pub(super) fn face(&self) -> &Arc<FontFace> {
+        &self.face
+    }
+
     pub fn glyph_outline(&self, glyph_id: GlyphId) -> Option<GlyphOutline> {
-        let face = self.ttf_parser_face();
-        let glyph_id = ttf_parser::GlyphId(glyph_id);
-        let mut builder = glyph_outline::Builder::new();
-        let bounds = face.outline_glyph(glyph_id, &mut builder)?;
-        let min = Point::new(bounds.x_min as f32, bounds.y_min as f32);
-        let max = Point::new(bounds.x_max as f32, bounds.y_max as f32);
-        Some(builder.finish(Rect::new(min, max - min), self.units_per_em()))
+        self.face.glyph_outline(glyph_id)
     }
 
     pub fn glyph_outline_bounds_in_ems(
@@ -191,10 +190,7 @@ impl Font {
         glyph_id: GlyphId,
         dpxs_per_em: f32,
     ) -> Option<GlyphRasterImage<'_>> {
-        let face = self.ttf_parser_face();
-        let glyph_id = ttf_parser::GlyphId(glyph_id);
-        let image = face.glyph_raster_image(glyph_id, dpxs_per_em as u16)?;
-        GlyphRasterImage::from_raster_glyph_image(image)
+        self.face.glyph_raster_image(glyph_id, dpxs_per_em as u16)
     }
 
     pub(super) fn raster_metrics<'a>(
@@ -222,14 +218,34 @@ impl Font {
         metrics
     }
 
-    pub(crate) fn rasterize_for_draw(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
-        self.rasterizer.borrow_mut().rasterize_for_draw(self, glyph_id, dpxs_per_em)
+    pub(crate) fn rasterize_for_draw(
+        &self, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner,
+    ) -> Option<RasterizedGlyph> {
+        self.rasterizer.borrow_mut().rasterize_for_draw(self, glyph_id, dpxs_per_em, owner)
     }
 
     pub fn rasterize_glyph(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
         self.rasterizer
             .borrow_mut()
             .rasterize_glyph(self, glyph_id, dpxs_per_em)
+    }
+}
+
+// Workers share only the immutable, already varied face. They never access
+// the UI font's caches, the layout that requested the glyph, or the atlas.
+impl FontFace {
+    pub(super) fn glyph_outline(&self, glyph_id: GlyphId) -> Option<GlyphOutline> {
+        let face = self.as_ttf_parser_face();
+        let mut builder = glyph_outline::Builder::new();
+        let bounds = face.outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)?;
+        let min = Point::new(bounds.x_min as f32, bounds.y_min as f32);
+        let max = Point::new(bounds.x_max as f32, bounds.y_max as f32);
+        Some(builder.finish(Rect::new(min, max - min), face.units_per_em() as f32))
+    }
+
+    pub(super) fn glyph_raster_image(&self, glyph_id: GlyphId, ppem: u16) -> Option<GlyphRasterImage<'_>> {
+        let image = self.as_ttf_parser_face().glyph_raster_image(ttf_parser::GlyphId(glyph_id), ppem)?;
+        GlyphRasterImage::from_raster_glyph_image(image)
     }
 }
 

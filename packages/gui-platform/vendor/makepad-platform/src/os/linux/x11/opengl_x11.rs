@@ -6,6 +6,7 @@ use {
         os::{self, fd::{AsRawFd as _, FromRawFd as _, OwnedFd}},
     },
     self::super::{
+        linux_x11::EglRetry,
         x11_sys,
         xlib_window::XlibWindow,
     },
@@ -32,41 +33,48 @@ impl Cx {
         &mut self,
         pass_id: PassId,
         opengl_window: &mut OpenglWindow,
-    ) {
+    ) -> Result<bool, egl_sys::EGLint> {
         let geom = &opengl_window.window_geom;
         let size = [
             (geom.inner_size.x * geom.dpi_factor).floor() as i32,
             (geom.inner_size.y * geom.dpi_factor).floor() as i32,
         ];
-        self.draw_egl_pass(pass_id, opengl_window.egl_surface, &mut opengl_window.damage, size, || {});
+        self.draw_egl_pass(pass_id, &mut opengl_window.surface, size, || {})
     }
 
     pub(in crate::os::linux) fn draw_egl_pass(
         &mut self,
         pass_id: PassId,
-        surface: egl_sys::EGLSurface,
-        damage: &mut EglWindowDamage,
+        target: &mut WindowSurface,
         size: [i32; 2],
         before_swap: impl FnOnce(),
-    ) {
-        let opengl_cx = self.os.opengl_cx.as_ref().unwrap();
-        let current = unsafe {
-            (opengl_cx.libegl.eglMakeCurrent.unwrap())(opengl_cx.egl_display, surface, surface, opengl_cx.egl_context)
-        } != 0;
-        if !current {
-            damage.invalidate();
+    ) -> Result<bool, egl_sys::EGLint> {
+        if target.retry.parked() {
+            // The surface owns the pending paint until a native recovery event.
             self.passes[pass_id].paint_dirty = false;
-            return;
+            return Ok(false);
+        }
+        let gl = self.os.opengl_cx.as_ref().unwrap();
+        if let Err(error) = target.bind(gl) {
+            target.damage.invalidate();
+            return target.failed(self, pass_id, error);
         }
         if self.setup_render_pass(pass_id).is_none() {
-            damage.invalidate();
-            return;
+            target.damage.invalidate();
+            return Ok(false);
         }
         let clear = self.gl_window_clear(pass_id);
-        let mut frame = damage.prepare(&self.os.opengl_cx.as_ref().unwrap().surface(surface), self, pass_id, size, clear);
-        damage.render(self, pass_id, clear, &mut frame);
+        let surface = self.os.opengl_cx.as_ref().unwrap().surface(target.handle);
+        let mut frame = target.damage.prepare(&surface, self, pass_id, size, clear);
+        target.damage.render(self, pass_id, clear, &mut frame);
         before_swap();
-        damage.present(&self.os.opengl_cx.as_ref().unwrap().surface(surface), frame);
+        let gl = self.os.opengl_cx.as_ref().unwrap();
+        if !target.damage.present(&gl.surface(target.handle), frame) {
+            let error = gl.error();
+            return target.failed(self, pass_id, error);
+        }
+        target.retry.reset();
+        Ok(true)
     }
 
     pub fn share_texture_for_presentable_image(
@@ -345,22 +353,7 @@ impl OpenglCx {
             return Err("eglChooseConfig failed");
         }
 
-        // Create EGL context.
-        let ctx_attribs = [
-            egl_sys::EGL_CONTEXT_MAJOR_VERSION,
-            #[cfg(use_gles_3)]
-            3,
-            #[cfg(not(use_gles_3))]
-            2,
-            egl_sys::EGL_NONE
-        ];
-
-        let egl_context = (libegl.eglCreateContext.unwrap())(
-            egl_display,
-            egl_config,
-            egl_sys::EGL_NO_CONTEXT,
-            ctx_attribs.as_ptr() as _,
-        );
+        let egl_context = Self::new_context(libegl, egl_display, egl_config);
         if egl_context.is_null() {
             return Err("eglCreateContext failed");
         }
@@ -378,35 +371,40 @@ impl OpenglCx {
         Ok((libgl, egl_config, egl_context))
     }
 
-    pub(in crate::os::linux) fn wayland_surface(&self, window: &wayland_egl::WlEglSurface) -> egl_sys::EGLSurface {
-        unsafe {
-            let surface = (self.libegl.eglCreateWindowSurface.unwrap())(
-                self.egl_display, self.egl_config, window.ptr() as _, std::ptr::null(),
-            );
-            assert!(!surface.is_null(), "eglCreateWindowSurface failed on Wayland");
-            assert_ne!((self.libegl.eglMakeCurrent.unwrap())(
-                self.egl_display, surface, surface, self.egl_context,
-            ), 0, "eglMakeCurrent failed on Wayland");
-            // Winit schedules frames via wl_surface.frame. Blocking a second time
-            // in eglSwapBuffers can stall all windows behind an occluded one.
-            (self.libegl.eglSwapInterval.unwrap())(self.egl_display, 0);
-            surface
+    unsafe fn new_context(egl: &LibEgl, display: egl_sys::EGLDisplay, config: egl_sys::EGLConfig) -> egl_sys::EGLContext {
+        let attrs = [
+            egl_sys::EGL_CONTEXT_MAJOR_VERSION,
+            if cfg!(use_gles_3) { 3 } else { 2 },
+            egl_sys::EGL_NONE,
+        ];
+        (egl.eglCreateContext.unwrap())(display, config, egl_sys::EGL_NO_CONTEXT, attrs.as_ptr() as _)
+    }
+
+    fn error(&self) -> egl_sys::EGLint {
+        unsafe { (self.libegl.eglGetError.unwrap())() }
+    }
+
+    pub(super) fn begin_frame(&mut self) -> Result<(), egl_sys::EGLint> {
+        if self.egl_context.is_null() {
+            self.egl_context = unsafe { Self::new_context(&self.libegl, self.egl_display, self.egl_config) };
         }
+        if self.make_current() { Ok(()) } else { Err(self.error()) }
     }
 
-    pub(in crate::os::linux) fn destroy_surface(&self, surface: egl_sys::EGLSurface) {
-        self.make_current();
-        unsafe { (self.libegl.eglDestroySurface.unwrap())(self.egl_display, surface); }
-    }
-
-    pub(in crate::os::linux) fn terminate(self) {
+    pub(super) fn destroy_context(&mut self) {
+        if self.egl_context.is_null() { return; }
         unsafe {
             (self.libegl.eglMakeCurrent.unwrap())(
                 self.egl_display, egl_sys::EGL_NO_SURFACE, egl_sys::EGL_NO_SURFACE, egl_sys::EGL_NO_CONTEXT,
             );
             (self.libegl.eglDestroyContext.unwrap())(self.egl_display, self.egl_context);
-            (self.libegl.eglTerminate.unwrap())(self.egl_display);
         }
+        self.egl_context = egl_sys::EGL_NO_CONTEXT;
+    }
+
+    pub(in crate::os::linux) fn terminate(mut self) {
+        self.destroy_context();
+        unsafe { (self.libegl.eglTerminate.unwrap())(self.egl_display); }
     }
 
     pub(crate) fn record_renderer(&self, info: &mut crate::gpu_info::GpuInfo) {
@@ -414,6 +412,7 @@ impl OpenglCx {
     }
 
     pub fn make_current(&self) -> bool {
+        if self.egl_context.is_null() { return false; }
         unsafe {
             (self.libegl.eglMakeCurrent.unwrap())(
                 self.egl_display,
@@ -425,6 +424,91 @@ impl OpenglCx {
     }
 }
 
+/// The native XID / wl_egl_window outlives this EGL surface. Bind lazily so
+/// initial map, ordinary presentation and recreation share the same retry path.
+pub(in crate::os::linux) struct WindowSurface {
+    native: egl_sys::EGLNativeWindowType,
+    handle: egl_sys::EGLSurface,
+    pub(super) swap_interval: Option<bool>,
+    pub(in crate::os::linux) damage: EglWindowDamage,
+    pub(in crate::os::linux) retry: EglRetry,
+}
+
+impl WindowSurface {
+    pub(in crate::os::linux) fn new(native: egl_sys::EGLNativeWindowType) -> Self {
+        Self {
+            native,
+            handle: egl_sys::EGL_NO_SURFACE,
+            swap_interval: None,
+            damage: Default::default(),
+            retry: Default::default(),
+        }
+    }
+
+    fn bind(&mut self, gl: &OpenglCx) -> Result<(), egl_sys::EGLint> {
+        unsafe {
+            if self.handle.is_null() {
+                self.handle = (gl.libegl.eglCreateWindowSurface.unwrap())(
+                    gl.egl_display, gl.egl_config, self.native, std::ptr::null(),
+                );
+                if self.handle.is_null() { return Err(gl.error()); }
+            }
+            if (gl.libegl.eglMakeCurrent.unwrap())(gl.egl_display, self.handle, self.handle, gl.egl_context) == 0 {
+                return Err(gl.error());
+            }
+            if self.swap_interval.is_none() {
+                self.swap_interval = Some(if gl.egl_platform == egl_sys::EGL_PLATFORM_X11_EXT {
+                    egl_sys::set_window_swap_interval(&gl.libegl, gl.egl_display)
+                } else {
+                    // Winit paces via wl_surface.frame. Blocking on a second
+                    // clock here can stall all windows behind an occluded one.
+                    (gl.libegl.eglSwapInterval.unwrap())(gl.egl_display, 0) != 0
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, cx: &mut Cx, pass: PassId, error: egl_sys::EGLint) -> Result<bool, egl_sys::EGLint> {
+        if error == egl_sys::EGL_BAD_SURFACE {
+            self.destroy(cx.os.opengl_cx.as_ref().unwrap());
+        }
+        // setup_render_pass consumes paint_dirty before the swap. Only a
+        // successful swap retires the repaint; context loss is display-wide.
+        if error != egl_sys::EGL_CONTEXT_LOST {
+            self.retry.window_failed(cx, pass, std::time::Instant::now());
+        }
+        Err(error)
+    }
+
+    pub(in crate::os::linux) fn context_failed(&mut self, error: egl_sys::EGLint) {
+        if error == egl_sys::EGL_CONTEXT_LOST {
+            // Oracle FBOs belong to the lost GL namespace.
+            self.damage = Default::default();
+            self.swap_interval = None;
+            self.retry.reset();
+        } else {
+            self.damage.invalidate();
+        }
+    }
+
+    fn destroy(&mut self, gl: &OpenglCx) {
+        if !self.handle.is_null() {
+            unsafe { (gl.libegl.eglDestroySurface.unwrap())(gl.egl_display, self.handle); }
+            self.handle = egl_sys::EGL_NO_SURFACE;
+            self.swap_interval = None;
+        }
+    }
+
+    pub(in crate::os::linux) fn release(&mut self, cx: &Cx) {
+        let gl = cx.os.opengl_cx.as_ref().unwrap();
+        if gl.make_current() {
+            self.damage.release_oracle(&gl.libgl);
+        }
+        self.destroy(gl);
+    }
+}
+
 pub struct OpenglWindow {
     pub first_draw: bool,
     pub window_id: WindowId,
@@ -432,9 +516,8 @@ pub struct OpenglWindow {
     pub opening_repaint_count: u32,
     pub cal_size: DVec2,
     pub xlib_window: Box<XlibWindow>,
-    pub egl_surface: egl_sys::EGLSurface,
-    pub(crate) swap_interval_set: bool,
-    pub(crate) damage: EglWindowDamage,
+    pub(super) surface: WindowSurface,
+    pub(super) hidden: bool,
 }
 
 impl OpenglWindow {
@@ -487,26 +570,7 @@ impl OpenglWindow {
         let custom_window_chrome = false;
         xlib_window.init(title, inner_size, position, visual_info, custom_window_chrome);
 
-        let egl_surface = unsafe {
-            (opengl_cx.libegl.eglCreateWindowSurface.unwrap())(
-                opengl_cx.egl_display,
-                opengl_cx.egl_config,
-                xlib_window.window.unwrap(),
-                std::ptr::null(),
-            )
-        };
-        assert!(!egl_surface.is_null(), "eglCreateWindowSurface failed");
-
-        let swap_interval_set = unsafe {
-            assert_ne!(
-                (opengl_cx.libegl.eglMakeCurrent.unwrap())(
-                    opengl_cx.egl_display, egl_surface, egl_surface, opengl_cx.egl_context,
-                ),
-                0,
-                "eglMakeCurrent failed for the new X11 window surface",
-            );
-            egl_sys::set_window_swap_interval(&opengl_cx.libegl, opengl_cx.egl_display)
-        };
+        let surface = WindowSurface::new(xlib_window.window.unwrap());
 
         OpenglWindow {
             first_draw: true,
@@ -515,12 +579,19 @@ impl OpenglWindow {
             cal_size: DVec2::default(),
             window_geom: xlib_window.get_window_geom(),
             xlib_window,
-            egl_surface,
-            swap_interval_set,
-            damage: EglWindowDamage::default(),
+            surface,
+            hidden: false,
         }
     }
     
+    pub(super) fn expose(&mut self, cx: &mut Cx) {
+        self.surface.retry.resume(cx, self.window_id);
+        self.surface.damage.invalidate();
+        if let Some(pass) = cx.windows[self.window_id].main_pass_id.and_then(|p| cx.passes.checked_index_mut(p)) {
+            pass.paint_dirty |= pass.main_draw_list_id.is_some();
+        }
+    }
+
     pub fn resize_buffers(&mut self) -> bool {
         let cal_size = DVec2 {
             x: self.window_geom.inner_size.x * self.window_geom.dpi_factor,

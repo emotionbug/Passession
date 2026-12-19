@@ -1154,22 +1154,22 @@ impl CxTexture {
         d3d11_cx: &D3d11Cx,
         trace: Option<&crate::frame_trace::FrameTrace>,
     ) {
-        let updated = self.updated();
-        if updated.is_empty() {
+        if self.format.updated().is_empty() {
             return;
         }
 
         let alloc = self.format.as_vec_alloc().unwrap();
         let reallocate = self.alloc.as_ref() != Some(&alloc) || self.os.texture.is_none();
-        let Some(upload) = self.format.vec_upload(updated, reallocate) else { return };
+        let Some(uploads) = self.format.vec_uploads(reallocate) else { return };
         assert!(!matches!(self.format, TextureFormat::VecMipBGRAu8_32 { .. }),
             "mipmapped vector textures are not supported on D3D11");
-        let data = upload.bytes.as_ptr().cast();
-        let row_pitch = u32::try_from(upload.row_stride).expect("D3D11 texture row too wide");
+        let row_pitch = u32::try_from(uploads.row_stride).expect("D3D11 texture row too wide");
 
         if reallocate {
+            // Allocation always has a single, full-sized source.
+            let (_, bytes) = uploads.regions().next().unwrap();
             let sub_data = D3D11_SUBRESOURCE_DATA {
-                pSysMem: data,
+                pSysMem: bytes.as_ptr().cast(),
                 SysMemPitch: row_pitch,
                 SysMemSlicePitch: 0,
             };
@@ -1194,27 +1194,32 @@ impl CxTexture {
                 ).unwrap();
             }
             self.os = CxOsTexture { texture, shader_resource_view, ..Default::default() };
+            if let Some(trace) = trace {
+                trace.texture_upload(alloc.width, alloc.height, uploads.bytes_per_pixel);
+            }
             self.alloc = Some(alloc);
         } else {
-            let end = upload.rect.max();
-            let region = D3D11_BOX {
-                left: upload.rect.origin.x as u32,
-                top: upload.rect.origin.y as u32,
-                front: 0,
-                right: end.x as u32,
-                bottom: end.y as u32,
-                back: 1,
-            };
-            unsafe {
-                d3d11_cx.context.UpdateSubresource(
-                    self.os.texture.as_ref().unwrap(), 0, Some(&region), data, row_pitch, 0,
-                );
+            for (rect, bytes) in uploads.regions() {
+                let end = rect.max();
+                let region = D3D11_BOX {
+                    left: rect.origin.x as u32,
+                    top: rect.origin.y as u32,
+                    front: 0,
+                    right: end.x as u32,
+                    bottom: end.y as u32,
+                    back: 1,
+                };
+                unsafe {
+                    d3d11_cx.context.UpdateSubresource(
+                        self.os.texture.as_ref().unwrap(), 0, Some(&region), bytes.as_ptr().cast(), row_pitch, 0,
+                    );
+                }
+                if let Some(trace) = trace {
+                    trace.texture_upload(rect.size.width, rect.size.height, uploads.bytes_per_pixel);
+                }
             }
         }
-        if let Some(trace) = trace {
-            trace.texture_upload(upload.rect.size.width, upload.rect.size.height, upload.bytes_per_pixel);
-        }
-        self.take_updated();
+        self.clear_updated();
     }
     
     pub fn update_render_target(

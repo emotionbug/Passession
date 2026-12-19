@@ -104,6 +104,10 @@ impl SourceIndex {
         (if index == 0 { 0 } else { words[index - 1] }, words[index])
     }
 
+    pub fn paint_y_bounds(&self) -> Option<(f32, f32)> {
+        Some((*self.row_tops.first()?, *self.row_bottoms.last()?))
+    }
+
     pub fn visible_rows(&self, top: f32, bottom: f32) -> Range<usize> {
         let start = self.row_bottoms.partition_point(|end| *end < top);
         let end = self.row_tops.partition_point(|start| *start <= bottom);

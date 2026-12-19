@@ -277,9 +277,7 @@ impl Cx {
             if let Err(reason) = window.surface.present(window.cocoa_window.view, self.frame_trace.as_deref()) {
                 window.retry_frame = true;
                 window.surface.retry_present(reason);
-                if let Some(pass) = self.windows[window.window_id].main_pass_id {
-                    self.passes[pass].paint_dirty = true;
-                }
+                self.passes.mark_dirty(self.windows[window.window_id].main_pass_id);
             }
         }
     }

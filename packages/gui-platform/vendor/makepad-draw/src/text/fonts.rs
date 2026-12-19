@@ -174,8 +174,6 @@ impl Fonts {
         let color_pages = rasterizer.color_atlas().page_count();
         let grayscale_pages = rasterizer.grayscale_atlas().page_count();
         drop(rasterizer);
-        // Bitmap strikes have no outstanding jobs. Hand them off while the
-        // remaining outline workers are still producing pixels.
         for page in 0..color_pages {
             if !self.rasterizer().borrow().color_atlas().has_page(page) {
                 continue;
@@ -183,12 +181,9 @@ impl Fonts {
             self.color_texture(cx, page);
             let mut rasterizer = self.layouter.rasterizer().borrow_mut();
             let atlas = rasterizer.color_atlas_mut();
-            let dirty_rect = atlas.take_dirty_image(page).bounds();
+            let (dirty, overwrite) = atlas.take_updates(page);
             let pixels: Vec<u32> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.color_textures[page].as_ref().unwrap().append_atlas_u32(cx, pixels, RectUsize::new(
-                PointUsize::new(dirty_rect.origin.x, dirty_rect.origin.y),
-                SizeUsize::new(dirty_rect.size.width, dirty_rect.size.height),
-            ));
+            self.color_textures[page].as_ref().unwrap().put_atlas_u32(cx, pixels, dirty, overwrite);
         }
         for page in 0..grayscale_pages {
             if !self.rasterizer().borrow().grayscale_atlas().has_page(page) {
@@ -196,14 +191,10 @@ impl Fonts {
             }
             self.grayscale_texture(cx, page);
             let mut rasterizer = self.layouter.rasterizer().borrow_mut();
-            // The first mutable borrow drains every outstanding reservation.
             let atlas = rasterizer.grayscale_atlas_mut();
-            let dirty_rect = atlas.take_dirty_image(page).bounds();
+            let (dirty, overwrite) = atlas.take_updates(page);
             let pixels: Vec<u8> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.grayscale_textures[page].as_ref().unwrap().append_atlas_u8(cx, pixels, RectUsize::new(
-                PointUsize::new(dirty_rect.origin.x, dirty_rect.origin.y),
-                SizeUsize::new(dirty_rect.size.width, dirty_rect.size.height),
-            ));
+            self.grayscale_textures[page].as_ref().unwrap().put_atlas_u8(cx, pixels, dirty, overwrite);
         }
         self.needs_prepare_atlases = true;
     }
@@ -301,7 +292,7 @@ mod tests {
             let TextureFormat::VecBGRAu8_32 { data: Some(pixels), width, height, updated } = color.get_format(&cx) else { panic!() };
             assert_eq!(pixels.len(), width * height);
             assert_eq!(pixels[0], value);
-            assert!(!updated.is_empty());
+            assert!(matches!(updated, TextureUpdated::Full));
             drop(color);
             fonts.prepare_atlases_if_needed(&mut cx);
             assert_eq!(fonts.color_texture(&mut cx, 0), &placeholder);

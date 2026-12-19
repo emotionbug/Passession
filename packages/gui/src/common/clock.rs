@@ -61,7 +61,10 @@ impl PaintOrder {
             let list = area.draw_list_id().unwrap();
             if !self.lists.contains_key(&list)
                 && let Some(pass) = cx.draw_lists[list].pass_id
-                && let Some(root) = cx.passes[pass].main_draw_list_id
+                && let Some(root) = cx
+                    .passes
+                    .checked_index(pass)
+                    .and_then(|pass| pass.main_draw_list_id)
             {
                 self.visit(cx, root, root);
             }
@@ -691,12 +694,19 @@ mod tests {
             effect: None,
         };
         clock.schedule.insert(motion);
-        clock.schedule.insert(Deadline { when: expiry, period: None, ..motion });
+        clock.schedule.insert(Deadline {
+            when: expiry,
+            period: None,
+            ..motion
+        });
         clock.min_period = Duration::from_millis(100);
         clock.retime_motion(now);
         assert_eq!(clock.schedule.next(), Some(expiry));
         let _ = clock.schedule.pop_due(expiry);
-        assert_eq!(clock.schedule.next(), Some(now + Duration::from_millis(100)));
+        assert_eq!(
+            clock.schedule.next(),
+            Some(now + Duration::from_millis(100))
+        );
         clock.set_focus(false, now);
         assert_eq!(clock.schedule.next(), Some(now + UNFOCUSED_PERIOD));
         clock.min_period = MOTION_PERIOD;

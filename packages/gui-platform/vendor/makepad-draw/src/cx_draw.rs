@@ -9,6 +9,7 @@ use {
         makepad_math::{DVec2,dvec2},
         makepad_platform::{
             DrawEvent,
+            UiSignal,
             Area,
             DrawListId,
             WindowId,
@@ -25,6 +26,22 @@ use {
     },
     rustybuzz::UnicodeBuffer,
 };
+
+// Retained layers may be replayed without running DrawText again. Publish
+// finished pixels to their textures and repaint their passes directly.
+pub(crate) fn publish_glyphs(cx: &mut Cx) {
+    if !UiSignal::current().includes(UiSignal::GLYPHS) {
+        return;
+    }
+    let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+    let mut fonts = fonts.borrow_mut();
+    if !fonts.rasterizer().borrow_mut().has_ready() {
+        return;
+    }
+    fonts.prepare_atlases_if_needed(cx);
+    fonts.rasterizer().borrow_mut().commit_ready(cx, false);
+    fonts.prepare_textures(cx);
+}
 
 pub struct PassStackItem {
     pub pass_id: PassId,
@@ -50,7 +67,10 @@ impl<'a> DerefMut for CxDraw<'a> {fn deref_mut(&mut self) -> &mut Self::Target {
 
 impl<'a> Drop for CxDraw<'a> {
     fn drop(&mut self) {
-        self.fonts.borrow_mut().prepare_textures(&mut self.cx);
+        let mut fonts = self.fonts.borrow_mut();
+        fonts.rasterizer().borrow_mut().commit_ready(self.cx, true);
+        fonts.prepare_textures(self.cx);
+        drop(fonts);
         self.draw_icon_atlas();
     }
 }
@@ -58,11 +78,15 @@ impl<'a> Drop for CxDraw<'a> {
 impl<'a> CxDraw<'a> {
     pub fn new(cx: &'a mut Cx, draw_event: &'a DrawEvent) -> Self {
         Self::lazy_construct_fonts(cx);
+        if !cfg!(target_arch = "wasm32") {
+            cx.add_ui_signal_handler(publish_glyphs);
+        }
         Self::lazy_construct_nav_tree(cx);
         Self::lazy_construct_icon_atlas(cx);
         cx.redraw_id += 1;
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         fonts.borrow_mut().prepare_atlases_if_needed(cx);
+        fonts.borrow().rasterizer().borrow_mut().begin_frame();
         let nav_tree_rc = cx.get_global::<CxNavTreeRc>().clone();
         let icon_atlas_rc = cx.get_global::<CxIconAtlasRc>().clone();
         Self{
@@ -107,6 +131,13 @@ impl<'a> CxDraw<'a>{
         self.pass_stack.len()>0
     }
         
+    fn set_text_target(&self) {
+        let dpi = self.pass_stack.last().and_then(|pass| {
+            self.get_pass_window_id(pass.pass_id).map(|_| pass.dpi_factor as f32)
+        });
+        self.fonts.borrow().rasterizer().borrow_mut().set_draw_dpi(dpi);
+    }
+
     pub fn make_child_pass(&mut self, pass: &Pass) {
         let pass_id = self.pass_stack.last().unwrap().pass_id;
         let cxpass = &mut self.passes[pass.pass_id()];
@@ -124,7 +155,9 @@ impl<'a> CxDraw<'a>{
                     self.get_delegated_dpi_factor(pass.pass_id())
                 }
                 CxPassParent::Pass(pass_id) => {
-                    self.passes[pass.pass_id()].pass_rect = self.passes[pass_id].pass_rect.clone();
+                    if let Some(parent) = self.passes.checked_index(pass_id) {
+                        self.passes[pass.pass_id()].pass_rect = parent.pass_rect.clone();
+                    }
                     self.get_delegated_dpi_factor(pass_id)
                 }
                 _ => {
@@ -140,10 +173,12 @@ impl<'a> CxDraw<'a>{
             //turtles_len: self.turtles.len(),
             pass_id: pass.pass_id()
         });
+        self.set_text_target();
     }
         
     pub fn end_pass(&mut self, pass: &Pass) {
         let stack_item = self.pass_stack.pop().unwrap();
+        self.set_text_target();
         if stack_item.pass_id != pass.pass_id() {
             panic!();
         }

@@ -1,42 +1,149 @@
 use super::{
     font::{Font, GlyphId},
-    font_atlas::{ColorAtlas, GlyphImage, GlyphImageKey, GrayscaleAtlas},
+    font_atlas::{ColorAtlas, GlyphImageKey, GrayscaleAtlas},
+    font_face::FontFace,
     geom::{Point, Rect, Size},
     glyph_outline::GlyphOutline,
     glyph_raster_image::COLOR_PADDING,
-    sdfer,
-    sdfer::Sdfer,
+    image::{Bgra, Image},
+    layouter::LaidoutRow,
+    sdfer::{self, Sdfer},
 };
 use ::sdfer::{Image2d, Unorm8};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, OnceLock, Weak,
+use makepad_platform::{Cx, CxPassParent, DrawListId, UiSignal};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
 };
 
 #[derive(Debug)]
 pub struct Rasterizer {
-    sdfer: Sdfer,
+    renderer: Renderer,
     grayscale_atlas: GrayscaleAtlas,
     color_atlas: ColorAtlas,
-    png_buffer: Vec<u8>,
-    workers: Option<SdfWorkers>,
+    workers: Option<Workers>,
+    draw_dpi: Option<f32>,
+    lookahead: usize,
     new_glyph_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawOwner {
+    pub list: DrawListId,
+    pub redraw_id: u64,
+}
+
+#[derive(Default)]
+struct Repaints {
+    owners: Vec<DrawOwner>,
+    branches: HashSet<DrawListId>,
+}
+
+impl Repaints {
+    fn apply(&mut self, cx: &mut Cx) {
+        if self.owners.is_empty() { return; }
+        for owner in self.owners.drain(..) {
+            // A replay can move a retained subtree into another pass. Walk
+            // the live ancestry, not the pass observed at submission time.
+            let Some(list) = cx.draw_lists.checked_index(owner.list) else { continue };
+            if list.redraw_id != owner.redraw_id || list.draw_items.len() == 0 { continue; }
+            let mut next = Some(owner.list);
+            while let Some(id) = next {
+                if !self.branches.insert(id) { break; }
+                let Some(list) = cx.draw_lists.checked_index(id) else { break };
+                next = list.codeflow_parent_id;
+                let Some(pass_id) = list.pass_id else { continue };
+                let Some(pass) = cx.passes.checked_index(pass_id) else { continue };
+                if pass.main_draw_list_id == Some(id) {
+                    if !pass.paint_dirty { cx.repaint_pass(pass_id); }
+                    break;
+                }
+            }
+        }
+        if self.branches.is_empty() { return; }
+        // Offscreen captures attach a source branch to the capture root
+        // without changing codeflow ancestry. Invalidate just those captures,
+        // not every child pass or every widget in the window.
+        for id in cx.passes.id_iter() {
+            let pass = &cx.passes[id];
+            if pass.paint_dirty || !matches!(pass.parent, CxPassParent::Pass(_)) { continue; }
+            let Some(root) = pass.main_draw_list_id.and_then(|id| cx.draw_lists.checked_index(id)) else {
+                continue;
+            };
+            if (0..root.draw_items.len()).any(|index| {
+                root.draw_items[index].sub_list().is_some_and(|source| self.branches.contains(&source))
+            }) {
+                cx.repaint_pass(id);
+            }
+        }
+        self.branches.clear();
+    }
+}
+
+// Identity matches the atlas, including the selected strike rather than the
+// requested display scale. Jobs contain no page handles or borrowed pixels.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Key {
+    image: GlyphImageKey,
+    strike: Option<u16>,
+}
+
+struct Spec {
+    key: Key,
+    origin: Point<f32>,
+    scale: f32,
+    outline: Option<GlyphOutline>,
+}
+
+#[derive(Clone)]
+struct Source {
+    face: Arc<FontFace>,
+    em: u16,
+}
+
+struct Reservation {
+    page: usize,
+    bounds: Rect<usize>,
+    source: Source,
+    first: DrawOwner,
+    others: Vec<DrawOwner>,
+    submitted: u64,
+}
+
+impl Reservation {
+    fn include(&mut self, owner: DrawOwner) {
+        if self.first.list == owner.list {
+            self.first = owner;
+        } else if let Some(previous) = self.others.iter_mut().find(|entry| entry.list == owner.list) {
+            *previous = owner;
+        } else {
+            self.others.push(owner);
+        }
+    }
+
+    fn owners(&self) -> impl Iterator<Item = DrawOwner> + '_ {
+        std::iter::once(self.first).chain(self.others.iter().copied())
+    }
 }
 
 impl Rasterizer {
     pub fn new(settings: Settings) -> Self {
         Self {
-            sdfer: Sdfer::new(settings.sdfer),
+            renderer: Renderer::new(settings.sdfer),
             grayscale_atlas: GrayscaleAtlas::new(settings.grayscale_atlas_size),
             color_atlas: ColorAtlas::new(settings.color_atlas_size),
-            png_buffer: Vec::new(),
             workers: None,
+            draw_dpi: None,
+            lookahead: 0,
             new_glyph_count: 0,
         }
     }
 
     pub fn sdfer(&self) -> &Sdfer {
-        &self.sdfer
+        &self.renderer.sdfer
     }
 
     pub fn grayscale_atlas(&self) -> &GrayscaleAtlas {
@@ -48,8 +155,6 @@ impl Rasterizer {
     }
 
     pub fn grayscale_atlas_mut(&mut self) -> &mut GrayscaleAtlas {
-        // No outstanding reservations may survive a page release.
-        self.finish_glyphs();
         &mut self.grayscale_atlas
     }
 
@@ -61,239 +166,408 @@ impl Rasterizer {
         std::mem::take(&mut self.new_glyph_count)
     }
 
-    pub fn rasterize_glyph(
-        &mut self,
-        font: &Font,
-        glyph_id: GlyphId,
-        dpxs_per_em: f32,
-    ) -> Option<RasterizedGlyph> {
-        self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em, false)
-            .or_else(|| self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em))
+    pub(crate) fn begin_frame(&mut self) {
+        self.prune_released();
+        self.lookahead = 64;
     }
 
-    // Draw submission needs UVs now, but pixels only at texture preparation.
-    pub(super) fn rasterize_for_draw(
-        &mut self,
-        font: &Font,
-        glyph_id: GlyphId,
-        dpxs_per_em: f32,
-    ) -> Option<RasterizedGlyph> {
-        self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em, true)
-            .or_else(|| self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em))
+    pub(crate) fn set_draw_dpi(&mut self, dpi: Option<f32>) {
+        self.draw_dpi = dpi.filter(|_| !cfg!(target_arch = "wasm32"));
     }
 
-    pub(crate) fn finish_glyphs(&mut self) {
-        let Some(workers) = &mut self.workers else { return };
-        if workers.pending.is_empty() { return; }
-        // Workers take the oldest requests first. Help from the other end,
-        // committing completed pixels as we go. Only wait once no queued
-        // work remains, never behind an early expensive outline.
-        workers.pending.reverse();
-        workers.pending.retain(|job| {
-            if job.result.get().is_none() && !job.claim() {
-                return true;
-            }
-            job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
-            false
-        });
-        for job in workers.pending.drain(..) {
-            job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
-        }
+    fn workers(&mut self) -> &mut Workers {
+        let settings = self.renderer.sdfer.settings();
+        self.workers.get_or_insert_with(|| Workers::start(settings))
     }
 
-    fn rasterize_glyph_outline(
-        &mut self,
-        font: &Font,
-        glyph_id: GlyphId,
-        dpxs_per_em: f32,
-        defer: bool,
-    ) -> Option<RasterizedGlyph> {
-        let dpxs_per_em = if dpxs_per_em < 32.0 { 64.0 } else { 128.0 };
-        let mut outline = None;
-        let bounds_in_ems = font.glyph_outline_bounds_in_ems(glyph_id, &mut outline)?;
-        let atlas_image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
-        let atlas_image_padding = self.sdfer.settings().padding;
-        let (atlas_page, image) = self.grayscale_atlas.get_or_allocate_glyph_image(GlyphImageKey {
-            font_id: font.id(),
-            glyph_id,
-            size: atlas_image_size + Size::from(atlas_image_padding) * 2,
-        })?;
-        let atlas_image_bounds = match image {
-            GlyphImage::Cached(rect) => {
-                // A synchronous reader needs this reservation, not a barrier
-                // for every other glyph submitted by the draw pass.
-                if let Some(workers) = self.workers.as_mut().filter(|_| !defer) {
-                    if let Some(index) = workers.pending.iter().position(|job| {
-                        job.page == atlas_page && job.bounds == rect
-                    }) {
-                        let job = workers.pending.swap_remove(index);
-                        job.claim();
-                        job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
-                    }
-                }
-                rect
-            }
-            GlyphImage::Allocated(sdf) => {
-                let bounds = sdf.bounds();
-                let job = SdfJob {
-                    outline: outline.unwrap_or_else(|| font.glyph_outline(glyph_id).unwrap()),
-                    dpxs_per_em,
-                    size: atlas_image_size,
-                    page: atlas_page,
-                    bounds,
-                    claimed: AtomicBool::new(false),
-                    result: OnceLock::new(),
-                };
-                self.new_glyph_count += 1;
-                self.render_outline(job, defer);
-                bounds
-            }
-        };
-
-        Some(RasterizedGlyph {
-            atlas_kind: AtlasKind::Grayscale,
-            atlas_page,
-            atlas_size: self.grayscale_atlas.page_size(atlas_page).unwrap(),
-            atlas_image_bounds,
-            atlas_image_padding,
-            origin_in_dpxs: bounds_in_ems.origin * dpxs_per_em,
-            dpxs_per_em,
-        })
-    }
-
-    fn render_outline(&mut self, job: SdfJob, defer: bool) {
-        // Keep atypically large glyphs out of per-worker high-water buffers.
-        if defer && !cfg!(target_arch = "wasm32")
-            && job.bounds.size.width <= 256 && job.bounds.size.height <= 256
-            && job.outline.command_count() <= 4096
-        {
-            let settings = self.sdfer.settings();
-            let workers = self.workers.get_or_insert_with(|| SdfWorkers::start(settings));
-            if workers.pending.len() == workers.limit {
-                if let Some(index) = workers.pending.iter().position(|job| job.result.get().is_some()) {
-                    workers.pending.swap_remove(index).finish(&mut self.sdfer, &mut self.grayscale_atlas);
-                } else {
-                    // Backpressure includes running jobs and uncommitted pixels,
-                    // not just the channel. Never wait for space in the queue.
-                    job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+    // Speculate only on a bounded prefix of newly shaped rows. A measurement
+    // can be discarded, so do not allocate a slot or retain the layout here.
+    pub(super) fn prepare_rows<'a>(&mut self, rows: impl Iterator<Item = &'a LaidoutRow>) {
+        let Some(dpi) = self.draw_dpi else { return };
+        if self.lookahead == 0 { return; }
+        for row in rows {
+            self.lookahead -= 1;
+            if self.lookahead == 0 { return; }
+            for glyph in &row.glyphs {
+                if self.workers.as_ref().is_some_and(|workers| !workers.can_prefetch()) {
+                    self.lookahead = 0;
                     return;
                 }
+                self.lookahead -= 1;
+                if self.lookahead == 0 { return; }
+                let scale = glyph.font_size_in_lpxs * dpi;
+                let Some(spec) = self.spec(&glyph.font, glyph.id, scale) else { continue };
+                if spec.key.bytes() > 256 * 256 || self.cached(&spec.key).is_some() { continue; }
+                let workers = self.workers();
+                if workers.can_prefetch() && workers.accepts(&spec.key) && !workers.running(&spec.key) {
+                    let source = spec.source(&glyph.font, scale);
+                    workers.submit(spec.key, source, spec.outline);
+                }
             }
-            let job = Arc::new(job);
-            if workers.sender.try_send(Arc::downgrade(&job)).is_ok() {
-                workers.pending.push(job);
-            } else {
-                job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
-            }
-            return;
         }
-        job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
     }
 
-    fn rasterize_glyph_raster_image(
-        &mut self,
-        font: &Font,
-        glyph_id: GlyphId,
-        dpxs_per_em: f32,
+    pub fn rasterize_glyph(
+        &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32,
     ) -> Option<RasterizedGlyph> {
-        let mut raster_image = None;
-        let metrics = font.raster_metrics(glyph_id, dpxs_per_em, &mut raster_image)?;
-        let key = GlyphImageKey {
-            font_id: font.id(),
-            glyph_id,
-            size: metrics.size + Size::from(2 * COLOR_PADDING),
-        };
-        let (atlas_page, image) = self.color_atlas.get_or_allocate_strike(key, metrics.pixels_per_em)?;
-        let atlas_image_bounds = match image {
-            GlyphImage::Cached(rect) => rect,
-            GlyphImage::Allocated(image) => {
-                let bounds = image.bounds();
-                let inner = Rect::from(bounds.size).unpad(COLOR_PADDING);
-                let raster_image = raster_image.unwrap_or_else(|| font.glyph_raster_image(glyph_id, dpxs_per_em).unwrap());
-                raster_image.decode_with_buffer(&mut image.subimage_mut(inner), &mut self.png_buffer);
-                self.new_glyph_count += 1;
-                bounds
+        self.resolve(font, glyph_id, dpxs_per_em, None)
+    }
+
+    pub(super) fn rasterize_for_draw(
+        &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner,
+    ) -> Option<RasterizedGlyph> {
+        self.resolve(font, glyph_id, dpxs_per_em, self.draw_dpi.map(|_| owner))
+    }
+
+    fn spec(&self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<Spec> {
+        let mut outline = None;
+        if let Some(bounds) = font.glyph_outline_bounds_in_ems(glyph_id, &mut outline) {
+            let scale = if dpxs_per_em < 32.0 { 64.0 } else { 128.0 };
+            let inner = glyph_outline_image_size(bounds.size, scale);
+            let size = inner + Size::from(self.sdfer().settings().padding * 2);
+            let max = self.grayscale_atlas.size();
+            if inner.width != 0 && inner.height != 0 && size.width <= max.width && size.height <= max.height {
+                return Some(Spec {
+                    key: Key { image: GlyphImageKey { font_id: font.id(), glyph_id, size }, strike: None },
+                    origin: bounds.origin * scale,
+                    scale,
+                    outline,
+                });
             }
-        };
-        Some(RasterizedGlyph {
-            atlas_kind: AtlasKind::Color,
-            atlas_page,
-            atlas_size: self.color_atlas.page_size(atlas_page).unwrap(),
-            atlas_image_bounds,
-            atlas_image_padding: COLOR_PADDING,
-            origin_in_dpxs: metrics.origin_in_dpxs,
-            dpxs_per_em: metrics.pixels_per_em as f32,
+        }
+        let metrics = font.raster_metrics(glyph_id, dpxs_per_em, &mut None)?;
+        let size = metrics.size + Size::from(2 * COLOR_PADDING);
+        let max = self.color_atlas.size();
+        if metrics.pixels_per_em == 0 || size.width > max.width || size.height > max.height {
+            return None;
+        }
+        Some(Spec {
+            key: Key {
+                image: GlyphImageKey { font_id: font.id(), glyph_id, size },
+                strike: Some(metrics.pixels_per_em),
+            },
+            origin: metrics.origin_in_dpxs,
+            scale: metrics.pixels_per_em as f32,
+            outline: None,
         })
     }
-}
 
-// Only owned outline commands cross threads. Reservations are committed by
-// the drawing thread in the same frame, never by a callback after upload.
-struct SdfJob {
-    outline: GlyphOutline,
-    dpxs_per_em: f32,
-    size: Size<usize>,
-    page: usize,
-    bounds: Rect<usize>,
-    claimed: AtomicBool,
-    result: OnceLock<Image2d<Unorm8>>,
-}
-
-impl SdfJob {
-    fn claim(&self) -> bool {
-        // Only ownership of the work is decided here; OnceLock publishes pixels.
-        !self.claimed.swap(true, Ordering::Relaxed)
+    fn cached(&self, key: &Key) -> Option<(usize, Rect<usize>)> {
+        match key.strike {
+            Some(ppem) => self.color_atlas.cached_strike(&key.image, ppem),
+            None => self.grayscale_atlas.cached_strike(&key.image, 0),
+        }
     }
 
-    fn compute(&self, sdfer: &mut Sdfer) -> Image2d<Unorm8> {
-        sdfer.outline_to_sdf(&self.outline, self.dpxs_per_em, self.size)
+    fn resolve(
+        &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32, owner: Option<DrawOwner>,
+    ) -> Option<RasterizedGlyph> {
+        let spec = self.spec(font, glyph_id, dpxs_per_em)?;
+        self.prune_released();
+        let key = &spec.key;
+        let (page, bounds, fresh, atlas_kind, padding, atlas_size) = match key.strike {
+            Some(strike) => {
+                let (page, bounds, fresh) = self.color_atlas.reserve_strike(key.image.clone(), strike)?;
+                (page, bounds, fresh, AtlasKind::Color, COLOR_PADDING, self.color_atlas.page_size(page)?)
+            }
+            None => {
+                let (page, bounds, fresh) = self.grayscale_atlas.reserve_strike(key.image.clone(), 0)?;
+                (page, bounds, fresh, AtlasKind::Grayscale, self.sdfer().settings().padding,
+                    self.grayscale_atlas.page_size(page)?)
+            }
+        };
+        let glyph = RasterizedGlyph {
+            atlas_kind,
+            atlas_page: page,
+            atlas_size,
+            atlas_image_bounds: bounds,
+            atlas_image_padding: padding,
+            origin_in_dpxs: spec.origin,
+            dpxs_per_em: spec.scale,
+        };
+        if !fresh {
+            let Some(workers) = &mut self.workers else { return Some(glyph) };
+            if workers.pending.is_empty() { return Some(glyph); }
+            let Some(reservation) = workers.pending.get_mut(key) else { return Some(glyph) };
+            if let Some(owner) = owner {
+                reservation.include(owner);
+                return Some(glyph);
+            }
+        }
+        let source = spec.source(font, dpxs_per_em);
+        if let Some(owner) = owner {
+            let workers = self.workers();
+            if workers.limit != 0 {
+                if !workers.running(key) {
+                    if workers.waiting.is_empty() && workers.accepts(key) {
+                        workers.submit(key.clone(), source.clone(), spec.outline);
+                    } else {
+                        // Only a live slot identity waits. No outline, layout,
+                        // staging pixels or task is queued on overflow.
+                        workers.waiting.push_back(key.clone());
+                    }
+                }
+                workers.pending.insert(spec.key, Reservation {
+                    page, bounds, source, first: owner, others: Vec::new(), submitted: owner.redraw_id,
+                });
+                return Some(glyph);
+            }
+        }
+        // An explicit read (also offscreen, WASM or unavailable threads)
+        // resolves just this glyph. Never drain unrelated draw reservations.
+        let prepared = self.workers.as_mut().and_then(|workers| {
+            if let Some(slot) = workers.pending.remove(key) {
+                workers.waiting.retain(|waiting| waiting != key);
+                workers.repaint.owners.extend(slot.owners());
+            }
+            workers.active.iter().find(|job| job.key == *key).cloned()
+        });
+        if let Some(job) = prepared {
+            self.write_pixels(page, bounds, job.result.wait(), !fresh);
+        } else if key.strike.is_some() {
+            // No staging image is needed on the single-threaded path.
+            let target = if fresh { self.color_atlas.allocated_image_mut(page, bounds) }
+                else { self.color_atlas.patch_image_mut(page, bounds) };
+            self.renderer.decode_bitmap(key, &source, target.subimage_mut(Rect::from(bounds.size).unpad(COLOR_PADDING)));
+            self.new_glyph_count += 1;
+        } else {
+            let pixels = self.renderer.render(key, &source, spec.outline.as_ref());
+            self.write_pixels(page, bounds, &pixels, !fresh);
+        }
+        Some(glyph)
     }
 
-    fn finish(&self, sdfer: &mut Sdfer, atlas: &mut GrayscaleAtlas) {
-        let mut output = atlas.allocated_image_mut(self.page, self.bounds);
-        let pixels = self.result.get_or_init(|| self.compute(sdfer));
-        Sdfer::write_sdf(pixels, &mut output);
+    fn write_pixels(&mut self, page: usize, bounds: Rect<usize>, pixels: &Pixels, patch: bool) {
+        match pixels {
+            Pixels::Outline(sdf) => {
+                let mut target = if patch { self.grayscale_atlas.patch_image_mut(page, bounds) }
+                    else { self.grayscale_atlas.allocated_image_mut(page, bounds) };
+                Sdfer::write_sdf(sdf, &mut target);
+            }
+            Pixels::Bitmap(bitmap) => {
+                let target = if patch { self.color_atlas.patch_image_mut(page, bounds) }
+                    else { self.color_atlas.allocated_image_mut(page, bounds) };
+                let mut inner = target.subimage_mut(Rect::from(bounds.size).unpad(COLOR_PADDING));
+                for (y, row) in bitmap.as_pixels().chunks_exact(bitmap.size().width).enumerate() {
+                    inner.row_mut(y).copy_from_slice(row);
+                }
+            }
+        }
+        self.new_glyph_count += 1;
+    }
+
+    fn prune_released(&mut self) {
+        let Some(workers) = &mut self.workers else { return };
+        let epochs = (self.grayscale_atlas.release_epoch(), self.color_atlas.release_epoch());
+        if workers.epochs == epochs { return; }
+        workers.epochs = epochs;
+        workers.pending.retain(|key, slot| {
+            let cached = match key.strike {
+                Some(ppem) => self.color_atlas.cached_strike(&key.image, ppem),
+                None => self.grayscale_atlas.cached_strike(&key.image, 0),
+            };
+            cached == Some((slot.page, slot.bounds))
+        });
+        workers.waiting.retain(|key| workers.pending.contains_key(key));
+    }
+
+    pub(crate) fn has_ready(&mut self) -> bool {
+        let Some(workers) = &mut self.workers else { return false };
+        if workers.pending.is_empty() {
+            // A measurement that was never drawn must not pin its face or
+            // staging pixels until another unrelated window happens to draw.
+            workers.active.retain(|job| job.result.get().is_none());
+            return !workers.repaint.owners.is_empty();
+        }
+        workers.active.iter().any(|job| job.result.get().is_some())
+    }
+
+    // One bounded batch per draw or completion wake. No join, receive,
+    // synchronous work stealing or polling for the next batch.
+    pub(crate) fn commit_ready(&mut self, cx: &mut Cx, in_draw: bool) {
+        self.prune_released();
+        let Some(mut workers) = self.workers.take() else { return };
+        workers.active.retain(|job| {
+            let Some(pixels) = job.result.get() else { return true };
+            let Some(slot) = workers.pending.remove(&job.key) else { return false };
+            if self.cached(&job.key) != Some((slot.page, slot.bounds)) { return false; }
+            let patch = !in_draw || slot.submitted != cx.redraw_id;
+            self.write_pixels(slot.page, slot.bounds, pixels, patch);
+            if patch { workers.repaint.owners.extend(slot.owners()); }
+            false
+        });
+        workers.refill();
+        workers.repaint.apply(cx);
+        if workers.pending.is_empty() && workers.pending.capacity() > 1024 {
+            workers.pending = HashMap::new();
+            workers.waiting = VecDeque::new();
+        }
+        self.workers = Some(workers);
     }
 }
 
-struct SdfWorkers {
-    sender: mpsc::SyncSender<Weak<SdfJob>>,
-    pending: Vec<Arc<SdfJob>>,
+impl Spec {
+    fn source(&self, font: &Font, requested: f32) -> Source {
+        Source {
+            face: font.face().clone(),
+            em: (if self.key.strike.is_some() { requested } else { self.scale }) as u16,
+        }
+    }
+}
+
+enum Pixels {
+    Outline(Image2d<Unorm8>),
+    Bitmap(Image<Bgra>),
+}
+
+#[derive(Debug)]
+struct Renderer {
+    sdfer: Sdfer,
+    png_buffer: Vec<u8>,
+}
+
+impl Renderer {
+    fn new(settings: sdfer::Settings) -> Self {
+        Self { sdfer: Sdfer::new(settings), png_buffer: Vec::new() }
+    }
+
+    fn decode_bitmap(&mut self, key: &Key, source: &Source, mut output: super::image::SubimageMut<'_, Bgra>) {
+        let image = source.face.glyph_raster_image(key.image.glyph_id, source.em).unwrap();
+        image.decode_with_buffer(&mut output, &mut self.png_buffer);
+        if self.png_buffer.capacity() > 256 * 256 * 4 { self.png_buffer = Vec::new(); }
+    }
+
+    fn render(&mut self, key: &Key, source: &Source, outline: Option<&GlyphOutline>) -> Pixels {
+        let glyph = key.image.glyph_id;
+        let size = key.image.size;
+        if key.strike.is_some() {
+            let inner = size - Size::from(2 * COLOR_PADDING);
+            let mut bitmap = Image::new(inner);
+            self.decode_bitmap(key, source, bitmap.subimage_mut(inner.into()));
+            Pixels::Bitmap(bitmap)
+        } else {
+            let parsed;
+            let outline = match outline {
+                Some(outline) => outline,
+                None => {
+                    parsed = source.face.glyph_outline(glyph).unwrap();
+                    &parsed
+                }
+            };
+            let size = size - Size::from(self.sdfer.settings().padding * 2);
+            let pixels = self.sdfer.outline_to_sdf(outline, source.em as f32, size);
+            if size.width > 256 || size.height > 256 { self.sdfer = Sdfer::new(self.sdfer.settings()); }
+            Pixels::Outline(pixels)
+        }
+    }
+}
+
+struct Job {
+    key: Key,
+    source: Source,
+    outline: Option<GlyphOutline>,
+    result: OnceLock<Pixels>,
+}
+
+struct Workers {
+    sender: mpsc::SyncSender<Arc<Job>>,
+    busy: Arc<AtomicUsize>,
+    active: Vec<Arc<Job>>,
     limit: usize,
+    // One compact record per nonresident atlas entry. Only the drawing
+    // thread sees locations; released pages invalidate these before refill.
+    pending: HashMap<Key, Reservation>,
+    waiting: VecDeque<Key>,
+    newest: bool,
+    epochs: (u64, u64),
+    repaint: Repaints,
 }
 
-impl SdfWorkers {
+impl Workers {
     fn start(settings: sdfer::Settings) -> Self {
         const JOBS_PER_WORKER: usize = 4;
-        let count = std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3));
-        let (sender, receiver) = mpsc::sync_channel::<Weak<SdfJob>>(count * JOBS_PER_WORKER);
+        let count = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3));
+        let (sender, receiver) = mpsc::sync_channel::<Arc<Job>>(count * JOBS_PER_WORKER);
         let receiver = Arc::new(Mutex::new(receiver));
+        let busy = Arc::new(AtomicUsize::new(0));
         let mut limit = 0;
         for _ in 0..count {
             let receiver = receiver.clone();
+            let busy = busy.clone();
             let thread = std::thread::Builder::new().name("makepad-glyph".into()).spawn(move || {
-                let mut sdfer = Sdfer::new(settings);
+                let mut renderer = Renderer::new(settings);
                 loop {
-                    // Only dequeue under the lock; a shared FIFO lets whichever
-                    // worker finishes first pick up the next complex glyph.
                     let queued = receiver.lock().unwrap().recv();
                     let Ok(job) = queued else { break };
-                    let Some(job) = job.upgrade() else { continue };
-                    if job.claim() {
-                        job.result.get_or_init(|| job.compute(&mut sdfer));
+                    let pixels = renderer.render(&job.key, &job.source, job.outline.as_ref());
+                    let _ = job.result.set(pixels);
+                    // Coalesce bursts. The last producer publishes progress
+                    // even when the UI has stopped drawing entirely.
+                    if busy.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        UiSignal::GLYPHS.raise();
                     }
                 }
             });
             if thread.is_err() { break; }
             limit += JOBS_PER_WORKER;
         }
-        Self { sender, pending: Vec::with_capacity(limit), limit }
+        Self {
+            sender, busy, active: Vec::with_capacity(limit), limit,
+            pending: HashMap::new(), waiting: VecDeque::new(), newest: false,
+            epochs: (0, 0), repaint: Repaints::default(),
+        }
+    }
+
+    fn can_prefetch(&self) -> bool {
+        self.active.len() < self.limit / 2 && self.waiting.is_empty()
+    }
+
+    fn running(&self, key: &Key) -> bool {
+        self.active.iter().any(|job| job.key == *key)
+    }
+
+    fn accepts(&self, key: &Key) -> bool {
+        // One exceptional glyph may run alone. Normal work has both a slot
+        // limit and a byte limit including results waiting for publication.
+        self.active.len() < self.limit && (self.active.is_empty() ||
+            self.active.iter().map(|job| job.key.bytes()).sum::<usize>() + key.bytes() <= 1024 * 1024)
+    }
+
+    fn submit(&mut self, key: Key, source: Source, outline: Option<GlyphOutline>) {
+        let job = Arc::new(Job {
+            key, source, outline: outline.filter(|outline| outline.command_count() <= 4096),
+            result: OnceLock::new(),
+        });
+        self.busy.fetch_add(1, Ordering::Relaxed);
+        // Active includes everything still in the channel, running, or
+        // produced but not committed. Admission already reserved this slot.
+        assert!(self.sender.try_send(job.clone()).is_ok(), "admitted glyph has a worker slot");
+        self.active.push(job);
+    }
+
+    fn refill(&mut self) {
+        // Newly exposed text need not wait behind a whole previous viewport;
+        // always make progress on old reservations too.
+        while let Some(key) = if self.newest { self.waiting.back() } else { self.waiting.front() } {
+            if !self.accepts(key) { break; }
+            let key = if self.newest { self.waiting.pop_back() } else { self.waiting.pop_front() }.unwrap();
+            self.newest = !self.newest;
+            let source = self.pending[&key].source.clone();
+            self.submit(key, source, None);
+        }
     }
 }
 
-impl std::fmt::Debug for SdfWorkers {
+impl Key {
+    fn bytes(&self) -> usize {
+        self.image.size.width * self.image.size.height * if self.strike.is_some() { 4 } else { 1 }
+    }
+}
+
+impl std::fmt::Debug for Workers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SdfWorkers").field("pending", &self.pending.len()).finish()
+        f.debug_struct("Workers").field("pending", &self.pending.len()).finish()
     }
 }
 
@@ -339,6 +613,26 @@ mod tests {
         num::Zero,
     };
     use std::{cell::RefCell, rc::Rc};
+    use makepad_platform::{DrawList, LiveNew, Pass};
+
+    fn draw_owner(cx: &mut Cx) -> (DrawList, DrawOwner) {
+        let list = DrawList::new(cx);
+        let owner = DrawOwner { list: list.id(), redraw_id: cx.redraw_id };
+        (list, owner)
+    }
+
+    // Only tests force completion. Wait outside commit_ready so even a
+    // single-core test machine observes exactly the same batches.
+    fn finish(rasterizer: &mut Rasterizer, cx: &mut Cx) {
+        while let Some(workers) = &rasterizer.workers {
+            if workers.active.is_empty() {
+                assert!(workers.pending.is_empty());
+                break;
+            }
+            for job in &workers.active { job.result.wait(); }
+            rasterizer.commit_ready(cx, false);
+        }
+    }
 
     fn fixture(data: Vec<u8>) -> (Font, Rc<RefCell<Rasterizer>>) {
         let settings = Settings {
@@ -355,17 +649,20 @@ mod tests {
     #[test]
     fn demanded_sdfs_match_fresh_coverage_across_sizes_hits_and_recycling() {
         let (font, rasterizer) = fixture(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf").to_vec());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (_list, owner) = draw_owner(&mut cx);
+        rasterizer.borrow_mut().set_draw_dpi(Some(1.0));
         let mut drawn = Vec::new();
         for (ch, size) in [('A', 12.0), ('j', 36.0), ('/', 14.0), ('O', 36.0), ('A', 32.0), ('i', 12.0)] {
             let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
-            let glyph = font.rasterize_for_draw(id, size).unwrap();
-            let hit = font.rasterize_for_draw(id, size).unwrap();
+            let glyph = font.rasterize_for_draw(id, size, owner).unwrap();
+            let hit = font.rasterize_for_draw(id, size, owner).unwrap();
             assert_eq!(hit.atlas_page, glyph.atlas_page);
             assert_eq!(hit.atlas_image_bounds, glyph.atlas_image_bounds);
             drawn.push((id, size, glyph));
         }
         let mut rasterizer = rasterizer.borrow_mut();
-        rasterizer.finish_glyphs();
+        finish(&mut rasterizer, &mut cx);
         assert_eq!(rasterizer.take_new_glyph_count(), drawn.len());
         assert_eq!(rasterizer.take_new_glyph_count(), 0);
         for &(id, _, glyph) in &drawn {
@@ -374,7 +671,7 @@ mod tests {
             let mut coverage = Image::new(size);
             outline.rasterize(glyph.dpxs_per_em, &mut coverage.subimage_mut(size.into()));
             let mut expected = Image::new(glyph.atlas_image_bounds.size);
-            Sdfer::new(rasterizer.sdfer.settings()).coverage_to_sdf(
+            Sdfer::new(rasterizer.sdfer().settings()).coverage_to_sdf(
                 &coverage.subimage(size.into()),
                 &mut expected.subimage_mut(glyph.atlas_image_bounds.size.into()),
             );
@@ -384,7 +681,7 @@ mod tests {
         let &(id, size, old) = drawn.iter().find(|(_, _, glyph)| glyph.atlas_page != 0).unwrap();
         let expected = rasterizer.grayscale_atlas().image(old.atlas_page).subimage(old.atlas_image_bounds).to_image();
         rasterizer.grayscale_atlas_mut().release_page(old.atlas_page);
-        let new = rasterizer.rasterize_for_draw(&font, id, size).unwrap();
+        let new = rasterizer.rasterize_for_draw(&font, id, size, owner).unwrap();
         // Synchronous users must see complete pixels even before texture preparation.
         let hit = rasterizer.rasterize_glyph(&font, id, size).unwrap();
         assert_eq!(hit.atlas_page, new.atlas_page);
@@ -398,9 +695,12 @@ mod tests {
         let (font, rasterizer) = fixture(
             include_bytes!("../../../../../gui/resources/fonts/NotoSansKR-Regular.otf").to_vec(),
         );
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (_list, owner) = draw_owner(&mut cx);
         let mut queued = rasterizer.borrow_mut();
+        queued.set_draw_dpi(Some(1.0));
         let mut reference = Rasterizer::new(Settings {
-            sdfer: queued.sdfer.settings(),
+            sdfer: queued.sdfer().settings(),
             grayscale_atlas_size: queued.grayscale_atlas.size(),
             color_atlas_size: queued.color_atlas.size(),
         });
@@ -408,15 +708,22 @@ mod tests {
         for (i, ch) in "가나다라마바사아자차카타파하한글입력창테스트한글".chars().enumerate() {
             let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
             let size = if i % 3 == 0 { 36.0 } else { 16.0 };
-            let glyph = queued.rasterize_for_draw(&font, id, size).unwrap();
+            let glyph = queued.rasterize_for_draw(&font, id, size, owner).unwrap();
             drawn.push((id, size, glyph));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = queued.workers.as_ref().unwrap();
+            assert_eq!(workers.active.len(), workers.limit);
+            assert!(!workers.waiting.is_empty());
+            assert_eq!(queued.take_new_glyph_count(), 0, "overflow must not spill onto the caller");
         }
         let (id, size, first) = drawn[0];
         let hit = queued.rasterize_glyph(&font, id, size).unwrap();
         assert_eq!(hit.atlas_image_bounds, first.atlas_image_bounds);
         assert!(queued.grayscale_atlas.image(hit.atlas_page).subimage(hit.atlas_image_bounds)
             .to_image().as_pixels().iter().any(|pixel| pixel.r() != 0));
-        queued.finish_glyphs();
+        finish(&mut queued, &mut cx);
         assert!(queued.grayscale_atlas.page_count() > 1);
         for (id, size, glyph) in drawn {
             let expected = reference.rasterize_glyph(&font, id, size).unwrap();
@@ -426,6 +733,124 @@ mod tests {
                 reference.grayscale_atlas.image(expected.atlas_page).subimage(expected.atlas_image_bounds).to_image(),
             );
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window_layout_prepares_without_allocating_and_publishes_to_retained_captures() {
+        use crate::{
+            cx_draw::publish_glyphs, dvec2, Align, Cx2d, CxDraw, DrawEvent, DrawList2d, DrawListExt,
+            DrawText, Layout, TextureFormat, WindowHandle,
+            text::loader::{FontDefinition, FontFamilyDefinition},
+        };
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::live_design(&mut cx);
+        DrawText::register_main_module(&mut cx);
+        cx.live_expand();
+        let mut text = DrawText::new_local(&mut cx);
+        text.text_style.font_size = 12.0;
+        let window = WindowHandle::new(&mut cx);
+        let pass = Pass::new(&mut cx);
+        window.set_pass(&mut cx, &pass);
+        let capture = Pass::new(&mut cx);
+        let unrelated = Pass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut snapshot = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let fonts = draw.fonts.clone();
+        let rasterizer = fonts.borrow().rasterizer().clone();
+        let id = FontId::from(11);
+        fonts.borrow_mut().define_font(id, FontDefinition {
+            data: Arc::new(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf").to_vec()),
+            index: 0, variations: Vec::new(), ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
+        });
+        fonts.borrow_mut().redefine_font_family(
+            text.text_style.font_family.font_family_id(), FontFamilyDefinition { font_ids: vec![id] },
+        );
+        draw.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut draw);
+        let layout = text.layout(&mut draw, 0.0, 0.0, None, false, Align::default(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        {
+            let r = rasterizer.borrow();
+            assert_eq!(r.grayscale_atlas.page_count(), 0);
+            assert!(!r.workers.as_ref().unwrap().active.is_empty());
+        }
+        {
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_sized_turtle(dvec2(720.0, 100.0), Layout::default());
+            text.draw_abs_laidout(&mut cx, dvec2(0.0, 0.0), &layout);
+            cx.end_pass_sized_turtle();
+        }
+        list.end(&mut draw);
+        draw.make_child_pass(&capture);
+        draw.begin_pass(&capture, Some(1.0));
+        snapshot.begin_always(&mut draw);
+        draw.append_sub_draw_list(&list);
+        snapshot.end(&mut draw);
+        draw.end_pass(&capture);
+        draw.end_pass(&pass);
+        drop(draw);
+
+        // More than one batch, regardless of worker timing. No widget draws
+        // again: even the captured copy must observe the new texels.
+        let texture = fonts.borrow_mut().grayscale_texture(&mut cx, 0).clone();
+        let old_paint = cx.draw_lists[list.id()].redraw_id;
+        cx.passes[pass.pass_id()].paint_dirty = false;
+        cx.passes[capture.pass_id()].paint_dirty = false;
+        cx.passes[unrelated.pass_id()].paint_dirty = false;
+        let ink = |cx: &Cx| {
+            let TextureFormat::VecRu8 { data: Some(pixels), .. } = texture.get_format(cx) else { panic!() };
+            pixels.iter().filter(|&&pixel| pixel != 0).count()
+        };
+        let before = ink(&cx);
+        for _ in 0..layout.rows[0].glyphs.len() {
+            {
+                let r = rasterizer.borrow();
+                let workers = r.workers.as_ref().unwrap();
+                if workers.pending.is_empty() { break; }
+                assert!(!workers.active.is_empty());
+                for job in &workers.active { job.result.wait(); }
+            }
+            publish_glyphs(&mut cx);
+        }
+        assert!(rasterizer.borrow().workers.as_ref().unwrap().pending.is_empty());
+        assert!(ink(&cx) > before);
+        assert_eq!(cx.draw_lists[list.id()].redraw_id, old_paint);
+        assert!(cx.passes[pass.pass_id()].paint_dirty);
+        assert!(cx.passes[capture.pass_id()].paint_dirty);
+        assert!(!cx.passes[unrelated.pass_id()].paint_dirty);
+        cx.passes[pass.pass_id()].paint_dirty = false;
+        publish_glyphs(&mut cx);
+        assert!(!cx.passes[pass.pass_id()].paint_dirty);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retired_strike_cannot_patch_its_reused_slot_or_wake_a_replaced_list() {
+        let (font, rasterizer) = fixture(bitmap_font());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (list, owner) = draw_owner(&mut cx);
+        let pass = Pass::new(&mut cx);
+        let child = DrawList::new(&mut cx);
+        cx.passes[pass.pass_id()].main_draw_list_id = Some(list.id());
+        cx.draw_lists[list.id()].pass_id = Some(pass.pass_id());
+        let mut r = rasterizer.borrow_mut();
+        r.set_draw_dpi(Some(1.0));
+        let old = r.rasterize_for_draw(&font, 0, 12.0, owner).unwrap();
+        assert_eq!(r.take_new_glyph_count(), 0);
+        r.color_atlas_mut().release_page(old.atlas_page);
+        let new = r.rasterize_for_draw(&font, 0, 24.0, owner).unwrap();
+        assert_eq!(old.atlas_page, new.atlas_page);
+        assert_eq!(old.atlas_image_bounds, new.atlas_image_bounds);
+        cx.draw_lists[list.id()].clear_draw_items(owner.redraw_id + 1);
+        cx.draw_lists[list.id()].append_sub_list(owner.redraw_id + 1, child.id());
+        cx.passes[pass.pass_id()].paint_dirty = false;
+        finish(&mut r, &mut cx);
+        assert_eq!(r.take_new_glyph_count(), 1);
+        assert_eq!(r.color_atlas.image(new.atlas_page)[Point::new(2, 2)], Bgra::new(0, 255, 0, 255));
+        assert!(!cx.passes[pass.pass_id()].paint_dirty);
     }
 
     // One bitmap-only glyph with three equal-sized PNG strikes. The middle
@@ -475,6 +900,31 @@ mod tests {
             data.extend_from_slice(&bytes);
         }
         data
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bad_bitmap_does_not_block_other_strikes_or_outline_jobs() {
+        let mut bytes = bitmap_font();
+        let idat = bytes.windows(4).position(|chunk| chunk == b"IDAT").unwrap();
+        bytes[idat + 4] ^= 0xff;
+        let (bitmap, rasterizer) = fixture(bytes);
+        let face = FontFace::from_data_and_index(
+            Arc::new(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf").to_vec()), 0,
+        ).unwrap();
+        let sans = Font::new(FontId::from(2), rasterizer.clone(), face, 0.0, 0.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (_list, owner) = draw_owner(&mut cx);
+        let mut r = rasterizer.borrow_mut();
+        r.set_draw_dpi(Some(1.0));
+        let bad = r.rasterize_for_draw(&bitmap, 0, 16.0, owner).unwrap();
+        let good = r.rasterize_for_draw(&bitmap, 0, 24.0, owner).unwrap();
+        let id = sans.ttf_parser_face().glyph_index('A').unwrap().0;
+        let letter = r.rasterize_for_draw(&sans, id, 16.0, owner).unwrap();
+        finish(&mut r, &mut cx);
+        assert_eq!(r.color_atlas.image(bad.atlas_page)[Point::new(2, 2)], Bgra::default());
+        assert_eq!(r.color_atlas.image(good.atlas_page)[Point::new(2, 2)], Bgra::new(0, 255, 0, 255));
+        assert!(r.grayscale_atlas.image(letter.atlas_page).as_pixels().iter().any(|p| p.r() != 0));
     }
 
     #[test]

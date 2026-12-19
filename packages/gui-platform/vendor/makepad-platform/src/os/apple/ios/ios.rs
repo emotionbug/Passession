@@ -231,7 +231,7 @@ impl Cx {
                 if let Some(surface) = &mut self.os.surface { surface.purge(); }
                 let window = CxWindowPool::id_zero();
                 if self.windows.is_valid(window) {
-                    if let Some(pass) = self.windows[window].main_pass_id {
+                    if let Some(pass) = self.windows[window].main_pass_id.filter(|&id| self.passes.checked_index(id).is_some()) {
                         self.evict_metal_window_depth(pass);
                     }
                 }

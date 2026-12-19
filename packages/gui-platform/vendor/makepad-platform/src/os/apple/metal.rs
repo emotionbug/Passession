@@ -1389,14 +1389,13 @@ impl CxTexture {
         metal_cx: &MetalCx,
         trace: Option<&crate::frame_trace::FrameTrace>,
     ) {
-        let updated = self.updated();
-        if updated.is_empty() {
+        if self.format.updated().is_empty() {
             return;
         }
 
         let alloc = self.format.as_vec_alloc().unwrap();
         let reallocate = self.alloc.as_ref() != Some(&alloc) || self.os.texture.is_none();
-        let Some(upload) = self.format.vec_upload(updated, reallocate) else { return };
+        let Some(uploads) = self.format.vec_uploads(reallocate) else { return };
         assert!(!matches!(self.format, TextureFormat::VecMipBGRAu8_32 { .. }),
             "mipmapped vector textures are not supported on Metal");
         if reallocate {
@@ -1415,22 +1414,24 @@ impl CxTexture {
             self.alloc = Some(alloc);
         }
 
-        let rect = upload.rect;
-        let region = MTLRegion {
-            origin: MTLOrigin { x: rect.origin.x as u64, y: rect.origin.y as u64, z: 0 },
-            size: MTLSize { width: rect.size.width as u64, height: rect.size.height as u64, depth: 1 },
-        };
-        let _: () = unsafe { msg_send![
-            self.os.texture.as_ref().unwrap().as_id(),
-            replaceRegion: region
-            mipmapLevel: 0
-            withBytes: upload.bytes.as_ptr()
-            bytesPerRow: upload.row_stride as u64
-        ] };
-        if let Some(trace) = trace {
-            trace.texture_upload(rect.size.width, rect.size.height, upload.bytes_per_pixel);
+        let texture = self.os.texture.as_ref().unwrap().as_id();
+        for (rect, bytes) in uploads.regions() {
+            let region = MTLRegion {
+                origin: MTLOrigin { x: rect.origin.x as u64, y: rect.origin.y as u64, z: 0 },
+                size: MTLSize { width: rect.size.width as u64, height: rect.size.height as u64, depth: 1 },
+            };
+            let _: () = unsafe { msg_send![
+                texture,
+                replaceRegion: region
+                mipmapLevel: 0
+                withBytes: bytes.as_ptr()
+                bytesPerRow: uploads.row_stride as u64
+            ] };
+            if let Some(trace) = trace {
+                trace.texture_upload(rect.size.width, rect.size.height, uploads.bytes_per_pixel);
+            }
         }
-        self.take_updated();
+        self.clear_updated();
     }
     
     #[cfg(target_os = "macos")]

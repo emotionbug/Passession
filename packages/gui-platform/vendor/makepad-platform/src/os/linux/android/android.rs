@@ -163,8 +163,8 @@ impl Cx {
         use crate::thread::{ACTION_SIGNAL, UI_SIGNAL};
         use std::sync::atomic::Ordering;
 
-        if !self.platform_ops.is_empty() || UI_SIGNAL.load(Ordering::SeqCst)
-            || ACTION_SIGNAL.load(Ordering::SeqCst) {
+        if !self.platform_ops.is_empty() || UI_SIGNAL.load(Ordering::SeqCst) != 0
+            || ACTION_SIGNAL.load(Ordering::SeqCst) != 0 {
             return Some(Duration::ZERO);
         }
         self.os.timers.next_delay(now, self.os.frame_clock.zero_timer_delay(now, interval))

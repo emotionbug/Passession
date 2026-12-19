@@ -198,8 +198,9 @@ impl XlibApp {
         deadline == Some(now)
     }
 
-    pub(super) fn record_animation_frame(&mut self, start: Instant) {
-        self.next_frame_at = self.fallback_frame_period.map(|period| start + period);
+    pub(super) fn record_animation_frame(&mut self, start: Instant, presented: bool) {
+        let period = self.fallback_frame_period.or_else(|| (!presented).then(|| Duration::from_secs_f64(1. / 60.)));
+        self.next_frame_at = period.map(|period| start + period);
     }
     
     pub unsafe fn event_loop_poll(&mut self) {

@@ -16,7 +16,7 @@ use {
                 Style,
             },
             loader::{FontDefinition, FontFamilyDefinition},
-            rasterizer::{AtlasKind, RasterizedGlyph},
+            rasterizer::{AtlasKind, DrawOwner, RasterizedGlyph},
             selection::{Cursor, Selection},
         },
         turtle::*,
@@ -551,6 +551,7 @@ impl DrawText {
         // without sampling a placeholder when the first emoji arrives.
         const LOOKAHEAD: usize = 16;
         let dpi = cx.current_dpi_factor() as f32;
+        let owner = DrawOwner { list: cx.get_current_draw_list_id().unwrap(), redraw_id: cx.redraw_id };
         for chunk in row.glyphs[glyph_range].chunks(LOOKAHEAD) {
             let mut prepared = [None; LOOKAHEAD];
             let mut first_pages = [None; 2];
@@ -571,7 +572,7 @@ impl DrawText {
                         continue;
                     }
                 }
-                if let Some(raster) = glyph.font.rasterize_for_draw(glyph.id, glyph.font_size_in_lpxs * dpi) {
+                if let Some(raster) = glyph.font.rasterize_for_draw(glyph.id, glyph.font_size_in_lpxs * dpi, owner) {
                     first_pages[raster.atlas_kind as usize].get_or_insert(raster.atlas_page);
                     *entry = Some((glyph, raster));
                 }

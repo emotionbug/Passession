@@ -232,8 +232,7 @@ impl Cx {
                 }
                 
                 live_id!(ToWasmPaintDirty) => {
-                    let main_pass_id = self.windows[CxWindowPool::id_zero()].main_pass_id.unwrap();
-                    self.passes[main_pass_id].paint_dirty = true;
+                    self.passes.mark_dirty(self.windows[CxWindowPool::id_zero()].main_pass_id);
                 }
 
                 live_id!(ToWasmHTTPResponse) => {

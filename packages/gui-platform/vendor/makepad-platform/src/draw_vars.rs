@@ -430,7 +430,7 @@ impl DrawVars {
                     (instances_updated, uniform_updated)
                 });
                 if changed {
-                    cx.passes[cx.draw_lists[inst.draw_list_id].pass_id.unwrap()].paint_dirty = true;
+                    cx.passes.mark_dirty(cx.draw_lists[inst.draw_list_id].pass_id);
                     if uniform_updated { self.area.redraw(cx); }
                 }
             }
@@ -457,7 +457,7 @@ impl DrawVars {
         let Some(inst) = self.area.valid_instance(cx) else { return };
         let mapping = &cx.draw_shaders[shader.draw_shader_id].mapping;
         if cx.draw_lists.update_inputs(inst, |data, _| (update(mapping, data, inst), false)) {
-            cx.passes[cx.draw_lists[inst.draw_list_id].pass_id.unwrap()].paint_dirty = true;
+            cx.passes.mark_dirty(cx.draw_lists[inst.draw_list_id].pass_id);
         }
     }
         

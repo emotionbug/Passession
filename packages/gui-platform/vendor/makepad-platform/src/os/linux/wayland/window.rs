@@ -3,7 +3,7 @@ use crate::{
     cx::Cx,
     event::{Event, WindowGeom, WindowGeomChangeEvent},
     makepad_math::{dvec2, DVec2},
-    os::linux::{egl_damage::EglWindowDamage, egl_sys::EGLSurface},
+    os::linux::{egl_sys::EGLint, x11::opengl_x11::WindowSurface},
     pass::PassId,
     window::WindowId,
 };
@@ -22,16 +22,79 @@ pub(super) struct View {
     pub id: WindowId,
     pub surface: usize,
     pub input: Input,
-    pub ready: bool,
-    pub requested: bool,
+    pub frame: FrameSlot,
     pub theme: Option<Theme>,
-    egl: EGLSurface,
+    pub egl: WindowSurface,
     buffer: WlEglSurface,
     pub native: Window,
     size: PhysicalSize<u32>,
-    damage: EglWindowDamage,
     ime: Option<(ImePurpose, u64)>,
     caret: Option<(DVec2, f64)>,
+}
+
+#[derive(Default)]
+pub(super) struct FrameSlot {
+    pub ready: bool,
+    requested: bool,
+    staged: bool,
+}
+
+impl FrameSlot {
+    fn request(&mut self) -> bool {
+        if self.ready || self.requested {
+            return false;
+        }
+        if self.staged {
+            // pre_present_notify queued a wl_surface.frame, but a failed swap
+            // need not have committed it. Waiting for it would deadlock.
+            self.ready = true;
+            return false;
+        }
+        self.requested = true;
+        true
+    }
+
+    pub fn granted(&mut self) {
+        self.ready = true;
+        self.requested = false;
+        self.staged = false;
+    }
+
+    fn stage(&mut self) -> bool {
+        !std::mem::replace(&mut self.staged, true)
+    }
+
+    fn finish(&mut self, presented: bool) {
+        self.ready = false;
+        if presented {
+            self.staged = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameSlot;
+
+    #[test]
+    fn egl_rejected_swap_reuses_only_its_own_uncommitted_callback() {
+        let mut slot = FrameSlot::default();
+        let mut other = FrameSlot::default();
+        assert!(slot.request());
+        slot.granted();
+        assert!(slot.stage());
+        slot.finish(false);
+        assert!(other.request());
+        assert!(!other.ready);
+        // No compositor callback or input between rejection and retry.
+        assert!(!slot.request());
+        assert!(slot.ready);
+        assert!(!slot.stage());
+        slot.finish(true);
+        assert!(slot.request());
+        assert!(!slot.ready);
+        assert!(!slot.request());
+    }
 }
 
 fn geometry(window: &Window, size: PhysicalSize<u32>, dpi: Option<f64>) -> WindowGeom {
@@ -92,9 +155,8 @@ impl View {
             )
         }
         .expect("creating wl_egl_window");
-        let gl = cx.os.opengl_cx.as_ref().unwrap();
-        let egl = gl.wayland_surface(&buffer);
-        gl.record_renderer(&mut cx.gpu_info);
+        let egl = WindowSurface::new(buffer.ptr() as _);
+        cx.os.context_retry.reset();
         model.window_geom = geometry(&native, size, model.dpi_override);
         model.is_created = true;
         cx.redraw_all();
@@ -107,9 +169,7 @@ impl View {
             size,
             buffer,
             egl,
-            damage: EglWindowDamage::default(),
-            ready: false,
-            requested: true,
+            frame: FrameSlot { requested: true, ..Default::default() },
             theme,
             ime: None,
             caret: None,
@@ -127,12 +187,13 @@ impl View {
         }
         self.size = size;
         self.buffer.resize(size.width as i32, size.height as i32, 0, 0);
-        self.damage.invalidate();
+        self.egl.damage.invalidate();
         self.caret = None;
         let old_geom = std::mem::replace(&mut model.window_geom, new_geom.clone());
         if let Some(pass) = model.main_pass_id {
             cx.redraw_pass_and_child_passes(pass);
         }
+        self.egl.retry.resume(cx, self.id);
         cx.call_event_handler(&Event::WindowGeomChange(WindowGeomChangeEvent {
             window_id: self.id,
             old_geom,
@@ -172,22 +233,24 @@ impl View {
     }
 
     pub fn request_frame(&mut self) {
-        if !self.ready && !self.requested {
+        if self.frame.request() {
             self.native.request_redraw();
-            self.requested = true;
         }
     }
 
-    pub fn draw(&mut self, cx: &mut Cx, pass: PassId) {
+    pub fn draw(&mut self, cx: &mut Cx, pass: PassId) -> Result<bool, EGLint> {
         let size = [self.size.width as i32, self.size.height as i32];
-        cx.draw_egl_pass(pass, self.egl, &mut self.damage, size, || {
-            self.native.pre_present_notify();
+        let result = cx.draw_egl_pass(pass, &mut self.egl, size, || {
+            if self.frame.stage() {
+                self.native.pre_present_notify();
+            }
         });
+        self.frame.finish(result == Ok(true));
+        result
     }
 
     pub fn release(mut self, cx: &mut Cx) {
-        cx.os.opengl_cx.as_ref().unwrap().destroy_surface(self.egl);
-        self.damage.release_oracle(cx.os.gl());
+        self.egl.release(cx);
         drop(self.buffer);
     }
 }
