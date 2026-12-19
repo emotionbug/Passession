@@ -6,7 +6,7 @@ use crate::features::settings::RequestUsageMode;
 use makepad_widgets::makepad_draw::text::substr::Substr;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// One rendered stream row: a timeline entry, a run of consecutive tool
 /// calls hosted by its latest call, or (turns level) the
@@ -636,17 +636,54 @@ fn continues_response(rows: &[StreamRow], next: usize) -> bool {
     false
 }
 
-/// Clipboard and presentation-cache equality must see the same sources.
-pub(super) fn response_sources(
-    rows: &[StreamRow],
-    host: usize,
-) -> impl Iterator<Item = &Rc<Value>> + Clone {
+/// Completed footers need only their own immutable replies, ending at the fork host.
+#[derive(Clone)]
+pub enum Response {
+    Single(Rc<Value>),
+    Multiple(Rc<Vec<Rc<Value>>>),
+}
+
+impl Response {
+    pub(super) fn sources(&self) -> &[Rc<Value>] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Multiple(entries) => entries,
+        }
+    }
+
+    pub(super) fn same_sources(
+        &self,
+        other: &Self,
+        same: impl Fn(&Rc<Value>, &Rc<Value>) -> bool,
+    ) -> bool {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) => same(a, b),
+            (Self::Multiple(a), Self::Multiple(b)) => {
+                Rc::ptr_eq(a, b)
+                    || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same(a, b)))
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn response_sources(rows: &[StreamRow], host: usize) -> Response {
     let response = rows.get(..=host).unwrap_or_default();
     let mut first = response.len().saturating_sub(1);
     while first > 0 && continues_response(response, first) {
         first -= 1;
     }
-    response_messages(&response[first..])
+    // Most turns have one reply. Don't allocate a collection per footer.
+    let mut sources = response_messages(&response[first..]).cloned();
+    match (sources.next(), sources.next()) {
+        (Some(reply), None) => Response::Single(reply),
+        (Some(first), Some(second)) => {
+            let mut replies = vec![first, second];
+            replies.extend(sources);
+            Response::Multiple(Rc::new(replies))
+        }
+        _ => Response::Multiple(Rc::default()),
+    }
 }
 
 /// spacing.ts getGapBetweenStreamItems.
@@ -691,54 +728,39 @@ pub fn latest_assistant_in_response(rows: &[StreamRow], start: usize) -> Option<
 }
 
 /// Retain clipboard text by immutable response sources, not by each frame.
-/// A weak snapshot fast path avoids retaining complete historical row vectors.
 #[derive(Default)]
 pub struct ResponseCopyCache {
-    snapshot: Weak<Vec<StreamRow>>,
-    host: usize,
-    sources: Vec<Rc<Value>>,
-    text: Option<Substr>,
+    cached: Option<(Response, Substr)>,
 }
 
 impl ResponseCopyCache {
-    pub fn text(&mut self, rows: &Rc<Vec<StreamRow>>, host: usize) -> Substr {
-        let snapshot = Rc::downgrade(rows);
-        if self.host == host
-            && Weak::ptr_eq(&self.snapshot, &snapshot)
-            && let Some(text) = &self.text
+    pub fn text(&mut self, response: &Response) -> Substr {
+        if let Some((previous, text)) = &mut self.cached
+            && previous.same_sources(response, Rc::ptr_eq)
         {
+            if let (Response::Multiple(old), Response::Multiple(new)) = (previous, response)
+                && !Rc::ptr_eq(old, new)
+            {
+                *old = new.clone();
+            }
             return text.clone();
         }
-        let entries = response_sources(rows, host);
-        let mut previous = self.sources.iter();
-        let unchanged = entries
-            .clone()
-            .all(|entry| previous.next().is_some_and(|old| Rc::ptr_eq(old, entry)))
-            && previous.next().is_none();
-        if !unchanged || self.text.is_none() {
-            self.sources.clear();
-            self.sources.extend(entries.cloned());
-            let bytes = self
-                .sources
-                .iter()
-                .map(|entry| str_of(get(get(entry, "item"), "text")).len())
-                .sum::<usize>()
-                + self.sources.len().saturating_sub(1) * 2;
-            let mut text = String::with_capacity(bytes);
-            for (index, entry) in self.sources.iter().enumerate() {
-                if index > 0 {
-                    text.push_str("\n\n");
-                }
-                text.push_str(str_of(get(get(entry, "item"), "text")));
+        let sources = response.sources();
+        let bytes = sources
+            .iter()
+            .map(|entry| str_of(&entry["item"]["text"]).len())
+            .sum::<usize>()
+            + sources.len().saturating_sub(1) * 2;
+        let mut text = String::with_capacity(bytes);
+        for (index, entry) in sources.iter().enumerate() {
+            if index > 0 {
+                text.push_str("\n\n");
             }
-            self.text = Some(text.into());
+            text.push_str(str_of(&entry["item"]["text"]));
         }
-        self.snapshot = snapshot;
-        self.host = host;
-        self.text
-            .as_ref()
-            .expect("response text initialized above")
-            .clone()
+        let text: Substr = text.into();
+        self.cached = Some((response.clone(), text.clone()));
+        text
     }
 }
 
@@ -853,7 +875,7 @@ mod response_copy_tests {
         let tail = row("assistant_message", "계속", "current");
         let initial = Rc::new(vec![tail.clone()]);
         let mut cache = ResponseCopyCache::default();
-        let original = cache.text(&initial, 0);
+        let original = cache.text(&response_sources(&initial, 0));
         assert_eq!(&*original, "계속");
 
         let expanded = Rc::new(vec![
@@ -862,15 +884,21 @@ mod response_copy_tests {
             row("assistant_message", "앞부분", "current"),
             tail,
         ]);
-        assert_eq!(&*cache.text(&expanded, 3), "앞부분\n\n계속");
+        assert_eq!(
+            &*cache.text(&response_sources(&expanded, 3)),
+            "앞부분\n\n계속"
+        );
         assert_eq!(&*original, "계속");
 
         let mut changed = (*expanded).clone();
         changed[3] = row("assistant_message", "수정된 끝", "current");
         let changed = Rc::new(changed);
-        assert_eq!(&*cache.text(&changed, 3), "앞부분\n\n수정된 끝");
-        assert_eq!(&*cache.text(&changed, 0), "다른 응답");
-        assert_eq!(&*cache.text(&changed, changed.len()), "");
+        assert_eq!(
+            &*cache.text(&response_sources(&changed, 3)),
+            "앞부분\n\n수정된 끝"
+        );
+        assert_eq!(&*cache.text(&response_sources(&changed, 0)), "다른 응답");
+        assert_eq!(&*cache.text(&response_sources(&changed, changed.len())), "");
     }
 }
 
@@ -1231,7 +1259,7 @@ mod turn_fold_tests {
             .collect::<Vec<_>>();
         assert_eq!(totals, [5, 7]);
         assert_eq!(
-            &*ResponseCopyCache::default().text(&finished, finished.len() - 1),
+            &*ResponseCopyCache::default().text(&response_sources(&finished, finished.len() - 1)),
             "looking\n\ndone\n\nsecond"
         );
     }
@@ -1259,7 +1287,7 @@ mod turn_fold_tests {
             let host = auxiliary_footer_host(&rows, false).unwrap();
             assert_eq!(rows[host].entry["seqStart"], 7);
             assert_eq!(
-                &*ResponseCopyCache::default().text(&rows, host),
+                &*ResponseCopyCache::default().text(&response_sources(&rows, host)),
                 "looking\n\ndone"
             );
             assert_eq!(
@@ -1463,7 +1491,7 @@ mod turn_fold_tests {
                 assert_eq!(timing[&(host - 2)].completed_at, 4000);
                 assert_eq!(timing.contains_key(&host), expected.len() == 2);
                 assert_eq!(
-                    &*ResponseCopyCache::default().text(&rows, host),
+                    &*ResponseCopyCache::default().text(&response_sources(&rows, host)),
                     "first\n\nsecond\n\nthird"
                 );
             }
@@ -1498,6 +1526,9 @@ mod turn_fold_tests {
         let rows = Rc::new(build(&finished_turn(), &[], false));
         let reply = rows.len() - 1;
         let mut cache = ResponseCopyCache::default();
-        assert_eq!(&*cache.text(&rows, reply), "looking\n\ndone");
+        assert_eq!(
+            &*cache.text(&response_sources(&rows, reply)),
+            "looking\n\ndone"
+        );
     }
 }

@@ -16,7 +16,8 @@ use psess_gui_platform::{TailnetPresence, TailnetPresenceState};
 use serde_json::Value;
 
 use crate::common::state_delta::StateDelta;
-use crate::common::{self, UiContext, i18n, wake};
+use crate::common::{self, CoreRecipients, UiContext, i18n, wake};
+use crate::features::{composer, files, git, timeline};
 use crate::fonts::{self, FontRoles, SystemFontState};
 use crate::shell::{self, PsessShellWidgetRefExt, platform as shell_platform};
 use crate::theme;
@@ -100,6 +101,82 @@ const BROWSER_TICK_SECONDS: f64 = 0.1;
 /// Browser: background work per event turn, so input and painting keep going.
 #[cfg(target_arch = "wasm32")]
 const BROWSER_WORK_BUDGET: Duration = Duration::from_millis(8);
+
+/// Narrow store updates and host-local output frames only. A raw response
+/// without a known store owner may belong to a hidden mutation, a sheet,
+/// a terminal close shared across windows, or any other retained reader.
+#[derive(Default)]
+struct CoreStores {
+    timeline: bool,
+    files: bool,
+    git: bool,
+}
+
+impl CoreStores {
+    fn route(
+        wakeup: Option<UiSignal>,
+        events: &[CoreEvent],
+        recipients: &mut CoreRecipients,
+    ) -> Option<Self> {
+        if wakeup != Some(wake::CORE) || events.is_empty() {
+            return None;
+        }
+        let mut stores = Self::default();
+        for event in events {
+            if !stores.include(event, recipients) {
+                recipients.clear();
+                return None;
+            }
+        }
+        // Output panes consume the wire events in order, unlike the stores'
+        // readers. Keep mixed envelopes intact (especially final output + exit).
+        if !recipients.output_hosts.is_empty() && (stores.timeline || stores.files || stores.git) {
+            recipients.clear();
+            return None;
+        }
+        Some(stores)
+    }
+
+    fn include(&mut self, event: &CoreEvent, recipients: &mut CoreRecipients) -> bool {
+        match event {
+            CoreEvent::HostEvent { host_id, event } => {
+                match event["type"].as_str() {
+                    Some("agent_stream" | "agent.timeline.replacement") => self.timeline = true,
+                    Some("agent.provider_subagents.update")
+                        if event["payload"]["kind"] == "timeline" =>
+                    {
+                        self.timeline = true
+                    }
+                    Some("terminal.frame") => {
+                        if !recipients.output_hosts.contains(host_id) {
+                            recipients.output_hosts.push(host_id.clone());
+                        }
+                    }
+                    Some("fs.file.update") => self.files = true,
+                    Some("checkout_status_update") => self.git = true,
+                    _ => return false,
+                }
+                !composer::delivery::handles_stream(event)
+            }
+            CoreEvent::Response {
+                request_id, result, ..
+            } => {
+                if timeline::store::with_store(|s| s.route_response(request_id, result, recipients))
+                {
+                    self.timeline = true;
+                } else if files::store::with(|s| s.route_response(request_id, recipients)) {
+                    self.files = true;
+                } else if git::store::with_store(|s| s.route_response(request_id, recipients)) {
+                    self.git = true;
+                } else {
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Everything that exists once startup succeeded.
 struct Runtime {
@@ -508,6 +585,26 @@ fn dispatch_window(
     ui: &mut UiContext,
     shell: impl FnOnce() -> shell::PsessShellRef,
 ) {
+    if ui.targeted_core() {
+        let group = widget.widget_uid().0;
+        let recipients = &ui.core_recipients;
+        ui.window_roots.extend(
+            recipients
+                .roots
+                .iter()
+                .filter(|r| r.group == group)
+                .map(|r| r.target),
+        );
+        let shared = !recipients.files.is_empty()
+            || !recipients.checkouts.is_empty()
+            || !recipients.output_hosts.is_empty();
+        let header = shared && shell().collect_store_roots(recipients, &mut ui.window_roots);
+        if header || !ui.window_roots.is_empty() {
+            deliver_window(cx, event, widget, timer, ui);
+        }
+        ui.window_roots.clear();
+        return;
+    }
     let accepts = if let Some(signal) = ui.panel_wake {
         shell().accepts_wake(signal)
     } else {
@@ -742,7 +839,13 @@ impl App {
                 runtime.ui.panel_wake = Some(channels);
             }
         }
-        if !matches!(event, Event::Timer(_))
+        let stores = CoreStores::route(wakeup, &runtime.ui.events, &mut runtime.ui.core_recipients);
+        let global_batch = batch && stores.is_none();
+        if stores.is_some() {
+            runtime.ui.panel_wake = Some(wake::CORE);
+        }
+        if stores.is_none()
+            && !matches!(event, Event::Timer(_))
             && let Some(platform) = runtime.platform.as_mut()
         {
             platform.handle_event(cx, event);
@@ -767,7 +870,7 @@ impl App {
             runtime.system_dark = shell_platform::system_prefers_dark();
             runtime.theme_key.clear();
         }
-        if batch {
+        if global_batch {
             Self::apply_core(runtime);
         }
         let appearance = refresh_appearance
@@ -794,8 +897,8 @@ impl App {
         if (signal || batch) && woke(UiSignal::FONTS) {
             self.system_fonts.poll(cx, &self.font_roles);
         }
-        if batch {
-            crate::features::composer::handle_core_events(cx, &mut runtime.ui);
+        if global_batch {
+            composer::handle_core_events(cx, &mut runtime.ui);
         }
         if woke(wake::COMPOSER) || browser_tick {
             crate::features::composer::poll_background(cx);
@@ -809,7 +912,8 @@ impl App {
             event,
             Event::Foreground | Event::Resume | Event::Background | Event::Pause
         );
-        if batch
+        if global_batch
+            || stores.as_ref().is_some_and(|s| s.timeline)
             || signal
             || platform_completion
             || group == Some(common::TIMELINE_TIMERS.group)
@@ -817,7 +921,8 @@ impl App {
         {
             crate::features::timeline::handle_event(cx, event, &mut runtime.ui);
         }
-        if batch
+        if global_batch
+            || stores.as_ref().is_some_and(|s| s.files)
             || woke(wake::FILES)
             || platform_completion
             || group == Some(common::FILE_TIMERS.group)
@@ -827,14 +932,24 @@ impl App {
                 .map(|owner| owner.target);
             crate::features::files::handle_event(cx, event, &mut runtime.ui, timer_session);
         }
-        if batch || signal || group == Some(common::GIT_TIMERS.group) || lifecycle {
+        if global_batch
+            || stores.as_ref().is_some_and(|s| s.git)
+            || signal
+            || group == Some(common::GIT_TIMERS.group)
+            || lifecycle
+        {
             crate::features::git::store::with_store(|store| {
                 store.handle_event(cx, event, &mut runtime.ui)
             });
         }
 
+        // No raw event in a store-only batch has a widget consumer. Present
+        // the settled state once per owner, without rescanning the wire batch.
+        if stores.is_some() && runtime.ui.core_recipients.output_hosts.is_empty() {
+            runtime.ui.events.clear();
+        }
         // Main window first: the first dispatched shell consumes global effects.
-        if !runtime.ui.effects.is_empty() {
+        if !runtime.ui.effects.is_empty() || runtime.ui.core_recipients.broadcast {
             runtime.ui.panel_wake = None;
         }
         dispatch_window(cx, event, &self.ui, timer, &mut runtime.ui, || {
@@ -847,6 +962,9 @@ impl App {
         }
         runtime.ui.timer_target = None;
         runtime.ui.panel_wake = None;
+        if stores.is_some() {
+            runtime.ui.core_recipients.clear();
+        }
         if matches!(event, Event::Draw(_)) {
             common::clock::finish_draw(cx);
         }
@@ -860,7 +978,9 @@ impl App {
             }
             runtime.window_ready = true;
         }
-        if let Some(platform) = runtime.platform.as_mut() {
+        if stores.is_none()
+            && let Some(platform) = runtime.platform.as_mut()
+        {
             platform.finish_event(cx, event);
         }
 
@@ -921,6 +1041,81 @@ mod dispatch_tests {
             assert!(first, "must yield to the producer before retrying");
             EventStage::Contended
         }));
+    }
+
+    #[test]
+    fn core_routing_preserves_delivery_events_global_batches_and_mixed_wakes() {
+        let host = |event| CoreEvent::HostEvent {
+            host_id: "h".into(),
+            event,
+        };
+        let stream = |kind: &str| {
+            host(serde_json::json!({
+                "type":"agent_stream","payload":{"agentId":"a","event":{"type":kind}}
+            }))
+        };
+        let mut recipients = CoreRecipients::default();
+        let pure = Some(wake::CORE);
+        let stores = CoreStores::route(pure, &[stream("timeline")], &mut recipients).unwrap();
+        assert!(stores.timeline && !stores.git && !stores.files);
+        for extra in [
+            UiSignal::BROADCAST,
+            wake::ROOTS,
+            wake::FILES,
+            wake::COMPOSER,
+        ] {
+            assert!(
+                CoreStores::route(
+                    Some(wake::CORE | extra),
+                    &[stream("timeline")],
+                    &mut recipients
+                )
+                .is_none()
+            );
+        }
+        for event in [
+            stream("turn_started"),
+            stream("turn_completed"),
+            stream("permission_resolved"),
+            host(serde_json::json!({"type":"agent_stream","payload":{"receipt":{"agentId":"a"}}})),
+            host(serde_json::json!({"type":"agent_attention_required"})),
+            CoreEvent::HostResync {
+                host_id: "h".into(),
+            },
+            CoreEvent::Response {
+                host_id: "h".into(),
+                request_id: "hidden-mutation".into(),
+                result: Ok(Value::Null),
+            },
+            CoreEvent::State {
+                state: Arc::new(psess_gui_core::CoreState::default()),
+            },
+        ] {
+            assert!(
+                CoreStores::route(pure, &[stream("timeline"), event], &mut recipients).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn core_routing_keeps_terminal_frames_with_their_exit_and_scopes_pure_output_by_host() {
+        let frame = |host: &str| CoreEvent::HostEvent {
+            host_id: host.into(),
+            event: serde_json::json!({"type":"terminal.frame","payload":{"slot":2,"opcode":"output","text":"x"}}),
+        };
+        let exit = CoreEvent::HostEvent {
+            host_id: "a".into(),
+            event: serde_json::json!({"type":"terminal_stream_exit","payload":{"slot":2}}),
+        };
+        let mut recipients = CoreRecipients::default();
+        let pure = Some(wake::CORE);
+        assert!(CoreStores::route(pure, &[frame("a"), exit], &mut recipients).is_none());
+        assert!(recipients.output_hosts.is_empty());
+        let stores =
+            CoreStores::route(pure, &[frame("a"), frame("b"), frame("a")], &mut recipients)
+                .unwrap();
+        assert!(!stores.timeline && !stores.git && !stores.files);
+        assert_eq!(recipients.output_hosts, ["a", "b"]);
     }
 
     #[test]

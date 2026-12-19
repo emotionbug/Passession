@@ -57,6 +57,12 @@ pub trait Widget: WidgetNode {
     }
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
+    /// Opt into targeted PortalList delivery while idle. The widget must only
+    /// hit inside its laid-out slot, with capture and key focus on its own area.
+    /// Return false while children, timers, frames or outside events need service.
+    /// The list resamples this after drawing and after each delivered event.
+    fn area_events_only(&self) -> bool { false }
+
     fn widget(&self, path: &[LiveId]) -> WidgetRef {
         let mut results = WidgetSet::default();
         self.find_widgets(path, WidgetCache::Yes, &mut results);
@@ -464,6 +470,10 @@ impl WidgetRef {
             return inner.widget.area();
         }
         Area::Empty
+    }
+
+    pub(crate) fn area_events_only(&self) -> bool {
+        self.0.borrow().as_ref().is_some_and(|inner| inner.widget.area_events_only())
     }
 
     pub fn widget_to_data(

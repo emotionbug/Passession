@@ -92,6 +92,16 @@ fn wakes_queue(event: &Value) -> bool {
             ))
 }
 
+/// A transcript update normally belongs only to its replica, except when it
+/// also carries a delivery receipt or changes the readiness of a held send.
+pub(crate) fn handles_stream(event: &Value) -> bool {
+    event["payload"].get("receipt").is_some() || wakes_queue(event) || starts_turn(event)
+}
+
+fn starts_turn(event: &Value) -> bool {
+    event["type"] == "agent_stream" && event["payload"]["event"]["type"] == "turn_started"
+}
+
 impl ComposerService {
     pub(super) fn on_host_event(&mut self, host: &str, event: &Value) {
         if let Some(receipt) = event["payload"].get("receipt")
@@ -110,9 +120,7 @@ impl ComposerService {
         }
         self.creation_event(host, event);
         let wake = wakes_queue(event);
-        if (wake
-            || (event["type"] == "agent_stream"
-                && event["payload"]["event"]["type"] == "turn_started"))
+        if (wake || starts_turn(event))
             && let Some(delivery) = self.delivery.get(host)
             && !delivery.busy.is_empty()
         {

@@ -7,7 +7,7 @@
 //! (`Pending` request routes, `LoadOp` queue, retry `Timer`s). Request
 //! responses arrive through `TimelineStore`, which owns the routing table.
 
-use super::fold::TimelineFold;
+use super::fold::{TimelineFold, TimelineShape};
 use super::json::*;
 use crate::common::{FileLinkIntent, UiEffect};
 use makepad_widgets::{Cx, Timer};
@@ -213,7 +213,11 @@ pub enum Pending {
     },
     Subagents,
     /// The transcript is shared; action results belong to the initiating panel.
-    Action(ActionKind, Weak<RefCell<Vec<Completion>>>),
+    Action {
+        kind: ActionKind,
+        replies: Weak<RefCell<Vec<Completion>>>,
+        owner: Option<makepad_widgets::TimerOwner>,
+    },
 }
 
 /// Mutations whose result a view reacts to.
@@ -340,6 +344,14 @@ pub struct Io<'a> {
 }
 
 impl Io<'_> {
+    fn pending_action(&self, kind: ActionKind) -> Pending {
+        Pending::Action {
+            kind,
+            replies: self.replies.clone(),
+            owner: self.cx.timer_owner(),
+        }
+    }
+
     pub fn supports(&self, feature_name: &str) -> bool {
         feature(self.server_info, feature_name)
     }
@@ -378,6 +390,7 @@ pub struct ChatSession {
     projection_pending: bool,
     /// The projection (fold entries); a new Rc only when an entry changed.
     pub timeline: Rc<Vec<Rc<Value>>>,
+    pub(super) timeline_shape: Rc<TimelineShape>,
     /// The newest task list (`todo`) entry the conversation showed, also after
     /// its row left the retained history.
     pub tasks: Option<Rc<Value>>,
@@ -460,6 +473,7 @@ impl ChatSession {
             fold: TimelineFold::default(),
             projection_pending: false,
             timeline: Rc::new(Vec::new()),
+            timeline_shape: Rc::default(),
             tasks: None,
             history_held: false,
             trim_at: TRIM_ENTRIES,
@@ -654,13 +668,8 @@ impl ChatSession {
     ) -> RequestId {
         let mut body = fields;
         body["agentId"] = Value::String(self.key.agent_id.clone());
-        self.send(
-            io,
-            Pending::Action(kind, io.replies.clone()),
-            ty,
-            response,
-            body,
-        )
+        let pending = io.pending_action(kind);
+        self.send(io, pending, ty, response, body)
     }
 
     /// Requests not scoped to this agent (subagent archive/detach, file lookups).
@@ -672,25 +681,18 @@ impl ChatSession {
         response: &str,
         fields: Value,
     ) -> RequestId {
-        self.send(
-            io,
-            Pending::Action(kind, io.replies.clone()),
-            ty,
-            response,
-            fields,
-        )
+        let pending = io.pending_action(kind);
+        self.send(io, pending, ty, response, fields)
     }
 
     /// `agent.provider_subagents.delete.request` for this agent's children
     /// (daemon feature `providerSubagentDelete`).
     pub fn delete_subagents(&mut self, io: &mut Io, ids: Vec<String>) -> RequestId {
         let fields = json!({"parentAgentId": self.key.agent_id, "subagentIds": ids});
+        let pending = io.pending_action(ActionKind::DeleteProviderSubagents { ids });
         self.send(
             io,
-            Pending::Action(
-                ActionKind::DeleteProviderSubagents { ids },
-                io.replies.clone(),
-            ),
+            pending,
             "agent.provider_subagents.delete.request",
             "agent.provider_subagents.delete.response",
             fields,
@@ -726,11 +728,12 @@ impl ChatSession {
             obj.insert("type".into(), Value::String(ty.to_owned()));
         }
         let id = io.core.request(host_id, fields, response);
+        let pending = io.pending_action(kind);
         io.requests.insert(
             id.clone(),
             RequestRoute {
                 key: self.key.clone(),
-                pending: Pending::Action(kind, io.replies.clone()),
+                pending,
                 request_type: ty.to_owned(),
             },
         );
@@ -754,11 +757,12 @@ impl ChatSession {
         let id = io
             .core
             .request_with_timeout(&self.key.host_id, body, response, Some(timeout));
+        let pending = io.pending_action(kind);
         io.requests.insert(
             id.clone(),
             RequestRoute {
                 key: self.key.clone(),
-                pending: Pending::Action(kind, io.replies.clone()),
+                pending,
                 request_type: ty.to_owned(),
             },
         );
@@ -2279,7 +2283,7 @@ impl ChatSession {
         }
         // Finishing a paged catch-up can lift the last hold without adding a row.
         if self.trim_history(!changed) || changed {
-            self.timeline = Rc::new(std::mem::take(&mut self.fold.entries));
+            self.timeline = self.fold.publish(&mut self.timeline_shape);
         }
         if self.turns.len() > self.rows.len() + RETAINED_ENTRIES {
             // A turn can end without ever emitting a timeline item.
@@ -2295,7 +2299,7 @@ impl ChatSession {
         self.history_held = held;
         // An idle conversation might never get another event after a jump to latest.
         if released && self.fold.consumed == self.rows.len() && self.trim_history(true) {
-            self.timeline = Rc::new(std::mem::take(&mut self.fold.entries));
+            self.timeline = self.fold.publish(&mut self.timeline_shape);
             self.notify();
         }
     }

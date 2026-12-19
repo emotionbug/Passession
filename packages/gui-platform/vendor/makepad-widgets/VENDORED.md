@@ -65,6 +65,10 @@ it finishes. A non-overflowing bar cancels both the timeout and fade.
 Its index-based scroll position can stay unchanged during such a scroll, so
 position updates alone cannot reveal the thumb.
 
+Rows can opt into pointer routing by visible slot. Capture, selection, focus,
+hover exit and outside listeners still receive events when the pointer is
+elsewhere. Rows without that contract retain normal event delivery.
+
 PSESS's runtime theme calls `set_desktop_scroll_bar_color` with its foreground
 color on palette updates. Each scrollbar applies it on draw only when changed,
 using 54% alpha normally, 72% on hover and 90% while dragging. Without this

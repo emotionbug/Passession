@@ -17,6 +17,7 @@ use super::composer_bridge as bridge;
 use super::context_menu::{self, ContextMenu, Picked};
 use super::extension_ui::ExtensionDock;
 use super::find::{self, FindController, Phase as FindPhase};
+use super::fold::TimelineShape;
 use super::i18n::{t, ta};
 use super::images::{self, ImageState};
 use super::json::*;
@@ -29,7 +30,7 @@ use super::rows::{self, FindTarget, LiveFooter, RowContext, RowItem, RowKind};
 use super::session::{
     ActionKind, ChatSession, Completion, Cursor, ExecutionStatus, Io, SessionKey, SyncStatus,
 };
-use super::store::with_store;
+use super::store::{TimelineStore, with_store};
 use super::task_controls;
 use super::tool_sheet::SheetMotion;
 use super::tracks::{self, DeleteFinished, SubagentRow, TRACKS_PANELS, TrackModel, TrackPanel};
@@ -92,6 +93,7 @@ live_design! {
             // strategy-native.tsx: a short transcript rests on the composer.
             align_top_when_empty: false
             drag_scrolling: true
+            route_item_events: true
             Row = <ChatRow> {}
         }
         composer: <ComposerPanel> {}
@@ -325,8 +327,7 @@ fn remap_reading_anchor(
         // its ID. The old projected sequence still belongs to that group.
         let seq = row.seq()?;
         next.iter().position(|item| match &item.kind {
-            RowKind::Entry { rows, index, .. } => {
-                let row = &rows[*index];
+            RowKind::Entry { row, .. } => {
                 let contains = |entry: &Value| {
                     get(entry, "seqStart")
                         .as_i64()
@@ -352,10 +353,10 @@ fn approval_host(items: &[RowItem], request: &Value) -> Option<usize> {
     let call = non_empty_str(&metadata["parentToolCallId"])
         .or_else(|| non_empty_str(&metadata["toolCallId"]))?;
     items.iter().rposition(|item| {
-        let RowKind::Entry { rows, index, .. } = &item.kind else {
+        let Some(row) = item.stream_row() else {
             return false;
         };
-        rows[*index].sources().iter().any(|entry| {
+        row.sources().iter().any(|entry| {
             let tool = &entry["item"];
             entry["turnId"] == turn
                 && tool["type"] == "tool_call"
@@ -389,6 +390,7 @@ fn nearest_reading_row(items: &[RowItem], old_index: usize, seq: Option<i64>) ->
 struct Snap {
     version: u64,
     timeline: Rc<Vec<Rc<Value>>>,
+    timeline_shape: Rc<TimelineShape>,
     /// The newest task list entry the session showed (it outlives its row).
     tasks: Option<Rc<Value>>,
     agent: Arc<Value>,
@@ -466,41 +468,33 @@ impl Snap {
         }
     }
 
-    /// Only the final recorded text may differ. A replay, prepend, earlier tool
-    /// update or lifecycle change must go through normal grouping and timing.
-    fn live_text_update(&self, next: &Self, subagent: bool) -> bool {
-        if !self.running
+    /// The fold certifies the rest of the projection, even when this reader
+    /// skipped publications. Lifecycle changes still require grouping and timing.
+    fn live_text_update(&self, next: &Self, subagent: bool) -> Option<usize> {
+        let slot = self.timeline_shape.text_slot?;
+        if !Rc::ptr_eq(&self.timeline_shape, &next.timeline_shape)
+            || !self.running
             || !next.running
             || self.has_newer
             || next.has_newer
             || self.epoch != next.epoch
             || self.has_older != next.has_older
-            || self.timeline.len() != next.timeline.len()
             || !Rc::ptr_eq(&self.turns, &next.turns)
-            || self.permissions != next.permissions
+            || (!Rc::ptr_eq(&self.permissions, &next.permissions)
+                && self.permissions != next.permissions)
             || self.provider() != next.provider()
-            || self.agent["queuedMessages"] != next.agent["queuedMessages"]
+            || (!Arc::ptr_eq(&self.agent, &next.agent)
+                && self.agent["queuedMessages"] != next.agent["queuedMessages"])
             || self.awaiting_work(subagent) != next.awaiting_work(subagent)
         {
-            return false;
+            return None;
         }
-        let (Some((a, prefix)), Some((b, updated))) =
-            (self.timeline.split_last(), next.timeline.split_last())
-        else {
-            return false;
-        };
         let tail = self.stream_tail(subagent);
-        tail == next.stream_tail(subagent)
-            && !matches!(tail, StreamTail::Unfinished(Some(id)) if a["turnId"].is_string() && a["turnId"] != id)
-            && a["seqStart"].is_i64()
-            && a["seqStart"] == b["seqStart"]
-            && a["turnId"] == b["turnId"]
-            && a["provider"] == b["provider"]
-            && matches!(stream_kind(Some(a)), "assistant_message" | "reasoning")
-            && a["item"]["type"] == b["item"]["type"]
-            && !usage_only(&a["item"])
-            && !usage_only(&b["item"])
-            && prefix.iter().zip(updated).all(|(a, b)| Rc::ptr_eq(a, b))
+        let entry = &self.timeline[slot];
+        (tail == next.stream_tail(subagent)
+            && !matches!(tail, StreamTail::Unfinished(Some(id)) if entry["turnId"].is_string() && entry["turnId"] != id)
+            && !usage_only(&next.timeline[slot]["item"]))
+            .then_some(slot)
     }
 
     fn has_visible_history(&self) -> bool {
@@ -530,6 +524,7 @@ impl Snap {
         Self {
             version: s.version,
             timeline: s.timeline.clone(),
+            timeline_shape: s.timeline_shape.clone(),
             tasks: s.tasks.clone(),
             agent: s.agent.clone(),
             permissions: s.permissions.clone(),
@@ -580,6 +575,16 @@ struct HostFacts {
     agent_titles: Rc<HashMap<String, String>>,
     preferences: Value,
     server_info: Value,
+}
+
+/// Managed children and pending removals invalidate at their mutation sites.
+/// Provider descriptors and hidden children can change in another window.
+struct SubagentCache {
+    descriptors: Weak<Vec<Value>>,
+    hidden_revision: u64,
+    nesting: bool,
+    provider: String,
+    rows: Rc<Vec<SubagentRow>>,
 }
 
 /// Overlay answers the panel waits for.
@@ -1001,7 +1006,10 @@ pub struct ChatPanel {
     #[rust]
     open_turns_revision: u64,
     #[rust]
-    stream_rows: Rc<Vec<StreamRow>>,
+    has_stream_rows: bool,
+    /// Index in `items`, after grouping, hidden receipts and inline approvals.
+    #[rust]
+    live_item: Option<usize>,
     #[rust]
     footer_at_end: bool,
     #[rust]
@@ -1076,7 +1084,7 @@ pub struct ChatPanel {
     #[rust]
     prompts_epoch: Option<String>,
     #[rust]
-    prompts_timeline: usize,
+    prompts_timeline: Weak<TimelineShape>,
     #[rust]
     prompts_latest: i64,
     #[rust]
@@ -1127,6 +1135,8 @@ pub struct ChatPanel {
     /// host's agent list drops them (`serverId:agentId`).
     #[rust]
     pending_removal: HashSet<String>,
+    #[rust]
+    subagent_cache: Option<SubagentCache>,
     #[rust]
     requested_task_stops: HashSet<String>,
     #[rust]
@@ -1317,6 +1327,7 @@ impl ChatPanel {
             // The core resolved the address to the host's permanent identity.
             // The store already moved our subscription; keep its scroll anchor.
             self.host = HostFacts::default();
+            self.subagent_cache = None;
             self.snap = None;
             self.model_sig = None;
             self.snapshot_stale = true;
@@ -1350,7 +1361,8 @@ impl ChatPanel {
         self.providers.clear();
         self.presentations.release(cx, &self.list);
         self.items = Vec::new();
-        self.stream_rows = Rc::default();
+        self.has_stream_rows = false;
+        self.live_item = None;
         self.footer_at_end = false;
         self.ctx = None;
         self.model_sig = None;
@@ -1378,13 +1390,14 @@ impl ChatPanel {
         self.find_field.set_text(cx, "");
         self.rail = Rail::default();
         self.prompts_epoch = None;
-        self.prompts_timeline = 0;
+        self.prompts_timeline = Weak::new();
         self.prompts_latest = -1;
         self.prompts_request += 1;
         self.active_prompt = None;
         self.delete_status = DeleteFinished::Idle;
         self.delete_run = DeleteRun::default();
         self.pending_removal.clear();
+        self.subagent_cache = None;
         self.requested_task_stops.clear();
         self.selected_job = None;
         self.pending_background = false;
@@ -1735,6 +1748,17 @@ impl ChatPanel {
                     self.aside.error = None;
                     self.aside_list.redraw(cx);
                 }
+                // Foreground chunks cannot add a side turn or change its receipt.
+                if self.snap.as_ref().is_some_and(|old| {
+                    self.aside.absorbed == Some(old.version)
+                        && self.aside.pending.is_none()
+                        && old.timeline_shape.text_slot.is_some()
+                        && old.epoch == snap.epoch
+                        && old.hydrated == snap.hydrated
+                        && Rc::ptr_eq(&old.timeline_shape, &snap.timeline_shape)
+                }) {
+                    self.aside.absorbed = Some(snap.version);
+                }
                 self.snap = Some(Rc::new(snap));
                 self.sync_aside(cx);
                 true
@@ -1825,6 +1849,9 @@ impl ChatPanel {
             })
             .unwrap_or_else(|| super::store::server_info(&target.host_id));
         self.host.revision = facts.revision;
+        if self.host.managed_children != facts.managed_children {
+            self.subagent_cache = None;
+        }
         if self.host != facts {
             self.redraw_session(cx);
         }
@@ -1856,12 +1883,42 @@ impl ChatPanel {
 
     // ── stream model ────────────────────────────────────────────────────
 
+    fn subagent_rows(&mut self) -> Rc<Vec<SubagentRow>> {
+        with_store(|store| {
+            let (Some(target), Some(snap)) = (&self.target, &self.snap) else {
+                return Rc::default();
+            };
+            let nesting = self.feature("providerSubagentNesting");
+            let provider = str_of(&snap.agent["provider"]);
+            let hidden_revision = store.hidden_subagents_revision;
+            if let Some(cache) = &self.subagent_cache
+                && cache.descriptors.as_ptr() == Rc::as_ptr(&snap.subagents)
+                && cache.hidden_revision == hidden_revision
+                && cache.nesting == nesting
+                && cache.provider == provider
+            {
+                return cache.rows.clone();
+            }
+            let rows = Rc::new(self.build_subagent_rows(target, snap, nesting, store));
+            self.subagent_cache = Some(SubagentCache {
+                descriptors: Rc::downgrade(&snap.subagents),
+                hidden_revision,
+                nesting,
+                provider: provider.to_owned(),
+                rows: rows.clone(),
+            });
+            rows
+        })
+    }
+
     /// subagents/select.ts useSubagentsForParent.
-    fn subagent_rows(&self) -> Vec<SubagentRow> {
-        let (Some(target), Some(snap)) = (&self.target, &self.snap) else {
-            return Vec::new();
-        };
-        let nesting = self.feature("providerSubagentNesting");
+    fn build_subagent_rows(
+        &self,
+        target: &ChatTarget,
+        snap: &Snap,
+        nesting: bool,
+        store: &TimelineStore,
+    ) -> Vec<SubagentRow> {
         if target.is_subagent() && !nesting {
             return Vec::new();
         }
@@ -1905,9 +1962,7 @@ impl ChatPanel {
             // Hidden by "Delete finished subagents" against a daemon that cannot
             // delete them (app-wide; a child that runs again is un-hidden by the
             // store when its `running` descriptor arrives).
-            if skip
-                || with_store(|store| store.subagent_hidden(&target.host_id, &target.agent_id, id))
-            {
+            if skip || store.subagent_hidden(&target.host_id, &target.agent_id, id) {
                 continue;
             }
             let id = id.to_owned();
@@ -1961,10 +2016,7 @@ impl ChatPanel {
         let matches =
             |entry: &Value| entry["item"]["type"] == "tool_call" && entry["item"]["callId"] == call;
         self.items.iter().find_map(|item| {
-            let RowKind::Entry { rows, index, .. } = &item.kind else {
-                return None;
-            };
-            let row = rows.get(*index)?;
+            let row = item.stream_row()?;
             row.sources()
                 .iter()
                 .any(|entry| matches(entry))
@@ -2069,19 +2121,15 @@ impl ChatPanel {
     }
 
     /// Use the same child rows for the clearance calculation and the bar.
-    fn track_layout(&mut self, cx: &mut Cx, look: Look) -> (Vec<SubagentRow>, f64) {
-        let Some(snap) = self
-            .snap
-            .as_ref()
-            .filter(|s| !s.archived && !self.archiving)
-        else {
-            return (Vec::new(), 0.0);
+    fn track_layout(&mut self, cx: &mut Cx, look: Look) -> (Rc<Vec<SubagentRow>>, f64) {
+        let Some(snap) = self.snap.clone().filter(|s| !s.archived && !self.archiving) else {
+            return (Rc::default(), 0.0);
         };
         let subagent = self.target.as_ref().is_some_and(ChatTarget::is_subagent);
         let rows = self.subagent_rows();
         let visible = !rows.is_empty()
             || self.delete_status != DeleteFinished::Idle
-            || !self.offered_provider_tasks(Some(snap)).is_empty()
+            || !self.offered_provider_tasks(Some(&snap)).is_empty()
             || (!subagent
                 && (!task_controls::history(&snap.agent).is_empty()
                     || !snap.latest_tasks().is_empty()));
@@ -2091,31 +2139,6 @@ impl ChatPanel {
             0.0
         };
         (rows, height)
-    }
-
-    /// Published rows are immutable: mounted widgets can still be measuring
-    /// the preceding frame. Share groups and folds and replace just the tail.
-    fn replace_live_tail(&mut self, entry: &Rc<Value>, mode: RequestUsageMode) {
-        let mut rows = self.stream_rows.as_ref().clone();
-        let last = rows.last_mut().expect("projected live text");
-        last.entry = entry.clone();
-        last.usage = if mode == RequestUsageMode::Each && entry["item"].get("ompRequest").is_some()
-        {
-            RowUsage::Each
-        } else {
-            RowUsage::Hidden
-        };
-        let rows = Rc::new(rows);
-        for item in &mut self.items {
-            if let RowKind::Entry { rows: source, .. } | RowKind::Footer { rows: source, .. } =
-                &mut item.kind
-                && Rc::ptr_eq(source, &self.stream_rows)
-            {
-                // Optimistic queued rows have a separate source.
-                *source = rows.clone();
-            }
-        }
-        self.stream_rows = rows;
     }
 
     /// agent-panel.dart `_streamRows` + `_timeline` items, oldest first.
@@ -2158,18 +2181,28 @@ impl ChatPanel {
             if Rc::ptr_eq(previous, &snap) {
                 return;
             }
-            if previous.live_text_update(&snap, target.is_subagent())
-                && let (Some(row), Some(before), Some(after)) = (
-                    self.stream_rows.last(),
-                    previous.timeline.last(),
-                    snap.timeline.last(),
-                )
-                && Rc::ptr_eq(&row.entry, before)
+            if let Some(index) = self.live_item
+                && let Some(slot) = previous.live_text_update(&snap, target.is_subagent())
+                && let RowKind::Entry { row, .. } = &mut self.items[index].kind
+                && Rc::ptr_eq(&row.entry, &previous.timeline[slot])
                 && !matches!(row.usage, RowUsage::Turn(_))
+                // With anonymous activity an interleaved turn can complete
+                // this one. A newly arrived aggregate then needs regrouping.
+                && !(request_usage == RequestUsageMode::Turn
+                    && snap.timeline[slot]["item"].get("ompRequest").is_some()
+                    && !matches!(snap.stream_tail(target.is_subagent()), StreamTail::Unfinished(Some(id))
+                        if row.entry["turnId"] == id))
             {
-                if !Rc::ptr_eq(before, after) {
-                    self.replace_live_tail(after, request_usage);
-                }
+                // Mounted widgets own the preceding immutable row. No other
+                // item, including the live footer, depends on this reply.
+                row.entry = snap.timeline[slot].clone();
+                row.usage = if request_usage == RequestUsageMode::Each
+                    && row.entry["item"].get("ompRequest").is_some()
+                {
+                    RowUsage::Each
+                } else {
+                    RowUsage::Hidden
+                };
                 self.model_sig = Some((sig, snap));
                 return;
             }
@@ -2199,7 +2232,7 @@ impl ChatPanel {
             )
         };
         let tail = snap.stream_tail(target.is_subagent());
-        let rows = Rc::new(build_stream_rows(
+        let rows = build_stream_rows(
             &entries,
             level,
             snap.provider(),
@@ -2212,7 +2245,7 @@ impl ChatPanel {
             tail,
             request_usage,
             snap.has_older,
-        ));
+        );
         let running = snap.running;
         let auxiliary = auxiliary_footer_host(&rows, running || snap.has_newer);
         let foreground_tail = rows.iter().rposition(|row| !row.out_of_band());
@@ -2273,6 +2306,7 @@ impl ChatPanel {
                 loading: self.older.loading(),
             },
         }];
+        let mut live_item = None;
         let mut last_reply_id = String::new();
         let mut previous_tasks: Option<Rc<Value>> = None;
         for i in 0..rows.len() {
@@ -2303,11 +2337,13 @@ impl ChatPanel {
             } else {
                 gap_between_stream_items(Some(&rows[i].entry), below)
             };
+            if foreground_tail == Some(i) {
+                live_item = Some(items.len());
+            }
             items.push(RowItem {
                 id: format!("stream:{id}"),
                 kind: RowKind::Entry {
-                    rows: rows.clone(),
-                    index: i,
+                    row: rows[i].clone(),
                     previous_tasks: previous,
                     footer_below,
                     streaming: streaming_tail == Some(i),
@@ -2318,8 +2354,7 @@ impl ChatPanel {
                 items.push(RowItem {
                     id: format!("footer:{last_reply_id}"),
                     kind: RowKind::Footer {
-                        rows: rows.clone(),
-                        host: Some(host),
+                        response: Some(response_sources(&rows, host)),
                         timing: timing.get(&host).copied(),
                     },
                 });
@@ -2329,8 +2364,7 @@ impl ChatPanel {
             items.push(RowItem {
                 id: "footer:live".into(),
                 kind: RowKind::Footer {
-                    rows: rows.clone(),
-                    host: None,
+                    response: None,
                     timing: None,
                 },
             });
@@ -2357,6 +2391,11 @@ impl ChatPanel {
             // Keep request order within a group or a shared parent call.
             attached.sort_by_key(|(host, _)| *host);
             for (host, card) in attached.into_iter().rev() {
+                if let Some(index) = &mut live_item
+                    && host < *index
+                {
+                    *index += 1;
+                }
                 self.first_permission = Some(host + 1);
                 items.insert(host + 1, card);
             }
@@ -2369,32 +2408,26 @@ impl ChatPanel {
                 id: "queued-gap".into(),
                 kind: RowKind::Inset(16.0),
             });
-            let queued: Rc<Vec<StreamRow>> = Rc::new(
-                queued
-                    .into_iter()
-                    .map(|entry| StreamRow {
-                        entry: Rc::new(entry),
-                        group: None,
-                        fold: None,
-                        usage: Default::default(),
-                    })
-                    .collect(),
-            );
-            for index in 0..queued.len() {
-                let entry = &queued[index].entry;
-                let below = queued.get(index + 1).map(|row| &*row.entry);
+            let mut queued = queued.into_iter().enumerate().peekable();
+            while let Some((index, entry)) = queued.next() {
+                let gap_below =
+                    gap_between_stream_items(Some(&entry), queued.peek().map(|(_, next)| next));
                 items.push(RowItem {
-                    id: match get(entry, "clientMessageId").as_str() {
+                    id: match get(&entry, "clientMessageId").as_str() {
                         Some(client) => format!("queued:{client}"),
                         None => format!("queued:#{index}"),
                     },
                     kind: RowKind::Entry {
-                        rows: queued.clone(),
-                        index,
+                        row: StreamRow {
+                            entry: Rc::new(entry),
+                            group: None,
+                            fold: None,
+                            usage: RowUsage::Hidden,
+                        },
                         previous_tasks: None,
                         footer_below: false,
                         streaming: false,
-                        gap_below: gap_between_stream_items(Some(entry), below),
+                        gap_below,
                     },
                 });
             }
@@ -2441,12 +2474,13 @@ impl ChatPanel {
             self.row_states.shrink_to(items.len() + 256);
         }
         self.footer_at_end = footer_at_end;
-        self.stream_rows = rows;
+        self.has_stream_rows = !rows.is_empty();
+        self.live_item = live_item;
         self.items = items;
     }
 
     fn stream_empty(&self) -> bool {
-        self.stream_rows.is_empty()
+        !self.has_stream_rows
             && self.snap.as_ref().is_none_or(|s| {
                 s.permissions.is_empty()
                     || self.target.as_ref().is_some_and(ChatTarget::is_subagent)
@@ -2514,12 +2548,11 @@ impl ChatPanel {
             .iter()
             .find(|i| i.id == row_id)
             .and_then(|item| match &item.kind {
-                RowKind::Entry { rows, index, .. } => rows.get(*index).map(|r| r.entry.clone()),
+                RowKind::Entry { row, .. } => Some(row.entry.clone()),
                 RowKind::Footer {
-                    rows,
-                    host: Some(host),
+                    response: Some(response),
                     ..
-                } => rows.get(*host).map(|r| r.entry.clone()),
+                } => response.sources().last().cloned(),
                 _ => None,
             })
     }
@@ -2599,11 +2632,12 @@ impl ChatPanel {
         {
             return;
         }
-        let ptr = Rc::as_ptr(&snap.timeline) as usize;
-        if ptr == self.prompts_timeline && self.prompts_epoch == snap.epoch {
+        if self.prompts_timeline.as_ptr() == Rc::as_ptr(&snap.timeline_shape)
+            && self.prompts_epoch == snap.epoch
+        {
             return;
         }
-        self.prompts_timeline = ptr;
+        self.prompts_timeline = Rc::downgrade(&snap.timeline_shape);
         // User prompts retain arrival order even when tool completions are
         // projected back onto older rows. Usually only the live tail is newer.
         let latest = snap
@@ -3520,8 +3554,9 @@ impl ChatPanel {
         }
         let eligible: Vec<SubagentRow> = self
             .subagent_rows()
-            .into_iter()
-            .filter(SubagentRow::is_finished)
+            .iter()
+            .filter(|row| row.is_finished())
+            .cloned()
             .collect();
         if eligible.is_empty() {
             return;
@@ -3848,6 +3883,10 @@ impl ChatPanel {
             ActionKind::ArchiveSubagent { key } => {
                 if let Err(e) = result {
                     self.pending_removal.remove(&key);
+                    self.subagent_cache = None;
+                    self.redraw_timeline(cx);
+                    self.redraw_chrome_part(cx, TRACKS);
+                    self.redraw_modal(cx);
                     self.show_failure(cx, e.message);
                 }
                 self.model_sig = None;
@@ -3860,6 +3899,7 @@ impl ChatPanel {
                 match result {
                     Ok(_) => {
                         self.pending_removal.insert(key);
+                        self.subagent_cache = None;
                     }
                     Err(_) => self.delete_run.failed += 1,
                 }
@@ -4092,6 +4132,7 @@ impl ChatPanel {
                 }
                 let key = format!("{}:{}", row.server_id, row.id);
                 self.pending_removal.insert(key.clone());
+                self.subagent_cache = None;
                 self.model_sig = None;
                 self.redraw_timeline(cx);
                 self.redraw_chrome_part(cx, TRACKS);
@@ -4361,7 +4402,7 @@ impl ChatPanel {
                         let kind = match side {
                             // A grouped marker must expose the earlier answers too.
                             Some(call)
-                                if self.stream_rows.iter().any(|r| {
+                                if self.items.iter().filter_map(RowItem::stream_row).any(|r| {
                                     r.group.is_some() && r.entry["item"]["callId"] == call
                                 }) =>
                             {
@@ -4647,23 +4688,23 @@ impl ChatPanel {
                 } else if let Some(token) = other.strip_prefix(task_controls::HIT_PREFIX) {
                     self.stop_provider_task(cx, ui, token);
                 } else if let Some(key) = other.strip_prefix("subagent-open:") {
-                    if let Some(row) = self.subagent_rows().into_iter().find(|r| r.key() == key) {
-                        if !self.opens_in_sheet(ui, &row) {
+                    if let Some(row) = self.subagent_rows().iter().find(|r| r.key() == key) {
+                        if !self.opens_in_sheet(ui, row) {
                             self.close_modal(cx, ui);
                         } else {
                             self.end_track_input(cx);
                             self.modal = None;
                         }
-                        self.open_subagent(cx, ui, &row);
+                        self.open_subagent(cx, ui, row);
                     }
                 } else if let Some(key) = other.strip_prefix("subagent-archive:") {
-                    if let Some(row) = self.subagent_rows().into_iter().find(|r| r.key() == key) {
-                        self.ask_archive_subagent(ui, row);
+                    if let Some(row) = self.subagent_rows().iter().find(|r| r.key() == key) {
+                        self.ask_archive_subagent(ui, row.clone());
                     }
                 } else if let Some(key) = other.strip_prefix("subagent-detach:")
-                    && let Some(row) = self.subagent_rows().into_iter().find(|r| r.key() == key)
+                    && let Some(row) = self.subagent_rows().iter().find(|r| r.key() == key)
                 {
-                    self.ask_detach_subagent(ui, row);
+                    self.ask_detach_subagent(ui, row.clone());
                 }
             }
         }
@@ -5681,16 +5722,9 @@ impl Widget for ChatPanel {
                 }
             } else if self.stream_rect.contains(se.abs) && !cx.pointer_shielded(self.area, se.abs) {
                 let list = self.list.as_portal_list();
-                let first = list.first_id();
-                let count = list.visible_items() + 2;
-                for id in first..(first + count).min(self.items.len()) {
-                    if let Some((_, item)) = list.get_item(id)
-                        && item.as_chat_row().scroll_inner(cx, se.abs, se.scroll)
-                    {
-                        swallow_scroll = true;
-                        break;
-                    }
-                }
+                swallow_scroll = list.any_item_at(cx, se.abs, |cx, item| {
+                    item.as_chat_row().scroll_inner(cx, se.abs, se.scroll)
+                });
                 if !swallow_scroll && se.scroll.y != 0.0 {
                     // PortalList's at_end still describes the previous draw.
                     // Release tail mode before the wheel delta reaches it.
@@ -9883,7 +9917,7 @@ mod reading_hold_tests {
         assert_eq!(row.upgrade().unwrap().borrow().selection, Some((0, 4)));
         panel.set_visible(&mut cx, true);
         paint(&mut cx, &mut panel, &mut ui);
-        let transcript = Rc::downgrade(&panel.stream_rows);
+        let transcript = Rc::downgrade(&panel.items[1].stream_row().unwrap().entry);
         panel.pending_jump = Some((1, 5.0, false));
         panel.find_scroll = Some(("stream:seq:1".into(), 1));
         panel.set_target(
@@ -10081,7 +10115,15 @@ mod reading_hold_tests {
                 let start = Instant::now();
                 paint(&mut cx, &mut panel, &mut ui);
                 let cold = start.elapsed();
-                assert_eq!(response_messages(&panel.stream_rows).count(), count / 5);
+                assert_eq!(
+                    panel
+                        .items
+                        .iter()
+                        .filter_map(RowItem::stream_row)
+                        .map(|row| response_messages(std::slice::from_ref(row)).count())
+                        .sum::<usize>(),
+                    count / 5
+                );
                 let start = Instant::now();
                 for step in 1..=24 {
                     let at = step * panel.items.len() / 25;
@@ -10096,7 +10138,7 @@ mod reading_hold_tests {
                     );
                 }
                 let scroll = start.elapsed();
-                let full = Rc::downgrade(&panel.stream_rows);
+                let full = Rc::downgrade(&panel.items[1].stream_row().unwrap().entry);
                 let start = Instant::now();
                 panel.jump_to_latest(&mut cx);
                 panel.sync_history_hold();
@@ -10136,7 +10178,7 @@ mod reading_hold_tests {
 
                 let start = Instant::now();
                 for id in 0..24 {
-                    let previous = Rc::downgrade(&panel.stream_rows);
+                    let previous = Rc::downgrade(&panel.items[1].stream_row().unwrap().entry);
                     panel.set_target(&mut cx, target(id));
                     assert!(previous.upgrade().is_none());
                     panel.ensure_session(&mut cx, &mut ui, true);
@@ -10153,7 +10195,7 @@ mod reading_hold_tests {
                     });
                     paint(&mut cx, &mut panel, &mut ui);
                     assert_eq!(
-                        panel.stream_rows[0].entry["item"]["text"],
+                        panel.items[1].stream_row().unwrap().entry["item"]["text"],
                         format!("session {id}")
                     );
                     panel.set_visible(&mut cx, false);
@@ -10222,8 +10264,8 @@ mod reading_hold_tests {
                     .iter()
                     .filter_map(|item| match &item.kind {
                         RowKind::Permission { key, .. } => Some(key.clone()),
-                        RowKind::Entry { rows, index, .. } => {
-                            Some(str_of(&rows[*index].sources()[0]["item"]["callId"]).to_owned())
+                        RowKind::Entry { row, .. } => {
+                            Some(str_of(&row.sources()[0]["item"]["callId"]).to_owned())
                         }
                         _ => None,
                     })
@@ -10254,6 +10296,156 @@ mod reading_hold_tests {
                 order(&mut panel, &snap),
                 ["miss", "outer", "direct", "sibling", "missing", "legacy"]
             );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreground_text_across_skipped_frames_preserves_approval_and_side_answer() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "agent".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            panel.host.preferences =
+                json!({"requestUsageDisplay":"each","toolCallDetailLevel":"detailed"});
+            let look = panel.look(420.0);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.synced = true;
+                session.agent = Arc::new(json!({"provider":"omp","activeTurn":{"turnId":"live"}}));
+                session.permissions = Rc::new(vec![(
+                    "approval".into(),
+                    json!({"metadata":{
+                        "toolApproval":"omp_rpc_ui_tool_approval","turnId":"live","toolCallId":"outer"
+                    }}),
+                )]);
+            });
+            let mut seq = 0;
+            let mut emit = |item: Value| {
+                seq += 1;
+                with_store(|store| {
+                    store
+                        .with_session(&mut cx, &mut ui.effects, &key, |session, io| {
+                            session.on_event(io, &json!({"type":"agent_stream","payload":{
+                        "agentId":"agent","epoch":"live","seq":seq,
+                        "event":{"type":"timeline","provider":"omp","turnId":"live","item":item}
+                    }}));
+                            session.project();
+                            Rc::new(Snap::of(session, false))
+                        })
+                        .unwrap()
+                })
+            };
+            let side = |status| {
+                json!({"type":"tool_call","name":"BTW","callId":"aside","status":status,
+                "metadata":{"source":"omp_btw","outOfBand":true}})
+            };
+            let chunk = |text| json!({"type":"assistant_message","text":text});
+            emit(json!({"type":"tool_call","name":"eval","callId":"outer","status":"running"}));
+            emit(chunk("A"));
+            emit(json!({"type":"notification","message":"/btw why","metadata":{"outOfBand":true}}));
+            panel.snap = Some(emit(side("running")));
+            panel.rebuild_items(look, 0.0);
+            assert_eq!(panel.items[2].id, "perm:approval");
+            let approval = |panel: &ChatPanel| {
+                let RowKind::Permission { request, .. } = &panel.items[2].kind else {
+                    unreachable!()
+                };
+                request.clone()
+            };
+            let request = approval(&panel);
+            let previous = panel.items[3].clone();
+            emit(chunk("B"));
+            panel.snap = Some(emit(chunk("C")));
+            panel.rebuild_items(look, 0.0);
+            assert_eq!(previous.stream_row().unwrap().entry["item"]["text"], "A");
+            assert_eq!(
+                panel.entry_of("stream:seq:2").unwrap()["item"]["text"],
+                "ABC"
+            );
+            assert!(Rc::ptr_eq(&request, &approval(&panel)));
+
+            // An update to the side call in a skipped batch must not be
+            // mistaken for the subsequent foreground-only publication.
+            emit(side("completed"));
+            panel.snap = Some(emit(chunk("D")));
+            panel.rebuild_items(look, 0.0);
+            assert_eq!(
+                panel.entry_of("stream:seq:4").unwrap()["item"]["status"],
+                "completed"
+            );
+            panel.snap = Some(emit(
+                json!({"type":"assistant_message","text":"","ompRequest":{"totalTokens":32}}),
+            ));
+            panel.rebuild_items(look, 0.0);
+            let reply = panel.items[3].stream_row().unwrap();
+            assert_eq!(reply.entry["item"]["text"], "ABCD");
+            assert_eq!(reply.entry["seqEnd"], 9);
+            assert_eq!(reply.usage_facts().unwrap().total, Some(32));
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subagent_rows_follow_descriptor_nesting_parent_provider_and_hidden_changes() {
+        let _events = IMAGE_EVENTS.lock().unwrap();
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "track-parent".into(),
+                ..Default::default()
+            };
+            panel.set_target(&mut cx, target.clone());
+            let mut snap = snapshot();
+            snap.agent = Arc::new(json!({"provider":"omp"}));
+            snap.subagents = Rc::new(vec![
+                json!({"id":"a","status":"completed"}),
+                json!({"id":"b","parentSubagentId":"a","status":"completed"}),
+            ]);
+            panel.snap = Some(Rc::new(snap.clone()));
+            let original = panel.subagent_rows();
+            assert_eq!(original.len(), 2);
+            snap.version += 1;
+            panel.snap = Some(Rc::new(snap.clone()));
+            assert!(Rc::ptr_eq(&original, &panel.subagent_rows()));
+            panel.host.server_info = json!({"features":{"providerSubagentNesting":true}});
+            assert_eq!(panel.subagent_rows().len(), 1);
+            Arc::make_mut(&mut snap.agent)["provider"] = json!("codex");
+            panel.snap = Some(Rc::new(snap.clone()));
+            assert_eq!(panel.subagent_rows()[0].provider, "codex");
+            Rc::make_mut(&mut snap.subagents)[0]["title"] = json!("updated");
+            panel.snap = Some(Rc::new(snap.clone()));
+            assert_eq!(panel.subagent_rows()[0].title.as_deref(), Some("updated"));
+            with_store(|store| store.hide_subagents("host", "track-parent", ["a", "b"]));
+            assert!(panel.subagent_rows().is_empty());
+            for id in ["a", "b"] {
+                ui.events.push(psess_gui_core::CoreEvent::HostEvent {
+                    host_id:"host".into(),
+                    event:json!({"type":"agent.provider_subagents.update","payload":{"kind":"upsert",
+                        "subagent":{"parentAgentId":"track-parent","id":id,"status":"running"}}})
+                });
+                super::super::store::handle_event(&mut cx, &Event::Signal, &mut ui);
+                ui.events.clear();
+                assert_eq!(panel.subagent_rows()[0].id, "a");
+            }
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    subagent_id: Some("a".into()),
+                    ..target
+                },
+            );
+            panel.snap = Some(Rc::new(snap));
+            assert!(panel.subagent_rows().is_empty());
+            panel.host.server_info = json!({"features":{"providerSubagentNesting":true}});
+            assert_eq!(panel.subagent_rows()[0].id, "b");
         });
     }
 
@@ -10295,13 +10487,18 @@ mod reading_hold_tests {
             };
             let totals = |panel: &ChatPanel| {
                 panel
-                    .stream_rows
+                    .items
                     .iter()
-                    .filter_map(|r| r.usage_facts()?.total)
+                    .filter_map(|item| item.stream_row()?.usage_facts()?.total)
                     .collect::<Vec<_>>()
             };
             publish(&mut panel, &snap);
-            let original = panel.stream_rows.clone();
+            let original = panel
+                .items
+                .iter()
+                .find(|item| item.seq() == Some(4))
+                .unwrap()
+                .clone();
             for n in 1..=16 {
                 snap.version += 1;
                 let tail = Rc::make_mut(&mut Rc::make_mut(&mut snap.timeline)[3]);
@@ -10312,9 +10509,7 @@ mod reading_hold_tests {
                     .items
                     .iter()
                     .filter_map(|item| match &item.kind {
-                        RowKind::Entry { rows, index, .. } => {
-                            rows[*index].entry["item"]["text"].as_str()
-                        }
+                        RowKind::Entry { row, .. } => row.entry["item"]["text"].as_str(),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -10322,7 +10517,10 @@ mod reading_hold_tests {
                 assert_eq!(texts[4], "later");
                 assert_eq!(totals(&panel), [10]);
             }
-            assert_eq!(original[3].entry["item"]["text"], "partial");
+            assert_eq!(
+                original.stream_row().unwrap().entry["item"]["text"],
+                "partial"
+            );
 
             // A terminal chunk can carry the request facts without new text.
             panel.host.preferences = json!({"requestUsageDisplay":"each"});
@@ -10398,26 +10596,32 @@ mod reading_hold_tests {
                 }
                 panel.snap = Some(Rc::new(snap.clone()));
                 panel.rebuild_items(panel.look(420.0), 0.0);
-                assert_eq!(panel.stream_rows[1].usage_facts().unwrap().total, Some(42));
+                let answer = panel
+                    .items
+                    .iter()
+                    .position(|item| item.seq() == Some(2))
+                    .unwrap();
+                let reply = panel.items[answer].stream_row().unwrap();
+                assert_eq!(reply.usage_facts().unwrap().total, Some(42));
                 let footers = panel
                     .items
                     .iter()
                     .enumerate()
                     .filter_map(|(i, item)| match &item.kind {
                         RowKind::Footer {
-                            host: Some(host),
+                            response: Some(response),
                             timing: Some(t),
-                            ..
-                        } => Some((i, *host, t.completed_at)),
+                        } => Some((
+                            i,
+                            response.sources().last().unwrap()["seqStart"]
+                                .as_i64()
+                                .unwrap(),
+                            t.completed_at,
+                        )),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                let answer = panel
-                    .items
-                    .iter()
-                    .position(|item| matches!(item.kind, RowKind::Entry { index: 1, .. }))
-                    .unwrap();
-                assert_eq!(footers, [(answer + 1, 1, 4000)]);
+                assert_eq!(footers, [(answer + 1, 2, 4000)]);
             }
         });
     }
@@ -10442,7 +10646,15 @@ mod reading_hold_tests {
                 "item":{"type":"assistant_message","text":"finished","ompRequest":{"totalTokens":42}}}))]);
             panel.snap = Some(Rc::new(snap));
             panel.rebuild_items(panel.look(420.0), 0.0);
-            assert_eq!(panel.stream_rows[0].usage_facts().unwrap().total, Some(42));
+            assert_eq!(
+                panel.items[1]
+                    .stream_row()
+                    .unwrap()
+                    .usage_facts()
+                    .unwrap()
+                    .total,
+                Some(42)
+            );
             assert!(panel.items.iter().any(|r| matches!(
                 r.kind,
                 RowKind::Entry {
@@ -10613,7 +10825,7 @@ mod reading_hold_tests {
                     ..
                 }
             )));
-            assert!(panel.stream_rows[0].usage_facts().is_none());
+            assert!(panel.items[1].stream_row().unwrap().usage_facts().is_none());
         });
     }
 
@@ -10744,8 +10956,7 @@ mod reading_hold_tests {
             RowItem {
                 id: id.to_owned(),
                 kind: RowKind::Entry {
-                    rows: Rc::new(vec![stream]),
-                    index: 0,
+                    row: stream,
                     previous_tasks: None,
                     footer_below: false,
                     streaming: false,

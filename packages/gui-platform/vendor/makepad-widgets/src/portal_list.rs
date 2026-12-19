@@ -91,6 +91,11 @@ pub struct PortalList {
     #[live] scroll_bar: ScrollBar,
     #[live] capture_overload: bool,
     #[live(false)] keep_invisible: bool,
+    /// Each item uses its layout index and hits inside its final slot. Only
+    /// widgets opting in via Widget::area_events_only are eligible to be skipped.
+    #[live(false)] route_item_events: bool,
+    #[rust] routes_ready: bool,
+    #[rust] item_listeners: Vec<(usize, usize)>,
     #[rust] draw_state: DrawStateWrap<ListDrawState>,
     #[rust] draw_align_list: Vec<AlignItem>,
     #[rust] measuring: bool,
@@ -126,6 +131,24 @@ pub struct PortalList {
 struct WidgetItem{
     widget: WidgetRef,
     template: LiveId,
+    event_order: usize,
+    hovered: bool,
+}
+
+impl WidgetItem {
+    fn listens(&self, cx: &Cx) -> bool {
+        if self.hovered || !self.widget.area_events_only() {
+            return true;
+        }
+        let area = self.widget.area();
+        cx.fingers.is_area_captured(area) || cx.has_key_focus(area)
+    }
+
+    fn dispatch(&self, cx: &mut Cx, event: &Event, scope: &mut Scope, uid: WidgetUid) {
+        cx.group_widget_actions(uid, self.widget.widget_uid(), |cx| {
+            self.widget.handle_event(cx, event, scope)
+        });
+    }
 }
 
 struct AlignItem {
@@ -266,6 +289,7 @@ impl LiveHook for PortalList {
     }
     
     fn after_apply(&mut self, _cx: &mut Cx, _applyl: &mut Apply, _index: usize, _nodes: &[LiveNode]) {
+        self.routes_ready = false;
         if let Flow::Down = self.layout.flow {
             self.vec_index = Vec2Index::Y
         }
@@ -497,7 +521,125 @@ impl PortalList {
         }
 
         cx.end_turtle_with_area(&mut self.area);
+        self.index_item_events(cx);
         self.visible_items = visible_items;
+    }
+
+    fn index_item_events(&mut self, cx: &Cx) {
+        self.item_listeners.clear();
+        self.routes_ready = self.route_item_events;
+        if self.routes_ready {
+            for (order, (&index, item)) in self.items.iter_mut().enumerate() {
+                item.event_order = order;
+                if item.listens(cx) {
+                    self.item_listeners.push((order, index));
+                }
+            }
+        }
+    }
+
+    // Resolve against the painted slots, not first_id/scroll: input may have
+    // moved the anchor since the last draw. Both neighbors can hit a shared edge.
+    fn slots_at(&self, cx: &Cx, abs: DVec2) -> &[AlignItem] {
+        if !self.area.is_valid(cx) || !self.area.clipped_rect(cx).contains(abs) {
+            return &[];
+        }
+        let mut origin = self.area.rect(cx).pos + self.layout.padding.left_top() - self.layout.scroll;
+        if let Some(id) = self.area.draw_list_id() {
+            let list = &cx.draw_lists[id];
+            if list.draw_list_has_clip {
+                let shift = list.draw_list_uniforms.view_shift;
+                origin += dvec2(shift.x as f64, shift.y as f64);
+            }
+        }
+        let axis = self.vec_index;
+        let position = abs.index(axis);
+        let origin = origin.index(axis);
+        let rows = &self.draw_align_list;
+        let start = rows.partition_point(|row| origin + row.shift + row.size.index(axis) < position);
+        let rows = &rows[start..];
+        &rows[..rows.iter().take_while(|row| origin + row.shift <= position).count()]
+    }
+
+    fn dispatch_items(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope, uid: WidgetUid) {
+        if !self.routes_ready {
+            for item in self.items.values() {
+                item.dispatch(cx, event, scope, uid);
+            }
+            return;
+        }
+
+        // Merge transient hit candidates with subscribers in the original
+        // dispatch order. A nested control, a captured row, or several fingers
+        // may all name the same item; never dispatch an event twice.
+        let mut targets = std::mem::take(&mut self.item_listeners);
+        let mut include = |index| {
+            if let Some(item) = self.items.get(&index) {
+                let key = (item.event_order, index);
+                if let Err(at) = targets.binary_search(&key) {
+                    targets.insert(at, key);
+                }
+            }
+        };
+        let mut point = |abs| {
+            for row in self.slots_at(cx, abs) {
+                include(row.index);
+            }
+        };
+        match event {
+            Event::MouseDown(e) => point(e.abs),
+            Event::MouseMove(e) => point(e.abs),
+            Event::Scroll(e) => point(e.abs),
+            Event::TouchUpdate(e) => {
+                for touch in &e.touches {
+                    if matches!(touch.state, TouchState::Start) {
+                        point(touch.abs);
+                    }
+                }
+            }
+            Event::KeyFocus(e) | Event::KeyFocusLost(e) => {
+                // Focus can be assigned programmatically, including to a row
+                // that hasn't seen a pointer since it was mounted.
+                for (&index, item) in self.items.iter() {
+                    let area = item.widget.area();
+                    if !area.is_empty() && (area == e.focus || area == e.prev) {
+                        include(index);
+                    }
+                }
+            }
+            Event::TextHandle(e) if e.action.phase == TextHandlePhase::Start || !cx.has_key_focus(e.owner) => {
+                // A handle can start outside the owner's slot and cancellation
+                // can outlive its focus.
+                for (&index, item) in self.items.iter() {
+                    if item.widget.area() == e.owner {
+                        include(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+        targets.retain(|&(_, index)| {
+            let item = &mut self.items[index];
+            item.dispatch(cx, event, scope, uid);
+            match event {
+                Event::MouseMove(e) => {
+                    let over = e.handled.get();
+                    item.hovered = !over.is_empty() && over == item.widget.area();
+                }
+                // Release over a captured area establishes hover even if there
+                // was no preceding move. Capture clears after dispatch.
+                Event::MouseUp(e) => {
+                    let area = item.widget.area();
+                    if cx.fingers.is_area_captured(area) && area.clipped_rect(cx).contains(e.abs) {
+                        item.hovered = true;
+                    }
+                }
+                Event::MouseLeave(_) => item.hovered = false,
+                _ => {}
+            }
+            item.listens(cx)
+        });
+        self.item_listeners = targets;
     }
     
     /// Opt in to exact measurement followed by final-position painting.
@@ -760,6 +902,8 @@ impl PortalList {
     /// * If the given `template` could not be found, this returns `None`.
     pub fn item_with_existed(&mut self, cx: &mut Cx, entry_id: usize, template: LiveId) -> (WidgetRef, bool) {
         use std::collections::hash_map::Entry;
+        // Until the next completed draw there can be new or replaced owners.
+        self.routes_ready = false;
         if let Some(ptr) = self.templates.get(&template) {
             match self.items.entry(entry_id) {
                 Entry::Occupied(mut occ) => {
@@ -1090,12 +1234,7 @@ impl Widget for PortalList {
             self.area.redraw(cx);
         }
 
-        for item in self.items.values_mut() {
-            let item_uid = item.widget.widget_uid();
-            cx.group_widget_actions(uid, item_uid, |cx|{
-                item.widget.handle_event(cx, event, scope)
-            });
-        }
+        self.dispatch_items(cx, event, scope, uid);
         
         if !self.area.is_valid(cx) {
             self.touch_scroll.reset();
@@ -1451,6 +1590,15 @@ impl PortalListRef {
         let Some(inner) = self.borrow() else { return None };
         inner.get_item(entry_id)
     }
+
+    /// Offer input to items at a screen point in layout order until consumed.
+    /// The item still owns exact clipping and nested hit testing.
+    pub fn any_item_at(&self, cx: &mut Cx, abs: DVec2, mut consume: impl FnMut(&mut Cx, &WidgetRef) -> bool) -> bool {
+        let Some(inner) = self.borrow() else { return false };
+        inner.slots_at(cx, abs).iter().any(|row| {
+            inner.items.get(&row.index).is_some_and(|item| consume(cx, &item.widget))
+        })
+    }
     
     pub fn position_of_item(&self, cx:&Cx, entry_id: usize) -> Option<f64>{
         let Some(inner) = self.borrow() else { return None };
@@ -1575,6 +1723,149 @@ impl PortalListSet {
             list.items_with_actions_vec(actions, &mut set)
         }
         set
+    }
+}
+
+#[cfg(test)]
+mod item_event_tests {
+    use super::*;
+
+    #[derive(Live, LiveHook, Widget)]
+    pub struct InputRow {
+        #[redraw] #[rust] area: Area,
+        #[walk] walk: Walk,
+        #[rust] outside: bool,
+        #[rust] pending_frame: bool,
+        #[rust] events: usize,
+        #[rust] releases_outside: usize,
+        #[rust] lost_focus: bool,
+    }
+
+    impl Widget for InputRow {
+        fn area_events_only(&self) -> bool { !self.outside && !self.pending_frame }
+
+        fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+            self.events += 1;
+            if matches!(event, Event::NextFrame(_)) {
+                self.pending_frame = false;
+            }
+            match event.hits(cx, self.area) {
+                Hit::FingerScroll(_) => self.pending_frame = true,
+                Hit::FingerUp(up) if !up.is_over => self.releases_outside += 1,
+                Hit::KeyFocusLost(_) => self.lost_focus = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn with_rows(test: impl FnOnce(&mut Cx, &mut PortalList)) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = PortalList::new(&mut cx);
+        list.route_item_events = true;
+        list.vec_index = Vec2Index::Y;
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(300.0, 300.0));
+        let mut layer = DrawList2d::new(&mut cx);
+        {
+            let draw_event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &draw_event);
+            draw.begin_pass(&pass, Some(1.0));
+            layer.begin_always(&mut draw);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass_sized_turtle(Layout::default());
+            let viewport = Rect { pos: dvec2(10.0, 20.0), size: dvec2(100.0, 90.0) };
+            cx.begin_turtle(Walk::abs_rect(viewport), Layout::default());
+            for index in 0..4 {
+                let mut row = InputRow::new(&mut cx);
+                row.outside = index == 3;
+                let shift = 10.0 + index as f64 * 20.0;
+                let size = dvec2(100.0, 20.0);
+                let rect = Rect { pos: viewport.pos + dvec2(0.0, shift), size };
+                cx.walk_turtle_with_area(&mut row.area, Walk::abs_rect(rect));
+                list.draw_align_list.push(AlignItem {
+                    align_range: cx.get_turtle_align_range(), shift, size, index,
+                });
+                list.items.insert(index, WidgetItem {
+                    widget: WidgetRef::new_with_inner(Box::new(row)),
+                    ..Default::default()
+                });
+            }
+            cx.end_turtle_with_area(&mut list.area);
+            cx.end_pass_sized_turtle();
+            layer.end(&mut cx);
+            cx.end_pass(&pass);
+        }
+        list.index_item_events(&cx);
+        test(&mut cx, &mut list);
+    }
+
+    fn dispatch(cx: &mut Cx, list: &mut PortalList, event: Event) {
+        list.dispatch_items(cx, &event, &mut Scope::empty(), list.widget_uid());
+    }
+
+    fn motion(y: f64) -> Event {
+        Event::MouseMove(MouseMoveEvent {
+            abs: dvec2(15.0, y), window_id: WindowId(0, 0), modifiers: KeyModifiers::default(),
+            time: 0.0, handled: Default::default(),
+        })
+    }
+
+    fn counts(list: &PortalList) -> [usize; 4] {
+        std::array::from_fn(|i| list.items[i].widget.borrow::<InputRow>().unwrap().events)
+    }
+
+    #[test]
+    fn moves_visit_entering_and_departing_rows_once_and_keep_outside_listeners() {
+        with_rows(|cx, list| {
+            dispatch(cx, list, Event::Signal);
+            assert_eq!(counts(list), [0, 0, 0, 1]);
+            dispatch(cx, list, motion(40.0));
+            dispatch(cx, list, motion(41.0));
+            assert_eq!(counts(list), [2, 0, 0, 3]);
+            list.index_item_events(cx);
+            dispatch(cx, list, motion(80.0));
+            assert_eq!(counts(list), [3, 0, 1, 4]);
+            dispatch(cx, list, motion(250.0));
+            dispatch(cx, list, motion(260.0));
+            assert_eq!(counts(list), [3, 0, 2, 6]);
+        });
+    }
+
+    #[test]
+    fn inner_scroll_can_subscribe_to_frames_until_motion_ends_without_redrawing() {
+        with_rows(|cx, list| {
+            dispatch(cx, list, Event::Scroll(makepad_draw::event::ScrollEvent {
+                abs: dvec2(15.0, 60.0), scroll: dvec2(1.0, 0.0), window_id: WindowId(0, 0),
+                modifiers: KeyModifiers::default(), time: 0.0, is_mouse: true,
+                handled_x: Default::default(), handled_y: Default::default(),
+            }));
+            for frame in 1..=2 {
+                dispatch(cx, list, Event::NextFrame(NextFrameEvent {
+                    frame, time: frame as f64, set: Default::default(),
+                }));
+            }
+            assert_eq!(counts(list), [0, 2, 0, 3]);
+        });
+    }
+
+    #[test]
+    fn capture_survives_reindex_and_programmatic_focus_loss_reaches_an_idle_row() {
+        with_rows(|cx, list| {
+            dispatch(cx, list, Event::MouseDown(MouseDownEvent {
+                abs: dvec2(15.0, 60.0), button: MouseButton::PRIMARY, window_id: WindowId(0, 0),
+                modifiers: KeyModifiers::default(), time: 0.0, handled: Default::default(),
+            }));
+            list.index_item_events(cx);
+            dispatch(cx, list, Event::MouseUp(MouseUpEvent {
+                abs: dvec2(15.0, 280.0), button: MouseButton::PRIMARY, window_id: WindowId(0, 0),
+                modifiers: KeyModifiers::default(), time: 0.1,
+            }));
+            assert_eq!(list.items[1].widget.borrow::<InputRow>().unwrap().releases_outside, 1);
+            let prev = list.items[2].widget.area();
+            dispatch(cx, list, Event::KeyFocus(KeyFocusEvent { prev, focus: Area::Empty }));
+            assert!(list.items[2].widget.borrow::<InputRow>().unwrap().lost_focus);
+            assert_eq!(counts(list)[0], 0);
+        });
     }
 }
 

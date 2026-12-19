@@ -137,6 +137,59 @@ pub(crate) fn is_user_input(event: &Event) -> bool {
     )
 }
 
+/// A store can consume an entire batch before dispatch. Conversations (including
+/// nested sheets) know their window/root pair. Files and checkouts are shared by
+/// every window presenting the same tab or host directory.
+#[derive(Default)]
+pub(crate) struct CoreRecipients {
+    pub roots: Vec<TimerOwner>,
+    pub files: Vec<String>,
+    pub checkouts: Vec<crate::features::git::store::CheckoutKey>,
+    /// Terminal slots are local to a host. Only its live output panes can
+    /// interpret the frame; the pane still checks the current slot.
+    pub output_hosts: Vec<String>,
+    pub broadcast: bool,
+}
+
+impl CoreRecipients {
+    pub fn add_reader(&mut self, owner: Option<TimerOwner>) {
+        let Some(owner) = owner.filter(|owner| owner.target != 0) else {
+            self.broadcast = true;
+            return;
+        };
+        if !self.roots.contains(&owner) {
+            self.roots.push(owner);
+        }
+    }
+
+    pub fn add_file(&mut self, owner: &str) {
+        if !self.files.iter().any(|key| key == owner) {
+            self.files.push(owner.to_owned());
+        }
+    }
+
+    pub fn add_checkout(&mut self, host: &str, cwd: &str) {
+        if !self.has_checkout(host, cwd) {
+            self.checkouts
+                .push(crate::features::git::store::key(host, cwd));
+        }
+    }
+
+    pub fn has_checkout(&self, host: &str, cwd: &str) -> bool {
+        self.checkouts
+            .iter()
+            .any(|(h, path)| h == host && path == cwd)
+    }
+
+    pub fn clear(&mut self) {
+        self.roots.clear();
+        self.files.clear();
+        self.checkouts.clear();
+        self.output_hosts.clear();
+        self.broadcast = false;
+    }
+}
+
 /// Per-dispatch UI context handed to feature widgets as Makepad `Scope` data.
 pub struct UiContext {
     pub core: CoreHandle,
@@ -161,6 +214,8 @@ pub struct UiContext {
     pub(crate) terminal_terminations: crate::shell::commands::TerminalTerminations,
     pub(crate) timer_target: Option<u64>,
     pub(crate) panel_wake: Option<UiSignal>,
+    pub(crate) core_recipients: CoreRecipients,
+    pub(crate) window_roots: Vec<u64>,
 }
 
 impl UiContext {
@@ -184,7 +239,13 @@ impl UiContext {
             terminal_terminations: Default::default(),
             timer_target: None,
             panel_wake: None,
+            core_recipients: CoreRecipients::default(),
+            window_roots: Vec::new(),
         }
+    }
+
+    pub(crate) fn targeted_core(&self) -> bool {
+        self.panel_wake == Some(wake::CORE)
     }
 
     pub fn push(&mut self, effect: UiEffect) {

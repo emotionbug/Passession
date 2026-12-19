@@ -35,7 +35,7 @@ use super::session::{AutosaveRequest, FileSession};
 #[cfg(not(target_arch = "wasm32"))]
 use super::transfer::{self, TransferStage};
 use super::transfer::{Progress, Transfer, TransferMode, TransferSource};
-use crate::common::{UiContext, UiEffect};
+use crate::common::{CoreRecipients, UiContext, UiEffect};
 
 thread_local! { static STORE: RefCell<Store> = RefCell::new(Store::default()); }
 
@@ -461,6 +461,9 @@ impl Store {
                     });
                 }
                 let commands = std::mem::take(&mut entry.session.handle.cmds);
+                if commands.is_empty() {
+                    continue;
+                }
                 let (host_id, cwd, path) = (
                     entry.session.host_id.clone(),
                     entry.session.cwd.clone(),
@@ -624,7 +627,12 @@ impl Store {
 
     fn pump_explorers(&mut self, ui: &mut UiContext) -> bool {
         let mut issued = false;
-        let owners: Vec<String> = self.explorers.keys().cloned().collect();
+        let owners: Vec<String> = self
+            .explorers
+            .iter()
+            .filter(|(_, state)| !state.cmds.is_empty())
+            .map(|(owner, _)| owner.clone())
+            .collect();
         for owner in owners {
             let Some(state) = self.explorers.get_mut(&owner) else {
                 continue;
@@ -1155,6 +1163,36 @@ impl Store {
     // -----------------------------------------------------------------------------------------
     // Event routing
 
+    pub(crate) fn route_response(&self, id: &str, recipients: &mut CoreRecipients) -> bool {
+        let Some(pending) = self.pending.get(id) else {
+            return false;
+        };
+        match pending {
+            Pending::Observe(id, _)
+            | Pending::Classify(id, ..)
+            | Pending::Read(id, ..)
+            | Pending::Confirm(id, _)
+            | Pending::Write(id, _) => {
+                if let Some(entry) = self.sessions.get(id)
+                    && self.owners.get(&entry.owner) == Some(id)
+                {
+                    recipients.add_file(&entry.owner);
+                }
+            }
+            Pending::Asset { key, .. } => {
+                let (owner, _) = key.split_once('\0').unwrap();
+                recipients.add_file(owner);
+            }
+            Pending::List { owner, .. } if OWNER_TARGETS.with_borrow(|t| t.contains_key(owner)) => {
+                recipients.add_file(owner);
+            }
+            // Pickers can live inside other features. Entry and transfer completions
+            // can also open tabs, invoke platform services or produce global effects.
+            Pending::List { .. } | Pending::Entry { .. } | Pending::Transfer(_) => return false,
+        }
+        true
+    }
+
     fn event(
         &mut self,
         cx: &mut Cx,
@@ -1184,7 +1222,7 @@ impl Store {
                 }
             }
         }
-        if let Event::Signal = event {
+        if matches!(event, Event::Signal) && !ui.targeted_core() {
             if let Some(progress) = self.progress.get() {
                 for update in progress.receiver.try_iter() {
                     if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == update.id) {
@@ -1211,20 +1249,22 @@ impl Store {
                     self.on_response(ui, request_id, pending, result);
                 }
                 CoreEvent::HostEvent { host_id, event } => {
-                    let ids: Vec<(u64, u64)> = event
+                    let ids = event
                         .get("observations")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .filter_map(|r| self.observations.get(r).copied())
-                        .collect();
+                        .filter_map(|r| self.observations.get(r).copied());
                     for (id, generation) in ids {
                         let Some(entry) = self.sessions.get_mut(&id) else {
                             continue;
                         };
                         if entry.session.host_id != *host_id {
                             continue;
+                        }
+                        if ui.targeted_core() && self.owners.get(&entry.owner) == Some(&id) {
+                            ui.core_recipients.add_file(&entry.owner);
                         }
                         changed = true;
                         let payload = event.get("payload").unwrap_or(&Value::Null);
@@ -1545,6 +1585,32 @@ fn is_photo_mime(mime: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_routing_distinguishes_shared_explorer_tabs_from_embedded_pickers() {
+        let mut store = Store::default();
+        let mut recipients = CoreRecipients::default();
+        let owner = "host/ws/files/";
+        register_owner(owner, "host", "ws");
+        register_picker("picker", "host");
+        for key in [owner, "picker"] {
+            store.pending.insert(
+                key.into(),
+                Pending::List {
+                    owner: key.into(),
+                    path: ".".into(),
+                    generation: 1,
+                },
+            );
+        }
+        assert!(store.route_response(owner, &mut recipients));
+        assert!(store.route_response(owner, &mut recipients));
+        assert!(!store.route_response("picker", &mut recipients));
+        assert_eq!(recipients.files, [owner]);
+        unregister_owner(owner);
+        unregister_owner("picker");
+        assert!(!store.route_response(owner, &mut recipients));
+    }
 
     #[test]
     fn released_owner_cannot_receive_old_directory_or_asset_responses() {

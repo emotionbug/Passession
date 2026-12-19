@@ -100,11 +100,11 @@ even when no window is drawing. The budget does not preempt a chunk.
 A busy producer also defers the drain to another turn. Frame tracing samples
 the queue under the same nonblocking acquisition, never under a second lock.
 
-A native wake can carry several kinds of work. A core batch still reaches all
-of its consumers. Worker-only completions instead wake the affected draw
-lists, service, or subscribed panels. For example, a diagram can repaint
-without visiting unrelated tabs, and an editor search can finish in a hidden
-tab. Session retries notify their mounted readers, not every window.
+A native wake can carry several kinds of work. Route session updates to
+their readers and private replies to the initiating panel. Keep shared
+state visible across windows: two views of the same draft must catch up
+even when one was hidden during an edit. A diagram can repaint without
+visiting unrelated tabs, and an editor search can finish in a hidden tab.
 
 The queue retains up to 256 replayable updates or about 8 MiB of their data,
 whichever fills first. At the limit it replaces that host's queued replayable
@@ -118,6 +118,9 @@ heartbeats; a daemon disconnects clients whose outgoing queue stays full.
 
 Timeline sessions apply matching events in order. Publish one projection per
 dirty session after the batch; an unrelated UI event does not visit retained histories.
+A text update can target an earlier row when a side question is last.
+Keep the main answer current across skipped frames without rebuilding the
+rest of the timeline or the subagent list for each chunk.
 Fold text and sequence ranges append in place while privately owned, using copy-on-write when
 an older screen snapshot still references the row. Hidden controllers can reconcile without
 painting; `PortalList` limits mounted rows and row UI state remains outside recycled items.

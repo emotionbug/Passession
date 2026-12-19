@@ -13,7 +13,7 @@ use super::policy::{ActionStatus, normalize_pr_status_payload};
 use super::review::{ReviewDraft, storage_key};
 use super::text::{t, tr};
 use super::wire::{self, Failure};
-use crate::common::UiContext;
+use crate::common::{CoreRecipients, UiContext};
 use makepad_widgets::*;
 use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use serde_json::{Value, json};
@@ -213,6 +213,7 @@ enum StoreTimer {
 pub struct GitStore {
     core: Option<CoreHandle>,
     notified_event: u64,
+    routing_checkouts: bool,
     pub revision: u64,
     connected: HashMap<String, bool>,
     checkouts: HashMap<CheckoutKey, CheckoutState>,
@@ -238,9 +239,20 @@ impl GitStore {
     pub fn changed(&mut self, cx: &mut Cx) {
         self.revision += 1;
         let event = cx.event_id();
-        if self.notified_event != event {
+        if !self.routing_checkouts && self.notified_event != event {
             self.notified_event = event;
             cx.action(GitStoreChanged);
+        }
+    }
+
+    pub(crate) fn route_response(&self, id: &str, recipients: &mut CoreRecipients) -> bool {
+        match self.pending.get(id) {
+            Some(Pending::StatusRead { key, .. } | Pending::PrStatus { key, .. }) => {
+                recipients.add_checkout(&key.0, &key.1);
+                true
+            }
+            // Mutations may have effects outside the checkout (including failure UI).
+            None | Some(Pending::Action(_)) => false,
         }
     }
 
@@ -296,7 +308,7 @@ impl GitStore {
                 }
             }
         }
-        if self.review.is_some() {
+        if !ui.targeted_core() && self.review.is_some() {
             for (id, args) in crate::common::overlay::take_answers(REVIEW_OWNER) {
                 self.on_review_answer(cx, ui, id, &args);
             }
@@ -304,6 +316,9 @@ impl GitStore {
         if ui.events.is_empty() {
             return;
         }
+        // Store-only batches dispatch directly to each matching pane and header
+        // after this pass, so no earlier reader needs a second, global action.
+        self.routing_checkouts = ui.targeted_core();
         let events = std::mem::take(&mut ui.events);
         for core_event in &events {
             match core_event {
@@ -340,7 +355,12 @@ impl GitStore {
                 }
                 CoreEvent::HostEvent { host_id, event } => {
                     if !self.suspended && event["type"] == "checkout_status_update" {
+                        let revision = self.revision;
                         self.apply_status_push(cx, host_id, &event["payload"]);
+                        if self.routing_checkouts && self.revision != revision {
+                            ui.core_recipients
+                                .add_checkout(host_id, text(&event["payload"], "cwd"));
+                        }
                     }
                 }
                 CoreEvent::Response {
@@ -354,6 +374,7 @@ impl GitStore {
             }
         }
         ui.events = events;
+        self.routing_checkouts = false;
     }
 
     fn apply_status_push(&mut self, cx: &mut Cx, host: &str, payload: &Value) {
@@ -1140,6 +1161,43 @@ mod tests {
             cwd: "/repo".into(),
             success_label: None,
         }
+    }
+
+    #[test]
+    fn core_routing_uses_the_pending_checkout_and_leaves_mutations_global() {
+        let mut store = GitStore::default();
+        let mut recipients = CoreRecipients::default();
+        let checkout = key("remote", "/repo");
+        store.pending.insert(
+            "status".into(),
+            Pending::StatusRead {
+                key: checkout.clone(),
+                seq: 7,
+            },
+        );
+        store.pending.insert(
+            "pr".into(),
+            Pending::PrStatus {
+                key: checkout.clone(),
+                generation: 3,
+            },
+        );
+        store.pending.insert(
+            "action".into(),
+            Pending::Action(ActionRun {
+                host: "remote".into(),
+                cwd: "/repo".into(),
+                action_id: "push".into(),
+                steps: VecDeque::new(),
+                failure: "push failed".into(),
+                success_label: None,
+            }),
+        );
+        assert!(store.route_response("status", &mut recipients));
+        assert!(store.route_response("pr", &mut recipients));
+        assert_eq!(recipients.checkouts, [checkout]);
+        assert!(!store.route_response("action", &mut recipients));
+        assert!(!store.route_response("panel-commit", &mut recipients));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

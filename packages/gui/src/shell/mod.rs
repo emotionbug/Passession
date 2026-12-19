@@ -38,8 +38,8 @@ use crate::common::paint::{HitMap, Painter};
 use crate::common::state_delta::StateDelta;
 use crate::common::wake;
 use crate::common::{
-    LayoutSnapshot, MAIN_WINDOW_ID, PanelActivity, Route, UiCommand, UiContext, json as j,
-    set_compact_layout, tr, with_widget_timer,
+    CoreRecipients, LayoutSnapshot, MAIN_WINDOW_ID, PanelActivity, Route, UiCommand, UiContext,
+    json as j, set_compact_layout, tr, with_widget_timer,
 };
 use crate::features::files::FilesPanelWidgetRefExt;
 use crate::features::git::{GitActionsButtonWidgetRefExt, GitPanelWidgetRefExt};
@@ -933,10 +933,12 @@ impl PsessShell {
         // File observation suspension is scheduled by set_visible(false) even
         // though the root just stopped painting. Only its own wake is relevant.
         let hidden_files = matches!(event, Event::NextFrame(_)).then_some(&layout.hidden_files);
+        let window_roots = std::mem::take(&mut ui.window_roots);
         let keys = timer_target
             .and_then(|target| layout.timer_root(target))
             .into_iter()
             .chain(worker.into_iter().flat_map(|signal| layout.workers(signal)))
+            .chain(window_roots.iter().filter_map(|&id| layout.timer_root(id)))
             .chain(all.into_iter().flatten())
             .chain(visible.into_iter().flatten())
             .chain(hidden_files.into_iter().flatten());
@@ -1028,6 +1030,7 @@ impl PsessShell {
         }
         unhandled.extend(commands);
         if let Some(ui) = Self::ui(scope) {
+            ui.window_roots = window_roots;
             for command in unhandled {
                 if command.action == OVERLAY_ACTION {
                     continue;
@@ -1075,7 +1078,10 @@ impl PsessShell {
             && chrome::sidebar_visible(self);
         let was_shown = std::mem::replace(&mut self.data.sidebar_observing, shown);
         if shown {
-            if !was_shown || !ui.events.is_empty() || ui.state_delta.workspace_catalog {
+            if !was_shown
+                || (!ui.targeted_core() && !ui.events.is_empty())
+                || ui.state_delta.workspace_catalog
+            {
                 let changed = self.data.sidebar.terminals.sync(ui, !was_shown);
                 if changed || !was_shown {
                     self.data.sidebar.tree_layer.invalidate(cx);
@@ -1178,6 +1184,9 @@ impl Widget for PsessShell {
         ui.window_id.clone_from(&self.data.window_id);
         ui.compact = self.data.compact;
         self.restore(ui);
+        if self.data.presents_checkout(&ui.core_recipients) {
+            self.invalidate_region(cx, ShellRegion::Chrome);
+        }
         if ui.panel_wake.is_some() {
             self.dispatch_panels(cx, event, scope, false);
             self.finish_dispatch(cx, event, scope, overlay_key);
@@ -1445,6 +1454,15 @@ impl PsessShellRef {
         }
     }
 
+    pub(crate) fn collect_store_roots(
+        &self,
+        recipients: &CoreRecipients,
+        roots: &mut Vec<u64>,
+    ) -> bool {
+        self.borrow_mut()
+            .is_some_and(|mut shell| shell.data.collect_store_roots(recipients, roots))
+    }
+
     pub(crate) fn accepts_wake(&self, signal: UiSignal) -> bool {
         self.borrow_mut().is_some_and(|mut shell| {
             (shell.data.command_center_open && signal.includes(wake::FILES))
@@ -1504,6 +1522,46 @@ impl Data {
         {
             widget.as_git_actions_button().unbind(cx);
         }
+    }
+
+    fn presents_checkout(&self, recipients: &CoreRecipients) -> bool {
+        !recipients.checkouts.is_empty()
+            && self.header_shown
+            && self
+                .layout
+                .selected()
+                .is_some_and(|t| recipients.has_checkout(&t.server_id, &t.cwd))
+    }
+
+    fn collect_store_roots(&mut self, recipients: &CoreRecipients, roots: &mut Vec<u64>) -> bool {
+        for owner in &recipients.files {
+            if let Some(panel) = self.panels.get(owner) {
+                roots.push(panel.widget.widget_uid().0);
+            }
+        }
+        if recipients.checkouts.is_empty() && recipients.output_hosts.is_empty() {
+            return false;
+        }
+        // Hidden Git and output views release their observations. Submitted
+        // mutations still have panel-owned responses on the normal core path.
+        let layout = self.dispatch_layout();
+        for key in &layout.visible {
+            let Some(panel) = self.panels.get(key) else {
+                continue;
+            };
+            let host = &panel.target.server_id;
+            let accepts = match panel.kind {
+                panels::RootKind::Git => recipients.has_checkout(host, &panel.target.cwd),
+                panels::RootKind::Logs | panels::RootKind::Terminal => {
+                    recipients.output_hosts.contains(host)
+                }
+                _ => false,
+            };
+            if accepts {
+                roots.push(panel.widget.widget_uid().0);
+            }
+        }
+        self.presents_checkout(recipients)
     }
 
     pub fn compact_destination(&self) -> CompactDestination {
@@ -1680,6 +1738,38 @@ mod dispatch_tests {
         cx.native_load_dependencies();
         let shell = PsessShell::new_local(&mut cx);
         (cx, shell)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_routing_reaches_the_hidden_file_and_only_the_matching_checkout() {
+        use crate::common::PanelTarget;
+        let (mut cx, mut shell) = mounted_shell();
+        let mut mount = |target: PanelTarget| {
+            let panel = panels::mount(&mut cx, &shell.templates, Rc::new(target.clone())).unwrap();
+            let id = panel.widget.widget_uid().0;
+            shell.data.panels.insert(target.key(), panel);
+            shell.data.layout.open(target, false);
+            id
+        };
+        let file = PanelTarget::new("file", "h", "ws", "/repo").with_id("a.rs");
+        let owner = file.key();
+        let file_id = mount(file);
+        mount(PanelTarget::new("file", "h", "ws", "/repo").with_id("b.rs"));
+        mount(PanelTarget::new("git_log", "h", "ws", "/repo"));
+        let visible = mount(PanelTarget::new("git_commit", "h", "ws", "/repo"));
+        shell.data.header_shown = true;
+        let mut recipients = CoreRecipients::default();
+        recipients.add_file(&owner);
+        recipients.add_checkout("other", "/repo");
+        recipients.add_checkout("h", "/other");
+        let mut roots = Vec::new();
+        assert!(!shell.data.collect_store_roots(&recipients, &mut roots));
+        assert_eq!(roots, [file_id]);
+        roots.clear();
+        recipients.add_checkout("h", "/repo");
+        assert!(shell.data.collect_store_roots(&recipients, &mut roots));
+        assert_eq!(roots, [file_id, visible]);
     }
 
     #[cfg(target_os = "linux")]

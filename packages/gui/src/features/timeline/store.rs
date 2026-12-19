@@ -5,8 +5,8 @@
 
 use super::composer_bridge;
 use super::json::*;
-use super::session::{ChatSession, Io, Pending, RequestRoute, SessionKey};
-use crate::common::{UiContext, UiEffect};
+use super::session::{ActionKind, ChatSession, Io, Pending, RequestRoute, SessionKey};
+use crate::common::{CoreRecipients, UiContext, UiEffect};
 use makepad_widgets::{Cx, Event};
 use psess_gui_core::{CoreEvent, CoreHandle, RequestId, response_error};
 use serde_json::Value;
@@ -41,12 +41,14 @@ pub struct TimelineStore {
     core: Option<CoreHandle>,
     app_visible: bool,
     views: HashMap<u64, SessionView>,
+    readers: HashMap<SessionKey, Vec<u64>>,
     windows: HashMap<String, bool>,
     /// provider-store.ts `hiddenFromTrack`: finished provider subagents that
     /// "Delete finished subagents" could only hide, because their daemon lacks
     /// `providerSubagentDelete`. App-wide for this app session; a later
     /// `running` descriptor for the child (it ran again) brings it back.
     hidden_subagents: HiddenSubagents,
+    pub(super) hidden_subagents_revision: u64,
 }
 
 thread_local! {
@@ -89,8 +91,10 @@ impl TimelineStore {
             core: None,
             app_visible: true,
             views: HashMap::new(),
+            readers: HashMap::new(),
             windows: HashMap::new(),
             hidden_subagents: HashMap::new(),
+            hidden_subagents_revision: 0,
         }
     }
 
@@ -127,12 +131,17 @@ impl TimelineStore {
             .filter(|id| !running.contains(id))
             .peekable();
         if hidden.peek().is_some() {
-            self.hidden_subagents
+            let ids = self
+                .hidden_subagents
                 .entry(parent.host_id)
                 .or_default()
                 .entry(parent.agent_id)
-                .or_default()
-                .extend(hidden.map(str::to_owned));
+                .or_default();
+            let before = ids.len();
+            ids.extend(hidden.map(str::to_owned));
+            if ids.len() != before {
+                self.hidden_subagents_revision += 1;
+            }
         }
     }
 
@@ -172,8 +181,11 @@ impl TimelineStore {
             && let Some(parents) = self.hidden_subagents.get_mut(host_id)
             && let Some(ids) = parents.get_mut(parent_agent_id)
             && ids.remove(str_of(&child["id"]))
-            && ids.is_empty()
         {
+            self.hidden_subagents_revision += 1;
+            if !ids.is_empty() {
+                return;
+            }
             parents.remove(parent_agent_id);
             if parents.is_empty() {
                 self.hidden_subagents.remove(host_id);
@@ -246,9 +258,68 @@ impl TimelineStore {
         }
     }
 
+    fn readers(&self, key: &SessionKey) -> impl Iterator<Item = &SessionView> {
+        self.readers
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(move |id| &self.views[id])
+    }
+
     fn notify_views(&self, key: &SessionKey) {
-        for view in self.views.values().filter(|view| &view.key == key) {
+        for view in self.readers(key) {
             crate::common::wake::notify(view.owner);
+        }
+    }
+
+    fn route_readers(&self, key: &SessionKey, recipients: &mut CoreRecipients) {
+        for view in self.readers(key) {
+            recipients.add_reader(view.owner);
+        }
+    }
+
+    pub(crate) fn route_response(
+        &self,
+        id: &str,
+        result: &Result<Value, psess_gui_core::CoreError>,
+        recipients: &mut CoreRecipients,
+    ) -> bool {
+        let Some(route) = self.requests.get(id) else {
+            return false;
+        };
+        match &route.pending {
+            // A fresh descriptor list can also reveal a formerly hidden child
+            // in other tracks. That change is not private to the requesting pane.
+            Pending::Subagents => return false,
+            Pending::Action { replies, .. } if replies.strong_count() == 0 => return true,
+            // Search, outline and file lookup results are private to the panel.
+            // A host notice, even on a read, is published in the shared snapshot.
+            Pending::Action {
+                kind:
+                    ActionKind::Search { .. }
+                    | ActionKind::OutlineMenu
+                    | ActionKind::ListPrompts { .. }
+                    | ActionKind::LookupFile { .. }
+                    | ActionKind::ProbeFolder { .. },
+                owner: Some(owner),
+                ..
+            } if !result
+                .as_ref()
+                .is_ok_and(|body| body.get("notice").is_some()) =>
+            {
+                recipients.add_reader(Some(*owner));
+            }
+            _ => self.route_readers(&route.key, recipients),
+        }
+        true
+    }
+
+    fn forget_reader(&mut self, id: u64, key: &SessionKey) {
+        if let Some(ids) = self.readers.get_mut(key) {
+            ids.retain(|reader| *reader != id);
+            if ids.is_empty() {
+                self.readers.remove(key);
+            }
         }
     }
 
@@ -276,6 +347,10 @@ impl TimelineStore {
             .views
             .get(&view)
             .is_some_and(|previous| previous.key == *key && previous.holds_history);
+        if let Some(previous) = self.views.remove(&view) {
+            self.forget_reader(view, &previous.key);
+        }
+        self.readers.entry(key.clone()).or_default().push(view);
         self.views.insert(
             view,
             SessionView {
@@ -293,10 +368,8 @@ impl TimelineStore {
 
     fn refresh_visibility(&mut self, cx: &mut Cx, effects: &mut Vec<UiEffect>, key: &SessionKey) {
         let visible = self.app_visible
-            && self.views.values().any(|view| {
-                view.key == *key
-                    && view.visible
-                    && self.windows.get(&view.window_id).copied().unwrap_or(true)
+            && self.readers(key).any(|view| {
+                view.visible && self.windows.get(&view.window_id).copied().unwrap_or(true)
             });
         self.with_session(cx, effects, key, |session, io| {
             session.set_visible(io, visible)
@@ -329,10 +402,7 @@ impl TimelineStore {
     }
 
     fn refresh_history_hold(&mut self, key: &SessionKey) {
-        let held = self
-            .views
-            .values()
-            .any(|view| view.key == *key && view.holds_history);
+        let held = self.readers(key).any(|view| view.holds_history);
         if let Some(session) = self.sessions.get_mut(key) {
             let version = session.version;
             session.hold_history(held);
@@ -348,15 +418,16 @@ impl TimelineStore {
         self.views.get(&view).is_some_and(|v| &v.key == key)
     }
 
-    pub fn release_view(&mut self, cx: &mut Cx, view: u64) {
-        let Some(view) = self.views.remove(&view) else {
+    pub fn release_view(&mut self, cx: &mut Cx, view_id: u64) {
+        let Some(view) = self.views.remove(&view_id) else {
             return;
         };
+        self.forget_reader(view_id, &view.key);
         self.release_unviewed(cx, &view.key);
     }
 
     fn release_unviewed(&mut self, cx: &mut Cx, key: &SessionKey) {
-        if self.views.values().any(|view| view.key == *key) {
+        if self.readers.contains_key(key) {
             self.refresh_visibility(cx, &mut Vec::new(), key);
             self.refresh_history_hold(key);
         } else {
@@ -366,13 +437,13 @@ impl TimelineStore {
 
     fn release_window(&mut self, cx: &mut Cx, window: &str) {
         self.windows.remove(window);
-        let keys: HashSet<_> = self
+        let ids: Vec<_> = self
             .views
-            .extract_if(|_, view| view.window_id == window)
-            .map(|(_, view)| view.key)
+            .iter()
+            .filter_map(|(&id, view)| (view.window_id == window).then_some(id))
             .collect();
-        for key in keys {
-            self.release_unviewed(cx, &key);
+        for id in ids {
+            self.release_view(cx, id);
         }
     }
 
@@ -442,7 +513,7 @@ impl TimelineStore {
             let Some(route) = self.requests.remove(request_id) else {
                 return true;
             };
-            if matches!(&route.pending, Pending::Action(_, replies) if replies.strong_count() == 0)
+            if matches!(&route.pending, Pending::Action { replies, .. } if replies.strong_count() == 0)
             {
                 return false;
             }
@@ -465,7 +536,7 @@ impl TimelineStore {
                         generation,
                     } => s.on_fetch(io, request_id, direction, force_replace, generation, result),
                     Pending::Subagents => return s.on_subagents(request_id, result),
-                    Pending::Action(kind, replies) => {
+                    Pending::Action { kind, replies, .. } => {
                         if let Some(replies) = replies.upgrade() {
                             s.on_action(kind, result, &replies);
                         }
@@ -478,6 +549,15 @@ impl TimelineStore {
             }
             false
         });
+    }
+
+    fn dispatch_to_readers(&mut self, cx: &mut Cx, ui: &mut UiContext) {
+        self.dispatch_batch(cx, &mut ui.effects, &mut ui.events);
+        // Suspended, buffered or foreign-observation rows did not publish.
+        for key in &self.dirty_projections {
+            self.route_readers(key, &mut ui.core_recipients);
+        }
+        self.flush_projections();
     }
 
     fn on_core_event(&mut self, cx: &mut Cx, effects: &mut Vec<UiEffect>, event: &CoreEvent) {
@@ -596,6 +676,7 @@ impl TimelineStore {
             }
         }
         if let Some(moved) = self.hidden_subagents.remove(previous) {
+            self.hidden_subagents_revision += 1;
             let parents = self.hidden_subagents.entry(next.to_owned()).or_default();
             for (parent, ids) in moved {
                 parents.entry(parent).or_default().extend(ids);
@@ -605,11 +686,17 @@ impl TimelineStore {
         for key in moved {
             let mut next_key = key.clone();
             next_key.host_id = next.to_owned();
+            if let Some(mut ids) = self.readers.remove(&key) {
+                self.readers
+                    .entry(next_key.clone())
+                    .or_default()
+                    .append(&mut ids);
+            }
             if self.sessions.contains_key(&next_key) {
                 // The canonical host already has its own observation. Retire
                 // the duplicate, not the connected reader and its in-flight page.
                 for route in self.requests.values_mut() {
-                    if route.key == key && matches!(route.pending, Pending::Action(..)) {
+                    if route.key == key && matches!(route.pending, Pending::Action { .. }) {
                         route.key = next_key.clone();
                     }
                 }
@@ -644,6 +731,10 @@ impl TimelineStore {
 pub fn handle_event(cx: &mut Cx, event: &Event, ui: &mut UiContext) {
     if let Event::Timer(timer) = event {
         with_store(|store| store.on_timer(cx, &mut ui.effects, event, timer.timer_id));
+        return;
+    }
+    if ui.targeted_core() {
+        with_store(|store| store.dispatch_to_readers(cx, ui));
         return;
     }
     super::mermaid::handle_event(cx, event);
@@ -817,7 +908,7 @@ mod queue_recovery_tests {
 
     #[test]
     fn two_windows_keep_separate_results_and_closing_one_releases_only_its_views() {
-        use super::super::session::ActionKind;
+        use makepad_widgets::TimerOwner;
         use std::rc::Rc;
         let dir = std::env::temp_dir().join(format!("psess-timeline-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
@@ -846,16 +937,32 @@ mod queue_recovery_tests {
             subagent_id: Some("child".into()),
             ..parent.clone()
         };
+        let main = TimerOwner {
+            group: 12,
+            target: 1,
+        };
+        let second = TimerOwner {
+            group: 13,
+            target: 2,
+        };
+        let sheet = TimerOwner {
+            group: 13,
+            target: 3,
+        };
         ui.window_id = "main".into();
+        cx.set_timer_owner(Some(main));
         store.ensure(&mut cx, &mut ui, &parent, 1, true);
         store.sessions.get_mut(&parent).unwrap().agent = Arc::new(json!({"title":"canonical"}));
         ui.window_id = "second".into();
+        cx.set_timer_owner(Some(second));
         store.ensure(&mut cx, &mut ui, &alias, 2, true);
+        cx.set_timer_owner(Some(sheet));
         store.ensure(&mut cx, &mut ui, &child, 3, true);
         store.ensure(&mut cx, &mut ui, &child, 4, true);
         store.release_view(&mut cx, 3);
         assert!(store.sessions.contains_key(&child));
-        let mut issue = |key: &SessionKey| {
+        let mut issue = |key: &SessionKey, owner| {
+            cx.set_timer_owner(Some(owner));
             let inbox = Rc::new(RefCell::new(Vec::new()));
             let id = store
                 .with_session(&mut cx, &mut ui.effects, key, |s, io| {
@@ -871,8 +978,9 @@ mod queue_recovery_tests {
                 .unwrap();
             (id, inbox)
         };
-        let (a, one) = issue(&parent);
-        let (b, two) = issue(&alias);
+        let (a, one) = issue(&parent, main);
+        let (b, two) = issue(&alias, second);
+        let (private, private_inbox) = issue(&alias, second);
         let response = |request_id, seq: i64| CoreEvent::Response {
             host_id: "server".into(),
             request_id,
@@ -893,6 +1001,22 @@ mod queue_recovery_tests {
         assert!(matches!(&events[..], [CoreEvent::HostEvent { .. },
             CoreEvent::Response { request_id, result: Ok(body), .. }]
             if request_id == "another-owner" && body["locations"][0]["seq"] == 3));
+        assert!(store.route_response(&private, &Ok(Value::Null), &mut ui.core_recipients));
+        assert_eq!(ui.core_recipients.roots, [second]);
+        ui.core_recipients.clear();
+        assert!(store.route_response(
+            &private,
+            &Ok(json!({"notice":{"message":"shared"}})),
+            &mut ui.core_recipients
+        ));
+        assert_eq!(ui.core_recipients.roots, [main, second]);
+        ui.core_recipients.clear();
+        drop(private_inbox);
+        assert!(store.route_response(&private, &Ok(Value::Null), &mut ui.core_recipients));
+        assert!(ui.core_recipients.roots.is_empty());
+        ui.events.push(response(private, 4));
+        store.dispatch_to_readers(&mut cx, &mut ui);
+        assert!(ui.events.is_empty());
         for (inbox, seq) in [(one, 1), (two, 2)] {
             let answers = inbox.take();
             assert_eq!(answers.len(), 1);
@@ -916,16 +1040,19 @@ mod queue_recovery_tests {
                 "item":{"type":"assistant_message","text":"child row"}}),
             ),
         ] {
-            store.on_core_event(
-                &mut cx,
-                &mut ui.effects,
-                &CoreEvent::HostEvent {
-                    host_id: "server".into(),
-                    event: json!({"type":kind,"payload":payload}),
-                },
-            );
+            ui.events.push(CoreEvent::HostEvent {
+                host_id: "server".into(),
+                event: json!({"type":kind,"payload":payload}),
+            });
+            store.dispatch_to_readers(&mut cx, &mut ui);
+            if kind == "agent_stream" {
+                assert_eq!(ui.core_recipients.roots, [main, second]);
+            } else {
+                assert_eq!(ui.core_recipients.roots, [sheet]);
+            }
+            ui.events.clear();
+            ui.core_recipients.clear();
         }
-        store.flush_projections();
         for (key, text) in [(&child, "child row"), (&parent, "parent row")] {
             let rows = &store.sessions[key].timeline;
             assert_eq!(rows.len(), 1);
@@ -938,6 +1065,8 @@ mod queue_recovery_tests {
         );
         store.release_window(&mut cx, "second");
         assert!(!store.sessions.contains_key(&child));
+        store.route_readers(&parent, &mut ui.core_recipients);
+        assert_eq!(ui.core_recipients.roots, [main]);
         assert!(store.sessions.contains_key(&parent));
         store.release_window(&mut cx, "main");
         assert!(store.sessions.is_empty());

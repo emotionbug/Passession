@@ -163,6 +163,9 @@ pub struct TimelineFold {
     pub entries: Vec<Rc<Value>>,
     spare: Option<Rc<Vec<Rc<Value>>>>,
     revised: Vec<usize>,
+    /// Side activity can leave the open text arbitrarily far behind the tail.
+    foreground: Option<usize>,
+    text_only: bool,
     text: TextSnapshots,
     leading: LeadingText,
     tools: HashMap<String, usize>,
@@ -174,6 +177,13 @@ pub struct TimelineFold {
     todo: Option<usize>,
     /// How many stored rows are folded in.
     pub consumed: usize,
+}
+
+/// Shared by all publications differing only in the indicated text slot.
+/// Identity, rather than the last batch's changes, covers readers that skip frames.
+#[derive(Default)]
+pub(super) struct TimelineShape {
+    pub text_slot: Option<usize>,
 }
 
 /// Only a fragment that saw no foreground predecessor can join a prefix.
@@ -354,6 +364,8 @@ impl TimelineFold {
 
     pub fn reset(&mut self) {
         self.entries.clear();
+        self.foreground = None;
+        self.text_only = false;
         self.release_snapshots();
         self.leading = LeadingText::None;
         self.tools.clear();
@@ -368,6 +380,7 @@ impl TimelineFold {
     /// session, catch the last released vector up to the current publication
     /// by replacing revised slots and appending new ones.
     pub(super) fn resume(&mut self, current: &mut Rc<Vec<Rc<Value>>>) {
+        self.text_only = true;
         let spare = self.spare.take();
         self.entries = if let Some(entries) = Rc::get_mut(current) {
             std::mem::take(entries)
@@ -386,6 +399,32 @@ impl TimelineFold {
             }
         };
         self.revised.clear();
+    }
+
+    pub(super) fn publish(&mut self, shape: &mut Rc<TimelineShape>) -> Rc<Vec<Rc<Value>>> {
+        if !self.text_only {
+            let text_slot = self.foreground.filter(|&i| {
+                matches!(
+                    self.entries[i]["item"]["type"].as_str(),
+                    Some("assistant_message" | "reasoning")
+                )
+            });
+            *shape = Rc::new(TimelineShape { text_slot });
+        }
+        Rc::new(std::mem::take(&mut self.entries))
+    }
+
+    fn revised_item(&mut self, index: usize) {
+        self.text_only = false;
+        self.revise(index);
+        // An overlay can replace metadata, including the side-activity flag.
+        if !out_of_band(&self.entries[index]) {
+            self.foreground = self.foreground.max(Some(index));
+        } else if self.foreground == Some(index) {
+            self.foreground = self.entries[..index]
+                .iter()
+                .rposition(|row| !out_of_band(row));
+        }
     }
 
     fn revise(&mut self, index: usize) {
@@ -413,12 +452,8 @@ impl TimelineFold {
         }
 
         let mut joined = None;
-        let foreground = prefix
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|row| !out_of_band(row));
-        if let Some(previous) = foreground {
+        if let Some(index) = prefix.foreground {
+            let previous = &mut prefix.entries[index];
             let open = matches!(
                 previous["item"]["type"].as_str(),
                 Some("assistant_message" | "reasoning")
@@ -465,6 +500,12 @@ impl TimelineFold {
             }
             retained.extend(older);
         }
+        self.text_only = false;
+        self.foreground = self
+            .foreground
+            .filter(|&i| Some(i) != joined)
+            .map(shifted)
+            .or(prefix.foreground);
         self.compaction_from = shifted(self.compaction_from);
         self.todo = self.todo.map(shifted).or(prefix.todo);
         self.leading = prefix.leading;
@@ -515,6 +556,8 @@ impl TimelineFold {
             self.entries.drain(..count);
         }
         self.release_snapshots();
+        self.foreground = self.foreground.and_then(|i| i.checked_sub(count));
+        self.text_only = false;
         self.leading = LeadingText::Replay;
         self.compaction_from = self.compaction_from.saturating_sub(count);
         self.entries.shrink_to(rows.saturating_mul(2));
@@ -541,7 +584,6 @@ impl TimelineFold {
             "tool_call" => {
                 let identity = tool_identity(get(item, "callId"), get(row, "turnId"));
                 if let Some(&index) = self.tools.get(&identity) {
-                    self.revise(index);
                     let previous = &mut self.entries[index];
                     let merged = merge_tool_call_item(get(previous, "item"), item);
                     replace_item(previous, merged);
@@ -550,6 +592,7 @@ impl TimelineFold {
                     if entry.get("turnId").is_some_and(Value::is_null) {
                         entry.remove("turnId");
                     }
+                    self.revised_item(index);
                     return;
                 }
                 self.tools.insert(identity, self.entries.len());
@@ -568,8 +611,8 @@ impl TimelineFold {
                     value_text(get(item, "id"))
                 );
                 if let Some(&index) = self.plugins.get(&identity) {
-                    self.revise(index);
                     update_item(&mut self.entries[index], row, item.clone());
+                    self.revised_item(index);
                     return;
                 }
                 self.plugins.insert(identity, self.entries.len());
@@ -623,7 +666,6 @@ impl TimelineFold {
                 };
                 if !id.is_empty() {
                     if let Some(&index) = self.users.get(id) {
-                        self.revise(index);
                         // produceUserMessage "existing": the shown row keeps its text,
                         // time, images and attachments; the echo adds identity and seq.
                         let previous = self.entries[index].clone();
@@ -645,6 +687,7 @@ impl TimelineFold {
                         };
                         merged["timestamp"] = timestamp;
                         self.entries[index] = Rc::new(merged);
+                        self.revised_item(index);
                         return;
                     }
                     self.users.insert(id.to_owned(), self.entries.len());
@@ -666,7 +709,6 @@ impl TimelineFold {
                     });
                 if let Some(offset) = pending {
                     let index = self.compaction_from + offset;
-                    self.revise(index);
                     self.compaction_from = index + 1;
                     let existing = get(&self.entries[index], "item");
                     let mut m = map(existing).clone();
@@ -684,6 +726,7 @@ impl TimelineFold {
                     };
                     m.insert("preTokens".into(), pre);
                     update_item(&mut self.entries[index], row, Value::Object(m));
+                    self.revised_item(index);
                     return;
                 }
                 self.compaction_from = self.entries.len();
@@ -703,12 +746,8 @@ impl TimelineFold {
                 // Side activity doesn't close the foreground stream. Preserve the
                 // first fragment's position and only claim its actual source ranges.
                 let side = out_of_band(row);
-                let foreground = if side {
-                    None
-                } else {
-                    self.entries.iter().rposition(|entry| !out_of_band(entry))
-                };
-                if let Some(index) = foreground
+                if !side
+                    && let Some(index) = self.foreground
                     && extends_text(&self.entries[index], row)
                 {
                     self.revise(index);
@@ -721,7 +760,7 @@ impl TimelineFold {
                     return;
                 }
                 let discard = !closes_request && chunk.trim().is_empty();
-                if !side && foreground.is_none() && matches!(self.leading, LeadingText::None) {
+                if !side && self.foreground.is_none() && matches!(self.leading, LeadingText::None) {
                     self.leading = if discard {
                         LeadingText::Replay
                     } else {
@@ -745,8 +784,12 @@ impl TimelineFold {
             }
             _ => {}
         }
-        if self.text.index.is_some() && !out_of_band(row) {
-            self.release_snapshots();
+        self.text_only = false;
+        if !out_of_band(row) {
+            self.foreground = Some(self.entries.len());
+            if self.text.index.is_some() {
+                self.release_snapshots();
+            }
         }
         if kind == "todo" {
             self.todo = Some(self.entries.len());

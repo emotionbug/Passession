@@ -12,8 +12,7 @@ use super::i18n::{t, ta};
 use super::indicator::Indicator;
 use super::json::*;
 use super::layout::{
-    RowUsage, StreamRow, TurnTiming, UsageFacts, parse_time, response_sources, side_answer,
-    usage_only,
+    Response, RowUsage, StreamRow, TurnTiming, UsageFacts, parse_time, side_answer, usage_only,
 };
 use super::markdown::{self, FindMark, MdOpts};
 use super::paint::{Draw, Look};
@@ -160,17 +159,18 @@ impl ContextInputs<'_> {
             return false;
         }
         match &item.kind {
-            RowKind::Footer { host: None, .. } => {
+            RowKind::Footer { response: None, .. } => {
                 self.is_subagent == other.is_subagent && self.footer == other.footer
             }
-            RowKind::Footer { host: Some(_), .. } => {
+            RowKind::Footer {
+                response: Some(_), ..
+            } => {
                 self.is_subagent == other.is_subagent
                     && self.can_fork_cursor == other.can_fork_cursor
                     && self.epoch == other.epoch
             }
             RowKind::Permission { .. } => self.cwd == other.cwd,
-            RowKind::Entry { rows, index, .. } => {
-                let row = &rows[*index];
+            RowKind::Entry { row, .. } => {
                 let seq = int_or(get(&row.entry, "seqStart"), i64::MIN);
                 self.cwd == other.cwd
                     && effective_find(self.find, seq) == effective_find(other.find, seq)
@@ -203,16 +203,14 @@ pub enum RowKind {
         loading: bool,
     },
     Entry {
-        rows: Rc<Vec<StreamRow>>,
-        index: usize,
+        row: StreamRow,
         previous_tasks: Option<Rc<Value>>,
         footer_below: bool,
         streaming: bool,
         gap_below: f64,
     },
     Footer {
-        rows: Rc<Vec<StreamRow>>,
-        host: Option<usize>,
+        response: Option<Response>,
         timing: Option<TurnTiming>,
     },
     Permission {
@@ -229,15 +227,17 @@ pub struct RowItem {
 }
 
 impl RowItem {
-    /// The projected row's start sequence (find, outline, reading anchor).
-    pub fn seq(&self) -> Option<i64> {
+    pub(super) fn stream_row(&self) -> Option<&StreamRow> {
         match &self.kind {
-            RowKind::Entry { rows, index, .. } => {
-                let entry = &rows[*index].entry;
-                is_int(get(entry, "seqStart")).then(|| int_of(get(entry, "seqStart")))
-            }
+            RowKind::Entry { row, .. } => Some(row),
             _ => None,
         }
+    }
+
+    /// The projected row's start sequence (find, outline, reading anchor).
+    pub fn seq(&self) -> Option<i64> {
+        let entry = &self.stream_row()?.entry;
+        is_int(get(entry, "seqStart")).then(|| int_of(get(entry, "seqStart")))
     }
 
     /// Exact rendered-input equality, independent of unrelated rows in the
@@ -261,16 +261,14 @@ impl RowItem {
             ) => ak == bk && same_value(a, b),
             (
                 RowKind::Entry {
-                    rows: a,
-                    index: ai,
+                    row: a,
                     previous_tasks: ap,
                     footer_below: af,
                     streaming: ast,
                     gap_below: ag,
                 },
                 RowKind::Entry {
-                    rows: b,
-                    index: bi,
+                    row: b,
                     previous_tasks: bp,
                     footer_below: bf,
                     streaming: bst,
@@ -285,28 +283,22 @@ impl RowItem {
                         (None, None) => true,
                         _ => false,
                     }
-                    && ((ai == bi && Rc::ptr_eq(a, b)) || same_stream_row(&a[*ai], &b[*bi]))
+                    && same_stream_row(a, b)
             }
             (
                 RowKind::Footer {
-                    rows: a,
-                    host: ah,
+                    response: a,
                     timing: at,
                 },
                 RowKind::Footer {
-                    rows: b,
-                    host: bh,
+                    response: b,
                     timing: bt,
                 },
             ) => {
                 at == bt
-                    && match (ah, bh) {
+                    && match (a, b) {
                         (None, None) => true,
-                        (Some(ah), Some(bh)) => {
-                            (ah == bh && Rc::ptr_eq(a, b))
-                                || (same_value(&a[*ah].entry, &b[*bh].entry)
-                                    && same_response(a, *ah, b, *bh))
-                        }
+                        (Some(a), Some(b)) => a.same_sources(b, same_value),
                         _ => false,
                     }
             }
@@ -344,18 +336,6 @@ fn same_stream_row(a: &StreamRow, b: &StreamRow) -> bool {
             (None, None) => true,
             _ => false,
         }
-}
-
-fn same_response(a: &[StreamRow], ah: usize, b: &[StreamRow], bh: usize) -> bool {
-    let mut a = response_sources(a, ah);
-    let mut b = response_sources(b, bh);
-    loop {
-        match (a.next(), b.next()) {
-            (Some(a), Some(b)) if same_value(a, b) => {}
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
 }
 
 fn glyph_icon(glyph: ToolGlyph) -> &'static str {
@@ -416,8 +396,8 @@ pub fn draw_row(
             }
             (48.0, None)
         }
-        RowKind::Footer { rows, host, timing } => (
-            footer(cx, d, ctx, &item.id, rows, *host, *timing, x, y, w),
+        RowKind::Footer { response, timing } => (
+            footer(cx, d, ctx, &item.id, response.as_ref(), *timing, x, y, w),
             None,
         ),
         RowKind::Permission { key, request } => {
@@ -429,14 +409,12 @@ pub fn draw_row(
             (h + 8.0, field)
         }
         RowKind::Entry {
-            rows,
-            index,
+            row,
             previous_tasks,
             footer_below,
             streaming,
             gap_below,
         } => {
-            let row = &rows[*index];
             let source = &row.entry["item"];
             let request = row.usage_facts();
             let facts_only = request.is_some() && usage_only(source);
@@ -2255,8 +2233,7 @@ fn footer(
     d: &mut Draw,
     ctx: &RowContext,
     id: &str,
-    rows: &Rc<Vec<StreamRow>>,
-    host: Option<usize>,
+    response: Option<&Response>,
     timing: Option<TurnTiming>,
     x: f64,
     y: f64,
@@ -2270,7 +2247,7 @@ fn footer(
     let top = y + 13.0;
     let slot = 24.0;
     let mut cursor = fx;
-    match host {
+    match response {
         None => {
             let f = &ctx.footer;
             if f.live && f.awaiting_work {
@@ -2354,7 +2331,7 @@ fn footer(
                 );
             }
         }
-        Some(host) => {
+        Some(response) => {
             // CompletedTurnFooter: copy, fork menu, "Worked for …".
             let copy_key = format!("copy:{id}");
             let r = rect_xywh(cursor - 4.0, top + 1.0, 22.0, 22.0);
@@ -2367,7 +2344,7 @@ fn footer(
                 if hovered { p.foreground } else { p.muted },
             );
             if !d.dry() {
-                let text = d.state.response_copy.text(rows, host);
+                let text = d.state.response_copy.text(response);
                 d.canvas.add_hit(
                     r,
                     HitTarget::Copy {
@@ -2377,7 +2354,10 @@ fn footer(
                 );
             }
             cursor += 18.0 + 8.0;
-            let entry = &rows[host].entry;
+            let entry = response
+                .sources()
+                .last()
+                .expect("completed footer has a reply");
             let can_fork = !ctx.is_subagent
                 && ((ctx.can_fork_cursor
                     && ctx.epoch.is_some()
@@ -2495,10 +2475,7 @@ pub fn paint_glyph(cx: &mut Cx2d, d: &mut Draw, glyph: ToolGlyph, r: Rect, size:
 
 /// `kind` is the badge's sheet key prefix: `tool`, `thinking` or `group`.
 pub fn sheet_header(ctx: &RowContext, item: &RowItem, kind: &str) -> Option<SheetHeader> {
-    let RowKind::Entry { rows, index, .. } = &item.kind else {
-        return None;
-    };
-    let row = rows.get(*index)?;
+    let row = item.stream_row()?;
     let entry_item = get(&row.entry, "item");
     match kind {
         "thinking" => {
@@ -2563,16 +2540,7 @@ pub fn sheet_body(
     w: f64,
     fill: f64,
 ) -> f64 {
-    let RowKind::Entry {
-        rows,
-        index,
-        streaming,
-        ..
-    } = &item.kind
-    else {
-        return 0.0;
-    };
-    let Some(row) = rows.get(*index) else {
+    let RowKind::Entry { row, streaming, .. } = &item.kind else {
         return 0.0;
     };
     let entry_item = get(&row.entry, "item");
@@ -2661,8 +2629,7 @@ mod cache_input_tests {
 
     fn entry(rows: Rc<Vec<StreamRow>>, index: usize) -> RowItem {
         item(RowKind::Entry {
-            rows,
-            index,
+            row: rows[index].clone(),
             previous_tasks: None,
             footer_below: false,
             streaming: false,
@@ -2672,8 +2639,7 @@ mod cache_input_tests {
 
     fn completed(rows: Rc<Vec<StreamRow>>, host: usize) -> RowItem {
         item(RowKind::Footer {
-            rows,
-            host: Some(host),
+            response: Some(super::super::layout::response_sources(&rows, host)),
             timing: None,
         })
     }
@@ -2849,8 +2815,7 @@ mod cache_input_tests {
         timing.as_mut().unwrap().completed_at = 30;
         assert!(!timed.same_content(&later));
         assert!(!original.same_content(&item(RowKind::Footer {
-            rows,
-            host: None,
+            response: None,
             timing: None,
         })));
     }
@@ -2964,8 +2929,7 @@ mod cache_input_tests {
         let reasoning = entry(rows.clone(), 3);
         let completed = completed(rows.clone(), 1);
         let live = item(RowKind::Footer {
-            rows,
-            host: None,
+            response: None,
             timing: None,
         });
         let permission = item(RowKind::Permission {

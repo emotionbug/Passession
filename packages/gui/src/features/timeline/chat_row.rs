@@ -1113,6 +1113,24 @@ impl ChatRow {
 }
 
 impl Widget for ChatRow {
+    fn area_events_only(&self) -> bool {
+        // Forms blur on outside presses and have their own timers; the answer
+        // field owns a nested focus/capture area. A recycled slot can also
+        // inherit hover from the stable message state rather than its widget.
+        self.form.is_none()
+            && self.answer_field.is_none()
+            && self.pressed.is_none()
+            && self.touch_uid.is_none()
+            && self.bar_drag.is_none()
+            && !self.touch_scroll.is_flinging()
+            && !self.selection_drag.is_active()
+            && !self.selection_handles.is_dragging()
+            && !self
+                .model
+                .as_ref()
+                .is_some_and(|m| m.state.borrow().hovered)
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Some(form) = &mut self.form {
             match event {
