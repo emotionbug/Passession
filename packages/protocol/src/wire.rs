@@ -324,8 +324,8 @@ fn validate_semantics(value: &Value) -> Result<(), ProtocolError> {
             if matches!(command["command"].as_str(), Some("new_tab" | "navigate"))
                 && let Some(raw) = args["url"].as_str()
             {
-                let url =
-                    url::Url::parse(raw).map_err(|_| ProtocolError::Invalid("browser URL"))?;
+                let url = psess_url::Url::parse(raw)
+                    .map_err(|_| ProtocolError::Invalid("browser URL"))?;
                 if !matches!(url.scheme(), "http" | "https") {
                     return Err(ProtocolError::Invalid("browser URL"));
                 }

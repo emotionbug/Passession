@@ -89,7 +89,9 @@ impl SetupBroker {
                 .await;
         };
         let mut setup_id = decode_id(&message["setupId"]);
-        let result = if context.request().is_none() || !context.allows_interactive_owner_management() {
+        let result = if context.request().is_none()
+            || !context.allows_interactive_owner_management()
+        {
             Err(DENIED)
         } else {
             match decode(message) {
@@ -445,7 +447,8 @@ enum Step {
     Verify {
         id: String,
         label: String,
-        url: String,
+        #[serde(deserialize_with = "verification_url")]
+        url: url::Url,
         #[serde(
             default,
             deserialize_with = "present",
@@ -578,9 +581,7 @@ impl Step {
                                 && values.insert(&option.value)
                         })
                 }
-                Self::Verify { url, code, .. } => {
-                    https(url) && code.as_deref().is_none_or(|code| text(code, 128))
-                }
+                Self::Verify { code, .. } => code.as_deref().is_none_or(|code| text(code, 128)),
                 _ => true,
             }
     }
@@ -640,19 +641,29 @@ impl Step {
     }
 }
 
-fn https(value: &str) -> bool {
-    if !text(value, 4096) || value.chars().any(|c| c.is_whitespace() || c == '\\') {
-        return false;
-    }
-    let Some(authority) = value
+// Check the raw authority before normalization, then keep the parsed URL so
+// the wire representation always uses an ASCII host, including for IDNs.
+fn verification_url<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<url::Url, D::Error> {
+    #[derive(Deserialize)]
+    struct RawUrl<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let RawUrl(value) = RawUrl::deserialize(decoder)?;
+    let invalid = || serde::de::Error::custom("Invalid provider verification URL");
+    let authority = value
         .strip_prefix("https://")
         .and_then(|rest| rest.split(['/', '?', '#']).next())
-    else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains('@')
-        && url::Url::parse(value).is_ok_and(|url| url.has_host())
+        .ok_or_else(invalid)?;
+    if !text(&value, 4096)
+        || value.chars().any(|c| c.is_whitespace() || c == '\\')
+        || authority.is_empty()
+        || authority.contains('@')
+    {
+        return Err(invalid());
+    }
+    url::Url::parse(&value)
+        .ok()
+        .filter(url::Url::has_host)
+        .ok_or_else(invalid)
 }
 
 fn text(value: &str, max: usize) -> bool {

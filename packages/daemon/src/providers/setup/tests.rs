@@ -122,6 +122,22 @@ async fn provider_setup_validates_the_line_limit_step_shapes_and_https_authority
 }
 
 #[tokio::test]
+async fn provider_setup_forwards_ascii_verification_urls_to_the_gui() {
+    let row = json!({"kind":"verify","id":"id","label":"Verify","url":"https://bücher.example/device?q=ab"});
+    let line = format!("{row}\n");
+    let step = read_step(&mut BufReader::new(line.as_bytes()), &mut Vec::new())
+        .await
+        .unwrap();
+    let wire = step.wire(true);
+    let raw = wire["url"].as_str().unwrap();
+    assert_eq!(raw, "https://xn--bcher-kva.example/device?q=ab");
+    assert_eq!(
+        psess_url::Url::parse(raw).unwrap().host_str(),
+        Some("xn--bcher-kva.example")
+    );
+}
+
+#[tokio::test]
 async fn provider_setup_drops_unrecognized_helper_metadata_without_dropping_the_step() {
     for metadata in [
         Value::Null,

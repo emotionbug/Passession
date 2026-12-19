@@ -85,6 +85,10 @@ fn decode_key(bytes: Vec<u8>) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+#[cfg(target_os = "linux")]
+#[path = "tailnet_keys_linux.rs"]
+mod secret_service;
+
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -95,21 +99,33 @@ mod backend {
     use super::*;
     use keyring_core::{Entry, Error};
 
+    pub(super) trait Credential {
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>>;
+        fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()>;
+        fn delete_credential(&self) -> keyring_core::Result<()>;
+    }
+
+    impl Credential for Entry {
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+            self.get_secret()
+        }
+
+        fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+            self.set_secret(secret)
+        }
+
+        fn delete_credential(&self) -> keyring_core::Result<()> {
+            self.delete_credential()
+        }
+    }
+
     // Construct the concrete platform store, never keyring-core's process-global
     // default store (which can be replaced with an in-memory/mock store). Each
     // store addresses the same OS item keyring 3.6's
     // `new_with_target(None, SERVICE, identity)` did, so existing keys stay readable.
-    fn credential(identity: &str) -> Result<Entry> {
-        // Secret Service items whose service/username/target attributes are
-        // SERVICE/identity/"default", created in the default collection; the
-        // store always opens a DH-encrypted session.
+    fn credential(identity: &str) -> Result<impl Credential + '_> {
         #[cfg(target_os = "linux")]
-        let entry = {
-            use keyring_core::api::CredentialStoreApi;
-            let modifiers = std::collections::HashMap::from([("target", "default")]);
-            zbus_secret_service_keyring_store::Store::new()
-                .and_then(|store| store.build(SERVICE, identity, Some(&modifiers)))
-        };
+        let entry = secret_service::Session::open(identity);
         // Generic password service/account in the user's legacy login keychain.
         #[cfg(target_os = "macos")]
         let entry = {
@@ -137,7 +153,7 @@ mod backend {
         load_credential(&credential(identity)?, has_state)
     }
 
-    fn load_credential(entry: &Entry, has_state: bool) -> Result<[u8; 32]> {
+    fn load_credential(entry: &impl Credential, has_state: bool) -> Result<[u8; 32]> {
         match entry.get_secret() {
             Ok(bytes) => decode_key(bytes),
             Err(Error::NoEntry) => {
@@ -167,7 +183,7 @@ mod backend {
         delete_credential(&credential(identity)?)
     }
 
-    fn delete_credential(entry: &Entry) -> Result<()> {
+    fn delete_credential(entry: &impl Credential) -> Result<()> {
         match entry.delete_credential() {
             Ok(()) => {}
             Err(Error::NoEntry) => return Ok(()),

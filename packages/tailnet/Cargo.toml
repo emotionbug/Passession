@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["node"]
 # GUI owners create the embedded node; SDK transports only consume its proxy.
-node = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:url", "dep:libloading", "dep:libc"]
+node = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:psess-url", "dep:libloading", "dep:libc"]
 # Lets embedders construct an unconnected `Proxy` in their tests.
 test-support = []
 
@@ -17,7 +17,7 @@ anyhow = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }
-url = { version = "2", optional = true }
+psess-url = { path = "../url", optional = true }
 zeroize = "1"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]

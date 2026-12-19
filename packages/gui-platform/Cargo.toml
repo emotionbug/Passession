@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
 sha2 = "0.11"
-url = "2"
+psess-url = { path = "../url" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 psess-browser = { path = "../browser" }
@@ -31,14 +31,11 @@ psess-client = { path = "../client" }
 psess-tailnet = { path = "../tailnet" }
 getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "process", "net"] }
-# Desktop updates and mobile push-token registration (`mobile/expo.rs`).
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 base64 = "0.23"
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 dirs = "7"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 futures-util = "0.3"
@@ -60,8 +57,6 @@ keyring-core = "1.0.1"
 # Share the loader used by Wayland and xkbcommon via dlib (<0.9).
 libloading = "0.8.9"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
-# DH-encrypted sessions. Keep the store on Tokio and call it off async workers.
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2 = "0.6"
@@ -79,7 +74,8 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-  "NSColor", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core",
+  "NSBitmapImageRep", "NSColor", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder",
+  "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSKeyValueCoding", "NSValue"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKWebView", "block2", "objc2-app-kit", "objc2-core-foundation"] }
@@ -92,6 +88,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp"] }
 webview2-com = "0.39"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 windows-collections = "0.3.2"
@@ -112,6 +109,8 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",

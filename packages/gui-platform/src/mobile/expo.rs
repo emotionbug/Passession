@@ -4,6 +4,8 @@
 
 use super::PushFailure;
 use crate::{action::PlatformError, platform::Shared};
+use psess_client::transport::http::{Bytes, Client, Method, StatusCode, header};
+use psess_url::Url;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -44,18 +46,52 @@ pub(super) async fn issue(shared: &Arc<Shared>, device_token: &str) -> Result<St
         "deviceToken": device_token,
         "projectId": PROJECT_ID,
     });
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(psess_client::transport::webpki_tls_config())
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| PlatformError::native("Could not start the Expo push client."))?;
-    let response = client
-        .post("https://exp.host/--/api/v2/push/getExpoPushToken")
-        .json(&body)
-        .send()
+    tokio::time::timeout(Duration::from_secs(30), exchange(body))
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|_| unavailable())?
+}
+
+async fn exchange(body: Value) -> Result<String, PushFailure> {
+    let client = Client::from_env(Duration::from_secs(20));
+    let mut url = Url::parse("https://exp.host/--/api/v2/push/getExpoPushToken")
+        .expect("valid Expo endpoint");
+    let mut post = Some(Bytes::from(
+        serde_json::to_vec(&body).map_err(|_| unavailable())?,
+    ));
+    let mut redirects = 0;
+    let response = loop {
+        let method = if post.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let headers = [(header::ACCEPT, "*/*")].into_iter().chain(
+            post.as_ref()
+                .map(|_| (header::CONTENT_TYPE, "application/json")),
+        );
+        let response = client
+            .send(method, &url, headers, post.clone())
+            .await
+            .map_err(|_| unavailable())?;
+        match response.status().as_u16() {
+            301..=303 => post = None,
+            307 | 308 => {}
+            _ => break response,
+        }
+        let Some(next) = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| url.join(location).ok())
+        else {
+            break response;
+        };
+        if redirects == 10 || next.scheme() != "https" {
+            return Err(unavailable());
+        }
+        redirects += 1;
+        url = next;
+    };
     let status = response.status();
     if !status.is_success() {
         // Do not expose the response body: the upstream can echo device tokens.
@@ -68,8 +104,8 @@ pub(super) async fn issue(shared: &Arc<Shared>, device_token: &str) -> Result<St
         ))
         .into());
     }
-    let text = response.text().await.map_err(|_| unavailable())?;
-    let token = serde_json::from_str::<Value>(&text)
+    let bytes = response.bytes(64 * 1024).await.map_err(|_| unavailable())?;
+    let token = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| {
             v.get("data")?
@@ -88,10 +124,10 @@ fn unavailable() -> PushFailure {
     ))
 }
 
-fn retryable_status(status: reqwest::StatusCode) -> bool {
+fn retryable_status(status: StatusCode) -> bool {
     status.is_server_error()
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
 }
 
 /// `^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$`
@@ -107,7 +143,7 @@ fn valid_token(token: &str) -> bool {
 mod tests {
     #[test]
     fn token_exchange_retries_service_failures_but_not_bad_credentials() {
-        use reqwest::StatusCode;
+        use super::StatusCode;
         assert!(super::retryable_status(StatusCode::SERVICE_UNAVAILABLE));
         assert!(super::retryable_status(StatusCode::TOO_MANY_REQUESTS));
         assert!(super::retryable_status(StatusCode::REQUEST_TIMEOUT));

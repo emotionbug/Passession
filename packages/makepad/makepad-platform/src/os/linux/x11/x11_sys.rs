@@ -340,9 +340,19 @@ extern "C" {
     pub fn XcursorImagesDestroy(images: *mut XcursorImages);
 }
 
+#[repr(C)]
+pub struct XTextProperty {
+    pub value: *mut c_uchar,
+    pub encoding: Atom,
+    pub format: c_int,
+    pub nitems: c_ulong,
+}
+
 #[link(name = "X11")]
 extern "C" {
     pub fn XOpenDisplay(arg1: *const c_char) -> *mut Display;
+    pub fn Xutf8TextPropertyToTextList(display: *mut Display, property: *const XTextProperty, list: *mut *mut *mut c_char, count: *mut c_int) -> c_int;
+    pub fn XFreeStringList(list: *mut *mut c_char);
     
     pub fn XConnectionNumber(arg1: *mut Display) -> c_int;
     

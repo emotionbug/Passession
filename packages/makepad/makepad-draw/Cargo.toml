@@ -9,6 +9,9 @@ homepage = "https://github.com/makepad/makepad/"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 
+[features]
+live-reload = ["makepad-platform/live-reload"]
+
 [dependencies.ab_glyph_rasterizer]
 version = "0.1.8"
 

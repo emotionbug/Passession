@@ -127,9 +127,7 @@ Do not track upstream releases or regenerate the tree. Backport individual fixes
 
 The source watcher is disabled when `MAKEPAD_PACKAGE_DIR` is set: staged builds have no live reload; plain `cargo run` keeps it.
 
-`zbus-secret-service-keyring-store` uses a root `[patch.crates-io]` override so the Linux Secret Service store uses the shared Tokio-only zbus without its async-io executor; see its `VENDORED.md`.
-
-Additional narrow patches share existing dependencies: `packages/terminal/vendor/portable-pty` uses the workspace's nix/winreg versions and `packages/daemon/vendor/node-semver` omits miette diagnostics without replacing its Node-compatible range parser. Each retains its license, upstream manifest and `VENDORED.md` provenance; remove a patch when upstream supports the same dependency graph.
+Narrow patches share existing dependencies: `packages/terminal/vendor/portable-pty` uses the workspace's nix/winreg versions and `packages/daemon/vendor/node-semver` omits miette diagnostics without replacing its Node-compatible range parser. Each retains its license, upstream manifest and `VENDORED.md` provenance; remove a patch when upstream supports the same dependency graph.
 
 Packages copy the `resources/` directory of every Makepad-aware crate in the `psess-gui` dependency closure, minus the reviewed `excluded` files in `packaging/resource-notices.json`. A font without a digest-bound, revision-pinned license entry fails the build; so does a Cargo dependency without license text (add a revision-pinned entry to `packaging/cargo-notice-supplements.json`, never an SPDX template) and a natively built library whose pinned source changed without a reviewed `packaging/native-notices.json` entry (see [release](release.md#distribution-requirements)).
 
@@ -177,8 +175,11 @@ or 10 Hz on Low-end. High performance leaves pacing to the display. All
 three modes paint on demand without limiting message delivery or input.
 
 Local builds do not watch source files by default. Set `PSESS_LIVE_RELOAD=1`
-when running the desktop client from source to reload Makepad live edits.
-Packaged clients do not watch source files.
+when running the desktop client from source to reload Makepad live edits. The
+client then polls its live sources every 100 ms; build with
+`--features live-reload` (`cargo run -p psess-gui --features live-reload`) to
+react to filesystem notifications instead. Packaged clients do not watch source
+files.
 
 Set `PSESS_FRAME_TRACE=1` in the native client's environment to write a one-second
 frame summary to stderr, including when the window is idle. `event_ms` excludes

@@ -215,6 +215,8 @@ impl Cx {
         });
         
         if is_stdin_loop {
+            // Studio pumps stdin, not the Xlib loop that services clipboard requests.
+            get_xlib_app_global().clipboard.disconnect();
             let mut cx = cx.borrow_mut();
             let cx = &mut *cx;
             let gl = cx.os.opengl_cx.as_ref().unwrap();

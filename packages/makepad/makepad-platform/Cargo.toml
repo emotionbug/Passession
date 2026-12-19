@@ -9,6 +9,10 @@ homepage = "https://github.com/makepad/makepad/"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 
+[features]
+# Filesystem notifications for `PSESS_LIVE_RELOAD=1`; without it, live sources are polled.
+live-reload = ["dep:notify"]
+
 [dependencies.bitflags]
 version = "2"
 
@@ -43,7 +47,7 @@ path = "../makepad-objc-sys"
 path = "../makepad-objc-sys"
 
 [target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
-notify = "9"
+notify = { version = "9", optional = true }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 rustix = { version = "1", features = ["event", "fs", "pipe"] }

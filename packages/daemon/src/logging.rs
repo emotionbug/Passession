@@ -1,14 +1,21 @@
 use anyhow::Result;
 use serde_json::{Map, Value, json};
-use std::{fmt, io::IsTerminal, sync::LazyLock};
+use std::{
+    cell::Cell,
+    fmt::{self, Write as _},
+    io::{self, IsTerminal, Write as _},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tracing::{
-    Event, Subscriber,
+    Event, Metadata, Subscriber,
     field::{Field, Visit},
+    level_filters::LevelFilter,
+    span::{Attributes, Id, Record},
 };
-use tracing_subscriber::{
-    fmt::{FmtContext, FormatEvent, FormatFields, format::Writer},
-    registry::LookupSpan,
-};
+use tracing_log::{AsLog, LogTracer};
 
 static HOSTNAME: LazyLock<std::io::Result<String>> =
     LazyLock::new(|| hostname::get().map(|name| name.to_string_lossy().into_owned()));
@@ -51,21 +58,58 @@ fn remove_credentials(value: &mut Value) {
         }
     }
 }
-struct LogFormat {
+struct Logger {
+    level: LevelFilter,
     pretty: bool,
     color: bool,
 }
-impl<S, N> FormatEvent<S, N> for LogFormat
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        _context: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
+
+impl Subscriber for Logger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        !metadata.is_span() && *metadata.level() <= self.level
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.level)
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        // Format before locking stderr, then emit the entire line in one write.
+        thread_local! {
+            static LINE: Cell<String> = const { Cell::new(String::new()) };
+        }
+        LINE.with(|line| {
+            let mut buffer = line.take();
+            if self.format_event(&mut buffer, event).is_ok() {
+                let mut stderr = io::stderr().lock();
+                if let Err(error) = stderr.write_all(buffer.as_bytes()) {
+                    let _ = writeln!(stderr, "Failed to write daemon log event: {error}");
+                }
+            }
+            buffer.clear();
+            line.set(buffer);
+        });
+    }
+
+    // Direct Span constructors bypass enabled(), even though the output
+    // formats don't need span context.
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return Id::from_u64(id);
+            }
+        }
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+impl Logger {
+    fn format_event(&self, writer: &mut String, event: &Event<'_>) -> fmt::Result {
         let metadata = event.metadata();
         let mut fields = Fields(Map::new());
         event.record(&mut fields);
@@ -123,12 +167,12 @@ pub fn initialize(log: &Value) -> Result<()> {
         .or_else(|| log["level"].as_str())
         .unwrap_or("info");
     let level = match level {
-        "trace" => tracing::level_filters::LevelFilter::TRACE,
-        "debug" => tracing::level_filters::LevelFilter::DEBUG,
-        "info" => tracing::level_filters::LevelFilter::INFO,
-        "warn" => tracing::level_filters::LevelFilter::WARN,
-        "error" => tracing::level_filters::LevelFilter::ERROR,
-        "fatal" => tracing::level_filters::LevelFilter::OFF,
+        "trace" => LevelFilter::TRACE,
+        "debug" => LevelFilter::DEBUG,
+        "info" => LevelFilter::INFO,
+        "warn" => LevelFilter::WARN,
+        "error" => LevelFilter::ERROR,
+        "fatal" => LevelFilter::OFF,
         _ => anyhow::bail!("Invalid daemon log level: {level}"),
     };
     let format = log["console"]["format"]
@@ -141,13 +185,76 @@ pub fn initialize(log: &Value) -> Result<()> {
     HOSTNAME
         .as_ref()
         .map_err(|error| anyhow::anyhow!("Cannot resolve log hostname: {error}"))?;
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_writer(std::io::stderr)
-        .event_format(LogFormat {
-            pretty: format == "pretty",
-            color: std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-        })
-        .try_init()
+    tracing::subscriber::set_global_default(Logger {
+        level,
+        pretty: format == "pretty",
+        color: io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+    })
+    .map_err(|error| anyhow::anyhow!("Cannot initialize daemon logging: {error}"))?;
+    LogTracer::init_with_filter(LevelFilter::current().as_log())
         .map_err(|error| anyhow::anyhow!("Cannot initialize daemon logging: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::{Callsite, Level, metadata::Kind};
+
+    #[test]
+    fn direct_spans_have_distinct_ids_even_when_filtered() {
+        let metadata = tracing::callsite! {
+            name: "operation", kind: Kind::SPAN, level: Level::DEBUG, fields:
+        }
+        .metadata();
+        let fields = metadata.fields().value_set_all(&[]);
+        let logger = Logger {
+            level: LevelFilter::OFF,
+            pretty: false,
+            color: false,
+        };
+        tracing::subscriber::with_default(logger, || {
+            let first = tracing::Span::new_root(metadata, &fields);
+            let second = tracing::Span::new(metadata, &fields);
+            assert_ne!(first.id().unwrap(), second.id().unwrap());
+        });
+    }
+
+    #[test]
+    fn structured_request_secrets_stay_out_of_both_formats() {
+        let metadata = tracing::callsite! {
+            name: "request", kind: Kind::EVENT, target: "daemon::api",
+            level: Level::WARN, fields: message, req, authorization
+        }
+        .metadata();
+        let request = tracing::field::display(
+            r#"{"headers":{"Sec-WebSocket-Protocol":"secret","accept":"text/plain"}}"#,
+        );
+        let values: [Option<&dyn tracing::field::Value>; 3] =
+            [Some(&"denied"), Some(&request), Some(&"secret")];
+        let fields = metadata.fields().value_set_all(&values);
+        let event = Event::new(metadata, &fields);
+        let mut logger = Logger {
+            level: LevelFilter::ERROR,
+            pretty: false,
+            color: true,
+        };
+        assert!(!logger.enabled(metadata));
+        logger.level = LevelFilter::WARN;
+        assert!(logger.enabled(metadata));
+
+        let mut line = String::new();
+        logger.format_event(&mut line, &event).unwrap();
+        assert!(!line.contains("secret"));
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["level"], 40);
+        assert_eq!(record["name"], "daemon::api");
+        assert_eq!(record["msg"], "denied");
+        assert_eq!(record["req"]["headers"], json!({"accept": "text/plain"}));
+
+        logger.pretty = true;
+        line.clear();
+        logger.format_event(&mut line, &event).unwrap();
+        assert!(line.contains("\x1b[33mWARN\x1b[0m (daemon::api): denied"));
+        assert!(!line.contains("secret"));
+    }
 }

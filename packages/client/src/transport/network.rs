@@ -1,10 +1,18 @@
 //! Shared HTTP/WebSocket streams. Only normal routes may use operating-system DNS.
 use anyhow::{Result, anyhow, ensure};
+use futures_util::future::{Either, select};
 use psess_tailnet::Proxy;
-use std::sync::{Arc, LazyLock};
+use psess_url::Url;
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
+    net::{TcpStream, lookup_host},
+    time::{Instant, timeout},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -64,7 +72,7 @@ async fn connect_websocket_with_tls(
     connect_async_tls_with_config(request, config, false, Some(connector)).await
 }
 
-pub(super) async fn connect(url: &url::Url, proxy: Option<&Proxy>) -> Result<Box<dyn Stream>> {
+fn address(url: &Url) -> Result<(&str, u16)> {
     let host = url
         .host_str()
         .ok_or_else(|| anyhow!("Missing network hostname"))?;
@@ -72,6 +80,11 @@ pub(super) async fn connect(url: &url::Url, proxy: Option<&Proxy>) -> Result<Box
     let port = url
         .port_or_known_default()
         .ok_or_else(|| anyhow!("Missing network port"))?;
+    Ok((host, port))
+}
+
+pub(super) async fn connect(url: &Url, proxy: Option<&Proxy>) -> Result<Box<dyn Stream>> {
+    let (host, port) = address(url)?;
     let tcp = match proxy {
         Some(proxy) => {
             ensure!(proxy.is_valid(), "Embedded Tailscale route expired");
@@ -90,7 +103,65 @@ pub(super) async fn connect(url: &url::Url, proxy: Option<&Proxy>) -> Result<Box
     finish(url, tcp).await
 }
 
-async fn finish(url: &url::Url, tcp: TcpStream) -> Result<Box<dyn Stream>> {
+pub(super) async fn connect_http(url: &Url, deadline: Instant) -> Result<Box<dyn Stream>> {
+    let addresses = lookup_host(address(url)?).await?;
+    let tcp = race_addresses(addresses, deadline, TcpStream::connect).await?;
+    tcp.set_nodelay(true)?;
+    finish(url, tcp).await
+}
+
+async fn race_addresses<T, F: Future<Output = io::Result<T>>>(
+    addresses: impl Iterator<Item = SocketAddr>,
+    deadline: Instant,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut addresses = addresses.peekable();
+    let first = addresses
+        .next()
+        .ok_or_else(|| io::Error::other("No addresses for hostname"))?;
+    if addresses.peek().is_none() {
+        return connect(first).await;
+    }
+    let (preferred, fallback): (Vec<_>, Vec<_>) = std::iter::once(first)
+        .chain(addresses)
+        .partition(|addr| addr.is_ipv4() == first.is_ipv4());
+
+    // Recalculate after each attempt so fast failures leave more time for later addresses.
+    let connect = &connect;
+    let family = |mut addresses: std::vec::IntoIter<SocketAddr>| async move {
+        loop {
+            let share = deadline.saturating_duration_since(Instant::now()) / addresses.len() as u32;
+            let attempt = connect(addresses.next().unwrap());
+            let result = match timeout(share, attempt).await {
+                Ok(result) => result,
+                Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            };
+            if result.is_ok() || addresses.len() == 0 {
+                return result;
+            }
+        }
+    };
+
+    let preferred = family(preferred.into_iter());
+    if fallback.is_empty() {
+        return preferred.await;
+    }
+    let fallback = family(fallback.into_iter());
+    tokio::pin!(preferred, fallback);
+    // Start the other family after 300 ms, or immediately if the preferred family failed.
+    let (result, remaining) = match timeout(Duration::from_millis(300), &mut preferred).await {
+        Ok(result) => (result, fallback),
+        Err(_) => match select(preferred, fallback).await {
+            Either::Left(pair) | Either::Right(pair) => pair,
+        },
+    };
+    match result {
+        Ok(stream) => Ok(stream),
+        Err(_) => remaining.await,
+    }
+}
+
+pub(super) async fn finish(url: &Url, stream: impl Stream + 'static) -> Result<Box<dyn Stream>> {
     let host = url
         .host_str()
         .ok_or_else(|| anyhow!("Missing TLS hostname"))?
@@ -99,7 +170,7 @@ async fn finish(url: &url::Url, tcp: TcpStream) -> Result<Box<dyn Stream>> {
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| anyhow!("Invalid TLS server name"))?;
         let tls = TlsConnector::from(TLS_CONFIG.clone())
-            .connect(name, tcp)
+            .connect(name, stream)
             .await?;
         Ok(Box::new(tls))
     } else {
@@ -107,7 +178,7 @@ async fn finish(url: &url::Url, tcp: TcpStream) -> Result<Box<dyn Stream>> {
             matches!(url.scheme(), "http" | "ws"),
             "Unsupported network URL scheme"
         );
-        Ok(Box::new(tcp))
+        Ok(Box::new(stream))
     }
 }
 
@@ -115,7 +186,6 @@ async fn finish(url: &url::Url, tcp: TcpStream) -> Result<Box<dyn Stream>> {
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_rustls::{
         LazyConfigAcceptor, TlsAcceptor,
@@ -132,6 +202,52 @@ mod tests {
             handshake::server::{Request, Response as ServerResponse},
         },
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_address_leaves_time_for_same_and_other_family() {
+        let stalled: SocketAddr = "[::1]:1234".parse().unwrap();
+        for (next, delay) in [
+            ("127.0.0.1:1234", Duration::from_millis(300)),
+            ("[::2]:1234", Duration::from_secs(5)),
+        ] {
+            let next = next.parse().unwrap();
+            let start = Instant::now();
+            let result = race_addresses(
+                [stalled, next].into_iter(),
+                start + Duration::from_secs(10),
+                |addr| async move {
+                    if addr == stalled {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, next);
+            assert_eq!(start.elapsed(), delay);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_fallback_does_not_cancel_preferred_address() {
+        let preferred: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let fallback = "[::1]:1234".parse().unwrap();
+        let result = race_addresses(
+            [preferred, fallback].into_iter(),
+            Instant::now() + Duration::from_secs(2),
+            |addr| async move {
+                if addr == fallback {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(addr)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, preferred);
+    }
 
     // Test-only self-signed certificates. The DNS certificate deliberately
     // excludes the loopback IP so the hostname mismatch exercises verification.
@@ -266,7 +382,7 @@ mod tests {
             assert!(hello.into_stream(Arc::new(config)).await.is_err());
         });
         let stream = TcpStream::connect(endpoint).await.unwrap();
-        let url = url::Url::parse("wss://daemon.example.invalid/ws").unwrap();
+        let url = Url::parse("wss://daemon.example.invalid/ws").unwrap();
         assert!(finish(&url, stream).await.is_err());
         peer.await.unwrap();
     }

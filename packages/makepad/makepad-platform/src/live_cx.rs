@@ -29,11 +29,11 @@ use {
 // The UI context owns the sender. Dropping it also stops a sleeping source reader.
 struct DiskLiveWatch {
     _keep_alive: std::sync::mpsc::SyncSender<()>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+    #[cfg(all(feature = "live-reload", any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+#[cfg(all(feature = "live-reload", any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 fn watch_sources<'a>(
     paths: impl Iterator<Item = &'a str>,
     wake: std::sync::mpsc::SyncSender<()>,
@@ -248,7 +248,7 @@ impl Cx {
         let (wake, changes) = std::sync::mpsc::sync_channel(1);
         let interval = std::time::Duration::from_millis(milis);
         let rescan = interval;
-        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+        #[cfg(all(feature = "live-reload", any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
         let (watcher, rescan) = match watch_sources(file_list.iter().map(|f| f.0.as_str()), wake.clone()) {
             // Reconcile missed events on network filesystems and replaced source directories.
             Ok(watcher) => (Some(watcher), std::time::Duration::from_secs(30)),
@@ -259,7 +259,7 @@ impl Cx {
         };
         self.set_global(DiskLiveWatch {
             _keep_alive: wake,
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+            #[cfg(all(feature = "live-reload", any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
             _watcher: watcher,
         });
 

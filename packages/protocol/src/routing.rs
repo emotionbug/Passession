@@ -1,8 +1,8 @@
 //! Transport-independent endpoint identities and direct connection URIs.
 use crate::ProtocolError;
+use psess_url::{Url, form_urlencoded::append_pair};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use url::Url;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPort {
@@ -155,11 +155,15 @@ pub fn serialize_connection_uri(
 ) -> Result<String, ProtocolError> {
     let mut url = Url::parse(&format!("tcp://{}", parts.endpoint.authority()))
         .map_err(|_| ProtocolError::Endpoint)?;
+    let mut query = String::new();
     if parts.use_tls {
-        url.query_pairs_mut().append_pair("ssl", "true");
+        append_pair(&mut query, "ssl", "true");
     }
     if include_password && let Some(password) = &parts.password {
-        url.query_pairs_mut().append_pair("password", password);
+        append_pair(&mut query, "password", password);
+    }
+    if !query.is_empty() {
+        url.set_query(Some(&query));
     }
     Ok(url.into())
 }

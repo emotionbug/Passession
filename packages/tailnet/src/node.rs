@@ -101,7 +101,7 @@ impl Config {
             "Tailscale hostname must be a DNS label (letters, numbers and interior hyphens, at most 63 characters)"
         );
         if let Some(raw) = self.control_url.as_deref().filter(|s| !s.is_empty()) {
-            let url = url::Url::parse(raw).context("invalid Tailscale control URL")?;
+            let url = psess_url::Url::parse(raw).context("invalid Tailscale control URL")?;
             ensure!(
                 url.username().is_empty()
                     && url.password().is_none()
@@ -111,8 +111,8 @@ impl Config {
                 "control URL cannot contain credentials, query or fragment"
             );
             let loopback = match url.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(psess_url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(psess_url::Host::Ipv6(ip)) => ip.is_loopback(),
                 _ => false,
             };
             ensure!(
@@ -400,12 +400,12 @@ impl Manager {
             !node.cancelled.is_cancelled(),
             "Tailscale login was cancelled"
         );
-        let parsed = url::Url::parse(&url).context("invalid authentication URL")?;
+        let parsed = psess_url::Url::parse(&url).context("invalid authentication URL")?;
         let local_control = node
             .config
             .control_url
             .as_deref()
-            .and_then(|s| url::Url::parse(s).ok());
+            .and_then(|s| psess_url::Url::parse(s).ok());
         let allowed_http = parsed.scheme() == "http"
             && local_control.as_ref().is_some_and(|control| {
                 control.scheme() == "http"

@@ -2,6 +2,7 @@
 members = [
     "packages/daemon",
     "packages/protocol",
+    "packages/url",
     "packages/client",
     "packages/plugin",
     "packages/tailnet",
@@ -15,7 +16,7 @@ members = [
     "packages/browser",
     "packages/gui-web",
 ]
-exclude = ["packages/makepad", "packages/gui-platform/vendor", "packages/gui/vendor", "packages/terminal/vendor", "packages/daemon/vendor", "packages/highlight/vendor"]
+exclude = ["packages/makepad", "packages/gui/vendor", "packages/terminal/vendor", "packages/daemon/vendor", "packages/highlight/vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -87,8 +88,6 @@ incremental = true
 debug = 1
 
 [patch.crates-io]
-# Keep the Secret Service store on the existing Tokio runtime.
-zbus-secret-service-keyring-store = { path = "packages/gui-platform/vendor/zbus-secret-service-keyring-store" }
 # libghostty-vt-sys build-script patch: packages/terminal/vendor/VENDORED.md.
 libghostty-vt-sys = { path = "packages/terminal/vendor/libghostty-vt-sys" }
 # Share the workspace nix/winreg: packages/terminal/vendor/portable-pty/VENDORED.md.

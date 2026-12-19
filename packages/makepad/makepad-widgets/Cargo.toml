@@ -9,6 +9,9 @@ homepage = "https://github.com/makepad/makepad/"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 
+[features]
+live-reload = ["makepad-draw/live-reload"]
+
 [dependencies.makepad-derive-widget]
 path = "../makepad-derive-widget"
 

@@ -3,7 +3,8 @@ use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::ensure;
 use psess_protocol::routing::parse_direct_websocket_url;
-use url::Url;
+#[cfg(not(target_arch = "wasm32"))]
+use psess_url::Url;
 
 #[derive(Clone)]
 pub enum Endpoint {
@@ -168,23 +169,12 @@ impl Target {
     }
     fn websocket(input: &str) -> Result<Self> {
         let mut url = parse_direct_websocket_url(input)?;
-        let password = query(&url, "password");
-        if password.is_some() {
-            let pairs: Vec<_> = url
-                .query_pairs()
-                .filter(|(k, _)| k != "password")
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            url.set_query(None);
-            if !pairs.is_empty() {
-                url.query_pairs_mut().extend_pairs(pairs);
-            }
-        }
+        let password = url.take_query_param("password");
         if url.path() == "/" {
             url.set_path("/ws");
         }
         Ok(Self {
-            description: url.origin().ascii_serialization(),
+            description: url.origin_ascii(),
             endpoint: Endpoint::Socket {
                 url: url.into(),
                 ipc: None,
@@ -199,6 +189,7 @@ fn is_websocket(input: &str) -> bool {
         scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
     })
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn query(url: &Url, key: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k == key)

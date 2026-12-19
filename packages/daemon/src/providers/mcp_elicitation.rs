@@ -6,7 +6,7 @@ use std::collections::HashSet;
 #[derive(Debug)]
 pub(super) enum Elicitation {
     Form(Form),
-    Url(url::Url),
+    Url(psess_url::Url),
 }
 
 #[derive(Debug)]

@@ -545,7 +545,7 @@ impl ConnectionSheet {
                     format!("ssh://{raw}")
                 };
                 let invalid = || tr("hostConnection.remoteSsh.errors.invalidTarget");
-                let uri = url::Url::parse(&text).map_err(|_| invalid())?;
+                let uri = psess_url::Url::parse(&text).map_err(|_| invalid())?;
                 let host = uri.host_str().unwrap_or("");
                 if uri.scheme() != "ssh"
                     || host.is_empty()
@@ -598,7 +598,7 @@ impl ConnectionSheet {
             } else {
                 format!("tcp://{input}")
             };
-            if let Ok(uri) = url::Url::parse(&text)
+            if let Ok(uri) = psess_url::Url::parse(&text)
                 && matches!(uri.scheme(), "tcp" | "ws" | "wss")
                 && uri.host_str().is_some_and(|h| !h.is_empty())
             {
@@ -622,23 +622,13 @@ impl ConnectionSheet {
     }
 
     fn without_password(endpoint: &str) -> String {
-        let Ok(mut uri) = url::Url::parse(endpoint) else {
+        let Ok(mut uri) = psess_url::Url::parse(endpoint) else {
             return endpoint.to_string();
         };
-        if !uri.query_pairs().any(|(k, _)| k == "password") {
+        if uri.take_query_param("password").is_none() {
             return endpoint.to_string();
         }
-        let rest: Vec<(String, String)> = uri
-            .query_pairs()
-            .filter(|(k, _)| k != "password")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        if rest.is_empty() {
-            uri.set_query(None);
-        } else {
-            uri.query_pairs_mut().clear().extend_pairs(rest);
-        }
-        uri.to_string()
+        uri.into()
     }
 
     /// iOS asks for Local Network access on the first connection to a host on the LAN; once
@@ -658,15 +648,15 @@ impl ConnectionSheet {
         ]
         .iter()
         .any(|w| lower.contains(w));
-        let public = match url::Url::parse(endpoint)
+        let public = match psess_url::Url::parse(endpoint)
             .ok()
             .as_ref()
-            .and_then(url::Url::host)
+            .and_then(psess_url::Url::host)
         {
-            Some(url::Host::Ipv4(ip)) => {
+            Some(psess_url::Host::Ipv4(ip)) => {
                 !(ip.is_private() || ip.is_link_local() || ip.is_loopback())
             }
-            Some(url::Host::Ipv6(ip)) => {
+            Some(psess_url::Host::Ipv6(ip)) => {
                 !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
             }
             _ => false,
@@ -773,7 +763,7 @@ impl ConnectionSheet {
         };
         if self.embedded_tailnet {
             let supported = self.method == "direct"
-                && url::Url::parse(&endpoint).is_ok_and(|url| {
+                && psess_url::Url::parse(&endpoint).is_ok_and(|url| {
                     matches!(url.scheme(), "ws" | "wss") && url.host_str().is_some()
                 });
             if !supported {

@@ -27,7 +27,7 @@ pub(crate) fn uses_tailnet(config: &Value) -> bool {
 /// Classifies an auxiliary resource against the host's normalized WebSocket authority.
 /// This is the daemon-credential boundary; a tailnet hostname may use other HTTP ports.
 pub(crate) fn http_route(config: &Value, resource: &str) -> Result<(bool, bool), CoreError> {
-    let resource = url::Url::parse(resource).map_err(|_| invalid())?;
+    let resource = psess_url::Url::parse(resource).map_err(|_| invalid())?;
     if !matches!(resource.scheme(), "http" | "https")
         || !resource.username().is_empty()
         || resource.password().is_some()
@@ -44,7 +44,7 @@ pub(crate) fn http_route(config: &Value, resource: &str) -> Result<(bool, bool),
     let Endpoint::Socket { url, ipc: None } = resolved.target.endpoint else {
         return Ok((false, false));
     };
-    let endpoint = url::Url::parse(&url).map_err(|_| invalid())?;
+    let endpoint = psess_url::Url::parse(&url).map_err(|_| invalid())?;
     let same_host = endpoint.host_str() == resource.host_str();
     let same = same_host
         && endpoint.port_or_known_default() == resource.port_or_known_default()
@@ -105,17 +105,13 @@ pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn websocket_endpoint(page: &str) -> Result<String, CoreError> {
-    let page = url::Url::parse(page).map_err(|_| invalid())?;
+    let page = psess_url::Url::parse(page).map_err(|_| invalid())?;
     let scheme = match page.scheme() {
         "http" => "ws",
         "https" => "wss",
         _ => return Err(invalid()),
     };
-    let mut endpoint =
-        url::Url::parse(&page.origin().ascii_serialization()).map_err(|_| invalid())?;
-    endpoint.set_scheme(scheme).map_err(|_| invalid())?;
-    endpoint.set_path("/ws");
-    Ok(endpoint.into())
+    Ok(format!("{scheme}://{}/ws", page.host_port()))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -185,7 +181,7 @@ pub(crate) fn socket_identity(endpoint: &str) -> Option<String> {
             Some(format!("{scheme}:{}", expand_home(path)))
         }
         Endpoint::Socket { url, ipc: None } => {
-            let url = url::Url::parse(url).ok()?;
+            let url = psess_url::Url::parse(url).ok()?;
             let host = url.host_str()?;
             let host = if matches!(
                 host,
@@ -285,7 +281,7 @@ pub fn inspect_host_config(config: &Value) -> Result<HostConfigInfo, CoreError> 
             (scheme.to_owned(), path.clone(), None)
         }
         Endpoint::Socket { url, ipc: None } => {
-            let url = url::Url::parse(url).map_err(|_| invalid())?;
+            let url = psess_url::Url::parse(url).map_err(|_| invalid())?;
             (
                 url.scheme().to_owned(),
                 url.host_str().unwrap_or_default().to_owned(),

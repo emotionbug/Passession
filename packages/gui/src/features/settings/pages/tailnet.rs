@@ -52,13 +52,13 @@ fn busy(s: &Settings, value: &Value) -> bool {
 }
 
 fn allowed_web_url(raw: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw) else {
+    let Ok(url) = psess_url::Url::parse(raw) else {
         return false;
     };
     let loopback = match url.host() {
-        Some(url::Host::Domain(_)) => false,
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(psess_url::Host::Domain(_)) => false,
+        Some(psess_url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(psess_url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => return false,
     };
     url.username().is_empty()
@@ -70,13 +70,13 @@ fn allowed_auth_url(raw: &str, control: &str) -> bool {
     if !allowed_web_url(raw) {
         return false;
     }
-    let Ok(url) = url::Url::parse(raw) else {
+    let Ok(url) = psess_url::Url::parse(raw) else {
         return false;
     };
     url.scheme() == "https"
         || (allowed_web_url(control)
-            && url::Url::parse(control).is_ok_and(|control| {
-                control.scheme() == "http" && control.origin() == url.origin()
+            && psess_url::Url::parse(control).is_ok_and(|control| {
+                control.scheme() == "http" && control.host_port() == url.host_port()
             }))
 }
 
@@ -94,7 +94,7 @@ fn validate_config(hostname: &str, control: &str) -> Result<(), ReqError> {
     }
     if !control.is_empty() {
         let valid = allowed_web_url(control)
-            && url::Url::parse(control)
+            && psess_url::Url::parse(control)
                 .is_ok_and(|url| url.query().is_none() && url.fragment().is_none());
         if !valid {
             return Err(ReqError::msg(t("tailnet.invalidControl")));

@@ -5,6 +5,10 @@
 //! `daemon_admin::update_operation`; the selection here is not a second journal.
 mod ensure;
 pub(crate) use ensure::{ensure_daemon, registered_owner};
+#[cfg(windows)]
+mod windows_process;
+#[cfg(windows)]
+use windows_process::{occupied_entries, process_facts};
 
 use super::{
     DaemonInstance, StopOptions, error, identity, lock, read_daemon_instance, same_daemon_instance,
@@ -219,6 +223,17 @@ struct ProcessFacts {
     cwd: Option<PathBuf>,
 }
 
+fn environment_pairs(entries: &[std::ffi::OsString]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (key, value) = entry.to_str()?.split_once('=')?;
+            (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
 fn process_facts(pid: u32, with_environment: bool) -> Result<Option<ProcessFacts>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
     let target = [sysinfo::Pid::from_u32(pid)];
@@ -242,20 +257,11 @@ fn process_facts(pid: u32, with_environment: bool) -> Result<Option<ProcessFacts
                 .context("Process arguments are not UTF-8")
         })
         .collect::<Result<Vec<_>>>()?;
-    let environ = process
-        .environ()
-        .iter()
-        .filter_map(|entry| {
-            let entry = entry.to_str()?;
-            let (key, value) = entry.split_once('=')?;
-            (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
-        })
-        .collect();
     Ok(Some(ProcessFacts {
         parent: process.parent().map(|pid| pid.as_u32()),
         session: process.session_id().map(|pid| pid.as_u32()),
         cmd,
-        environ,
+        environ: environment_pairs(process.environ()),
         cwd: process.cwd().map(Path::to_owned),
     }))
 }
@@ -283,20 +289,27 @@ pub(crate) async fn direct_access_overrides(
                         && identity::verified(&instance)?)
                 };
                 ensure!(verified()?, "Cannot verify the local daemon supervisor");
-                use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
-                let pid = sysinfo::Pid::from_u32(instance.pid);
+                #[cfg(windows)]
+                let environment = windows_process::supervisor_environment(instance.pid)?;
+                #[cfg(not(windows))]
                 let mut system = sysinfo::System::new()?;
-                system.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&[pid]),
-                    true,
-                    ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
-                );
-                let process = system
-                    .process(pid)
-                    .context("Daemon supervisor is unavailable")?;
+                #[cfg(not(windows))]
+                let environment = {
+                    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+                    let pid = sysinfo::Pid::from_u32(instance.pid);
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[pid]),
+                        true,
+                        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+                    );
+                    system
+                        .process(pid)
+                        .context("Daemon supervisor is unavailable")?
+                        .environ()
+                };
                 ensure!(verified()?, "Daemon supervisor changed during inspection");
                 let env = |key| {
-                    process.environ().iter().find_map(|entry| {
+                    environment.iter().find_map(|entry| {
                         let (name, value) = entry.to_str()?.split_once('=')?;
                         (name == key).then_some(value)
                     })
@@ -356,7 +369,14 @@ fn image_path(pid: u32) -> Result<PathBuf> {
         }
         Ok(path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows_process::image_path(pid)
+            .with_context(|| format!("Cannot inspect process {pid} image"))?
+            .canonicalize()
+            .map_err(Into::into)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
         let target = [sysinfo::Pid::from_u32(pid)];
@@ -1540,7 +1560,19 @@ fn sync_directory(path: &Path) -> Result<()> {
 /// Maps a path inside the installation store to its top-level entry
 /// (`<root>/<area>/<name>`), the unit cleanup removes or keeps.
 fn owned_entry(root: &Path, path: &Path) -> Option<PathBuf> {
-    let mut parts = path.strip_prefix(root).ok()?.components();
+    let relative = path.strip_prefix(root).ok();
+    // canonicalize() returns verbatim paths. Process image names and working
+    // directories can name the same installation using ordinary Win32 paths.
+    #[cfg(windows)]
+    let relative = relative.or_else(|| {
+        let plain = root.to_str()?.strip_prefix(r"\\?\")?;
+        if let Some(unc) = plain.strip_prefix(r"UNC\") {
+            path.strip_prefix(format!(r"\\{unc}")).ok()
+        } else {
+            path.strip_prefix(plain).ok()
+        }
+    });
+    let mut parts = relative?.components();
     match (parts.next()?, parts.next()?) {
         (std::path::Component::Normal(area), std::path::Component::Normal(name)) => {
             Some(root.join(area).join(name))
@@ -1551,6 +1583,7 @@ fn owned_entry(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// Store entries some process still executes from or runs in. Only process
 /// image and working-directory paths are read; no user data is inspected.
+#[cfg(not(windows))]
 fn occupied_entries(root: &Path) -> Result<Vec<PathBuf>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
     let mut system = sysinfo::System::new()?;

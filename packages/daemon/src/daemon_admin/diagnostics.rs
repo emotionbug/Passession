@@ -76,6 +76,108 @@ pub(super) fn workspace_section(
     section("Workspaces", rows)
 }
 
+struct NativeMetrics {
+    rss: u64,
+    virtual_memory: u64,
+    os: String,
+    cores: usize,
+    load: Option<[f64; 3]>,
+    available: u64,
+    total: u64,
+}
+
+#[cfg(not(windows))]
+fn native_metrics() -> Result<NativeMetrics> {
+    let system = sysinfo::System::new_all()?;
+    let process = system
+        .process(sysinfo::Pid::from_u32(std::process::id()))
+        .context("Current process metrics unavailable")?;
+    Ok(NativeMetrics {
+        rss: process.memory(),
+        virtual_memory: process.virtual_memory(),
+        os: sysinfo::System::long_os_version().unwrap_or_else(|_| "unknown".into()),
+        cores: system.cpus().len(),
+        load: sysinfo::System::load_average()
+            .ok()
+            .map(|v| [v.one, v.five, v.fifteen]),
+        available: system.available_memory(),
+        total: system.total_memory(),
+    })
+}
+
+#[cfg(windows)]
+fn windows_version() -> Option<String> {
+    use windows_sys::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+        core::{PCWSTR, w},
+    };
+
+    fn value(name: PCWSTR) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut size = size_of_val(&buffer) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+                name,
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        (status == 0)
+            .then(|| String::from_utf16_lossy(&buffer[..(size as usize / 2).saturating_sub(1)]))
+    }
+
+    // Windows 11 can still report "Windows 10" in ProductName.
+    let product = value(w!("ProductName"))?;
+    let build = value(w!("CurrentBuildNumber")).and_then(|n| n.parse::<u32>().ok());
+    Some(if build.is_some_and(|n| n >= 22000) {
+        product.replace("Windows 10 ", "Windows 11 ")
+    } else {
+        product
+    })
+}
+
+#[cfg(windows)]
+fn native_metrics() -> Result<NativeMetrics> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO},
+        Threading::GetCurrentProcess,
+    };
+
+    let mut process = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let mut system = SYSTEM_INFO::default();
+    unsafe {
+        if GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut process).cast(), process.cb) == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Current process metrics unavailable");
+        }
+        if GlobalMemoryStatusEx(&mut memory) == 0 {
+            return Err(std::io::Error::last_os_error()).context("System memory unavailable");
+        }
+        GetSystemInfo(&mut system);
+    }
+    Ok(NativeMetrics {
+        rss: process.WorkingSetSize as u64,
+        virtual_memory: process.PrivateUsage as u64,
+        os: windows_version().unwrap_or_else(|| "unknown".into()),
+        cores: system.dwNumberOfProcessors as usize,
+        load: None,
+        available: memory.ullAvailPhys,
+        total: memory.ullTotalPhys,
+    })
+}
+
 pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     let mut sections = vec![section(
         "PSESS diagnostics",
@@ -94,10 +196,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     let home = app.home.clone();
     let executable = app.executable.clone();
     let native = tokio::task::spawn_blocking(move || {
-        let system = sysinfo::System::new_all()?;
-        let process = system
-            .process(sysinfo::Pid::from_u32(std::process::id()))
-            .context("Current process metrics unavailable")?;
+        let metrics = native_metrics()?;
         let process_section = section(
             "Daemon process",
             entries([
@@ -118,35 +217,29 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
                 ),
                 ("Uptime", format!("{}s", started.elapsed().as_secs())),
                 ("PSESS home", home.display().to_string()),
-                ("RSS", bytes(process.memory())),
-                ("Virtual memory", bytes(process.virtual_memory())),
+                ("RSS", bytes(metrics.rss)),
+                ("Virtual memory", bytes(metrics.virtual_memory)),
             ]),
         );
-        let load = sysinfo::System::load_average();
         let system_section = section(
             "System",
             entries([
-                (
-                    "OS",
-                    sysinfo::System::long_os_version().unwrap_or_else(|_| "unknown".into()),
-                ),
+                ("OS", metrics.os),
                 (
                     "Platform",
                     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
                 ),
-                ("CPU cores", system.cpus().len().to_string()),
+                ("CPU cores", metrics.cores.to_string()),
                 (
                     "Load avg",
-                    load.map(|v| format!("{:.2}, {:.2}, {:.2}", v.one, v.five, v.fifteen))
-                        .unwrap_or_else(|_| "unavailable".into()),
+                    metrics
+                        .load
+                        .map(|[one, five, fifteen]| format!("{one:.2}, {five:.2}, {fifteen:.2}"))
+                        .unwrap_or_else(|| "unavailable".into()),
                 ),
                 (
                     "Memory free",
-                    format!(
-                        "{} / {}",
-                        bytes(system.available_memory()),
-                        bytes(system.total_memory())
-                    ),
+                    format!("{} / {}", bytes(metrics.available), bytes(metrics.total)),
                 ),
             ]),
         );

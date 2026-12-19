@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// fragment. Segments are percent-decoded and trimmed; a malformed or non-UTF-8
 /// escape or a blank segment rejects the link.
 pub fn parse_agent_deep_link(link: &str) -> Option<(String, String)> {
-    let url = url::Url::parse(link.trim()).ok()?;
+    let url = psess_url::Url::parse(link.trim()).ok()?;
     if !url.scheme().eq_ignore_ascii_case("psess")
         || url.host_str() != Some("h")
         || !url.username().is_empty()

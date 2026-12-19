@@ -4,8 +4,9 @@ use super::component_store::{self, InstalledRef, Store};
 use crate::action::PlatformError;
 use base64::Engine as _;
 use chrono::{DateTime, TimeDelta, Utc};
+use psess_client::transport::http::{Client, Method, Response, StatusCode, header};
 use psess_protocol::components::{self, ComponentId, ComponentRef, ReleaseInventory};
-use reqwest::{StatusCode, header};
+use psess_url::{Url, form_urlencoded};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
@@ -17,7 +18,6 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OnceCell};
-use url::Url;
 const REPOSITORY: &str = component_store::REPOSITORY;
 const MAX_VERIFIED_RELEASES: usize = 8;
 pub(super) const RATE_LIMIT_CODE: &str = "github_rate_limited";
@@ -175,7 +175,7 @@ fn app_requirements(requirements: &BTreeMap<ComponentId, u32>) -> BTreeMap<Compo
 }
 pub(crate) struct Updater {
     version: String,
-    client: reqwest::Client,
+    client: Client,
     last_error: Mutex<Option<String>>,
     flights: Mutex<BTreeMap<(String, String), Weak<DiscoveryFlight>>>,
     cache_io: Mutex<()>,
@@ -193,13 +193,7 @@ impl Updater {
     pub fn new(version: String) -> Self {
         Self {
             version,
-            client: reqwest::Client::builder()
-                .tls_backend_preconfigured(psess_client::transport::webpki_tls_config())
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(30))
-                .user_agent("Passession-Component-Updater")
-                .build()
-                .expect("reqwest client"),
+            client: Client::from_env(Duration::from_secs(30)),
             last_error: Default::default(),
             flights: Default::default(),
             cache_io: Default::default(),
@@ -613,7 +607,7 @@ impl Updater {
     }
 
     async fn release_by_tag(&self, tag: &str) -> DiscoveryResult<Value> {
-        let encoded = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
+        let encoded = form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
         self.json(&format!(
             "https://api.github.com/repos/{REPOSITORY}/releases/tags/{encoded}"
         ))
@@ -841,7 +835,7 @@ impl Updater {
         &self,
         raw: &str,
         latest_asset: Option<&str>,
-    ) -> DiscoveryResult<(reqwest::Response, Option<String>)> {
+    ) -> DiscoveryResult<(Response, Option<String>)> {
         let mut url = Url::parse(raw).map_err(convert)?;
         let mut tag = None;
         for hop in 0..=5 {
@@ -877,28 +871,31 @@ impl Updater {
                 tag = Some(redirected_tag.into_owned());
             }
             #[cfg(test)]
-            let request_url = self
-                .test_server
-                .as_ref()
-                .map(|server| {
-                    let mut local = server.clone();
-                    local.set_path(url.path());
-                    local.set_query(url.query());
-                    local
-                })
-                .unwrap_or_else(|| url.clone());
+            let local = self.test_server.as_ref().map(|server| {
+                let mut local = server.clone();
+                local.set_path(url.path());
+                local.set_query(url.query());
+                local
+            });
+            #[cfg(test)]
+            let request_url = local.as_ref().unwrap_or(&url);
             #[cfg(not(test))]
-            let request_url = url.clone();
+            let request_url = &url;
 
             let response = tokio::time::timeout(
                 Duration::from_secs(30),
-                self.client
-                    .get(request_url)
-                    .header(
-                        header::ACCEPT,
-                        "application/vnd.github+json, application/octet-stream",
-                    )
-                    .send(),
+                self.client.send(
+                    Method::GET,
+                    request_url,
+                    [
+                        (header::USER_AGENT, "Passession-Component-Updater"),
+                        (
+                            header::ACCEPT,
+                            "application/vnd.github+json, application/octet-stream",
+                        ),
+                    ],
+                    None,
+                ),
             )
             .await
             .map_err(convert)?
@@ -930,15 +927,14 @@ impl Updater {
         metadata_bytes(response).await.map_err(Into::into)
     }
     async fn download(&self, url: &str, path: &Path, size: u64) -> Result<(), PlatformError> {
-        use futures_util::StreamExt as _;
         let mut sink = app_update::create_private_file(path, false).await?;
-        let mut stream = self.request(url, None).await?.0.bytes_stream();
+        let mut response = self.request(url, None).await?.0;
         let mut received = 0u64;
-        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(120), stream.next())
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(120), response.chunk())
             .await
             .map_err(convert)?
+            .map_err(convert)?
         {
-            let chunk = chunk.map_err(convert)?;
             received = received
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| error("Download size overflow"))?;
@@ -955,7 +951,7 @@ impl Updater {
     }
 }
 
-fn rate_limit_retry(response: &reqwest::Response) -> Option<DateTime<Utc>> {
+fn rate_limit_retry(response: &Response) -> Option<DateTime<Utc>> {
     if !matches!(
         response.status(),
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
@@ -1000,15 +996,13 @@ fn rate_limit_retry(response: &reqwest::Response) -> Option<DateTime<Utc>> {
     )
 }
 
-async fn metadata_bytes(response: reqwest::Response) -> Result<Vec<u8>, PlatformError> {
-    use futures_util::StreamExt as _;
-    let mut stream = response.bytes_stream();
+async fn metadata_bytes(mut response: Response) -> Result<Vec<u8>, PlatformError> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), response.chunk())
         .await
         .map_err(convert)?
+        .map_err(convert)?
     {
-        let chunk = chunk.map_err(convert)?;
         if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
             return Err(error("Component metadata exceeds 2 MiB"));
         }
@@ -1078,7 +1072,7 @@ fn asset_url<'a>(asset: &'a Value, tag: &str, name: &str) -> Result<&'a str, Pla
     let raw = asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| error("Missing asset URL"))?;
-    let url = url::Url::parse(raw).map_err(convert)?;
+    let url = Url::parse(raw).map_err(convert)?;
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
         || url.port_or_known_default() != Some(443)
@@ -1302,11 +1296,7 @@ mod tests {
         fn updater(&self) -> Updater {
             let mut updater = Updater::new("1.0.0".into());
             updater.test_server = Some(self.url.clone());
-            updater.client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap();
+            updater.client = Client::direct(Duration::from_secs(30));
             updater
         }
 

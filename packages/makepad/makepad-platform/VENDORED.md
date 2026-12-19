@@ -612,10 +612,12 @@ Methods returning borrowed checker/analyser structs (`analyse.rs`, `ty_check.rs`
 desktop build (`build-gui`, `dev app`, `--smoke`); upstream then spawned a
 thread that re-read every live source file every 100 ms although a bundle ships
 no sources. Local source watching is also off by default. With
-`PSESS_LIVE_RELOAD=1`, desktop `cargo run` watches source directories so
-saves by rename also reload. It batches changes at the existing edit interval,
-rescans every 30 seconds for missed notifications, and falls back to polling
-when directory watches are unavailable. Studio live edits are unchanged.
+`PSESS_LIVE_RELOAD=1`, desktop `cargo run` polls live sources at the edit
+interval. The `live-reload` Cargo feature (optional `notify` dependency) watches
+source directories instead so saves by rename also reload. It batches changes
+at the existing edit interval, rescans every 30 seconds for missed
+notifications, and falls back to polling when directory watches are
+unavailable. Studio live edits are unchanged.
 
 ## Hiding and showing one window (GuiShell)
 

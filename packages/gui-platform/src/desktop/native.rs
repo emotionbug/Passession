@@ -4,15 +4,13 @@ use super::os;
 use crate::{
     NotificationRequest,
     action::*,
-    image::{decode_png_rgba, encode_rgba_png, sniff_image_mime},
+    image::sniff_image_mime,
     platform::{Capabilities, Completion, PickFilesOptions, Shared},
 };
 use makepad_widgets::Cx;
-#[cfg(target_os = "linux")]
-use makepad_widgets::makepad_platform::os::linux::wayland::data as wayland;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 pub(crate) fn prepare_process(_cx: &mut Cx) -> anyhow::Result<()> {
@@ -238,82 +236,77 @@ pub(crate) fn share_file(
 
 // ----- clipboard -----
 
-/// arboard keeps X11 selection ownership alive only while its instance lives,
-/// so one instance is kept for the process.
-static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+#[path = "clipboard_windows.rs"]
+mod clipboard;
+#[cfg(target_os = "macos")]
+#[path = "clipboard_macos.rs"]
+mod clipboard;
+#[cfg(windows)]
+#[path = "clipboard_dib.rs"]
+mod clipboard_dib;
 
-fn with_clipboard<R>(
-    f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
-) -> Result<R, PlatformError> {
-    let mut guard = CLIPBOARD.lock().unwrap();
-    if guard.is_none() {
-        *guard = Some(
-            arboard::Clipboard::new()
-                .map_err(|e| PlatformError::native(format!("Clipboard unavailable: {e}")))?,
-        );
+#[cfg(target_os = "linux")]
+mod clipboard {
+    use crate::action::PlatformError;
+    use makepad_widgets::makepad_platform::os::linux::{
+        wayland::data as wayland, x11::clipboard as x11,
+    };
+
+    pub(super) fn copy_text(text: String) -> Result<(), PlatformError> {
+        let copy = if wayland::active() {
+            wayland::copy_text
+        } else {
+            x11::copy_text
+        };
+        copy(text).map_err(PlatformError::native)
     }
-    f(guard.as_mut().unwrap()).map_err(|e| PlatformError::native(e.to_string()))
+
+    pub(super) fn copy_png(bytes: Vec<u8>) -> Result<(), PlatformError> {
+        let copy = if wayland::active() {
+            wayland::copy_png
+        } else {
+            x11::copy_png
+        };
+        copy(bytes).map_err(PlatformError::native)
+    }
+
+    pub(super) fn read_text() -> Result<Option<String>, PlatformError> {
+        let read = if wayland::active() {
+            wayland::read_text
+        } else {
+            x11::read_text
+        };
+        read().map_err(PlatformError::native)
+    }
+
+    pub(super) fn read_png() -> Result<Option<Vec<u8>>, PlatformError> {
+        let read = if wayland::active() {
+            wayland::read_png
+        } else {
+            x11::read_png
+        };
+        read().map_err(PlatformError::native)
+    }
 }
 
 pub(crate) fn copy_text(shared: &Arc<Shared>, text: String, done: Completion) {
     shared.complete_blocking(done, move || {
-        #[cfg(target_os = "linux")]
-        if wayland::active() {
-            wayland::copy_text(text).map_err(PlatformError::native)?;
-            return Ok(PlatformValue::None);
-        }
-        with_clipboard(|c| c.set_text(text)).map(|()| PlatformValue::None)
+        clipboard::copy_text(text).map(|()| PlatformValue::None)
     });
 }
 
-fn clipboard_png() -> Result<Option<Vec<u8>>, PlatformError> {
-    #[cfg(target_os = "linux")]
-    if wayland::active() {
-        let bytes = wayland::read_png().map_err(PlatformError::native)?;
-        if bytes
-            .as_deref()
-            .is_some_and(|b| sniff_image_mime(b) != Some("image/png"))
-        {
-            return Err(PlatformError::invalid("Invalid PNG in the clipboard."));
-        }
-        return Ok(bytes);
-    }
-    let image = with_clipboard(|c| match c.get_image() {
-        Ok(image) => Ok(Some(image)),
-        Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        Err(error) => Err(error),
-    })?;
-    let Some(image) = image else {
-        return Ok(None);
-    };
-    // arboard exposes decoded pixels, not PNG bytes.
-    Ok(Some(encode_rgba_png(
-        image.width as u32,
-        image.height as u32,
-        &image.bytes,
-    )?))
-}
-
-fn clipboard_text() -> Result<Option<String>, PlatformError> {
-    #[cfg(target_os = "linux")]
-    if wayland::active() {
-        return wayland::read_text().map_err(PlatformError::native);
-    }
-    with_clipboard(|c| match c.get_text() {
-        Ok(text) => Ok(Some(text)),
-        Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        Err(error) => Err(error),
-    })
-}
-
 pub(crate) fn read_clipboard_text(shared: &Arc<Shared>, done: Completion) {
-    shared.complete_blocking(done, || clipboard_text().map(PlatformValue::Text));
+    shared.complete_blocking(done, || clipboard::read_text().map(PlatformValue::Text));
 }
 
 pub(crate) fn read_clipboard_images(shared: &Arc<Shared>, done: Completion) {
     shared.complete_blocking(done, || {
-        let bytes = clipboard_png()?
+        let bytes = clipboard::read_png()?
             .ok_or_else(|| PlatformError::new("no_image", "No image in the current clipboard."))?;
+        if sniff_image_mime(&bytes) != Some("image/png") {
+            return Err(PlatformError::invalid("Invalid PNG in the clipboard."));
+        }
         Ok(PlatformValue::ClipboardImages(vec![ClipboardImage {
             bytes: Arc::new(bytes),
             mime_type: "image/png".to_owned(),
@@ -333,20 +326,7 @@ pub(crate) fn copy_image(
                 "Only PNG images can be copied (got {mime_type})."
             )));
         }
-        #[cfg(target_os = "linux")]
-        if wayland::active() {
-            wayland::copy_png(bytes).map_err(PlatformError::native)?;
-            return Ok(PlatformValue::None);
-        }
-        let (width, height, rgba) = decode_png_rgba(&bytes)?;
-        with_clipboard(|c| {
-            c.set_image(arboard::ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: rgba.into(),
-            })
-        })
-        .map(|()| PlatformValue::None)
+        clipboard::copy_png(bytes).map(|()| PlatformValue::None)
     });
 }
 

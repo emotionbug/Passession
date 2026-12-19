@@ -1010,7 +1010,7 @@ fn normalized_local_target(host: &str) -> Option<String> {
     let target = Target::parse(host).ok()?;
     match target.endpoint {
         Endpoint::Socket { url, ipc: None } => {
-            let url = url::Url::parse(&url).ok()?;
+            let url = psess_url::Url::parse(&url).ok()?;
             let host = url.host_str()?;
             let host = if matches!(
                 host,

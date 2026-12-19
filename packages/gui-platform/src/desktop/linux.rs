@@ -89,7 +89,7 @@ impl ApplicationInterface {
                     url: Some(uri),
                     ..Default::default()
                 }
-            } else if let Some(path) = url::Url::parse(&uri)
+            } else if let Some(path) = psess_url::Url::parse(&uri)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
                 .filter(|p| p.is_dir())
@@ -1109,7 +1109,7 @@ pub(crate) fn reveal(workspace: &Path, file: Option<&Path>) -> Result<(), Platfo
     let Some(file) = file else {
         return external_command("xdg-open", vec![workspace.as_os_str().to_owned()]);
     };
-    let uri = url::Url::from_file_path(file)
+    let uri = psess_url::Url::from_file_path(file)
         .map_err(|_| PlatformError::invalid("Not an absolute path."))?
         .to_string();
     bus_wait(async move {

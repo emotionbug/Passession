@@ -191,7 +191,7 @@ impl Transfers {
     }
 }
 
-fn service(script: &Value) -> Option<(Value, url::Url)> {
+fn service(script: &Value) -> Option<(Value, psess_url::Url)> {
     let name = script["scriptName"].as_str()?;
     let terminal = script["terminalId"].as_str()?;
     let url = script["publicProxyUrl"].as_str()?;

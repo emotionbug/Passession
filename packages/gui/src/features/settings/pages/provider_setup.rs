@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use psess_gui_core::CoreHandle;
+use psess_url::Url;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::providers::{provider_entry, refresh_sheet};
 use crate::features::settings::host::HostView;
@@ -226,7 +226,7 @@ fn nonempty(v: &Value) -> Option<&str> {
 fn verify_url(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     (url.scheme() == "https"
-        && url.has_host()
+        && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none())
     .then_some(url)

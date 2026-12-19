@@ -689,6 +689,7 @@ impl XlibApp {
                 // Drain before checking the signal flags in the callback. A post racing
                 // with that callback leaves either its flag or another readable wake.
                 if wake.drain() {
+                    self.clipboard.dispatch();
                     self.do_callback(XlibEvent::Wake);
                 }
                 self.drain_xim(true);

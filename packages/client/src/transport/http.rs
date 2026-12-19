@@ -1,15 +1,20 @@
-//! Bounded auxiliary host resources.
+//! HTTP clients for normal-network requests and bounded host resources.
+#[cfg(not(target_arch = "wasm32"))]
+mod client;
+#[cfg(not(target_arch = "wasm32"))]
+mod proxy;
 use anyhow::{Result, bail, ensure};
 #[cfg(not(target_arch = "wasm32"))]
-use bytes::Bytes;
+pub use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
-use http_body_util::{BodyExt, Empty};
+pub use client::{Client, Response};
 #[cfg(not(target_arch = "wasm32"))]
-use hyper::{Request, header};
+use hyper::Request;
 #[cfg(not(target_arch = "wasm32"))]
-use hyper_util::rt::TokioIo;
+pub use hyper::{Method, StatusCode, header};
 #[cfg(not(target_arch = "wasm32"))]
 use psess_tailnet::Proxy;
+use psess_url::Url;
 use tokio_util::sync::CancellationToken;
 
 pub struct HostHttpResponse {
@@ -37,7 +42,7 @@ pub async fn get(
     #[cfg(not(target_arch = "wasm32"))] allow_redirect: bool,
     #[cfg(target_arch = "wasm32")] _allow_redirect: bool,
 ) -> Result<HttpOutcome> {
-    let url = url::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid resource URL"))?;
+    let url = Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid resource URL"))?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some()
@@ -58,7 +63,7 @@ pub async fn get(
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn native_get(
-    url: url::Url,
+    url: Url,
     proxy: Option<Proxy>,
     password: Option<&str>,
     max_bytes: usize,
@@ -67,23 +72,8 @@ async fn native_get(
 ) -> Result<HttpOutcome> {
     let work = async {
         let stream = super::network::connect(&url, proxy.as_ref()).await?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        let connection = tokio::spawn(connection);
-        struct Abort(tokio::task::AbortHandle);
-        impl Drop for Abort {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let _connection = Abort(connection.abort_handle());
-        let mut request = Request::builder()
-            .method("GET")
-            .uri(&url[url::Position::BeforePath..url::Position::AfterQuery])
-            .header(
-                header::HOST,
-                &url[url::Position::BeforeHost..url::Position::AfterPort],
-            )
+        let mut request = Request::get(url.path_and_query())
+            .header(header::HOST, url.host_port())
             .header(header::CONNECTION, "close");
         if let Some(password) = password {
             ensure!(
@@ -92,9 +82,7 @@ async fn native_get(
             );
             request = request.header(header::AUTHORIZATION, format!("Bearer {password}"));
         }
-        let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
-            .await?;
+        let response = client::exchange(stream, request.body(Bytes::new())?).await?;
         if allow_redirect && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .headers()
@@ -105,40 +93,20 @@ async fn native_get(
             let next = url
                 .join(location)
                 .map_err(|_| anyhow::anyhow!("Invalid resource redirect"))?;
-            return Ok(HttpOutcome::Redirect(next.to_string()));
+            return Ok(HttpOutcome::Redirect(next.into()));
         }
         ensure!(
             response.status().is_success(),
             "Resource returned HTTP {}; redirects are not followed",
             response.status().as_u16()
         );
-        let declared = response
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok());
-        ensure!(
-            declared.is_none_or(|size| size <= max_bytes),
-            "Resource exceeds the byte limit"
-        );
         let content_type = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let mut body = response.into_body();
-        let mut bytes = Vec::with_capacity(declared.unwrap_or(0));
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame?.into_data() {
-                ensure!(
-                    data.len() <= max_bytes.saturating_sub(bytes.len()),
-                    "Resource exceeds the byte limit"
-                );
-                bytes.extend_from_slice(&data);
-            }
-        }
         Ok(HttpOutcome::Body(HostHttpResponse {
-            bytes,
+            bytes: response.bytes(max_bytes).await?,
             content_type,
         }))
     };
@@ -151,7 +119,7 @@ async fn native_get(
 
 #[cfg(target_arch = "wasm32")]
 async fn browser_get(
-    url: &url::Url,
+    url: &Url,
     password: Option<&str>,
     max_bytes: usize,
     cancel: CancellationToken,

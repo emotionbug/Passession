@@ -58,8 +58,8 @@ impl Settings {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) if value.trim().is_empty() => None,
             Some(Value::String(value)) => {
-                let url =
-                    url::Url::parse(value.trim()).map_err(|_| invalid("Invalid control URL"))?;
+                let url = psess_url::Url::parse(value.trim())
+                    .map_err(|_| invalid("Invalid control URL"))?;
                 let loopback = url.host_str().is_some_and(|host| {
                     host.trim_matches(['[', ']'])
                         .parse::<std::net::IpAddr>()

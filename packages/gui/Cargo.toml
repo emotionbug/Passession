@@ -30,6 +30,8 @@ highlight-go = ["psess-highlight/go"]
 highlight-markdown = ["psess-highlight/markdown"]
 # In-process desktop lifecycle smoke driver (desktop-smoke-driver.md); never packaged.
 desktop-smoke = []
+# Source-run Makepad live edits (`PSESS_LIVE_RELOAD=1`) by filesystem notification; never packaged.
+live-reload = ["makepad-widgets/live-reload"]
 
 [dependencies]
 makepad-widgets = { path = "../makepad/makepad-widgets" }
@@ -58,7 +60,7 @@ sys-locale = "0.3"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 unicode-segmentation = "1.11"
 unicode-width = "0.2"
-url = "2"
+psess-url = { path = "../url" }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

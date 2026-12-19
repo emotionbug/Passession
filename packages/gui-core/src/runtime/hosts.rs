@@ -266,7 +266,7 @@ impl Host {
             || endpoint
                 .strip_prefix("localhost:")
                 .is_some_and(|port| port.parse::<u16>().is_ok())
-            || url::Url::parse(endpoint).is_ok_and(|url| {
+            || psess_url::Url::parse(endpoint).is_ok_and(|url| {
                 matches!(
                     url.host_str(),
                     Some("localhost" | "127.0.0.1" | "[::1]" | "::1")

@@ -283,7 +283,7 @@ impl Drop for Platform {
 }
 
 fn validate_external_url(url: &str) -> Result<String, PlatformError> {
-    let parsed = url::Url::parse(url.trim())
+    let parsed = psess_url::Url::parse(url.trim())
         .map_err(|_| PlatformError::invalid(format!("Not a valid URL: {url}")))?;
     match parsed.scheme() {
         "http" | "https" | "mailto" | "psess" => Ok(parsed.to_string()),
