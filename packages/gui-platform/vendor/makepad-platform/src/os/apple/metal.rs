@@ -304,7 +304,7 @@ impl Cx {
             pass_rect.size
         );
         
-        self.passes[pass_id].paint_dirty = false;
+        self.passes.clear_dirty(pass_id);
 
         if pass_rect.size.x <0.5 || pass_rect.size.y < 0.5 {
             let () = unsafe { msg_send![pool, release] };
@@ -334,7 +334,10 @@ impl Cx {
             }
             let supported = matches!(mode, DrawPassMode::Texture)
                 && pass_width.fract() == 0.0 && pass_height.fract() == 0.0;
-            let plan = self.begin_texture_repair(pass_id, [pass_width as i32, pass_height as i32], supported);
+            let Some(plan) = self.begin_texture_repair(pass_id, [pass_width as i32, pass_height as i32], supported) else {
+                let () = unsafe { msg_send![pool, release] };
+                return;
+            };
             (plan, completion, guards)
         };
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -463,7 +466,7 @@ impl Cx {
         
         if encoder == nil {
             let () = unsafe { msg_send![pool, release] };
-            self.passes[pass_id].paint_dirty = true;
+            self.passes.mark_dirty(Some(pass_id));
             return;
         }
         if self.passes[pass_id].depth_texture.is_some() {
@@ -536,7 +539,7 @@ impl Cx {
     pub(crate) fn draw_surface_pass(
         &mut self, pass_id: PassId, metal_cx: &MetalCx, presenter: &mut SurfacePresenter,
         slot: usize, size: [i32; 2], sync: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         #[cfg(target_os = "macos")]
         let pass_rect = self.get_pass_rect(pass_id, 1.0).ok_or("missing Metal window pass bounds")?;
         #[cfg(target_os = "ios")]
@@ -550,7 +553,7 @@ impl Cx {
             PassClearDepth::ClearWith(value) => (false, value),
         };
         let depth = if depth.is_finite() { depth.clamp(0.0, 1.0) } else { 1.0 };
-        let mut depth_baseline = None;
+        let mut depth_id = None;
         let mut depth_valid = false;
         let (depth_target, preserve_depth) = if let Some(texture) = &pass.depth_texture {
             let id = texture.texture_id();
@@ -564,8 +567,7 @@ impl Cx {
             }
             let initial = texture.take_initial();
             depth_valid = !initial && presenter.depth_baseline() == Some((id, texture.visual_revision));
-            texture.mark_content_changed();
-            depth_baseline = Some((id, texture.visual_revision));
+            depth_id = Some(id);
             (texture.os.texture.as_ref().unwrap().as_id(), init_depth && depth_valid)
         } else {
             (presenter.fallback_depth().ok_or("window depth allocation failed")?, false)
@@ -574,7 +576,7 @@ impl Cx {
         pass.set_ortho_matrix(pass_rect.pos, pass_rect.size);
         pass.set_dpi_factor(dpi);
         let full = sync || force_full_redraw() || !presenter.partial_available() || init_depth;
-        let logical = if full {
+        let mut logical = if full {
             DamageRegion::full(size)
         } else {
             presenter.scene_mut().collect(self, pass_id, root, size, [
@@ -582,6 +584,19 @@ impl Cx {
             ])
         };
         let screenshot_requested = self.screenshot_requests.iter().any(|request| request.kind_id == 0);
+        if logical.bounds().is_empty() {
+            if !screenshot_requested && (depth_id.is_none() || depth_valid) {
+                presenter.scene_mut().commit_unchanged(self);
+                self.passes.clear_dirty(pass_id);
+                return Ok(false);
+            }
+            logical = DamageRegion::full(size);
+        }
+        let depth_baseline = depth_id.map(|id| {
+            let texture = &mut self.textures[id];
+            texture.mark_content_changed();
+            (id, texture.visual_revision)
+        });
         let mut paint = presenter.prepare(
             slot, logical, depth_baseline, full || !depth_valid || screenshot_requested, self.frame_trace.is_some(),
         );
@@ -669,7 +684,7 @@ impl Cx {
         } else {
             None
         };
-        self.passes[pass_id].paint_dirty = false;
+        self.passes.clear_dirty(pass_id);
         self.commit_metal_command(screenshot, None, command, paint.guards, Some((paint.completion, !sync)));
         #[cfg(target_os = "ios")]
         metal_cx.track_surface_queue(command);
@@ -682,7 +697,7 @@ impl Cx {
                 trace.surface_sync_wait(started.elapsed());
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(target_os = "ios")]

@@ -5,10 +5,7 @@ use {
         cx_api::CxOsApi,
         cx::Cx,
         window::WindowId,
-        pass::{
-            PassId,
-            CxPassParent
-        },
+        pass::PassId,
         event::{
             TimerEvent,
             TriggerEvent,
@@ -22,6 +19,9 @@ use {
         studio::{AppToStudio,EventSample},
     }
 };
+
+#[cfg(test)]
+use crate::pass::CxPassParent;
 
 impl Cx {
     fn uses_window_keyboard_routing(&self) -> bool {
@@ -119,15 +119,7 @@ impl Cx {
 
     #[allow(dead_code)]
     pub (crate) fn repaint_windows(&mut self) {
-        for pass_id in self.passes.id_iter() {
-            match self.passes[pass_id].parent {
-                CxPassParent::Window(_) => {
-                    self.passes[pass_id].paint_dirty = true;
-                    self.passes[pass_id].damage_epoch = self.passes[pass_id].damage_epoch.wrapping_add(1);
-                },
-                _ => ()
-            }
-        }
+        self.passes.invalidate_windows(true);
     }
     
     #[allow(unused)]
@@ -135,10 +127,10 @@ impl Cx {
         self.passes.any_dirty()
     }
     
-    pub (crate) fn compute_pass_repaint_order(&mut self, passes_todo: &mut Vec<PassId>) {
+    pub (crate) fn compute_pass_repaint_order(&mut self) -> std::rc::Rc<Vec<PassId>> {
         // Repaints can run without Draw, including after a pass was dropped.
         self.release_idle_textures();
-        self.passes.repaint_order(std::mem::take(&mut self.demo_time_repaint), passes_todo);
+        self.passes.repaint_order(std::mem::take(&mut self.demo_time_repaint))
     }
     
     pub (crate) fn need_redrawing(&self) -> bool {

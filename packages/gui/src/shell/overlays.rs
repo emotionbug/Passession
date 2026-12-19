@@ -1179,7 +1179,7 @@ pub fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, window: Re
                 // Do not snapshot an adaptive dialog with its guessed initial height.
                 cx.redraw_list_in_draw(parent);
                 if fading {
-                    cx.draw_lists[parent].detach_sub_list(list.id());
+                    cx.draw_lists.paint_mut(parent).detach_sub_list(list.id());
                 }
             } else if fading {
                 // Keep child draw calls at settled window geometry. Draw only
@@ -1190,7 +1190,7 @@ pub fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, window: Re
                 if bounds.size.x > 0.0 && bounds.size.y > 0.0 {
                     let texture = LayerTexture::capture_bounds(cx, list.id(), bounds);
                     layer.texture = Some((texture, bounds));
-                    cx.draw_lists[parent].detach_sub_list(list.id());
+                    cx.draw_lists.paint_mut(parent).detach_sub_list(list.id());
                 }
             }
         }

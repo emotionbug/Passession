@@ -360,7 +360,7 @@ impl Cx {
         
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
         self.passes[pass_id].set_ortho_matrix(pass_rect.pos, pass_rect.size);
-        self.passes[pass_id].paint_dirty = false;
+        self.passes.clear_dirty(pass_id);
 
         self.passes[pass_id].set_dpi_factor(dpi_factor);
         (pass_rect, dpi_factor)
@@ -489,6 +489,13 @@ impl Cx {
         if let Some(damage) = &mut d3d11_window.damage {
             if eligible {
                 logical = damage.frame.collect(self, pass_id, root, size, [color.x.to_bits(), color.y.to_bits(), color.z.to_bits(), color.w.to_bits(), 0]);
+                if logical.bounds().is_empty() {
+                    if !d3d11_window.occluded && !d3d11_window.first_draw {
+                        damage.frame.commit_unchanged(self);
+                        return;
+                    }
+                    logical = full;
+                }
             } else {
                 damage.frame.invalidate();
             }
@@ -543,7 +550,7 @@ impl Cx {
         let size = [pixels.x as i32, pixels.y as i32];
         let supported = texture_id.is_none() && d3d11_cx.clear_context.is_some()
             && pixels.x.fract() == 0.0 && pixels.y.fract() == 0.0;
-        let plan = self.begin_texture_repair(pass_id, size, supported);
+        let Some(plan) = self.begin_texture_repair(pass_id, size, supported) else { return };
         let repair = plan.partial();
         if let Some(texture_id) = texture_id{
             let render_target_view = self.textures[texture_id].os.render_target_view.clone();

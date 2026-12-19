@@ -424,8 +424,6 @@ impl Cx {
 
         self.setup_render_pass(pass_id);
 
-        // keep repainting in a loop
-        //self.passes[pass_id].paint_dirty = false;
         let gl = self.os.gl();
         unsafe {
             //direct_app.egl.make_current();
@@ -473,10 +471,9 @@ impl Cx {
     }
 
     pub(crate) fn handle_repaint(&mut self) {
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             self.passes[*pass_id].set_time(self.os.timers.time_now() as f32);
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}

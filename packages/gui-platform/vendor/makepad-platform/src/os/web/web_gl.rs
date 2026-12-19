@@ -208,7 +208,7 @@ impl Cx {
         // allocation with the same numeric ID, even outside a Draw event.
         self.flush_retired_web_textures();
         self.flush_retired_web_draw_calls();
-        self.passes[pass_id].paint_dirty = false;
+        self.passes.clear_dirty(pass_id);
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
         self.passes[pass_id].set_dpi_factor(dpi_factor);
@@ -268,7 +268,7 @@ impl Cx {
             return;
         }
         assert!(pass.color_textures.len() <= 1, "WebGL supports one color attachment");
-        let plan = self.begin_texture_repair(pass_id, [width as i32, height as i32], true);
+        let Some(plan) = self.begin_texture_repair(pass_id, [width as i32, height as i32], true) else { return };
         let pass = &self.passes[pass_id];
         let color_target = pass.color_textures.first().map(|color| {
             let id = color.texture.texture_id();
@@ -346,10 +346,7 @@ impl Cx {
                 texture.set_updated(crate::texture::TextureUpdated::Full);
             }
         }
-        for pass in &mut self.passes.0.pool {
-            pass.texture_history = None;
-            pass.paint_dirty |= pass.main_draw_list_id.is_some();
-        }
+        self.passes.invalidate_resources(|pass| pass.texture_history = None);
 
         // The CPU still has the generated sources. Recreate each linked
         // program once, preserving IDs shared by multiple shader mappings.

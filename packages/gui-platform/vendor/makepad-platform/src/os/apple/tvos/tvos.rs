@@ -71,10 +71,9 @@ impl Cx {
     }
     
     pub (crate) fn handle_repaint(&mut self, metal_cx: &mut MetalCx) {
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}
                 CxPassParent::Window(_window_id) => {

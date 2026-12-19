@@ -42,8 +42,6 @@ impl DrawListExt for DrawList{
         let pass_id = cx.pass_stack.last().unwrap().pass_id;
         let redraw_id = cx.cx.redraw_id;
                 
-        cx.draw_lists[self.id()].pass_id = Some(pass_id);
-                
         let codeflow_parent_id = cx.draw_list_stack.last().cloned();
                 
         let is_main_draw_list = if cx.passes[pass_id].main_draw_list_id.is_none() {
@@ -57,7 +55,7 @@ impl DrawListExt for DrawList{
         // find the parent draw list id
         if let Some(parent_id) = codeflow_parent_id {
             if !is_main_draw_list{
-                let parent = &mut cx.cx.draw_lists[parent_id];
+                let parent = cx.cx.draw_lists.paint_mut(parent_id);
                 parent.append_sub_list(redraw_id, self.id());
                                 
                 cx.nav_list_item_push(parent_id, NavItem::Child(self.id()));
@@ -65,8 +63,7 @@ impl DrawListExt for DrawList{
         }
                 
         // set nesting draw list id for incremental repaint scanning
-        cx.cx.draw_lists[self.id()].codeflow_parent_id = codeflow_parent_id;
-        cx.cx.draw_lists[self.id()].codeflow_parent_redraw_id = redraw_id;
+        cx.cx.draw_lists.attach(self.id(), pass_id, codeflow_parent_id, redraw_id);
                 
         // check redraw status
         if cx.cx.draw_lists[self.id()].draw_items.len() != 0 && !will_redraw {
@@ -74,10 +71,10 @@ impl DrawListExt for DrawList{
         }
                     
         if cx.passes[pass_id].main_draw_list_id.unwrap() == self.id() {
-            cx.passes[pass_id].paint_dirty = true;
+            cx.passes.mark_drawn(pass_id);
         }
                     
-        cx.cx.draw_lists[self.id()].clear_draw_items(redraw_id);
+        cx.cx.draw_lists.paint_mut(self.id()).clear_draw_items(redraw_id);
                     
         cx.nav_list_clear(self.id());
                     
@@ -187,28 +184,20 @@ impl DrawList2d {
         let pass_id = cx.pass_stack.last().unwrap().pass_id;
         let redraw_id = cx.cx.redraw_id;
         
-        cx.draw_lists[self.draw_list.id()].pass_id = Some(pass_id);
-        
         let codeflow_parent_id = cx.draw_list_stack.last().cloned().unwrap();
         
         let overlay_id = cx.overlay_id.unwrap();
-        if always_last{
-            cx.draw_lists[overlay_id].store_sub_list_last(redraw_id, self.draw_list.id());
-        }
-        else{
-            cx.draw_lists[overlay_id].store_sub_list(redraw_id, self.draw_list.id());
-        }
+        cx.draw_lists.store_overlay(overlay_id, redraw_id, self.draw_list.id(), always_last);
         
         cx.nav_list_item_push(codeflow_parent_id, NavItem::Child(self.draw_list.id()));
         
-        cx.cx.draw_lists[self.draw_list.id()].codeflow_parent_id = Some(codeflow_parent_id);
-        cx.cx.draw_lists[self.draw_list.id()].codeflow_parent_redraw_id = redraw_id;
-        cx.cx.draw_lists[self.draw_list.id()].overlay_rank = rank;
+        cx.cx.draw_lists.attach(self.draw_list.id(), pass_id, Some(codeflow_parent_id), redraw_id);
+        cx.cx.draw_lists.paint_mut(self.draw_list.id()).overlay_rank = rank;
         if cx.passes[pass_id].main_draw_list_id.unwrap() == self.draw_list.id() {
-            cx.passes[pass_id].paint_dirty = true;
+            cx.passes.mark_drawn(pass_id);
         }
         
-        cx.cx.draw_lists[self.draw_list.id()].clear_draw_items(redraw_id);
+        cx.cx.draw_lists.paint_mut(self.draw_list.id()).clear_draw_items(redraw_id);
         
         cx.nav_list_clear(self.draw_list.id());
         
@@ -248,7 +237,7 @@ impl<'a> CxDraw<'a> {
     
     pub fn get_draw_call(&mut self, append: bool, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
         let (list, slot) = self.draw_call_slot(append, draw_vars)?;
-        Some(&mut self.draw_lists[list].draw_items[slot])
+        Some(&mut self.draw_lists.paint_mut(list).draw_items[slot])
     }
 
     fn draw_call_slot(&mut self, append: bool, draw_vars: &DrawVars) -> Option<(DrawListId, usize)> {
@@ -265,7 +254,7 @@ impl<'a> CxDraw<'a> {
         let sh = &self.cx.draw_shaders[draw_shader.draw_shader_id];
         
         let current_draw_list_id = *self.draw_list_stack.last().unwrap();
-        let draw_list = &mut self.cx.draw_lists[current_draw_list_id];
+        let draw_list = self.cx.draw_lists.paint_mut(current_draw_list_id);
         
         if append && !sh.mapping.flags.draw_call_always {
             if let Some(index) = draw_list.find_appendable_drawcall(sh, draw_vars) {
@@ -279,7 +268,7 @@ impl<'a> CxDraw<'a> {
     
     fn instance_stream(&mut self, draw_vars: &DrawVars) -> Option<(InstanceArea, usize, &mut Option<InstanceBuffer>)> {
         let (draw_list_id, draw_item_id) = self.draw_call_slot(true, draw_vars)?;
-        let items = &mut self.draw_lists[draw_list_id].draw_items;
+        let items = &mut self.draw_lists.paint_mut(draw_list_id).draw_items;
         let redraw_id = items[draw_item_id].redraw_id;
         let (call, instances) = items.instance_stream_mut(draw_item_id);
         let area = InstanceArea {
@@ -296,7 +285,7 @@ impl<'a> CxDraw<'a> {
 
     pub fn end_many_instances(&mut self, many_instances: ManyInstances) -> Area {
         let mut ia = many_instances.instance_area;
-        let items = &mut self.draw_lists[ia.draw_list_id].draw_items;
+        let items = &mut self.draw_lists.paint_mut(ia.draw_list_id).draw_items;
         let (call, buffer) = items.instance_stream_mut(ia.draw_item_id);
         ia.instance_count = (many_instances.instances.len() - ia.instance_offset) / call.total_instance_slots;
         *buffer = Some(many_instances.instances);
@@ -350,10 +339,9 @@ impl<'a,'b> Cx2d<'a,'b> {
     
     pub fn add_aligned_rect_area(&mut self, area: &mut Area, rect: Rect) {
         let draw_list_id = *self.draw_list_stack.last().unwrap();
-        let draw_list = &mut self.cx.draw_lists[draw_list_id];
-        // ok so we have to add
-        let rect_id = draw_list.rect_areas.len();
-        draw_list.rect_areas.push(CxRectArea {
+        let areas = self.cx.draw_lists.rect_areas_mut(draw_list_id);
+        let rect_id = areas.len();
+        areas.push(CxRectArea {
             rect,
             draw_clip:Default::default(),
         });
@@ -384,13 +372,13 @@ fn retained_parent_transform_is_reapplied_to_rebuilt_children_without_repainting
     moved.v[12] = 24.0;
     parent.set_view_transform(&mut cx, &moved);
     assert_eq!(child.get_view_transform(&cx).v, moved.v);
-    cx.passes[pass.pass_id()].paint_dirty = false;
+    cx.passes.clear_dirty(pass.pass_id());
     parent.set_view_transform(&mut cx, &moved);
-    assert!(!cx.passes[pass.pass_id()].paint_dirty);
+    assert!(!cx.passes.is_dirty(pass.pass_id()));
     child.set_view_transform(&mut cx, &Mat4::identity());
-    cx.passes[pass.pass_id()].paint_dirty = false;
+    cx.passes.clear_dirty(pass.pass_id());
     parent.set_view_transform(&mut cx, &moved);
-    assert!(cx.passes[pass.pass_id()].paint_dirty);
+    assert!(cx.passes.is_dirty(pass.pass_id()));
     assert_eq!(child.get_view_transform(&cx).v, moved.v);
 }
 

@@ -66,7 +66,11 @@ pub enum OverlayRank {
 #[derive(Default)]
 pub struct CxDrawListPool {
     pool: IdPool<CxDrawList>,
+    identity: std::cell::OnceCell<u64>,
     journal: Mutations,
+    ancestry: Mutations,
+    hit_areas: Mutations,
+    captures: CaptureIndex,
     trim: Vec<usize>,
     idle_bytes: usize,
     #[cfg(any(target_os = "linux", target_os = "android", target_arch = "wasm32"))]
@@ -79,7 +83,6 @@ pub struct CxDrawListPool {
 // interval. Losing history always asks the reader to revalidate, never skip.
 #[derive(Default)]
 struct Mutations {
-    identity: std::cell::OnceCell<u64>,
     epoch: u64,
     observed: std::cell::Cell<u64>,
     recent: VecDeque<DrawListId>,
@@ -88,11 +91,44 @@ struct Mutations {
 impl Mutations {
     const LIMIT: usize = 1024;
 
+    fn epoch(&self) -> u64 {
+        self.observed.set(self.epoch);
+        self.epoch
+    }
+
+    fn since(&self, epoch: u64) -> Option<impl Iterator<Item = DrawListId> + '_> {
+        let count = usize::try_from(self.epoch().checked_sub(epoch)?).ok()?;
+        let start = self.recent.len().checked_sub(count)?;
+        Some(self.recent.range(start..).copied())
+    }
+
     fn record(&mut self, id: DrawListId) {
         if self.epoch != self.observed.get() && self.recent.back() == Some(&id) { return; }
         if self.recent.len() == Self::LIMIT { self.recent.pop_front(); }
         self.recent.push_back(id);
         self.epoch += 1;
+    }
+}
+
+// A capture replays a source without changing its codeflow parent. Index
+// only child-pass roots, never every edge of the window's paint tree.
+#[derive(Default)]
+struct CaptureIndex {
+    roots: HashMap<DrawListId, (u64, SmallVec<[DrawListId; 1]>)>,
+    readers: HashMap<DrawListId, SmallVec<[(DrawListId, usize); 1]>>,
+}
+
+impl CaptureIndex {
+    fn remove(&mut self, root: DrawListId) {
+        if self.roots.is_empty() { return; }
+        if let Some((_, sources)) = self.roots.remove(&root) {
+            for source in sources {
+                if let Some(readers) = self.readers.get_mut(&source) {
+                    readers.retain(|link| link.0 != root);
+                    if readers.is_empty() { self.readers.remove(&source); }
+                }
+            }
+        }
     }
 }
 
@@ -108,27 +144,94 @@ struct OverlayEntry {
 impl CxDrawListPool {
     pub fn pool_id(&self) -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        *self.journal.identity.get_or_init(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        *self.identity.get_or_init(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn slot_count(&self) -> usize { self.pool.pool.len() }
 
-    pub fn mutation_epoch(&self) -> u64 {
-        self.journal.observed.set(self.journal.epoch);
-        self.journal.epoch
-    }
+    pub fn mutation_epoch(&self) -> u64 { self.journal.epoch() }
 
     pub fn mutations_since(&self, epoch: u64) -> Option<impl Iterator<Item = DrawListId> + '_> {
-        let count = usize::try_from(self.mutation_epoch().checked_sub(epoch)?).ok()?;
-        let start = self.journal.recent.len().checked_sub(count)?;
-        Some(self.journal.recent.range(start..).copied())
+        self.journal.since(epoch)
+    }
+
+    pub(crate) fn ancestry_epoch(&self) -> u64 { self.ancestry.epoch() }
+
+    pub(crate) fn ancestry_since(&self, epoch: u64) -> Option<impl Iterator<Item = DrawListId> + '_> {
+        self.ancestry.since(epoch)
+    }
+
+    pub(crate) fn hit_epoch(&self) -> (u64, u64) {
+        (self.journal.epoch(), self.hit_areas.epoch())
+    }
+
+    pub(crate) fn hits_since(&self, epoch: (u64, u64)) -> Option<impl Iterator<Item = DrawListId> + '_> {
+        Some(self.journal.since(epoch.0)?.chain(self.hit_areas.since(epoch.1)?))
+    }
+
+    // A replay renews the parent's attachment stamp but does not repaint
+    // the list. Only an actual move changes the input or redraw ancestry.
+    pub fn attach(&mut self, id: DrawListId, pass: PassId, parent: Option<DrawListId>, stamp: u64) {
+        let list = self.render_list_mut(id);
+        let moved = list.codeflow_parent_id != parent;
+        let changed = moved || list.pass_id != Some(pass);
+        list.codeflow_parent_redraw_id = stamp;
+        if !changed { return; }
+        list.pass_id = Some(pass);
+        list.codeflow_parent_id = parent;
+        if moved { self.ancestry.record(id); }
+        self.hit_areas.record(id);
+    }
+
+    pub fn rect_areas_mut(&mut self, id: DrawListId) -> &mut Vec<CxRectArea> {
+        self.hit_areas.record(id);
+        &mut self.render_list_mut(id).rect_areas
+    }
+
+    /// Paint and instance edits can change hit testing, but not codeflow.
+    pub fn paint_mut(&mut self, id: DrawListId) -> &mut CxDrawList {
+        self.journal.record(id);
+        self.pool.pool[id.0].queue_trim(id.0, &mut self.trim);
+        self.render_list_mut(id)
+    }
+
+    pub fn index_capture(&mut self, root: DrawListId) {
+        let items = &self.pool.pool[root.0].item.draw_items;
+        let revision = items.paint_revision();
+        if self.captures.roots.get(&root).is_some_and(|link| link.0 == revision) { return; }
+        self.captures.remove(root);
+        let mut sources = SmallVec::new();
+        for slot in 0..items.len() {
+            if let Some(id) = items[slot].sub_list() {
+                self.captures.readers.entry(id).or_default().push((root, slot));
+                sources.push(id);
+            }
+        }
+        if !sources.is_empty() {
+            self.captures.roots.insert(root, (revision, sources));
+        }
+    }
+
+    pub fn captures_of(&self, source: DrawListId) -> impl Iterator<Item = (DrawListId, PassId)> + '_ {
+        self.captures.readers.get(&source).into_iter().flatten().filter_map(move |&(root, slot)| {
+            let list = self.checked_index(root)?;
+            // release() may clear the root before its next pass, or a layer
+            // may detach this slot without repainting the rest of the list.
+            if slot >= list.draw_items.len() || list.draw_items[slot].sub_list() != Some(source) {
+                return None;
+            }
+            Some((root, list.pass_id?))
+        })
     }
 
     pub fn alloc(&mut self) -> DrawList {
         let id = self.pool.alloc();
         if id.generation != 0 {
             // A new owner can reuse the backing buffers, not their paint or viewport.
-            self.journal.record(DrawListId(id.id, id.generation - 1));
+            let old = DrawListId(id.id, id.generation - 1);
+            self.journal.record(old);
+            self.ancestry.record(old);
+            self.captures.remove(old);
             let list = &mut self.pool.pool[id.id];
             list.queue_trim(id.id, &mut self.trim);
             list.released = false;
@@ -149,7 +252,10 @@ impl CxDrawListPool {
     pub(crate) fn release_unused(&mut self) {
         self.pool.for_each_newly_freed_slot(|slot, list| {
             // The pool generation doesn't advance until the next allocation.
-            self.journal.record(list.id.expect("allocated draw list"));
+            let id = list.id.expect("allocated draw list");
+            self.journal.record(id);
+            self.ancestry.record(id);
+            self.captures.remove(id);
             list.released = true;
             list.clear_draw_items(0);
             list.pass_id = None;
@@ -227,6 +333,38 @@ impl CxDrawListPool {
         (d.generation == index.1 && !d.released).then_some(&d.item)
     }
 
+    /// Preserve a retained overlay's slot unless the caller explicitly raises
+    /// it. Searching through unrelated children must not invalidate their paint.
+    pub fn store_overlay(&mut self, overlay: DrawListId, redraw: u64, child: DrawListId, last: bool) {
+        let items = &self[overlay].draw_items;
+        let len = items.len();
+        let mut empty = None;
+        let mut prior = None;
+        for i in 0..len {
+            if items[i].sub_list() == Some(child) {
+                if !last { return; }
+                if i + 1 == len {
+                    self.render_list_mut(overlay).draw_items.render_item_mut(i).redraw_id = redraw;
+                    return;
+                }
+                prior = Some(i);
+                break;
+            }
+            if !last && empty.is_none() && items[i].is_empty() { empty = Some(i); }
+        }
+        if last && len > 0 && items[len - 1].is_empty() { empty = Some(len - 1); }
+
+        let list = self.paint_mut(overlay);
+        if let Some(i) = prior { list.draw_items[i].kind = CxDrawKind::Empty; }
+        if let Some(i) = empty {
+            let item = &mut list.draw_items[i];
+            item.kind = CxDrawKind::SubList(child);
+            item.redraw_id = redraw;
+        } else {
+            list.append_sub_list(redraw, child);
+        }
+    }
+
     /// Turns overlay submissions into paint order: ranks first, then a stable traversal
     /// of each rank's codeflow forest. A renewed ancestor brings its cached descendants
     /// with it. An overlay can raise its own rank but cannot paint below an ancestor.
@@ -240,7 +378,7 @@ impl CxDrawListPool {
                 continue;
             };
             let redraw_id = item.redraw_id;
-            self[id].overlay_order_index = self.overlay_order.len();
+            self.pool.pool[id.0].overlay_order_index = self.overlay_order.len();
             self.overlay_order.push(OverlayEntry {
                 id,
                 redraw_id,
@@ -268,7 +406,9 @@ impl CxDrawListPool {
         for first in ranks {
             self.write_overlay_branch(overlay, first, &mut written);
         }
-        self[overlay].draw_items.retain_sub_list_prefix(written);
+        if written < len {
+            self.paint_mut(overlay).draw_items.retain_sub_list_prefix(written);
+        }
     }
 
     fn overlay_position(
@@ -311,8 +451,8 @@ impl CxDrawListPool {
     ) {
         while let Some(index) = next {
             let OverlayEntry { id, redraw_id, first_child, next: sibling } = self.overlay_order[index];
-            let item = &mut self[overlay].draw_items[*written];
-            if item.sub_list() != Some(id) {
+            if self[overlay].draw_items[*written].sub_list() != Some(id) {
+                let item = &mut self.paint_mut(overlay).draw_items[*written];
                 item.kind = CxDrawKind::SubList(id);
                 item.redraw_id = redraw_id;
             }
@@ -337,9 +477,9 @@ impl std::ops::Index<DrawListId> for CxDrawListPool {
 
 impl std::ops::IndexMut<DrawListId> for CxDrawListPool {
     fn index_mut(&mut self, index: DrawListId) -> &mut Self::Output {
-        self.journal.record(index);
-        self.pool.pool[index.0].queue_trim(index.0, &mut self.trim);
-        self.render_list_mut(index)
+        // A raw mutable borrow can change any field, including the parent.
+        self.ancestry.record(index);
+        self.paint_mut(index)
     }
 }
 
@@ -1106,63 +1246,13 @@ impl CxDrawList {
     /// Omit a retained child from composition without discarding its paint or ancestry.
     pub fn detach_sub_list(&mut self, sub_list_id: DrawListId) {
         for index in (0..self.draw_items.len()).rev() {
-            let item = &mut self.draw_items[index];
-            if item.sub_list() == Some(sub_list_id) {
-                item.kind = CxDrawKind::Empty;
+            if self.draw_items[index].sub_list() == Some(sub_list_id) {
+                self.draw_items[index].kind = CxDrawKind::Empty;
                 return;
             }
         }
     }
     
-    pub fn store_sub_list_last(&mut self, redraw_id: u64, sub_list_id: DrawListId) {
-        // use an empty slot if we have them to insert our subview
-        let len = self.draw_items.len();
-        for i in 0..len{
-            let item = &mut self.draw_items[i];
-            if let Some(id) = item.kind.sub_list(){
-                if id == sub_list_id{
-                    item.kind = CxDrawKind::Empty;
-                    break
-                }
-            }
-        }
-        if len > 0{
-            let item = &mut self.draw_items[len - 1];
-            if item.kind.is_empty(){
-                item.redraw_id = redraw_id;
-                item.kind = CxDrawKind::SubList(sub_list_id);
-                return
-            }
-            if let CxDrawKind::SubList(id) = item.kind{
-                if id == sub_list_id{
-                    item.redraw_id = redraw_id;
-                    return
-                }
-            }
-        }
-        self.append_sub_list(redraw_id, sub_list_id);
-    }
-
-    pub fn store_sub_list(&mut self, redraw_id: u64, sub_list_id: DrawListId) {
-        // use an empty slot if we have them to insert our subview
-        for i in 0..self.draw_items.len(){
-            let item = &mut self.draw_items[i];
-            if let Some(id) = item.kind.sub_list(){
-                if id == sub_list_id{
-                    return
-                }
-            }
-        }
-        for i in 0..self.draw_items.len(){
-            let item = &mut self.draw_items[i];
-            if item.kind.is_empty(){
-                item.redraw_id = redraw_id;
-                item.kind = CxDrawKind::SubList(sub_list_id);
-                return
-            }
-        }
-        self.append_sub_list(redraw_id, sub_list_id);
-    }
     
     /*
     pub fn get_local_scroll(&self) -> Vec2 {
@@ -1190,6 +1280,64 @@ mod tests {
         texture::CxTexturePool,
         LiveFileId, LivePtr, ShaderTy,
     };
+
+    #[test]
+    fn retained_attaches_do_not_displace_paint_history_or_mask_moves() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = crate::pass::Pass::new_with_name(&mut cx, "replay");
+        let lists = &mut cx.draw_lists;
+        let a = lists.alloc();
+        let b = lists.alloc();
+        let child = lists.alloc();
+        let id = child.id();
+        lists.attach(id, pass.pass_id(), Some(a.id()), 1);
+        let paint = lists.mutation_epoch();
+        let ancestry = lists.ancestry_epoch();
+        let hit = lists.hit_epoch();
+        for frame in 2..2048 {
+            lists.attach(id, pass.pass_id(), Some(a.id()), frame);
+            lists.attach(a.id(), pass.pass_id(), None, frame);
+        }
+        assert_eq!(lists[id].codeflow_parent_redraw_id, 2047);
+        assert!(lists.mutations_since(paint).unwrap().next().is_none());
+        assert!(lists.ancestry_since(ancestry).unwrap().next().is_none());
+        assert!(!lists.hits_since(hit).unwrap().any(|list| list == id));
+        let hit = lists.hit_epoch();
+        lists.rect_areas_mut(id).push(CxRectArea { rect: Rect::default(), draw_clip: Default::default() });
+        assert!(lists.hits_since(hit).unwrap().eq([id]));
+        assert_eq!(lists.mutation_epoch(), paint);
+        lists.attach(id, pass.pass_id(), Some(b.id()), 2048);
+        assert!(lists.ancestry_since(ancestry).unwrap().eq([id]));
+        assert_eq!(lists.mutation_epoch(), paint);
+    }
+
+    #[test]
+    fn capture_readers_follow_replacement_detach_and_slot_reuse() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = crate::pass::Pass::new_with_name(&mut cx, "capture");
+        let lists = &mut cx.draw_lists;
+        let a = lists.alloc();
+        let b = lists.alloc();
+        let root = lists.alloc();
+        let id = root.id();
+        lists.attach(id, pass.pass_id(), None, 1);
+        lists[id].append_sub_list(1, a.id());
+        lists.index_capture(id);
+        assert!(lists.captures_of(a.id()).eq([(id, pass.pass_id())]));
+        lists[id].clear_draw_items(2);
+        lists[id].append_sub_list(2, b.id());
+        lists.index_capture(id);
+        assert!(lists.captures_of(a.id()).next().is_none());
+        assert!(lists.captures_of(b.id()).eq([(id, pass.pass_id())]));
+        lists[id].detach_sub_list(b.id());
+        assert!(lists.captures_of(b.id()).next().is_none());
+        drop(root);
+        let next = lists.alloc();
+        assert_eq!(next.id().index(), id.index());
+        lists.attach(next.id(), pass.pass_id(), None, 3);
+        lists[next.id()].append_sub_list(3, b.id());
+        assert!(lists.captures_of(b.id()).next().is_none());
+    }
 
     fn draw_fixture() -> (CxDrawShader, DrawVars) {
         let mut mapping = CxDrawShaderMapping::from_draw_shader_def(

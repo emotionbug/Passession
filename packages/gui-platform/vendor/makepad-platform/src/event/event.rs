@@ -574,7 +574,7 @@ impl RedrawAncestors {
     // Change just the affected branch. Multiple dirty children can share an old
     // ancestor, so removing the last request through it is what clears the mark.
     fn refresh(&mut self, lists: &CxDrawListPool) -> bool {
-        let Some(changes) = lists.mutations_since(self.epoch) else { return false };
+        let Some(changes) = lists.ancestry_since(self.epoch) else { return false };
         for id in changes {
             let Some(path) = self.paths.get_mut(&id) else { continue };
             let parent = redraw_parent(lists, id);
@@ -597,7 +597,7 @@ impl RedrawAncestors {
     }
 
     fn contains(&mut self, lists: &CxDrawListPool, dirty: &[DrawListId], id: DrawListId) -> bool {
-        let epoch = lists.mutation_epoch();
+        let epoch = lists.ancestry_epoch();
         if self.indexed != 0 && (self.pool != lists.pool_id()
             || (self.epoch != epoch && !self.refresh(lists)))
         {

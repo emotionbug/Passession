@@ -57,6 +57,7 @@ struct Sample {
     staged_bytes: usize,
     checked_lists: usize,
     reused_lists: usize,
+    skipped_passes: usize,
     synthetic_hover: usize,
     shaped_rows: usize,
     reused_rows: usize,
@@ -163,6 +164,10 @@ impl FrameTrace {
         sample.staged_bytes += staged;
         sample.checked_lists += headers;
         sample.reused_lists += reused;
+    }
+
+    pub(crate) fn skipped_pass(&self) {
+        self.sample.lock().unwrap().skipped_passes += 1;
     }
 
     pub(crate) fn synthetic_hover(&self) {
@@ -333,7 +338,7 @@ impl Sample {
                 "text_cache_peak_bytes={} texture_cpu_peak_bytes={} split_repairs={} repair_pixels_saved={} texture_uploads={} texture_upload_bytes={} ",
                 "surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} ",
                 "instance_upload_bytes={} instance_cpu_peak_bytes={} instance_gpu_peak_bytes={} idle_pool_peak_bytes={} ",
-                "damage_projected={} damage_staged_bytes={} checked_lists={} reused_lists={} synthetic_hover={} ",
+                "damage_projected={} damage_staged_bytes={} checked_lists={} reused_lists={} skipped_passes={} synthetic_hover={} ",
                 "editor_shaped_rows={} editor_reused_rows={} layout_quanta={} layout_cancelled={} layout_wait_us={} layout_cancelled_us={} ",
                 "surface_sync_waits={} surface_sync_wait_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]"
             ),
@@ -347,7 +352,7 @@ impl Sample {
             self.surface_reuse_waits, self.surface_deferred, ms(self.surface_publish_time),
             self.core_queue_peak, ms(self.core_queue_oldest),
             self.instance_upload_bytes, self.instance_cpu_peak, self.instance_gpu_peak, self.idle_pool_peak,
-            self.projected, self.staged_bytes, self.checked_lists, self.reused_lists, self.synthetic_hover,
+            self.projected, self.staged_bytes, self.checked_lists, self.reused_lists, self.skipped_passes, self.synthetic_hover,
             self.shaped_rows, self.reused_rows, self.layout_quanta, self.layout_cancelled, self.layout_wait_us, self.layout_cancelled_us,
             self.surface_wait.count, ms(self.surface_wait.time),
             series(self.events.iter().map(|(name, cost)| format!("{name}={cost}"))),

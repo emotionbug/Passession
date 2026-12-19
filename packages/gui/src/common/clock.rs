@@ -324,7 +324,7 @@ impl Clock {
             if !updated {
                 return;
             }
-            // Writing the GPU instance sets pass.paint_dirty, not a widget Draw.
+            // Writing the GPU instance queues a pass repaint, not a widget Draw.
             // This registration survives retained replay until the instance detaches.
             entry.when = effect.next_step(self, now, entry.period.unwrap());
             self.schedule.insert(entry);

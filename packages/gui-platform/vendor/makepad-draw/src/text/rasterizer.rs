@@ -2,6 +2,7 @@ use super::{
     font::{Font, GlyphId},
     font_atlas::{ColorAtlas, GlyphImageKey, GrayscaleAtlas},
     font_face::FontFace,
+    fonts::Fonts,
     geom::{Point, Rect, Size},
     glyph_outline::GlyphOutline,
     glyph_raster_image::COLOR_PADDING,
@@ -55,28 +56,19 @@ impl Repaints {
                 if !self.branches.insert(id) { break; }
                 let Some(list) = cx.draw_lists.checked_index(id) else { break };
                 next = list.codeflow_parent_id;
+                for (root, pass_id) in cx.draw_lists.captures_of(id) {
+                    if cx.passes.checked_index(pass_id).is_some_and(|pass| {
+                        pass.main_draw_list_id == Some(root) && matches!(pass.parent, CxPassParent::Pass(_))
+                    }) && !cx.passes.is_dirty(pass_id) {
+                        cx.passes.mark_dirty(Some(pass_id));
+                    }
+                }
                 let Some(pass_id) = list.pass_id else { continue };
                 let Some(pass) = cx.passes.checked_index(pass_id) else { continue };
                 if pass.main_draw_list_id == Some(id) {
-                    if !pass.paint_dirty { cx.repaint_pass(pass_id); }
+                    if !cx.passes.is_dirty(pass_id) { cx.repaint_pass(pass_id); }
                     break;
                 }
-            }
-        }
-        if self.branches.is_empty() { return; }
-        // Offscreen captures attach a source branch to the capture root
-        // without changing codeflow ancestry. Invalidate just those captures,
-        // not every child pass or every widget in the window.
-        for id in cx.passes.id_iter() {
-            let pass = &cx.passes[id];
-            if pass.paint_dirty || !matches!(pass.parent, CxPassParent::Pass(_)) { continue; }
-            let Some(root) = pass.main_draw_list_id.and_then(|id| cx.draw_lists.checked_index(id)) else {
-                continue;
-            };
-            if (0..root.draw_items.len()).any(|index| {
-                root.draw_items[index].sub_list().is_some_and(|source| self.branches.contains(&source))
-            }) {
-                cx.repaint_pass(id);
             }
         }
         self.branches.clear();
@@ -210,13 +202,13 @@ impl Rasterizer {
     pub fn rasterize_glyph(
         &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32,
     ) -> Option<RasterizedGlyph> {
-        self.resolve(font, glyph_id, dpxs_per_em, None)
+        self.resolve(font, glyph_id, dpxs_per_em, None, None)
     }
 
     pub(super) fn rasterize_for_draw(
-        &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner,
+        &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner, draw: Option<&mut crate::CxDraw>,
     ) -> Option<RasterizedGlyph> {
-        self.resolve(font, glyph_id, dpxs_per_em, self.draw_dpi.map(|_| owner))
+        self.resolve(font, glyph_id, dpxs_per_em, self.draw_dpi.map(|_| owner), draw)
     }
 
     fn spec(&self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<Spec> {
@@ -261,6 +253,7 @@ impl Rasterizer {
 
     fn resolve(
         &mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32, owner: Option<DrawOwner>,
+        draw: Option<&mut crate::CxDraw>,
     ) -> Option<RasterizedGlyph> {
         let spec = self.spec(font, glyph_id, dpxs_per_em)?;
         self.prune_released();
@@ -322,31 +315,40 @@ impl Rasterizer {
             }
             workers.active.iter().find(|job| job.key == *key).cloned()
         });
+        let fonts;
+        let published = if let Some(draw) = draw {
+            fonts = draw.fonts.borrow();
+            Some((&*fonts, &mut *draw.cx))
+        } else { None };
         if let Some(job) = prepared {
-            self.write_pixels(page, bounds, job.result.wait(), !fresh);
+            self.write_pixels(page, bounds, job.result.wait(), !fresh, published);
         } else if key.strike.is_some() {
-            // No staging image is needed on the single-threaded path.
-            let target = if fresh { self.color_atlas.allocated_image_mut(page, bounds) }
-                else { self.color_atlas.patch_image_mut(page, bounds) };
+            let target = self.color_atlas.write_image(page, bounds, !fresh, || {
+                published.map(|(fonts, cx)| fonts.color_pixels(cx, page))
+            });
             self.renderer.decode_bitmap(key, &source, target.subimage_mut(Rect::from(bounds.size).unpad(COLOR_PADDING)));
             self.new_glyph_count += 1;
         } else {
             let pixels = self.renderer.render(key, &source, spec.outline.as_ref());
-            self.write_pixels(page, bounds, &pixels, !fresh);
+            self.write_pixels(page, bounds, &pixels, !fresh, published);
         }
         Some(glyph)
     }
 
-    fn write_pixels(&mut self, page: usize, bounds: Rect<usize>, pixels: &Pixels, patch: bool) {
+    fn write_pixels(&mut self, page: usize, bounds: Rect<usize>, pixels: &Pixels, patch: bool,
+        published: Option<(&Fonts, &mut Cx)>,
+    ) {
         match pixels {
             Pixels::Outline(sdf) => {
-                let mut target = if patch { self.grayscale_atlas.patch_image_mut(page, bounds) }
-                    else { self.grayscale_atlas.allocated_image_mut(page, bounds) };
+                let mut target = self.grayscale_atlas.write_image(page, bounds, patch, || {
+                    published.map(|(fonts, cx)| fonts.grayscale_pixels(cx, page))
+                });
                 Sdfer::write_sdf(sdf, &mut target);
             }
             Pixels::Bitmap(bitmap) => {
-                let target = if patch { self.color_atlas.patch_image_mut(page, bounds) }
-                    else { self.color_atlas.allocated_image_mut(page, bounds) };
+                let target = self.color_atlas.write_image(page, bounds, patch, || {
+                    published.map(|(fonts, cx)| fonts.color_pixels(cx, page))
+                });
                 let mut inner = target.subimage_mut(Rect::from(bounds.size).unpad(COLOR_PADDING));
                 for (y, row) in bitmap.as_pixels().chunks_exact(bitmap.size().width).enumerate() {
                     inner.row_mut(y).copy_from_slice(row);
@@ -384,7 +386,7 @@ impl Rasterizer {
 
     // One bounded batch per draw or completion wake. No join, receive,
     // synchronous work stealing or polling for the next batch.
-    pub(crate) fn commit_ready(&mut self, cx: &mut Cx, in_draw: bool) {
+    pub(crate) fn commit_ready(&mut self, cx: &mut Cx, in_draw: bool, fonts: Option<&Fonts>) {
         self.prune_released();
         let Some(mut workers) = self.workers.take() else { return };
         workers.active.retain(|job| {
@@ -392,7 +394,7 @@ impl Rasterizer {
             let Some(slot) = workers.pending.remove(&job.key) else { return false };
             if self.cached(&job.key) != Some((slot.page, slot.bounds)) { return false; }
             let patch = !in_draw || slot.submitted != cx.redraw_id;
-            self.write_pixels(slot.page, slot.bounds, pixels, patch);
+            self.write_pixels(slot.page, slot.bounds, pixels, patch, fonts.map(|fonts| (fonts, &mut *cx)));
             if patch { workers.repaint.owners.extend(slot.owners()); }
             false
         });
@@ -630,7 +632,7 @@ mod tests {
                 break;
             }
             for job in &workers.active { job.result.wait(); }
-            rasterizer.commit_ready(cx, false);
+            rasterizer.commit_ready(cx, false, None);
         }
     }
 
@@ -655,8 +657,8 @@ mod tests {
         let mut drawn = Vec::new();
         for (ch, size) in [('A', 12.0), ('j', 36.0), ('/', 14.0), ('O', 36.0), ('A', 32.0), ('i', 12.0)] {
             let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
-            let glyph = font.rasterize_for_draw(id, size, owner).unwrap();
-            let hit = font.rasterize_for_draw(id, size, owner).unwrap();
+            let glyph = rasterizer.borrow_mut().rasterize_for_draw(&font, id, size, owner, None).unwrap();
+            let hit = rasterizer.borrow_mut().rasterize_for_draw(&font, id, size, owner, None).unwrap();
             assert_eq!(hit.atlas_page, glyph.atlas_page);
             assert_eq!(hit.atlas_image_bounds, glyph.atlas_image_bounds);
             drawn.push((id, size, glyph));
@@ -681,7 +683,7 @@ mod tests {
         let &(id, size, old) = drawn.iter().find(|(_, _, glyph)| glyph.atlas_page != 0).unwrap();
         let expected = rasterizer.grayscale_atlas().image(old.atlas_page).subimage(old.atlas_image_bounds).to_image();
         rasterizer.grayscale_atlas_mut().release_page(old.atlas_page);
-        let new = rasterizer.rasterize_for_draw(&font, id, size, owner).unwrap();
+        let new = rasterizer.rasterize_for_draw(&font, id, size, owner, None).unwrap();
         // Synchronous users must see complete pixels even before texture preparation.
         let hit = rasterizer.rasterize_glyph(&font, id, size).unwrap();
         assert_eq!(hit.atlas_page, new.atlas_page);
@@ -708,7 +710,7 @@ mod tests {
         for (i, ch) in "가나다라마바사아자차카타파하한글입력창테스트한글".chars().enumerate() {
             let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
             let size = if i % 3 == 0 { 36.0 } else { 16.0 };
-            let glyph = queued.rasterize_for_draw(&font, id, size, owner).unwrap();
+            let glyph = queued.rasterize_for_draw(&font, id, size, owner, None).unwrap();
             drawn.push((id, size, glyph));
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -797,9 +799,9 @@ mod tests {
         // again: even the captured copy must observe the new texels.
         let texture = fonts.borrow_mut().grayscale_texture(&mut cx, 0).clone();
         let old_paint = cx.draw_lists[list.id()].redraw_id;
-        cx.passes[pass.pass_id()].paint_dirty = false;
-        cx.passes[capture.pass_id()].paint_dirty = false;
-        cx.passes[unrelated.pass_id()].paint_dirty = false;
+        cx.passes.clear_dirty(pass.pass_id());
+        cx.passes.clear_dirty(capture.pass_id());
+        cx.passes.clear_dirty(unrelated.pass_id());
         let ink = |cx: &Cx| {
             let TextureFormat::VecRu8 { data: Some(pixels), .. } = texture.get_format(cx) else { panic!() };
             pixels.iter().filter(|&&pixel| pixel != 0).count()
@@ -818,12 +820,22 @@ mod tests {
         assert!(rasterizer.borrow().workers.as_ref().unwrap().pending.is_empty());
         assert!(ink(&cx) > before);
         assert_eq!(cx.draw_lists[list.id()].redraw_id, old_paint);
-        assert!(cx.passes[pass.pass_id()].paint_dirty);
-        assert!(cx.passes[capture.pass_id()].paint_dirty);
-        assert!(!cx.passes[unrelated.pass_id()].paint_dirty);
-        cx.passes[pass.pass_id()].paint_dirty = false;
+        assert!(cx.passes.is_dirty(pass.pass_id()));
+        assert!(cx.passes.is_dirty(capture.pass_id()));
+        assert!(!cx.passes.is_dirty(unrelated.pass_id()));
+        cx.passes.clear_dirty(pass.pass_id());
         publish_glyphs(&mut cx);
-        assert!(!cx.passes[pass.pass_id()].paint_dirty);
+        assert!(!cx.passes.is_dirty(pass.pass_id()));
+
+        // A recycled draw-list slot drops the only reader even when no
+        // widget runs DrawText again. The captured sub-list is not a reader.
+        drop(texture);
+        fonts.borrow_mut().retire_atlas_pages();
+        assert!(rasterizer.borrow().grayscale_atlas.has_page(0));
+        drop(list);
+        let _replacement = DrawList2d::new(&mut cx);
+        let _draw = CxDraw::new(&mut cx, &event);
+        assert!(!rasterizer.borrow().grayscale_atlas.has_page(0));
     }
 
     #[test]
@@ -838,19 +850,19 @@ mod tests {
         cx.draw_lists[list.id()].pass_id = Some(pass.pass_id());
         let mut r = rasterizer.borrow_mut();
         r.set_draw_dpi(Some(1.0));
-        let old = r.rasterize_for_draw(&font, 0, 12.0, owner).unwrap();
+        let old = r.rasterize_for_draw(&font, 0, 12.0, owner, None).unwrap();
         assert_eq!(r.take_new_glyph_count(), 0);
         r.color_atlas_mut().release_page(old.atlas_page);
-        let new = r.rasterize_for_draw(&font, 0, 24.0, owner).unwrap();
+        let new = r.rasterize_for_draw(&font, 0, 24.0, owner, None).unwrap();
         assert_eq!(old.atlas_page, new.atlas_page);
         assert_eq!(old.atlas_image_bounds, new.atlas_image_bounds);
         cx.draw_lists[list.id()].clear_draw_items(owner.redraw_id + 1);
         cx.draw_lists[list.id()].append_sub_list(owner.redraw_id + 1, child.id());
-        cx.passes[pass.pass_id()].paint_dirty = false;
+        cx.passes.clear_dirty(pass.pass_id());
         finish(&mut r, &mut cx);
         assert_eq!(r.take_new_glyph_count(), 1);
         assert_eq!(r.color_atlas.image(new.atlas_page)[Point::new(2, 2)], Bgra::new(0, 255, 0, 255));
-        assert!(!cx.passes[pass.pass_id()].paint_dirty);
+        assert!(!cx.passes.is_dirty(pass.pass_id()));
     }
 
     // One bitmap-only glyph with three equal-sized PNG strikes. The middle
@@ -917,10 +929,10 @@ mod tests {
         let (_list, owner) = draw_owner(&mut cx);
         let mut r = rasterizer.borrow_mut();
         r.set_draw_dpi(Some(1.0));
-        let bad = r.rasterize_for_draw(&bitmap, 0, 16.0, owner).unwrap();
-        let good = r.rasterize_for_draw(&bitmap, 0, 24.0, owner).unwrap();
+        let bad = r.rasterize_for_draw(&bitmap, 0, 16.0, owner, None).unwrap();
+        let good = r.rasterize_for_draw(&bitmap, 0, 24.0, owner, None).unwrap();
         let id = sans.ttf_parser_face().glyph_index('A').unwrap().0;
-        let letter = r.rasterize_for_draw(&sans, id, 16.0, owner).unwrap();
+        let letter = r.rasterize_for_draw(&sans, id, 16.0, owner, None).unwrap();
         finish(&mut r, &mut cx);
         assert_eq!(r.color_atlas.image(bad.atlas_page)[Point::new(2, 2)], Bgra::default());
         assert_eq!(r.color_atlas.image(good.atlas_page)[Point::new(2, 2)], Bgra::new(0, 255, 0, 255));

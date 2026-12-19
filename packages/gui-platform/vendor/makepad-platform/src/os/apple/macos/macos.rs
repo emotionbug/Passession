@@ -41,7 +41,7 @@ use {
             apple_media::CxAppleMedia,
             metal::{MetalCx, DrawPassMode},
         },
-        pass::{CxPassParent, PassId},
+        pass::CxPassParent,
         thread::SignalToUI,
         cx_stdin::PollTimers,
         window::WindowId,
@@ -214,11 +214,10 @@ impl Cx {
     ) {
         let started = self.frame_trace.as_ref().map(|_| Instant::now());
         let mut rendered = 0;
-        let mut passes_todo = std::mem::take(&mut self.os.passes_todo);
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
         let time_now = with_macos_app(|app| app.time_now() as f32);
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}
                 CxPassParent::Window(window_id) => {
@@ -245,8 +244,8 @@ impl Cx {
                             }
                         };
                         let result = self.draw_surface_pass(*pass_id, metal_cx, surface, slot, key.size, sync);
-                        if result.is_ok() { rendered += 1; }
-                        let result = result.and_then(|()| {
+                        let result = result.and_then(|submitted| {
+                            if submitted { rendered += 1; }
                             if sync {
                                 surface.present(metal_window.cocoa_window.view, self.frame_trace.as_deref())?;
                             }
@@ -255,7 +254,7 @@ impl Cx {
                         if let Err(reason) = result {
                             metal_window.retry_frame = true;
                             surface.retry_frame(key, reason);
-                            self.passes[*pass_id].paint_dirty = true;
+                            self.passes.mark_dirty(Some(*pass_id));
                         }
                     }
                 }
@@ -266,7 +265,6 @@ impl Cx {
                 }
             }
         }
-        self.os.passes_todo = passes_todo;
         if let (Some(trace), Some(started)) = (self.frame_trace.as_ref(), started) {
             trace.render(rendered, started.elapsed());
         }
@@ -784,7 +782,6 @@ pub struct CxOs {
     pub(crate) text_inputs: Vec<(WindowId, Rc<RefCell<crate::ime_composer::ImeComposer>>)>,
     pub(crate) ime_cancel: Vec<WindowId>,
     pub(crate) ime_notify: Vec<(WindowId, Area, TextImeEvent)>,
-    passes_todo: Vec<PassId>,
     pub (crate) media: CxAppleMedia,
     pub (crate) bytes_written: usize,
     pub (crate) draw_calls_done: usize,

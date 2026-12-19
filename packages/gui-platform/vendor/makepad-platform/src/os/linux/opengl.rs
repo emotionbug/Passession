@@ -117,11 +117,10 @@ impl Cx {
             shader.gl_shader = Default::default();
             shader.live_uniforms = Default::default();
         }
-        for pass in &mut self.passes.0.pool {
+        self.passes.invalidate_resources(|pass| {
             let variant = pass.os.shader_variant;
             pass.os = CxOsPass { shader_variant: variant, ..Default::default() };
-            pass.paint_dirty |= pass.main_draw_list_id.is_some();
-        }
+        });
         // Redraw widgets as well so active layer captures can be regenerated.
         self.redraw_all();
     }
@@ -457,8 +456,8 @@ impl Cx {
         self.flush_retired_gl_resources();
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
+        self.passes.clear_dirty(pass_id);
         let pass = &mut self.passes[pass_id];
-        pass.paint_dirty = false;
         
         if pass_rect.size.x <0.5 || pass_rect.size.y < 0.5 {
             return None
@@ -546,7 +545,7 @@ impl Cx {
         };
         
         let size = dpi_factor * pass_size;
-        let plan = self.begin_texture_repair(pass_id, [size.x as i32, size.y as i32], override_pass_texture.is_none());
+        let Some(plan) = self.begin_texture_repair(pass_id, [size.x as i32, size.y as i32], override_pass_texture.is_none()) else { return };
         let mut clear_color = Vec4::default();
         let mut clear_depth = 1.0;
         let mut clear_flags = 0;

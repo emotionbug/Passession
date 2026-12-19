@@ -969,23 +969,23 @@ impl Cx {
         let clear = self.gl_window_clear(pass_id);
         let display = self.os.display.as_mut().unwrap();
         let mut damage = std::mem::take(&mut display.damage);
-        let mut frame = damage.prepare(&self.os.display.as_ref().unwrap().egl_surface(), self, pass_id, size, clear);
-        damage.render(self, pass_id, clear, &mut frame);
-        let display = self.os.display.as_mut().unwrap();
-        let presented = damage.present(&display.egl_surface(), frame);
-        display.damage = damage;
+        let frame = damage.prepare(&self.os.display.as_ref().unwrap().egl_surface(), self, pass_id, size, clear);
+        let failed = frame.is_some_and(|mut frame| {
+            damage.render(self, pass_id, clear, &mut frame);
+            !damage.present(&self.os.display.as_ref().unwrap().egl_surface(), frame)
+        });
+        self.os.display.as_mut().unwrap().damage = damage;
         drop(surface);
-        if !presented {
+        if failed {
             self.handle_egl_swap_failure(pass_id);
         }
     }
 
     pub (crate) fn handle_repaint(&mut self) {
         let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             self.passes[*pass_id].set_time(self.os.timers.time_now() as f32);
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr=>{

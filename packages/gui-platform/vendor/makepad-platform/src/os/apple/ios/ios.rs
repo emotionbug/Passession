@@ -24,7 +24,7 @@ use {
             apple_media::CxAppleMedia,
             metal::{MetalCx, DrawPassMode},
         },
-        pass::{CxPassParent, PassId},
+        pass::CxPassParent,
         thread::SignalToUI,
         window::CxWindowPool,
         event::{
@@ -79,11 +79,10 @@ impl Cx {
         }
         let started = self.frame_trace.as_ref().map(|_| Instant::now());
         let mut rendered = 0;
-        let mut passes_todo = std::mem::take(&mut self.os.passes_todo);
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
         let now = with_ios_app(|app| app.time_now() as f32);
-        for &pass in &passes_todo {
+        for &pass in passes_todo.iter() {
             self.passes[pass].set_time(now);
             match self.passes[pass].parent {
                 CxPassParent::Xr => (),
@@ -91,8 +90,9 @@ impl Cx {
                     let result = surface.acquire(key, display_tick, true, self.frame_trace.as_deref());
                     let result = result.and_then(|slot| {
                         let Some(slot) = slot else { return Ok(()); };
-                        self.draw_surface_pass(pass, metal_cx, &mut surface, slot, key.size, layout)?;
-                        rendered += 1;
+                        if self.draw_surface_pass(pass, metal_cx, &mut surface, slot, key.size, layout)? {
+                            rendered += 1;
+                        }
                         if layout {
                             surface.present(view, self.frame_trace.as_deref())?;
                         }
@@ -100,7 +100,7 @@ impl Cx {
                     });
                     if let Err(reason) = result {
                         surface.retry_frame(key, reason);
-                        self.passes[pass].paint_dirty = true;
+                        self.passes.mark_dirty(Some(pass));
                     }
                 }
                 CxPassParent::Pass(_) | CxPassParent::None => {
@@ -109,7 +109,6 @@ impl Cx {
                 }
             }
         }
-        self.os.passes_todo = passes_todo;
         self.os.surface = Some(surface);
         if let (Some(trace), Some(started)) = (&self.frame_trace, started) {
             trace.render(rendered, started.elapsed());
@@ -539,6 +538,5 @@ pub struct CxOs {
     spawner_requested: Cell<bool>,
     surface: Option<SurfacePresenter>,
     pending_surface_layout: bool,
-    passes_todo: Vec<PassId>,
 }
 

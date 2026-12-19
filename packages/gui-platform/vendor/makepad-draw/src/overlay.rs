@@ -67,7 +67,7 @@ impl Overlay {
         cx.overlay_id = None;
         let parent_id = cx.draw_list_stack.last().cloned().unwrap();
         let redraw_id = cx.redraw_id;
-        cx.draw_lists[parent_id].append_sub_list(redraw_id, self.draw_list.id());
+        cx.draw_lists.paint_mut(parent_id).append_sub_list(redraw_id, self.draw_list.id());
         cx.draw_lists.compose_overlays(self.draw_list.id(), parent_id);
     }
 }
@@ -99,7 +99,7 @@ mod tests {
         let stale_id = child.id();
         draw_lists[parent.id()].clear_draw_items(7);
         attach(&mut draw_lists, parent.id(), stale_id, 7);
-        draw_lists[overlay.draw_list.id()].store_sub_list(7, stale_id);
+        draw_lists.store_overlay(overlay.draw_list.id(), 7, stale_id, false);
 
         drop(child);
         let replacement = draw_lists.alloc();
@@ -108,7 +108,7 @@ mod tests {
         // The replacement has matching redraw metadata, so comparing only that
         // metadata would keep both generations of the same pool slot.
         attach(&mut draw_lists, parent.id(), replacement.id(), 7);
-        draw_lists[overlay.draw_list.id()].store_sub_list(7, replacement.id());
+        draw_lists.store_overlay(overlay.draw_list.id(), 7, replacement.id(), false);
 
         draw_lists.compose_overlays(overlay.draw_list.id(), parent.id());
 
@@ -127,7 +127,7 @@ mod tests {
         draw_lists[root.id()].clear_draw_items(7);
         attach(&mut draw_lists, root.id(), stale_parent_id, 7);
         attach(&mut draw_lists, stale_parent_id, child.id(), 7);
-        draw_lists[overlay.draw_list.id()].store_sub_list(7, child.id());
+        draw_lists.store_overlay(overlay.draw_list.id(), 7, child.id(), false);
 
         drop(parent);
         let replacement = draw_lists.alloc();
@@ -154,7 +154,7 @@ mod tests {
         attach(&mut draw_lists, root.id(), parent.id(), 7);
         attach(&mut draw_lists, parent.id(), intermediate.id(), 7);
         attach(&mut draw_lists, intermediate.id(), child.id(), 7);
-        draw_lists[overlay.draw_list.id()].store_sub_list(7, child.id());
+        draw_lists.store_overlay(overlay.draw_list.id(), 7, child.id(), false);
 
         // A newer window frame can reattach the parent without repainting its contents.
         draw_lists[root.id()].clear_draw_items(8);
@@ -171,7 +171,7 @@ mod tests {
         attach(&mut draw_lists, root.id(), parent.id(), 10);
         attach(&mut draw_lists, parent.id(), intermediate.id(), 10);
         attach(&mut draw_lists, intermediate.id(), child.id(), 10);
-        draw_lists[overlay.draw_list.id()].store_sub_list(10, child.id());
+        draw_lists.store_overlay(overlay.draw_list.id(), 10, child.id(), false);
         draw_lists.compose_overlays(overlay.draw_list.id(), root.id());
         assert_eq!(order(&draw_lists, overlay.draw_list.id()), [child.id()]);
     }
@@ -196,7 +196,7 @@ mod tests {
         lists[shell].overlay_rank = OverlayRank::Shell;
         lists[cursor].overlay_rank = OverlayRank::Cursor;
         for id in [left, parent, child, right, shell, shell_child, cursor] {
-            lists[overlay].store_sub_list_last(7, id);
+            lists.store_overlay(overlay, 7, id, true);
         }
         lists.compose_overlays(overlay, root);
         assert_eq!(order(&lists, overlay), [left, parent, child, right, shell, shell_child, cursor]);
@@ -208,15 +208,15 @@ mod tests {
             lists[id].codeflow_parent_redraw_id = 8;
         }
         attach(&mut lists, root, parent, 8);
-        lists[overlay].store_sub_list_last(8, parent);
+        lists.store_overlay(overlay, 8, parent, true);
         lists.compose_overlays(overlay, root);
         let promoted = [left, right, parent, child, shell, shell_child, cursor];
         assert_eq!(order(&lists, overlay), promoted);
 
         // Reuse can submit a descendant in a hole below its parent. It still composes on top.
-        lists[overlay].store_sub_list_last(8, left);
+        lists.store_overlay(overlay, 8, left, true);
         attach(&mut lists, intermediate, new_child, 8);
-        lists[overlay].store_sub_list(8, new_child);
+        lists.store_overlay(overlay, 8, new_child, false);
         lists.compose_overlays(overlay, root);
         assert_eq!(order(&lists, overlay), [right, parent, new_child, child, left, shell, shell_child, cursor]);
 

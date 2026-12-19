@@ -112,7 +112,7 @@ impl ViewTransforms {
         // During motion the member list stays flat, even for deep retained trees.
         for &id in &self.trees[&root].lists {
             if cx.draw_lists[id].draw_list_uniforms.view_transform.v != mat.v {
-                let list = &mut cx.draw_lists[id];
+                let list = cx.draw_lists.paint_mut(id);
                 list.draw_list_uniforms.view_transform = *mat;
                 if let Some(pass) = list.pass_id {
                     cx.repaint_pass(pass);
@@ -756,9 +756,8 @@ impl Cx {
     #[track_caller]
     pub fn repaint_pass_and_child_passes(&mut self, pass_id: PassId) {
         let caller = std::panic::Location::caller();
-        self.passes.visit(pass_id, PassWalk::Children, |_, dirty| {
+        self.passes.repaint_subtree(pass_id, || {
             if let Some(trace) = &self.frame_trace { trace.redraw(caller); }
-            *dirty = true;
         });
     }
 
@@ -771,7 +770,7 @@ impl Cx {
     fn redraw_pass_tree(&mut self, pass_id: PassId, direction: PassWalk) {
         if self.in_draw_event { return; }
         let caller = std::panic::Location::caller();
-        self.passes.visit(pass_id, direction, |list, _| {
+        self.passes.visit(pass_id, direction, |list| {
             if let Some(list) = list {
                 if let Some(trace) = &self.frame_trace { trace.redraw(caller); }
                 self.new_draw_event.redraw_list_and_children(list);
@@ -784,12 +783,7 @@ impl Cx {
         if let Some(trace) = &self.frame_trace {
             trace.redraw(std::panic::Location::caller());
         }
-        for pass_id in self.passes.id_iter() {
-            let pass = &mut self.passes[pass_id];
-            if matches!(pass.parent, CxPassParent::Window(_)) {
-                pass.damage_epoch = pass.damage_epoch.wrapping_add(1);
-            }
-        }
+        self.passes.invalidate_windows(false);
         self.redraw_all_generation = self.redraw_all_generation.wrapping_add(1);
         self.new_draw_event.redraw_all = true;
     }

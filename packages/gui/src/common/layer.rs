@@ -134,8 +134,8 @@ impl Layer {
 
 /// Applies view uniforms to one paint-only draw list (not its child lists).
 pub(crate) fn place_viewport(cx: &mut Cx, id: DrawListId, clip: Rect, shift: DVec2) {
-    let list = &mut cx.draw_lists[id];
-    let uniforms = &mut list.draw_list_uniforms;
+    let list = &cx.draw_lists[id];
+    let uniforms = &list.draw_list_uniforms;
     let end = clip.pos + clip.size;
     let bounds = vec4(
         clip.pos.x as f32,
@@ -147,9 +147,10 @@ pub(crate) fn place_viewport(cx: &mut Cx, id: DrawListId, clip: Rect, shift: DVe
     if list.draw_list_has_clip && uniforms.view_clip == bounds && uniforms.view_shift == shift {
         return;
     }
+    let list = cx.draw_lists.paint_mut(id);
     list.draw_list_has_clip = true;
-    uniforms.view_clip = bounds;
-    uniforms.view_shift = shift;
+    list.draw_list_uniforms.view_clip = bounds;
+    list.draw_list_uniforms.view_shift = shift;
     if let Some(pass) = list.pass_id {
         cx.repaint_pass(pass);
     }

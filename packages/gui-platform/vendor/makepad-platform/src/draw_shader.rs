@@ -290,6 +290,33 @@ pub struct DrawShaderTextureInput {
     pub ty: ShaderTy
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GlyphSampling {
+    pub sampler: usize,
+    pub min: usize,
+    pub max: usize,
+    pub atlas_sizes: [usize; 2],
+}
+
+impl GlyphSampling {
+    pub(crate) fn from_mapping(mapping: &CxDrawShaderMapping) -> Option<Self> {
+        let [gray, color] = mapping.textures.as_slice() else { return None };
+        if gray.id != live_id!(grayscale_texture) || color.id != live_id!(color_texture) { return None; }
+        let offset = |inputs: &DrawShaderInputs, id, slots| {
+            inputs.inputs.iter().find(|field| field.id == id && field.slots == slots).map(|field| field.offset)
+        };
+        Some(Self {
+            sampler: offset(&mapping.instances, live_id!(texture_index), 1)?,
+            min: offset(&mapping.instances, live_id!(t_min), 2)?,
+            max: offset(&mapping.instances, live_id!(t_max), 2)?,
+            atlas_sizes: [
+                offset(&mapping.user_uniforms, live_id!(grayscale_atlas_size), 2)?,
+                offset(&mapping.user_uniforms, live_id!(color_atlas_size), 2)?,
+            ],
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct CxDrawShaderMapping {
     pub flags: DrawShaderFlags,
@@ -306,6 +333,7 @@ pub struct CxDrawShaderMapping {
     pub pass_uniforms: DrawShaderInputs,
     pub textures: Vec<DrawShaderTextureInput>,
     pub(crate) fragments_bounded_by_clip: bool,
+    pub(crate) glyph_sampling: Option<GlyphSampling>,
     pub uses_time: bool,
     pub instance_enums: Vec<usize>,
     pub rect_pos: Option<usize>,
@@ -407,6 +435,7 @@ impl CxDrawShaderMapping {
             const_table,
             uses_time: draw_shader_def.uses_time.get(),
             fragments_bounded_by_clip: false,
+            glyph_sampling: None,
             flags: draw_shader_def.flags,
             geometries,
             instances,

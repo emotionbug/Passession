@@ -6,18 +6,64 @@ use {
         os::CxOsTexture,
         SmallVec,
     },
-    std::rc::Rc,
+    std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc},
 };
 
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Texture(Rc<PoolId>);
+#[derive(Debug, Clone)]
+pub struct Texture(Rc<TextureHandle>);
+
+#[derive(Debug)]
+struct TextureHandle {
+    id: PoolId,
+    atlas: Option<AtlasReaderWatch>,
+}
+
+#[derive(Debug)]
+struct AtlasReaderWatch {
+    page: usize,
+    queued: Cell<bool>,
+    candidates: Rc<RefCell<Vec<usize>>>,
+}
+
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        // Only the atlas owner will remain. Rebinding this page before the
+        // next draw is legal, so enqueue a candidate, not an eviction.
+        if let Some(watch) = &self.0.atlas {
+            if Rc::strong_count(&self.0) == 2 && !watch.queued.replace(true) {
+                watch.candidates.borrow_mut().push(watch.page);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Copy, Hash)]
 pub struct TextureId(pub (crate) usize, u64);
 
 impl Texture {
-    pub fn texture_id(&self) -> TextureId {TextureId(self.0.id, self.0.generation)}
+    pub fn texture_id(&self) -> TextureId {TextureId(self.0.id.id, self.0.id.generation)}
+
+    #[doc(hidden)]
+    pub fn watch_atlas_readers(&mut self, page: usize, candidates: &Rc<RefCell<Vec<usize>>>) {
+        // Include newly allocated pages which never acquire a reader.
+        candidates.borrow_mut().push(page);
+        Rc::get_mut(&mut self.0).unwrap().atlas = Some(AtlasReaderWatch {
+            page, queued: Cell::new(true), candidates: candidates.clone(),
+        });
+    }
+
+    #[doc(hidden)]
+    pub fn atlas_unused(&self) -> bool {
+        self.0.atlas.as_ref().unwrap().queued.set(false);
+        self.is_unique()
+    }
 
     /// Whether no other owner (including retained draw calls) references this texture.
     pub fn is_unique(&self) -> bool { Rc::strong_count(&self.0) == 1 }
@@ -68,7 +114,7 @@ impl CxTexturePool {
         if let Some(old) = _previous.filter(|_| video || shared) {
             self.0.pool[id.id].previous_platform_resource = old.previous_platform_resource.or(Some(old.os));
         }
-        Texture(Rc::new(id))
+        Texture(Rc::new(TextureHandle { id, atlas: None }))
     }
 }
 
@@ -690,32 +736,50 @@ impl Texture {
         &cx.textures[self.texture_id()].format
     }
 
-    /// New glyph draws carry their own paint revisions. A delayed write to
-    /// already sampled UVs also invalidates retained readers of the page.
-    /// Recycling a page requires a new Texture, not this operation.
+    /// A fresh page hands off its allocation once. Subsequent glyphs write
+    /// into that allocation, retaining any uploads the GPU hasn't consumed.
     #[doc(hidden)]
-    pub fn put_atlas_u32(&self, cx: &mut Cx, pixels: Vec<u32>, dirty: TextureUpdated, overwrite: bool) {
+    pub fn put_atlas_u32(&self, cx: &mut Cx, pixels: Vec<u32>, dirty: TextureUpdated, patches: &[RectUsize]) {
         let texture = &mut cx.textures[self.texture_id()];
         let TextureFormat::VecBGRAu8_32 { data, updated, .. } = &mut texture.format else {
             panic!("expected BGRA atlas");
         };
-        assert!(data.is_none());
-        *data = Some(pixels);
+        if !pixels.is_empty() {
+            assert!(data.is_none());
+            *data = Some(pixels);
+        }
         updated.include(dirty, 4);
-        if overwrite { texture.mark_content_changed(); }
+        texture.record_atlas_patches(patches);
     }
 
-    /// Grayscale counterpart to `put_atlas_u32`.
     #[doc(hidden)]
-    pub fn put_atlas_u8(&self, cx: &mut Cx, pixels: Vec<u8>, dirty: TextureUpdated, overwrite: bool) {
+    pub fn put_atlas_u8(&self, cx: &mut Cx, pixels: Vec<u8>, dirty: TextureUpdated, patches: &[RectUsize]) {
         let texture = &mut cx.textures[self.texture_id()];
         let TextureFormat::VecRu8 { data, updated, .. } = &mut texture.format else {
             panic!("expected grayscale atlas");
         };
-        assert!(data.is_none());
-        *data = Some(pixels);
+        if !pixels.is_empty() {
+            assert!(data.is_none());
+            *data = Some(pixels);
+        }
         updated.include(dirty, 1);
-        if overwrite { texture.mark_content_changed(); }
+        texture.record_atlas_patches(patches);
+    }
+
+    #[doc(hidden)]
+    pub fn atlas_u32_mut<'a>(&self, cx: &'a mut Cx) -> &'a mut [u32] {
+        let TextureFormat::VecBGRAu8_32 { data: Some(data), .. } = &mut cx.textures[self.texture_id()].format else {
+            panic!("expected published BGRA atlas");
+        };
+        data
+    }
+
+    #[doc(hidden)]
+    pub fn atlas_u8_mut<'a>(&self, cx: &'a mut Cx) -> &'a mut [u8] {
+        let TextureFormat::VecRu8 { data: Some(data), .. } = &mut cx.textures[self.texture_id()].format else {
+            panic!("expected published grayscale atlas");
+        };
+        data
     }
 
     pub fn take_vec_u32(&self, cx: &mut Cx) -> Vec<u32> {
@@ -813,13 +877,56 @@ pub struct CxTexture {
     pub (crate) alloc: Option<TextureAlloc>,
     pub (crate) animation: Option<TextureAnimation>,
     pub(crate) visual_revision: u64,
+    pub(crate) atlas_patches: Option<Box<AtlasPatches>>,
     pub os: CxOsTexture,
     pub previous_platform_resource: Option<CxOsTexture>,
 }
 
+// Presentation can lag behind uploads, and two windows needn't acknowledge
+// the same patch together. Never infer paint dependencies from GPU dirty runs.
+pub(crate) struct AtlasPatches {
+    since: u64,
+    entries: VecDeque<(u64, [f32; 4])>,
+}
+
+impl AtlasPatches {
+    pub(crate) const LIMIT: usize = 128;
+
+    pub(crate) fn after(&self, since: u64) -> Option<impl Iterator<Item = &[f32; 4]> + Clone> {
+        if since < self.since { return None; }
+        Some(self.entries.iter().rev().take_while(move |(revision, _)| *revision > since).map(|(_, uv)| uv))
+    }
+}
+
 impl CxTexture {
+    fn record_atlas_patches(&mut self, patches: &[RectUsize]) {
+        if patches.is_empty() { return; }
+        let previous = self.visual_revision;
+        self.visual_revision = crate::damage::next_resource_revision();
+        if patches.len() > AtlasPatches::LIMIT {
+            self.atlas_patches = None;
+            return;
+        }
+        let (w, h) = self.format.vec_width_height().unwrap();
+        let history = self.atlas_patches.get_or_insert_with(|| Box::new(AtlasPatches {
+            since: previous, entries: VecDeque::new(),
+        }));
+        for patch in patches {
+            if history.entries.len() == AtlasPatches::LIMIT {
+                history.since = history.entries.pop_front().unwrap().0;
+            }
+            let lo = patch.origin;
+            let hi = patch.max();
+            history.entries.push_back((self.visual_revision, [
+                lo.x as f32 / w as f32, lo.y as f32 / h as f32,
+                hi.x as f32 / w as f32, hi.y as f32 / h as f32,
+            ]));
+        }
+    }
+
     pub(crate) fn mark_content_changed(&mut self) {
         self.visual_revision = crate::damage::next_resource_revision();
+        self.atlas_patches = None;
     }
 }
 
@@ -852,11 +959,9 @@ mod attachment_tests {
         assert!(cx.textures[depth_id].alloc.is_some());
         assert!(!target.is_unique());
 
-        cx.passes[pass.pass_id()].paint_dirty = true;
+        cx.passes.mark_dirty(Some(pass.pass_id()));
         drop(pass);
-        let mut repaint = Vec::new();
-        cx.compute_pass_repaint_order(&mut repaint);
-        assert!(repaint.is_empty());
+        assert!(cx.compute_pass_repaint_order().is_empty());
         assert!(cx.textures[depth_id].alloc.is_none());
         assert!(target.is_unique());
         assert!(cx.textures[id].alloc.is_some());
@@ -875,7 +980,7 @@ mod attachment_tests {
         pass.set_color_texture(&mut cx, &target, PassClearColor::default());
         pass.set_depth_texture(&mut cx, &z, PassClearDepth::ClearWith(1.0));
         pass.set_as_xr_pass(&mut cx);
-        cx.passes[id].paint_dirty = true;
+        cx.passes.mark_dirty(Some(id));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         { cx.passes[id].os.gl_framebuffer = Some(37); }
         drop(pass);
@@ -884,7 +989,7 @@ mod attachment_tests {
         assert!(cx.passes.checked_index(id).is_none());
         let id = next.pass_id();
         assert!(target.is_unique() && z.is_unique());
-        assert!(!cx.passes[id].paint_dirty);
+        assert!(!cx.passes.is_dirty(id));
         assert!(matches!(cx.passes[id].parent, crate::pass::CxPassParent::None));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -1001,20 +1106,17 @@ mod upload_tests {
         });
         let id = page.texture_id();
         let original = cx.textures[id].visual_revision;
-        page.put_atlas_u8(&mut cx, vec![2, 0, 0, 0, 0, 0, 0, 5], dirty(rect(7, 0, 1, 1)), false);
-        let pixels = page.take_vec_u8(&mut cx);
-        page.put_atlas_u8(&mut cx, pixels, dirty(rect(0, 0, 1, 1)), false);
-        let pixels = page.take_vec_u8(&mut cx);
-        page.put_atlas_u8(&mut cx, pixels, TextureUpdated::Empty, false);
+        page.put_atlas_u8(&mut cx, vec![2, 0, 0, 0, 0, 0, 0, 5], dirty(rect(7, 0, 1, 1)), &[]);
+        page.put_atlas_u8(&mut cx, Vec::new(), dirty(rect(0, 0, 1, 1)), &[]);
+        page.put_atlas_u8(&mut cx, Vec::new(), TextureUpdated::Empty, &[]);
         assert_eq!(cx.textures[id].visual_revision, original);
         let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
         assert_eq!(uploads.regions().map(|(_, b)| b[0]).collect::<Vec<_>>(), [5, 2]);
         cx.textures[id].clear_updated();
         assert!(page.get_format(&cx).vec_uploads(false).is_none());
 
-        let mut pixels = page.take_vec_u8(&mut cx);
-        pixels[7] = 6;
-        page.put_atlas_u8(&mut cx, pixels, dirty(rect(7, 0, 1, 1)), true);
+        page.atlas_u8_mut(&mut cx)[7] = 6;
+        page.put_atlas_u8(&mut cx, Vec::new(), dirty(rect(7, 0, 1, 1)), &[rect(7, 0, 1, 1)]);
         assert_ne!(cx.textures[id].visual_revision, original);
         let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
         assert_eq!(uploads.regions().next().unwrap().1, &[6]);
@@ -1032,11 +1134,10 @@ mod upload_tests {
         let page = cx.textures.alloc(TextureFormat::VecBGRAu8_32 {
             width: 4, height: 2, data: None, updated: TextureUpdated::Empty,
         });
-        page.put_atlas_u32(&mut cx, vec![1; 8], dirty(rect(3, 0, 1, 1)), false);
+        page.put_atlas_u32(&mut cx, vec![1; 8], dirty(rect(3, 0, 1, 1)), &[]);
         page.put_back_vec_u32(&mut cx, vec![2; 8], None);
-        let mut pixels = page.take_vec_u32(&mut cx);
-        pixels[4] = 3;
-        page.put_atlas_u32(&mut cx, pixels, dirty(rect(0, 1, 1, 1)), false);
+        page.atlas_u32_mut(&mut cx)[4] = 3;
+        page.put_atlas_u32(&mut cx, Vec::new(), dirty(rect(0, 1, 1, 1)), &[]);
         let uploads = page.get_format(&cx).vec_uploads(false).unwrap();
         assert_eq!(uploads.rects().len(), 1);
         let (region, bytes) = uploads.regions().next().unwrap();

@@ -134,7 +134,9 @@ impl LayerTexture {
         layer.begin_bounds(cx, bounds);
         let parent = cx.get_current_draw_list_id().expect("capture draw list");
         let redraw_id = cx.redraw_id;
-        cx.draw_lists[parent].append_sub_list(redraw_id, source);
+        cx.draw_lists
+            .paint_mut(parent)
+            .append_sub_list(redraw_id, source);
         layer.end(cx);
         layer
     }
@@ -154,8 +156,8 @@ impl LayerTexture {
         self.pass.clear_color_textures(cx);
         let pass = &mut cx.passes[self.pass.pass_id()];
         pass.parent = CxPassParent::None;
-        pass.paint_dirty = false;
         pass.main_draw_list_id = None;
+        cx.passes.clear_dirty(self.pass.pass_id());
     }
 }
 

@@ -38,8 +38,8 @@ pub(crate) fn publish_glyphs(cx: &mut Cx) {
     if !fonts.rasterizer().borrow_mut().has_ready() {
         return;
     }
-    fonts.prepare_atlases_if_needed(cx);
-    fonts.rasterizer().borrow_mut().commit_ready(cx, false);
+    fonts.retire_atlas_pages();
+    fonts.rasterizer().borrow_mut().commit_ready(cx, false, Some(&fonts));
     fonts.prepare_textures(cx);
 }
 
@@ -68,7 +68,7 @@ impl<'a> DerefMut for CxDraw<'a> {fn deref_mut(&mut self) -> &mut Self::Target {
 impl<'a> Drop for CxDraw<'a> {
     fn drop(&mut self) {
         let mut fonts = self.fonts.borrow_mut();
-        fonts.rasterizer().borrow_mut().commit_ready(self.cx, true);
+        fonts.rasterizer().borrow_mut().commit_ready(self.cx, true, Some(&fonts));
         fonts.prepare_textures(self.cx);
         drop(fonts);
         self.draw_icon_atlas();
@@ -85,7 +85,7 @@ impl<'a> CxDraw<'a> {
         Self::lazy_construct_icon_atlas(cx);
         cx.redraw_id += 1;
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-        fonts.borrow_mut().prepare_atlases_if_needed(cx);
+        fonts.borrow_mut().retire_atlas_pages();
         fonts.borrow().rasterizer().borrow_mut().begin_frame();
         let nav_tree_rc = cx.get_global::<CxNavTreeRc>().clone();
         let icon_atlas_rc = cx.get_global::<CxIconAtlasRc>().clone();
@@ -186,6 +186,12 @@ impl<'a> CxDraw<'a>{
         if self.draw_list_stack.len() != stack_item.draw_list_stack_len {
             panic!("Draw list stack disaligned, forgot an end_view(cx)");
         }
+        let pass = &self.cx.passes[stack_item.pass_id];
+        if matches!(pass.parent, CxPassParent::Pass(_)) {
+            if let Some(root) = pass.main_draw_list_id {
+                self.cx.draw_lists.index_capture(root);
+            }
+        }
         //if self.turtles.len() != stack_item.turtles_len {
         //    panic!("Turtle stack disaligned, forgot an end_turtle()");
         //}
@@ -217,7 +223,7 @@ impl<'a> CxDraw<'a>{
     }
         
     pub fn append_sub_draw_list(&mut self, draw_list_2d: &DrawList2d)  {
-        let dl = &mut self.cx.draw_lists[*self.draw_list_stack.last().unwrap()];
+        let dl = self.cx.draw_lists.paint_mut(*self.draw_list_stack.last().unwrap());
         dl.append_sub_list(self.cx.redraw_id, draw_list_2d.id());
     }
     

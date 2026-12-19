@@ -43,6 +43,7 @@ live_design! {
         varying t: vec2
         varying world: vec4
         fn clip_bounds_contract(self) {}
+        fn glyph_sampling_contract(self) {}
         
         fn vertex(self) -> vec4 {
             let p = mix(self.rect_pos, self.rect_pos + self.rect_size, self.geom_pos);
@@ -88,11 +89,15 @@ live_design! {
             let dyt = length(dFdy(uv) * self.grayscale_atlas_size);
             if self.texture_index == 0 {
                 let scale = (dxt + dyt) * 0.5;
-                let s = self.sdf(scale, uv);
+                // Keep the bilinear footprint in this glyph's padded slot.
+                // Derivatives above must still use the unclamped coordinates.
+                let inset = vec2(0.5, 0.5) / self.grayscale_atlas_size;
+                let s = self.sdf(scale, clamp(uv, self.t_min + inset, self.t_max - inset));
                 let c = self.get_color();
                 return s * vec4(c.rgb * c.a, c.a);
             } else {
-                let c = sample2d(self.color_texture, uv);
+                let inset = vec2(0.5, 0.5) / self.color_atlas_size;
+                let c = sample2d(self.color_texture, clamp(uv, self.t_min + inset, self.t_max - inset));
                 return vec4(c.rgb * c.a, c.a);
             }
         }
@@ -572,7 +577,7 @@ impl DrawText {
                         continue;
                     }
                 }
-                if let Some(raster) = glyph.font.rasterize_for_draw(glyph.id, glyph.font_size_in_lpxs * dpi, owner) {
+                if let Some(raster) = glyph.font.rasterize_for_draw(cx, glyph.id, glyph.font_size_in_lpxs * dpi, owner) {
                     first_pages[raster.atlas_kind as usize].get_or_insert(raster.atlas_page);
                     *entry = Some((glyph, raster));
                 }

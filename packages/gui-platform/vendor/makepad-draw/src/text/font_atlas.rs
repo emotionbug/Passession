@@ -5,24 +5,33 @@ use {
         image::{Image, Bgra, SubimageMut, R},
         num::Zero,
     },
-    makepad_platform::{PointUsize, RectUsize, SizeUsize, TextureUpdated},
+    makepad_platform::{PointUsize, RectUsize, SizeUsize, SmallVec, TextureUpdated},
     std::{collections::HashMap, fs::File, io::BufWriter, path::Path, slice},
 };
+
+type StrikeKey = (FontId, GlyphId, u16, Size<usize>);
 
 #[derive(Clone, Debug)]
 pub struct FontAtlas<T> {
     size: Size<usize>,
     pages: Vec<Option<AtlasPage<T>>>,
+    dirty_pages: Vec<usize>,
     current_page: usize,
     release_epoch: u64,
-    cached_glyph_image_rects: HashMap<(FontId, GlyphId, u16, Size<usize>), (usize, Rect<usize>)>,
+    cached_glyph_image_rects: HashMap<StrikeKey, (usize, Rect<usize>)>,
 }
 
 #[derive(Clone, Debug)]
 struct AtlasPage<T> {
-    image: Image<T>,
+    size: Size<usize>,
+    // Before publication the page owns its pixels. Afterwards they stay
+    // in the texture, including between worker wakes and retained draws.
+    image: Option<Image<T>>,
     dirty: TextureUpdated,
-    overwrite: bool,
+    patches: SmallVec<[RectUsize; 2]>,
+    staged: Vec<(Rect<usize>, Image<T>)>,
+    // Retiring one page must not walk the glyph cache of every live window.
+    strikes: Vec<StrikeKey>,
     current_point: Point<usize>,
     current_row_height: usize,
 }
@@ -30,10 +39,13 @@ struct AtlasPage<T> {
 impl<T: Clone + Default> AtlasPage<T> {
     fn new(size: Size<usize>) -> Self {
         Self {
-            image: Image::new(size),
+            size,
+            image: Some(Image::new(size)),
             // A new (including recycled) page always initializes every texel.
             dirty: TextureUpdated::Full,
-            overwrite: false,
+            patches: SmallVec::new(),
+            staged: Vec::new(),
+            strikes: Vec::new(),
             current_point: Point::ZERO,
             current_row_height: 0,
         }
@@ -42,15 +54,15 @@ impl<T: Clone + Default> AtlasPage<T> {
     fn allocate(&mut self, size: Size<usize>) -> Option<Rect<usize>> {
         let mut origin = self.current_point;
         let mut row_height = self.current_row_height;
-        if size.width > self.image.size().width {
+        if size.width > self.size.width {
             return None;
         }
-        if origin.x + size.width > self.image.size().width {
+        if origin.x + size.width > self.size.width {
             origin.x = 0;
             origin.y += row_height;
             row_height = 0;
         }
-        if origin.y + size.height > self.image.size().height {
+        if origin.y + size.height > self.size.height {
             return None;
         }
         self.current_point = Point::new(origin.x + size.width, origin.y);
@@ -64,6 +76,7 @@ impl<T: Clone + Default> FontAtlas<T> {
         Self {
             size,
             pages: Vec::new(),
+            dirty_pages: Vec::new(),
             current_page: 0,
             release_epoch: 0,
             cached_glyph_image_rects: HashMap::new(),
@@ -77,7 +90,7 @@ impl<T: Clone + Default> FontAtlas<T> {
     }
 
     pub(crate) fn page_size(&self, page: usize) -> Option<Size<usize>> {
-        Some(self.pages.get(page)?.as_ref()?.image.size())
+        Some(self.pages.get(page)?.as_ref()?.size)
     }
 
     pub fn page_count(&self) -> usize {
@@ -88,17 +101,37 @@ impl<T: Clone + Default> FontAtlas<T> {
         self.pages.get(page).is_some_and(Option::is_some)
     }
 
+    /// Standalone rasterizers keep their image here. Published pages are
+    /// readable through the texture, without a duplicate CPU allocation.
     pub fn image(&self, page: usize) -> &Image<T> {
-        &self.pages[page].as_ref().unwrap().image
+        self.pages[page].as_ref().unwrap().image.as_ref().expect("page published to texture")
     }
 
-    pub unsafe fn replace_pixels(&mut self, page: usize, pixels: Vec<T>) -> Vec<T> {
-        self.pages[page].as_mut().unwrap().image.replace_pixels(pixels)
+    pub(super) fn next_dirty(&mut self) -> Option<usize> {
+        self.dirty_pages.pop()
     }
 
-    pub(super) fn take_updates(&mut self, page: usize) -> (TextureUpdated, bool) {
+    pub(super) fn take_updates(&mut self, page: usize) -> (TextureUpdated, &[RectUsize]) {
         let page = self.pages[page].as_mut().unwrap();
-        (std::mem::take(&mut page.dirty), std::mem::take(&mut page.overwrite))
+        let dirty = std::mem::take(&mut page.dirty);
+        if dirty.is_empty() { return (dirty, &[]); }
+        (dirty, &page.patches)
+    }
+
+    pub(super) fn publish<'a>(&mut self, page: usize, pixels: impl FnOnce() -> &'a mut [T]) -> Vec<T>
+    where T: 'a {
+        let page = self.pages[page].as_mut().unwrap();
+        if let Some(image) = page.image.take() { return image.into_pixels(); }
+        if !page.staged.is_empty() {
+            let pixels = pixels();
+            for (rect, image) in page.staged.drain(..) {
+                let mut target = SubimageMut::from_pixels(pixels, page.size, rect);
+                for (y, row) in image.as_pixels().chunks_exact(rect.size.width).enumerate() {
+                    target.row_mut(y).clone_from_slice(row);
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub(super) fn release_epoch(&self) -> u64 {
@@ -107,21 +140,9 @@ impl<T: Clone + Default> FontAtlas<T> {
 
     /// The caller must first prove no retained draw call references this page.
     pub fn release_page(&mut self, page: usize) {
-        self.retain_pages(|id| id != page);
-    }
-
-    pub(super) fn retain_pages(&mut self, mut keep: impl FnMut(usize) -> bool) {
-        let mut retired = false;
-        for (id, slot) in self.pages.iter_mut().enumerate() {
-            if slot.is_some() && !keep(id) {
-                *slot = None;
-                retired = true;
-            }
-        }
-        if !retired {
-            return;
-        }
+        let Some(retired) = self.pages.get_mut(page).and_then(Option::take) else { return };
         self.release_epoch = self.release_epoch.wrapping_add(1);
+        self.dirty_pages.retain(|&id| id != page);
         while self.pages.last().is_some_and(Option::is_none) {
             self.pages.pop();
         }
@@ -131,16 +152,16 @@ impl<T: Clone + Default> FontAtlas<T> {
         if self.pages.is_empty() {
             self.cached_glyph_image_rects = HashMap::new();
         } else {
-            self.cached_glyph_image_rects.retain(|_, (id, _)| {
-                self.pages.get(*id).is_some_and(Option::is_some)
-            });
+            for key in retired.strikes {
+                self.cached_glyph_image_rects.remove(&key);
+            }
         }
     }
 
     pub fn get_or_allocate_glyph_image(&mut self, key: GlyphImageKey) -> Option<(usize, GlyphImage<'_, T>)> {
         let (page, rect, new) = self.reserve_strike(key, 0)?;
         let image = if new {
-            GlyphImage::Allocated(self.allocated_image_mut(page, rect))
+            GlyphImage::Allocated(self.write_image(page, rect, false, || None))
         } else {
             GlyphImage::Cached(rect)
         };
@@ -185,25 +206,36 @@ impl<T: Clone + Default> FontAtlas<T> {
                 self.pages[page] = fresh;
             }
             self.current_page = page;
+            self.dirty_pages.push(page);
             self.pages[page].as_mut().unwrap().allocate(size).unwrap()
         };
+        self.pages[page].as_mut().unwrap().strikes.push(key);
         entry.insert((page, rect));
         Some((page, rect, true))
     }
 
-    pub(super) fn allocated_image_mut(&mut self, page: usize, rect: Rect<usize>) -> SubimageMut<'_, T> {
-        let page = self.pages[page].as_mut().unwrap();
-        page.dirty.update(Some(RectUsize::new(
+    pub(super) fn write_image<'a>(&'a mut self, id: usize, rect: Rect<usize>, patch: bool,
+        pixels: impl FnOnce() -> Option<&'a mut [T]>,
+    ) -> SubimageMut<'a, T> {
+        let page = self.pages[id].as_mut().unwrap();
+        if page.dirty.is_empty() {
+            self.dirty_pages.push(id);
+            page.patches.clear();
+        }
+        let dirty = RectUsize::new(
             PointUsize::new(rect.origin.x, rect.origin.y),
             SizeUsize::new(rect.size.width, rect.size.height),
-        )), std::mem::size_of::<T>());
-        page.image.subimage_mut(rect)
-    }
-
-    // A delayed result may replace pixels that were sampled in a prior frame.
-    pub(super) fn patch_image_mut(&mut self, page: usize, rect: Rect<usize>) -> SubimageMut<'_, T> {
-        self.pages[page].as_mut().unwrap().overwrite = true;
-        self.allocated_image_mut(page, rect)
+        );
+        page.dirty.update(Some(dirty), std::mem::size_of::<T>());
+        if patch { page.patches.push(dirty); }
+        if let Some(image) = &mut page.image { return image.subimage_mut(rect); }
+        if let Some(pixels) = pixels() {
+            return SubimageMut::from_pixels(pixels, page.size, rect);
+        }
+        // An explicit rasterization without a Cx cannot access the texture.
+        // Stage only that glyph, never the rest of a published page.
+        page.staged.push((rect, Image::new(rect.size)));
+        page.staged.last_mut().unwrap().1.subimage_mut(rect.size.into())
     }
 }
 
@@ -280,7 +312,7 @@ mod tests {
         assert!(!atlas.has_page(first));
         assert!(matches!(atlas.get_or_allocate_glyph_image(key(2, larger)), Some((1, GlyphImage::Cached(_)))));
         assert!(matches!(atlas.get_or_allocate_glyph_image(key(1, 12)), Some((_, GlyphImage::Allocated(_)))));
-        atlas.retain_pages(|_| false);
+        for id in 0..atlas.page_count() { atlas.release_page(id); }
         assert_eq!(atlas.page_count(), 0);
         let (page, GlyphImage::Allocated(glyph)) = atlas.get_or_allocate_glyph_image(key(1, 12)).unwrap() else { panic!() };
         assert_eq!(page, 0);
@@ -291,20 +323,22 @@ mod tests {
     fn glyph_dirty_rect_covers_only_new_glyphs_after_upload() {
         let mut atlas = GrayscaleAtlas::new(Size::new(8, 8));
         atlas.get_or_allocate_glyph_image(key(1, 3)).unwrap();
-        assert!(matches!(atlas.take_updates(0), (TextureUpdated::Full, false)));
+        assert!(matches!(atlas.take_updates(0), (TextureUpdated::Full, patches) if patches.is_empty()));
         atlas.get_or_allocate_glyph_image(key(2, 2)).unwrap();
         atlas.get_or_allocate_glyph_image(key(3, 3)).unwrap();
-        let (TextureUpdated::Partial(dirty), false) = atlas.take_updates(0) else { panic!() };
+        let (TextureUpdated::Partial(dirty), patches) = atlas.take_updates(0) else { panic!() };
+        assert!(patches.is_empty());
         let [run] = dirty.rects() else { panic!() };
         assert_eq!((run.origin.x, run.origin.y), (3, 0));
         assert_eq!(run.size, SizeUsize::new(5, 3));
         atlas.get_or_allocate_glyph_image(key(4, 2)).unwrap();
-        let (TextureUpdated::Partial(dirty), false) = atlas.take_updates(0) else { panic!() };
+        let (TextureUpdated::Partial(dirty), patches) = atlas.take_updates(0) else { panic!() };
+        assert!(patches.is_empty());
         let [run] = dirty.rects() else { panic!() };
         assert_eq!((run.origin.x, run.origin.y), (0, 3));
         assert_eq!(run.size, SizeUsize::new(2, 2));
         atlas.get_or_allocate_glyph_image(key(3, 3)).unwrap();
-        assert!(matches!(atlas.take_updates(0), (TextureUpdated::Empty, false)));
+        assert!(matches!(atlas.take_updates(0), (TextureUpdated::Empty, patches) if patches.is_empty()));
     }
 
     #[test]
@@ -316,7 +350,8 @@ mod tests {
         atlas.take_updates(0);
         atlas.get_or_allocate_glyph_image(key(2, 24)).unwrap();
         atlas.get_or_allocate_glyph_image(key(3, 24)).unwrap();
-        let (TextureUpdated::Partial(dirty), false) = atlas.take_updates(0) else { panic!() };
+        let (TextureUpdated::Partial(dirty), patches) = atlas.take_updates(0) else { panic!() };
+        assert!(patches.is_empty());
         let mut rects: Vec<_> = dirty.rects().iter().map(|r| {
             (r.origin.x, r.origin.y, r.size.width, r.size.height)
         }).collect();
@@ -333,21 +368,21 @@ mod tests {
         let (page, bounds, true) = atlas.reserve_strike(glyph.clone(), 32).unwrap() else { panic!() };
         assert_eq!(atlas.cached_strike(&glyph, 32), Some((page, bounds)));
         assert_eq!(atlas.reserve_strike(glyph.clone(), 32), Some((page, bounds, false)));
-        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Empty, false)));
-        atlas.patch_image_mut(page, bounds)[Point::ZERO] = Bgra { bits: 42 };
-        let (TextureUpdated::Partial(dirty), true) = atlas.take_updates(page) else { panic!() };
-        let [run] = dirty.rects() else { panic!() };
-        assert_eq!((run.origin.x, run.origin.y), (8, 0));
-        assert_eq!(run.size, SizeUsize::new(8, 8));
-        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Empty, false)));
+        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Empty, patches) if patches.is_empty()));
+        atlas.write_image(page, bounds, true, || None)[Point::ZERO] = Bgra { bits: 42 };
+        let (TextureUpdated::Partial(dirty), patches) = atlas.take_updates(page) else { panic!() };
+        for regions in [patches, dirty.rects()] {
+            let [run] = regions else { panic!("expected one late glyph patch") };
+            assert_eq!((run.origin.x, run.origin.y), (8, 0));
+            assert_eq!(run.size, SizeUsize::new(8, 8));
+        }
+        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Empty, patches) if patches.is_empty()));
         let epoch = atlas.release_epoch();
-        atlas.retain_pages(|_| true);
-        assert_eq!(atlas.release_epoch(), epoch);
         atlas.release_page(page);
         assert_ne!(atlas.release_epoch(), epoch);
         assert!(atlas.cached_strike(&glyph, 32).is_none());
         atlas.reserve_strike(glyph, 16).unwrap();
-        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Full, false)));
+        assert!(matches!(atlas.take_updates(page), (TextureUpdated::Full, patches) if patches.is_empty()));
         assert_eq!(atlas.image(page)[bounds.origin], Bgra::default());
     }
 

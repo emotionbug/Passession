@@ -309,9 +309,7 @@ impl Cx {
 
     fn windows_paint_pending(&self, windows: &[D3d11Window]) -> bool {
         !self.new_next_frames.is_empty() || self.need_redrawing() || self.demo_time_repaint
-            || self.passes.id_iter().any(|pass| {
-                self.passes[pass].paint_dirty && self.windows_pass_drawable(pass, windows)
-            })
+            || self.passes.dirty_ids().iter().any(|&pass| self.windows_pass_drawable(pass, windows))
     }
 
     fn windows_idle_flow(&self, deadline: Option<Instant>) -> EventFlow {
@@ -342,10 +340,9 @@ impl Cx {
         let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
         let mut rendered = 0;
         let mut presented = false;
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             self.passes[*pass_id].set_time(with_win32_app(|app| app.time_now() as f32));
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}

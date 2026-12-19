@@ -255,14 +255,16 @@ bitmap strikes. When workers are full, unready slots keep their identities,
 not a backlog of outlines or pixels. Presentation never waits for distance
 fields or PNG decoding. Completed batches wake the UI to patch live slots and
 repaint their retained passes and captures, even if no widget draws again.
+Child passes index the source branches they capture. Glyph completion
+follows those links along the source's ancestry, not a scan of all passes.
 Direct reads, standalone offscreen rendering and WebAssembly remain synchronous.
 
 ## Glyph-atlas dirty rectangles
 
-Each atlas page accumulates a bounded set of dirty regions. Reserving space
-does not upload empty pixels. Publishing pixels marks the affected region
-and invalidates retained readers even when the draw instances and UVs are
-unchanged. New textures still initialize the full page.
+Only changed pages need publication. Each accumulates a bounded set of
+dirty regions. Reserving space does not upload empty pixels. Publishing
+pixels invalidates the glyphs that sample them even when the draw instances
+and UVs are unchanged. New textures still initialize the full page.
 
 ## Cached lists that missed a full redraw
 

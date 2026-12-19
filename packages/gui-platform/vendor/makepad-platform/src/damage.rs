@@ -104,7 +104,7 @@ impl DamageRegion {
     }
 
     pub fn rects(&self) -> &[DamageRect] {
-        if self.0[1].is_empty() { &self.0[..1] } else { &self.0 }
+        if self.0[0].is_empty() { &[] } else if self.0[1].is_empty() { &self.0[..1] } else { &self.0 }
     }
 
     pub fn bounds(self) -> DamageRect { self.0[0].union(self.0[1]) }
@@ -335,6 +335,48 @@ mod batch_tests {
     const SIZE: [i32; 2] = [1024; 2];
 
     #[test]
+    fn only_a_proven_unchanged_draw_can_skip_presentation() {
+        use crate::{live_traits::LiveNew, window::WindowHandle};
+        let mut s = Scene::new();
+        let window = WindowHandle::new(&mut s.cx);
+        window.set_pass(&mut s.cx, &s.pass);
+        let id = s.pass.pass_id();
+        let root = s.root.id();
+        s.append(root, &[10.0]);
+        s.cx.passes.mark_drawn(id);
+        assert_eq!(s.collect(), DamageRegion::full(SIZE));
+        s.frame.commit();
+        s.cx.passes.clear_dirty(id);
+
+        // Rebuilt but identical. Advance the retained scene, not swap history.
+        s.cx.draw_lists[root].clear_draw_items(2);
+        s.append(root, &[10.0]);
+        s.cx.passes.mark_drawn(id);
+        s.cx.passes.clear_dirty(id);
+        assert!(s.collect().bounds().is_empty());
+        s.frame.commit();
+        s.stream(500.0);
+        s.cx.passes.mark_drawn(id);
+        let delta = s.collect();
+        assert!(delta.intersects(strip(510)) && !delta.intersects(strip(20)));
+        s.frame.commit();
+
+        // A native exposure overrides a widget redraw, in either order.
+        s.cx.repaint_pass(id);
+        assert_eq!(s.collect(), DamageRegion::full(SIZE));
+        s.frame.commit();
+        s.cx.passes.clear_dirty(id);
+        s.cx.repaint_pass(id);
+        s.cx.passes.mark_drawn(id);
+        assert_eq!(s.collect(), DamageRegion::full(SIZE));
+        s.frame.commit();
+        s.cx.passes.clear_dirty(id);
+        s.cx.passes.mark_drawn(id);
+        s.cx.redraw_all();
+        assert_eq!(s.collect(), DamageRegion::full(SIZE));
+    }
+
+    #[test]
     fn offscreen_repairs_require_an_unmodified_committed_attachment() {
         use crate::{pass::PassClearColor, texture::{TextureFormat, TextureSize}};
         let mut s = Scene::new();
@@ -345,7 +387,7 @@ mod batch_tests {
         s.pass.set_color_texture(&mut s.cx, &target, PassClearColor::ClearWith(Vec4::default()));
         s.append(s.root.id(), &[20.0]);
         let paint = |s: &mut Scene| {
-            let plan = s.cx.begin_texture_repair(id, SIZE, true);
+            let plan = s.cx.begin_texture_repair(id, SIZE, true).unwrap();
             let rect = plan.partial().map(|(_, r)| r);
             let texture = &mut s.cx.textures[tid];
             texture.alloc_render(SIZE[0] as usize, SIZE[1] as usize);
@@ -355,6 +397,11 @@ mod batch_tests {
             rect
         };
         assert_eq!(paint(&mut s), None);
+        s.cx.passes.clear_dirty(id);
+        s.cx.passes.mark_drawn(id);
+        let revision = s.cx.textures[tid].visual_revision;
+        assert!(s.cx.begin_texture_repair(id, SIZE, true).is_none());
+        assert_eq!(s.cx.textures[tid].visual_revision, revision);
         s.stream(500.0);
         let patch = paint(&mut s).unwrap();
         assert!(patch.intersects(strip(510)) && !patch.intersects(strip(25)));
@@ -365,7 +412,7 @@ mod batch_tests {
         s.cx.textures[tid].alloc = None;
         assert_eq!(paint(&mut s), None);
         s.stream(700.0);
-        assert!(s.cx.begin_texture_repair(id, SIZE, true).partial().is_some());
+        assert!(s.cx.begin_texture_repair(id, SIZE, true).unwrap().partial().is_some());
         // Abandoned candidate: no submit, so no usable baseline.
         assert_eq!(paint(&mut s), None);
         s.stream(800.0);
@@ -754,6 +801,93 @@ mod batch_tests {
         // Vertices outside the unit square can reach the entire draw clip.
         scene.geometry.update(&mut scene.cx, vec![0, 1, 2], vec![-1.0, 0.0, 1.0, 0.0, 1.0, 1.0]);
         assert_eq!(scene.collect(), DamageRegion::full(SIZE));
+    }
+
+    #[test]
+    fn late_atlas_damage_tracks_sampler_and_slot_since_presentation_not_upload() {
+        use crate::{draw_shader::GlyphSampling, texture::{TextureFormat, TextureUpdated},
+            makepad_math::{PointUsize, RectUsize, SizeUsize}};
+        let mut scene = Scene::new();
+        let mapping = &mut scene.cx.draw_shaders.shaders[0].mapping;
+        mapping.glyph_sampling = Some(GlyphSampling { sampler: 8, min: 9, max: 11, atlas_sizes: [0, 2] });
+        mapping.instances.total_slots = 13;
+        mapping.user_uniforms.total_slots = 4;
+        mapping.textures.push(DrawShaderTextureInput { id: LiveId(2), ty: ShaderTy::Texture2D });
+        let gray = scene.cx.textures.alloc(TextureFormat::VecRu8 {
+            width: 16, height: 4, data: Some(vec![0; 64]), unpack_row_length: None, updated: TextureUpdated::Empty,
+        });
+        let color = scene.cx.textures.alloc(TextureFormat::VecBGRAu8_32 {
+            width: 16, height: 4, data: Some(vec![0; 64]), updated: TextureUpdated::Empty,
+        });
+        let root = scene.root.id();
+        for glyphs in [&[(10.0, 0.0, 0.0), (500.0, 0.0, 0.25), (600.0, 1.0, 0.0)][..],
+            &[(950.0, 0.0, 0.5)][..]]
+        {
+            let item = scene.append(root, &[]);
+            let call = item.kind.draw_call_mut().unwrap();
+            call.texture_slots[0] = Some(gray.clone());
+            call.texture_slots[1] = Some(color.clone());
+            call.user_uniforms[..4].copy_from_slice(&[16.0, 4.0, 16.0, 4.0]);
+            for &(x, sampler, u) in glyphs {
+                item.instances.as_mut().unwrap().extend_from_slice(&[
+                    x, 100.0, 32.0, 64.0, 0.0, 0.0, 1024.0, 1024.0, sampler, u, 0.0, u + 0.25, 1.0,
+                ]);
+            }
+        }
+        scene.collect();
+        scene.frame.commit();
+        let first = RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(4, 4));
+        gray.atlas_u8_mut(&mut scene.cx)[0] = 255;
+        gray.put_atlas_u8(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        scene.cx.textures[gray.texture_id()].clear_updated();
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(20)));
+        assert!(!repair.intersects(strip(510)) && !repair.intersects(strip(610)) && !repair.intersects(strip(960)));
+        assert_eq!(scene.frame.projected, 1);
+
+        // Replace (don't commit) the candidate. Another pass consuming the
+        // GPU upload cannot acknowledge the first patch for this presenter.
+        color.atlas_u32_mut(&mut scene.cx)[0] = u32::MAX;
+        color.put_atlas_u32(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(20)) && repair.intersects(strip(610)));
+        assert!(!repair.intersects(strip(510)) && !repair.intersects(strip(960)));
+        scene.frame.commit();
+
+        // A simultaneous instance edit still erases both its old and new
+        // locations. The patch must not replace that independent delta.
+        let item = &mut scene.cx.draw_lists[root].draw_items[0];
+        item.instances.as_mut().unwrap()[2 * 13] = 700.0;
+        item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        gray.atlas_u8_mut(&mut scene.cx)[0] = 127;
+        gray.put_atlas_u8(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(20)) && repair.intersects(strip(610)) && repair.intersects(strip(710)));
+        assert!(!repair.intersects(strip(960)));
+        scene.frame.commit();
+
+        for value in 0..=crate::texture::AtlasPatches::LIMIT {
+            gray.atlas_u8_mut(&mut scene.cx)[0] = value as u8;
+            gray.put_atlas_u8(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        }
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(510)) && repair.intersects(strip(960)));
+        scene.frame.commit();
+
+        // A generic replacement followed by a known patch is not a
+        // patch-only history. The entire bound material must be repaired.
+        let pixels = gray.take_vec_u8(&mut scene.cx);
+        gray.put_back_vec_u8(&mut scene.cx, pixels, None);
+        gray.put_atlas_u8(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(510)) && repair.intersects(strip(960)));
+        scene.frame.commit();
+
+        // An overridden shader can read anywhere on the page.
+        scene.cx.draw_shaders.shaders[0].mapping.glyph_sampling = None;
+        gray.put_atlas_u8(&mut scene.cx, Vec::new(), TextureUpdated::Full, &[first]);
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(510)) && repair.intersects(strip(960)));
     }
 
     #[test]
@@ -1426,6 +1560,13 @@ impl DamageFrame {
         *self = Self::default();
     }
 
+    /// Accept the equivalent CPU scene without advancing the swap chain or
+    /// changing the content revision of a render target.
+    pub(crate) fn commit_unchanged(&mut self, cx: &Cx) {
+        self.commit();
+        if let Some(trace) = &cx.frame_trace { trace.skipped_pass(); }
+    }
+
     pub fn commit(&mut self) {
         self.inputs.resize_with(self.pending_len, Inputs::default);
         // Keep scratch for small recurring edits, not a second copy of the
@@ -1591,11 +1732,11 @@ impl DamageFrame {
             }
         }
         self.pending_state = Some(state);
-        // A repaint request with no tracked mutation can have come from a native or
-        // other untracked source. Do not assume it is a no-op.
+        // An empty region is a skip only for a tracked widget repaint. Native
+        // exposure, retries, and explicit repaint requests still need pixels.
         if draw_pass.dont_clear {
             damage.full::<EXPLAIN>(full, FullDamageReason::LoadExistingColor);
-        } else if damage.region.bounds().is_empty() {
+        } else if damage.region.bounds().is_empty() && !draw_pass.tracked_redraw {
             damage.full::<EXPLAIN>(full, FullDamageReason::EmptyDamage);
         }
         let region = self.replay_region(damage.region.compact());
@@ -1781,13 +1922,32 @@ impl DamageFrame {
                         &pass.pass_uniforms, full, previous, &mut update.next.blocks, &mut delta, &mut self.projected)
                 };
                 if !(same_batch && same_values) {
-                    list_changed = true;
-                    if damage.region != whole {
-                        if track_instances && bounds.is_some() {
-                            damage.region.include(delta);
-                        } else {
-                            damage.add::<EXPLAIN>(bounds, full);
-                            if let Some(old) = old { damage.add::<EXPLAIN>(old.bounds, full); }
+                    // Only discount the resource stamp if *every* write since
+                    // presentation is covered by the audited glyph footprint.
+                    // Geometry, bindings, view and paint order must still match.
+                    let glyphs = if damage.region != whole && !same_batch && same_uniforms && same_bindings
+                        && bounds.is_some() && mapping.glyph_sampling.is_some() && reusable.is_some_and(|old| {
+                            let mut previous = old.state.batch;
+                            previous.resources.newest_revision = resources.newest_revision;
+                            previous == batch
+                        })
+                    {
+                        glyph_damage(cx, mapping, textures, self.previous_resources, uniforms, instances,
+                            &cx.geometries[batch.geometry.unwrap()], view, &pass.pass_uniforms, full, &mut self.projected)
+                    } else { None };
+                    if let Some(glyphs) = glyphs {
+                        list_changed |= !same_instances || !glyphs.bounds().is_empty();
+                        damage.region.include(glyphs);
+                        damage.region.include(delta);
+                    } else {
+                        list_changed = true;
+                        if damage.region != whole {
+                            if track_instances && bounds.is_some() {
+                                damage.region.include(delta);
+                            } else {
+                                damage.add::<EXPLAIN>(bounds, full);
+                                if let Some(old) = old { damage.add::<EXPLAIN>(old.bounds, full); }
+                            }
                         }
                     }
                 }
@@ -1847,16 +2007,54 @@ struct PreviousProjection<'a> {
     changes: InstanceChanges,
 }
 
-fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGeometry, view: View, pass: &PassUniforms,
-    full: DamageRect, previous: Option<PreviousProjection<'_>>, blocks: &mut Vec<DamageRegion>,
-    delta: &mut DamageRegion, projected: &mut usize,
+fn glyph_damage(cx: &Cx, mapping: &CxDrawShaderMapping, textures: &[Option<Texture>], since: u64,
+    uniforms: &[f32], instances: &[f32], geometry: &CxGeometry, view: View, pass: &PassUniforms,
+    full: DamageRect, projected: &mut usize,
 ) -> Option<DamageRegion> {
+    let glyph = mapping.glyph_sampling?;
+    let mut updates = [None, None];
+    for (slot, binding) in textures.iter().enumerate() {
+        let Some(binding) = binding else { continue };
+        let texture = &cx.textures[binding.texture_id()];
+        if texture.visual_revision <= since { continue; }
+        let (w, h) = texture.format.vec_width_height()?;
+        let offset = glyph.atlas_sizes[slot];
+        if uniforms[offset..offset + 2] != [w as f32, h as f32] { return None; }
+        updates[slot] = Some((texture.atlas_patches.as_ref()?.after(since)?, w as f32, h as f32));
+    }
+    let project = item_projector(mapping, geometry, &view, pass, full)?;
+    let mut damage = DamageRegion::default();
+    for instance in instances.chunks_exact(mapping.instances.total_slots) {
+        let slot = match instance[glyph.sampler] {
+            0.0 => 0,
+            1.0 => 1,
+            _ => return None,
+        };
+        let Some((patches, width, height)) = &updates[slot] else { continue };
+        let (x0, y0) = (instance[glyph.min], instance[glyph.min + 1]);
+        let (x1, y1) = (instance[glyph.max], instance[glyph.max + 1]);
+        if !(0.0 <= x0 && x1 <= 1.0 && (x1 - x0) * width >= 1.0
+            && 0.0 <= y0 && y1 <= 1.0 && (y1 - y0) * height >= 1.0)
+        {
+            return None;
+        }
+        // The shader clamps the bilinear footprint inside the padded slot.
+        // Adjacent slots share an edge but never sample each other's texels.
+        if patches.clone().any(|p| x0 < p[2] && p[0] < x1 && y0 < p[3] && p[1] < y1) {
+            *projected += 1;
+            damage.add(project(instance)?);
+        }
+    }
+    Some(damage)
+}
+
+fn item_projector<'a>(mapping: &CxDrawShaderMapping, geometry: &CxGeometry, view: &'a View,
+    pass: &'a PassUniforms, full: DamageRect,
+) -> Option<impl Fn(&[f32]) -> Option<DamageRect> + 'a> {
     if !mapping.fragments_bounded_by_clip { return None; }
     let clip = mapping.draw_clip?;
     let position = mapping.rect_pos?;
     let size = mapping.rect_size?;
-    let stride = mapping.instances.total_slots;
-    if stride == 0 || instances.len() % stride != 0 { return None; }
     // Each audited vertex shader clamps the vertex to draw_clip, followed by
     // view_shift and view_clip. The unit quad further bounds it by the instance rect.
     let unit_quad = mapping.geometries.total_slots == 2
@@ -1871,7 +2069,7 @@ fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGe
     let matrices = [&view.transform, &pass.camera_view, &pass.camera_projection];
     if !matrices.iter().all(|matrix| xy_affine(matrix)) { return None; }
     let axis_aligned = matrices.iter().all(|matrix| matrix.v[1] == 0.0 && matrix.v[4] == 0.0);
-    let project = |instance: &[f32]| -> Option<DamageRect> {
+    Some(move |instance: &[f32]| -> Option<DamageRect> {
         let [mut x0, mut y0, mut x1, mut y1] = *<&[f32; 4]>::try_from(instance.get(clip..clip + 4)?).ok()?;
         if ![x0, y0, x1, y1].into_iter().all(f32::is_finite) || x0 > x1 || y0 > y1 {
             return None;
@@ -1926,8 +2124,16 @@ fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGe
             x1: (right.ceil() as i32 + GUARD).clamp(0, full.x1),
             y1: (bottom.ceil() as i32 + GUARD).clamp(0, full.y1),
         })
-    };
+    })
+}
 
+fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGeometry, view: View, pass: &PassUniforms,
+    full: DamageRect, previous: Option<PreviousProjection<'_>>, blocks: &mut Vec<DamageRegion>,
+    delta: &mut DamageRegion, projected: &mut usize,
+) -> Option<DamageRegion> {
+    let stride = mapping.instances.total_slots;
+    if stride == 0 || instances.len() % stride != 0 { return None; }
+    let project = item_projector(mapping, geometry, &view, pass, full)?;
     let block_size = stride * BLOCK_INSTANCES;
     let cache = instances.len() > block_size;
     let mut coverage = DamageRegion::default();

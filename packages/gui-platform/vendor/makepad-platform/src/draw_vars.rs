@@ -356,6 +356,18 @@ impl DrawVars {
                             definition.vertex_fns.borrow().iter()
                                 .all(|function| source_file(*function) == Some(file))
                         });
+                    // Overridden vertex or pixel methods can sample another
+                    // slot or arbitrary UVs, even on a DrawText subclass.
+                    if mapping.fragments_bounded_by_clip && cx.shader_registry
+                        .draw_shader_method_ptr_from_ident(definition, Ident(live_id!(glyph_sampling_contract)))
+                        .and_then(source_file)
+                        .is_some_and(|file| {
+                            definition.vertex_fns.borrow().iter().chain(definition.pixel_fns.borrow().iter())
+                                .all(|function| source_file(*function) == Some(file))
+                        })
+                    {
+                        mapping.glyph_sampling = GlyphSampling::from_mapping(&mapping);
+                    }
                     let shader_type_name = match &class_node.value {
                         LiveValue::Class {live_type, ..} => {
                             // lets get the type name
@@ -477,7 +489,7 @@ impl DrawVars {
                 let stride = sh.mapping.instances.total_slots;
                 let instances = &mut draw_item.instances.as_mut().unwrap()[inst.instance_offset..];
                 
-                cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
+                cx.passes.mark_dirty(draw_list.pass_id);
                 
                 for input in &sh.mapping.live_instances.inputs {
                     if input.id == id {

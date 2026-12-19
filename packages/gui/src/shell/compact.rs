@@ -359,7 +359,9 @@ pub(super) fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, r: 
             if nav.textured {
                 let list = scene.list.as_ref().unwrap();
                 if paint {
-                    cx.draw_lists[composition.draw_list_id()].detach_sub_list(list.id());
+                    cx.draw_lists
+                        .paint_mut(composition.draw_list_id())
+                        .detach_sub_list(list.id());
                 }
                 if let Some(texture) = &scene.texture {
                     if paint {
@@ -451,7 +453,8 @@ mod tests {
             list.codeflow_parent_id = Some(parent.id());
             list.codeflow_parent_redraw_id = 1;
         }
-        cx.draw_lists[overlay.id()].store_sub_list(1, popover.id());
+        cx.draw_lists
+            .store_overlay(overlay.id(), 1, popover.id(), false);
         cx.draw_lists.compose_overlays(overlay.id(), window.id());
         assert_eq!(cx.draw_lists[overlay.id()].draw_items.len(), 1);
 

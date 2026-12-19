@@ -50,7 +50,7 @@ struct HoverFrame {
     root: DrawListId,
     redraw_id: u64,
     size: DVec2,
-    epoch: u64,
+    epoch: (u64, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +125,7 @@ impl Cx {
             root,
             redraw_id: self.draw_lists.checked_index(root)?.redraw_id,
             size: window.window_geom.inner_size,
-            epoch: self.draw_lists.mutation_epoch(),
+            epoch: self.draw_lists.hit_epoch(),
         })
     }
 
@@ -138,7 +138,7 @@ impl Cx {
         if old.root != new.root || old.redraw_id != new.redraw_id || old.size != new.size {
             return false;
         }
-        let untouched = self.draw_lists.mutations_since(old.epoch).is_some_and(|mut lists| {
+        let untouched = self.draw_lists.hits_since(old.epoch).is_some_and(|mut lists| {
             lists.all(|id| {
                 self.draw_lists.checked_index(id)
                     .and_then(|list| list.pass_id)

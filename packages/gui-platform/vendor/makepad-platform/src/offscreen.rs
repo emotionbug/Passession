@@ -23,26 +23,27 @@ pub(crate) struct TextureRepair {
 impl Cx {
     /// Call after setting the projection and before allocating or writing any attachment.
     /// Taking the history here makes an abandoned or unsupported pass invalidate it.
+    /// None means the existing target is already correct: do not bind or write it.
     pub(crate) fn begin_texture_repair(
         &mut self,
         id: PassId,
         size: [i32; 2],
         supported: bool,
-    ) -> TextureRepair {
+    ) -> Option<TextureRepair> {
         let pass = &mut self.passes[id];
         let previous = pass.texture_history.take();
         let [color] = &pass.color_textures[..] else {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         };
         let PassClearColor::ClearWith(clear) = color.clear_color else {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         };
         if !supported
             || pass.dont_clear
             || pass.depth_texture.is_some()
             || DamageRect::full(size).is_empty()
         {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         }
         #[cfg(any(
             target_os = "linux",
@@ -52,7 +53,7 @@ impl Cx {
             target_os = "ios"
         ))]
         if crate::damage::force_full_redraw() {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         }
         let target = color.texture.texture_id();
         let texture = &self.textures[target];
@@ -61,10 +62,10 @@ impl Cx {
             initial,
         } = texture.format
         else {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         };
         let Some(root) = pass.main_draw_list_id else {
-            return TextureRepair::default();
+            return Some(TextureRepair::default());
         };
         let mut history = previous.unwrap_or_else(|| {
             Box::new(TextureHistory {
@@ -95,10 +96,15 @@ impl Cx {
             .frame
             .collect(self, id, root, size, signature)
             .bounds();
-        TextureRepair {
+        if bounds.is_empty() {
+            history.frame.commit_unchanged(self);
+            self.passes[id].texture_history = Some(history);
+            return None;
+        }
+        Some(TextureRepair {
             candidate: Some(history),
             rect: (bounds != DamageRect::full(size)).then_some(bounds),
-        }
+        })
     }
 }
 

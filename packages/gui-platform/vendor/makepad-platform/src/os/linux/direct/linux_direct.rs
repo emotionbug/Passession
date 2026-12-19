@@ -257,10 +257,9 @@ impl Cx {
     
     pub (crate) fn handle_repaint(&mut self, direct_app: &mut DirectApp) {
         //opengl_cx.make_current();
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             self.passes[*pass_id].set_time(direct_app.timers.time_now() as f32);
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}

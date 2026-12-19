@@ -941,6 +941,9 @@ require a full render. `PSESS_FULL_REDRAW=1` also disables native layer repair.
 Pass dependencies refer to live slot generations. Child-first ordering is
 cached across repaints, not across graph changes. Iterative traversal
 avoids recursion on deep graphs and rejects stale edges after slot reuse.
+Dirty passes enqueue once and wake their ancestors. A backend can consume
+or retry an entry without mutating the frame it is rendering. Wayland asks
+the affected windows for callbacks, not every window in the process.
 
 Instance buffers retain initialized slots across rebuilds. Damage stages
 changed spans against the last presented inputs, not the last upload. Large
@@ -965,11 +968,16 @@ Unchanged retained lists can bypass comparison of individual draw calls,
 but only with matching transforms, paint order, resource revisions and depth
 bias. A skipped subtree must advance the bias for the following draws.
 
-The redraw, transform, stationary-pointer and damage caches consume independent
-cursors into a bounded draw-list mutation journal. A changed generation retires
-the old owner. Missing history requires validation, never an assumed cache hit.
-Damage indexes displayed order, which need not match codeflow ancestry. An
-unchanged shader-field write does not invalidate either ordering.
+Bounded journals distinguish paint, hit areas and codeflow ancestry. Moving
+a hit rectangle refreshes stationary pointers without changing paint. Replaying
+a child under the same parent renews its attachment without invalidating
+the ancestry cache. A changed generation retires the old owner. Missing
+history requires validation, never an assumed cache hit.
+
+A tracked redraw with no pixel changes can advance the CPU scene without
+writing a texture or presenting a window. It does not advance buffer age.
+Native exposure, explicit repaint and failed presentation still require
+rendering. The EGL oracle checks would-be skips against a full render.
 
 The history retains up to two disjoint rectangles per presentation. A second
 scissor requires a saving of at least 128×128 pixels and a quarter of the
@@ -977,8 +985,9 @@ bounding area. Batches that would run twice also count against splitting.
 Repairs include intervening presentations, and each replay
 skips disjoint retained lists without changing subsequent depth bias. Adding
 glyphs to unused space in a live atlas page schedules texture upload without
-invalidating unrelated text. Replacing a page or overwriting pixels still
-invalidates users.
+invalidating unrelated text. Updated atlas regions invalidate glyphs that
+sample those pixels. Page replacement or lost region history requires
+rechecking every reader.
 
 X11 and Android keep a bounded EGLSurface-owned damage history. The acquired
 buffer's age selects the repair region, which limits the color/depth clear

@@ -118,6 +118,7 @@ pub(super) fn run(cx: &Rc<RefCell<Cx>>) -> bool {
         data,
         token: env::var("XDG_ACTIVATION_TOKEN").ok().map(ActivationToken::from_raw),
         idle_frame: None,
+        frame_targets: FrameTargets::default(),
     };
     // Borrow the event loop so its wl_display outlives the data queue, EGL
     // display and every native surface, including on compositor disconnect.
@@ -162,6 +163,52 @@ struct App<'a> {
     data: Data,
     token: Option<ActivationToken>,
     idle_frame: Option<Instant>,
+    frame_targets: FrameTargets,
+}
+
+#[derive(Default)]
+struct FrameTargets {
+    all: bool,
+    windows: Vec<WindowId>,
+}
+
+impl FrameTargets {
+    fn collect(&mut self, cx: &Cx) {
+        self.windows.clear();
+        let draw = &cx.new_draw_event;
+        self.all = draw.redraw_all || cx.demo_time_repaint;
+        if self.all { return; }
+
+        // Resolve each requested root once, including nested texture passes.
+        // A list not yet attached to a live window can be claimed during Draw;
+        // in that case retain the full redraw wakeup.
+        for &root in draw.draw_lists().iter().chain(draw.draw_lists_and_children()) {
+            let Some(window) = cx.draw_lists.checked_index(root)
+                .and_then(|list| list.pass_id)
+                .and_then(|pass| cx.get_pass_window_id(pass))
+                .filter(|&id| cx.windows.is_valid(id))
+            else {
+                self.all = true;
+                return;
+            };
+            self.include(window);
+        }
+        // A repaint without Draw may still need its consumer's frame before
+        // repaint_order has propagated the dirty texture to the window.
+        for &pass in cx.passes.dirty_ids().iter() {
+            if let Some(window) = cx.get_pass_window_id(pass) {
+                self.include(window);
+            }
+        }
+    }
+
+    fn include(&mut self, id: WindowId) {
+        if !self.windows.contains(&id) { self.windows.push(id); }
+    }
+
+    fn wants(&self, id: WindowId) -> bool {
+        self.all || self.windows.contains(&id)
+    }
 }
 
 impl ApplicationHandler<Message> for App<'_> {
@@ -298,12 +345,11 @@ impl App<'_> {
                 // over, using the post-swap clock and possibly a new cap.
                 continue;
             }
+            let single = self.views.len() == 1;
+            if !single { self.frame_targets.collect(cx); }
             let mut scheduled = false;
             for view in self.views.iter_mut().filter(|v| !v.egl.retry.parked()) {
-                if redraw || cx.windows[view.id].main_pass_id
-                    .and_then(|p| cx.passes.checked_index(p))
-                    .is_some_and(|pass| pass.paint_dirty)
-                {
+                if single || self.frame_targets.wants(view.id) {
                     view.request_frame();
                     scheduled = true;
                 }
@@ -330,13 +376,13 @@ impl App<'_> {
         let result = cx.linux_repaint(now, |cx, pass, id| {
             if let Some(view) = self.views.iter_mut().find(|view| view.id == id) {
                 if view.egl.retry.parked() {
-                    cx.passes[pass].paint_dirty = false;
+                    cx.passes.clear_dirty(pass);
                 } else if view.frame.ready {
                     return view.draw(cx, pass);
                 }
             } else {
                 // A hidden logical window has no buffer. Reopening redraws it.
-                cx.passes[pass].paint_dirty = false;
+                cx.passes.clear_dirty(pass);
             }
             Ok(false)
         });
@@ -513,7 +559,44 @@ fn deliver(cx: &mut Cx, views: &[View], transfer: Transfer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_backend, Backend::*};
+    use super::{select_backend, Backend::*, Cx, FrameTargets};
+    use crate::{draw_list::DrawList, live_traits::LiveNew, pass::Pass, window::WindowHandle};
+
+    #[test]
+    fn wayland_frame_targets_follow_redraw_roots_and_pending_textures() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let a = WindowHandle::new(&mut cx);
+        let b = WindowHandle::new(&mut cx);
+        let pa = Pass::new(&mut cx);
+        let pb = Pass::new(&mut cx);
+        let texture = Pass::new(&mut cx);
+        a.set_pass(&mut cx, &pa);
+        b.set_pass(&mut cx, &pb);
+        texture.set_pass_parent(&mut cx, &pb);
+        let direct = DrawList::new(&mut cx);
+        let nested = DrawList::new(&mut cx);
+        cx.draw_lists[direct.id()].pass_id = Some(pa.pass_id());
+        cx.draw_lists[nested.id()].pass_id = Some(texture.pass_id());
+        let mut targets = FrameTargets::default();
+        cx.new_draw_event.clear();
+        cx.new_draw_event.redraw_list_and_children(nested.id());
+        targets.collect(&cx);
+        assert!(targets.wants(b.window_id()) && !targets.wants(a.window_id()));
+        cx.new_draw_event.clear();
+        cx.new_draw_event.redraw_list(direct.id());
+        targets.collect(&cx);
+        assert!(targets.wants(a.window_id()) && !targets.wants(b.window_id()));
+        cx.repaint_pass(texture.pass_id());
+        targets.collect(&cx);
+        assert!(targets.wants(a.window_id()) && targets.wants(b.window_id()));
+        cx.new_draw_event.clear();
+        targets.collect(&cx);
+        assert!(targets.wants(b.window_id()) && !targets.wants(a.window_id()));
+        drop(texture);
+        cx.new_draw_event.redraw_list(nested.id());
+        targets.collect(&cx);
+        assert!(targets.wants(a.window_id()) && targets.wants(b.window_id()));
+    }
 
     #[test]
     fn wayland_is_preferred_over_xwayland_but_x11_sessions_do_not_escape_to_the_host() {

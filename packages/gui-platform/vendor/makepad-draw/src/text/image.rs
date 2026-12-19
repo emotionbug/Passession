@@ -3,7 +3,7 @@ use {
         geom::{Point, Rect, Size},
         num::Zero,
     },
-    std::{mem, ops::{Index, IndexMut}},
+    std::ops::{Index, IndexMut},
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -48,10 +48,6 @@ impl<T> Image<T> {
         &mut self.pixels
     }
 
-    pub unsafe fn replace_pixels(&mut self, pixels: Vec<T>) -> Vec<T> {
-        mem::replace(&mut self.pixels, pixels)
-    }
-
     pub fn subimage(&self, rect: Rect<usize>) -> Subimage<'_, T> {
         assert!(
             Rect::from(self.size).contains_rect(rect),
@@ -71,7 +67,8 @@ impl<T> Image<T> {
             Rect::from(self.size())
         );
         SubimageMut {
-            image: self,
+            pixels: &mut self.pixels,
+            stride: self.size.width,
             bounds: rect,
         }
     }
@@ -146,11 +143,18 @@ impl<'a, T> Index<Point<usize>> for Subimage<'a, T> {
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub struct SubimageMut<'a, T> {
-    image: &'a mut Image<T>,
+    pixels: &'a mut [T],
+    stride: usize,
     bounds: Rect<usize>,
 }
 
 impl<'a, T> SubimageMut<'a, T> {
+    pub(super) fn from_pixels(pixels: &'a mut [T], size: Size<usize>, bounds: Rect<usize>) -> Self {
+        assert_eq!(pixels.len(), size.width * size.height);
+        assert!(Rect::from(size).contains_rect(bounds));
+        Self { pixels, stride: size.width, bounds }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bounds().is_empty()
     }
@@ -165,8 +169,8 @@ impl<'a, T> SubimageMut<'a, T> {
 
     pub(super) fn row_mut(&mut self, y: usize) -> &mut [T] {
         assert!(y < self.bounds.size.height);
-        let start = (self.bounds.origin.y + y) * self.image.size.width + self.bounds.origin.x;
-        &mut self.image.pixels[start..start + self.bounds.size.width]
+        let start = (self.bounds.origin.y + y) * self.stride + self.bounds.origin.x;
+        &mut self.pixels[start..start + self.bounds.size.width]
     }
 
     pub fn subimage_mut(self, rect: Rect<usize>) -> SubimageMut<'a, T> {
@@ -177,8 +181,8 @@ impl<'a, T> SubimageMut<'a, T> {
             Rect::from(self.size())
         );
         SubimageMut {
-            image: self.image,
             bounds: Rect::new(self.bounds.origin + Size::from(rect.origin), rect.size),
+            ..self
         }
     }
 }
@@ -191,7 +195,8 @@ impl<'a, T> Index<Point<usize>> for SubimageMut<'a, T> {
             Rect::from(self.bounds().size).contains_point(point),
             "point is out of bounds"
         );
-        &self.image[self.bounds.origin + Size::from(point)]
+        let point = self.bounds.origin + Size::from(point);
+        &self.pixels[point.y * self.stride + point.x]
     }
 }
 
@@ -201,7 +206,8 @@ impl<'a, T> IndexMut<Point<usize>> for SubimageMut<'a, T> {
             Rect::from(self.bounds().size).contains_point(point),
             "point is out of bounds"
         );
-        &mut self.image[self.bounds.origin + Size::from(point)]
+        let point = self.bounds.origin + Size::from(point);
+        &mut self.pixels[point.y * self.stride + point.x]
     }
 }
 

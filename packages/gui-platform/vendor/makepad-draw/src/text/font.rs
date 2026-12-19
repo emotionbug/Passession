@@ -219,9 +219,9 @@ impl Font {
     }
 
     pub(crate) fn rasterize_for_draw(
-        &self, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner,
+        &self, draw: &mut crate::CxDraw, glyph_id: GlyphId, dpxs_per_em: f32, owner: DrawOwner,
     ) -> Option<RasterizedGlyph> {
-        self.rasterizer.borrow_mut().rasterize_for_draw(self, glyph_id, dpxs_per_em, owner)
+        self.rasterizer.borrow_mut().rasterize_for_draw(self, glyph_id, dpxs_per_em, owner, Some(draw))
     }
 
     pub fn rasterize_glyph(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {

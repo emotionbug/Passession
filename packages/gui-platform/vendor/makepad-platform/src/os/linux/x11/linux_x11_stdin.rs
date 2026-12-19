@@ -17,12 +17,11 @@ impl Cx {
         windows: &mut Vec<StdinWindow>,
     ) {
         if !self.os.opengl_cx.as_ref().unwrap().make_current() { return; }
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
         
         let time_now = self.os.stdin_timers.time_now();
-        for &pass_id in &passes_todo {
+        for &pass_id in passes_todo.iter() {
             self.passes[pass_id].set_time(time_now as f32);
             match self.passes[pass_id].parent.clone() {
                 CxPassParent::Xr => {}

@@ -48,16 +48,18 @@ impl EglRetry {
     }
 
     pub(super) fn window_failed(&mut self, cx: &mut Cx, pass: crate::pass::PassId, now: Instant) {
-        cx.passes[pass].paint_dirty = self.failed();
+        if self.failed() {
+            cx.passes.mark_dirty(Some(pass));
+        } else {
+            cx.passes.clear_dirty(pass);
+        }
         cx.os.defer_egl_frame(now);
     }
 
     pub(in crate::os::linux) fn resume(&mut self, cx: &mut Cx, id: crate::window::WindowId) {
         cx.os.context_retry.reset();
         if self.parked() {
-            if let Some(pass) = cx.windows[id].main_pass_id.and_then(|p| cx.passes.checked_index_mut(p)) {
-                pass.paint_dirty |= pass.main_draw_list_id.is_some();
-            }
+            cx.passes.repaint_bound(cx.windows[id].main_pass_id);
         }
         self.reset();
     }
@@ -88,11 +90,9 @@ mod linux_frame_tests {
         let due = cx.linux_frame_deadline(now, None).unwrap();
         assert!(due > now);
         assert_eq!(cx.linux_frame_deadline(due, None), Some(due));
-        let mut order = Vec::new();
-        cx.compute_pass_repaint_order(&mut order);
-        assert_eq!(order, [id]);
+        assert_eq!(cx.compute_pass_repaint_order().as_slice(), [id]);
         assert!(!cx.need_redrawing());
-        cx.passes[id].paint_dirty = false;
+        cx.passes.clear_dirty(id);
         retry.reset();
         assert_eq!(cx.linux_frame_deadline(due, None), None);
     }
@@ -128,7 +128,7 @@ mod linux_frame_tests {
         }
         assert_eq!(cx.linux_frame_deadline(now, None), None);
         retry.resume(&mut cx, window.window_id());
-        assert!(cx.passes[id].paint_dirty);
+        assert!(cx.passes.is_dirty(id));
         assert_eq!(cx.linux_frame_deadline(now, None), Some(now));
     }
 
@@ -318,7 +318,7 @@ impl Cx {
                 }
                 let result = self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
                     let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id && !w.hidden) else {
-                        cx.passes[pass_id].paint_dirty = false;
+                        cx.passes.clear_dirty(pass_id);
                         return Ok(false);
                     };
                     window.resize_buffers();
@@ -514,10 +514,9 @@ impl Cx {
             self.opengl_compile_shaders();
         }
         let mut presented = false;
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for &pass_id in &passes_todo {
+        for &pass_id in passes_todo.iter() {
             self.passes[pass_id].set_time(now as f32);
             match self.passes[pass_id].parent {
                 CxPassParent::Xr => {}

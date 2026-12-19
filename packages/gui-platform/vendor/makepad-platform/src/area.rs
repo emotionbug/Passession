@@ -342,7 +342,7 @@ impl Area {
             },
             Area::Rect(ra) => {
                 if ra.resolve(cx).is_some_and(|(_, area)| area.rect != *rect) {
-                    cx.draw_lists[ra.draw_list_id].rect_areas[ra.rect_id].rect = *rect;
+                    cx.draw_lists.rect_areas_mut(ra.draw_list_id)[ra.rect_id].rect = *rect;
                 }
             },
             _ => ()
@@ -415,7 +415,7 @@ impl Area {
             Area::Instance(inst) => {
                 let shader = inst.resolve(cx)?.1.draw_shader.draw_shader_id;
                 let sh = &cx.draw_shaders[shader];
-                let draw_list = &mut cx.draw_lists[inst.draw_list_id];
+                let draw_list = cx.draw_lists.paint_mut(inst.draw_list_id);
                 
                 if let Some(input) = sh.mapping.user_uniforms.inputs.iter().find( | input | input.id == id) {
                     if input.ty != ty {

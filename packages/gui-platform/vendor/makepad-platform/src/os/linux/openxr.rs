@@ -109,10 +109,10 @@ impl Cx{
                 
         // alright lets set up the pass matrices
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
+        self.passes.mark_dirty(Some(pass_id));
         let pass = &mut self.passes[pass_id];
                 
         pass.set_dpi_factor(dpi_factor);
-        pass.paint_dirty = true;
         pass.os.shader_variant = 1;
                 
         // lets set up the right matrices and bind the right framebuffers
@@ -183,10 +183,9 @@ impl Cx{
         
     pub (crate) fn openxr_handle_repaint(&mut self, frame:&CxOpenXrFrame) {
         //opengl_cx.make_current();
-        let mut passes_todo = Vec::new();
-        self.compute_pass_repaint_order(&mut passes_todo);
+        let passes_todo = self.compute_pass_repaint_order();
         self.repaint_id += 1;
-        for pass_id in &passes_todo {
+        for pass_id in passes_todo.iter() {
             self.passes[*pass_id].set_time(self.os.timers.time_now() as f32);
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr=>{

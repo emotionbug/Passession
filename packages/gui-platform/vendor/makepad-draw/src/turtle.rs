@@ -731,7 +731,7 @@ impl<'a,'b> Cx2d<'a,'b> {
             let align_item = &mut self.align_list[c];
             match align_item {
                 AlignEntry::Area(Area::Instance(inst)) => {
-                    let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
+                    let draw_list = self.cx.cx.draw_lists.paint_mut(inst.draw_list_id);
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                     if let Some(rect_pos) = sh.mapping.rect_pos {
@@ -753,8 +753,7 @@ impl<'a,'b> Cx2d<'a,'b> {
                     }
                 },
                 AlignEntry::Area(Area::Rect(ra)) => {
-                    let draw_list = &mut self.cx.draw_lists[ra.draw_list_id];
-                    let rect_area = &mut draw_list.rect_areas[ra.rect_id];
+                    let rect_area = &mut self.cx.draw_lists.rect_areas_mut(ra.draw_list_id)[ra.rect_id];
                     rect_area.rect.pos += d;
                     if shift_clip{
                         rect_area.draw_clip.0 += d;
@@ -834,7 +833,7 @@ impl<'a,'b> Cx2d<'a,'b> {
                     self.turtle_clips.pop().unwrap();
                 }
                 AlignEntry::Area(Area::Instance(inst)) => if let Some((clip0, clip1)) = self.turtle_clips.last(){
-                    let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
+                    let draw_list = self.cx.cx.draw_lists.paint_mut(inst.draw_list_id);
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                     if let Some(draw_clip) = sh.mapping.draw_clip {
@@ -845,8 +844,7 @@ impl<'a,'b> Cx2d<'a,'b> {
                     }
                 },
                 AlignEntry::Area(Area::Rect(ra)) => if let Some((clip0, clip1)) = self.turtle_clips.last(){
-                    let draw_list = &mut self.cx.draw_lists[ra.draw_list_id];
-                    let rect_area = &mut draw_list.rect_areas[ra.rect_id];
+                    let rect_area = &mut self.cx.draw_lists.rect_areas_mut(ra.draw_list_id)[ra.rect_id];
                     rect_area.draw_clip.0 = *clip0;
                     rect_area.draw_clip.1 = *clip1;
                 }

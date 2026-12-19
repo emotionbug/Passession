@@ -141,7 +141,7 @@ impl EglWindowDamage {
         }
     }
 
-    pub fn prepare(&mut self, surface: &Surface<'_>, cx: &Cx, pass: PassId, size: [i32; 2], (color, depth): (Vec4, f32)) -> Frame {
+    pub fn prepare(&mut self, surface: &Surface<'_>, cx: &Cx, pass: PassId, size: [i32; 2], (color, depth): (Vec4, f32)) -> Option<Frame> {
         let full = DamageRegion::full(size);
         let mut frame = Frame {
             logical: full, repair: full, size, age: 0, tracked: false, partial: false,
@@ -156,15 +156,20 @@ impl EglWindowDamage {
             } else {
                 "empty_surface"
             };
-            return frame;
+            return Some(frame);
         }
         let verify = *VERIFY_DAMAGE;
         let caps = *self.caps.get_or_insert_with(|| surface.capabilities());
-        if !caps.age && !verify { return frame; }
+        // Without buffer age we can still omit an identical presentation,
+        // but never repair part of a backbuffer with unknown contents.
+        if !caps.age && !verify && !cx.passes[pass].tracked_redraw {
+            self.invalidate();
+            return Some(frame);
+        }
         if surface.query(EGL_WIDTH) != Some(size[0]) || surface.query(EGL_HEIGHT) != Some(size[1]) {
             self.invalidate();
             frame.egl_fallback = "surface_size";
-            return frame;
+            return Some(frame);
         }
         if self.size != Some(size) {
             self.invalidate();
@@ -176,6 +181,14 @@ impl EglWindowDamage {
             (frame.logical, frame.logical_full) = self.scene.collect_detailed(cx, pass, root, size, clear);
         } else {
             frame.logical = self.scene.collect(cx, pass, root, size, clear);
+        }
+        // No swap: don't advance buffer age, set a damage region, or arm a
+        // Wayland frame callback. The retained CPU scene still moves forward.
+        // In oracle mode compare the previous pixels against a full redraw
+        // even when the candidate would not have submitted any commands.
+        if !verify && frame.logical.bounds().is_empty() {
+            self.scene.commit_unchanged(cx);
+            return None;
         }
         frame.tracked = true;
         let age = if caps.age { surface.query(EGL_BUFFER_AGE) } else { None };
@@ -217,7 +230,7 @@ impl EglWindowDamage {
                 }
             }
         }
-        frame
+        Some(frame)
     }
 
     pub fn render(&mut self, cx: &mut Cx, pass: PassId, clear: (Vec4, f32), frame: &mut Frame) {

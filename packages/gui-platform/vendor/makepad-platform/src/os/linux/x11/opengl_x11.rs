@@ -51,7 +51,7 @@ impl Cx {
     ) -> Result<bool, egl_sys::EGLint> {
         if target.retry.parked() {
             // The surface owns the pending paint until a native recovery event.
-            self.passes[pass_id].paint_dirty = false;
+            self.passes.clear_dirty(pass_id);
             return Ok(false);
         }
         let gl = self.os.opengl_cx.as_ref().unwrap();
@@ -65,7 +65,9 @@ impl Cx {
         }
         let clear = self.gl_window_clear(pass_id);
         let surface = self.os.opengl_cx.as_ref().unwrap().surface(target.handle);
-        let mut frame = target.damage.prepare(&surface, self, pass_id, size, clear);
+        let Some(mut frame) = target.damage.prepare(&surface, self, pass_id, size, clear) else {
+            return Ok(false);
+        };
         target.damage.render(self, pass_id, clear, &mut frame);
         before_swap();
         let gl = self.os.opengl_cx.as_ref().unwrap();
@@ -473,7 +475,7 @@ impl WindowSurface {
         if error == egl_sys::EGL_BAD_SURFACE {
             self.destroy(cx.os.opengl_cx.as_ref().unwrap());
         }
-        // setup_render_pass consumes paint_dirty before the swap. Only a
+        // setup_render_pass consumes the request before the swap. Only a
         // successful swap retires the repaint; context loss is display-wide.
         if error != egl_sys::EGL_CONTEXT_LOST {
             self.retry.window_failed(cx, pass, std::time::Instant::now());
@@ -587,9 +589,7 @@ impl OpenglWindow {
     pub(super) fn expose(&mut self, cx: &mut Cx) {
         self.surface.retry.resume(cx, self.window_id);
         self.surface.damage.invalidate();
-        if let Some(pass) = cx.windows[self.window_id].main_pass_id.and_then(|p| cx.passes.checked_index_mut(p)) {
-            pass.paint_dirty |= pass.main_draw_list_id.is_some();
-        }
+        cx.passes.repaint_bound(cx.windows[self.window_id].main_pass_id);
     }
 
     pub fn resize_buffers(&mut self) -> bool {

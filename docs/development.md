@@ -184,6 +184,9 @@ the pixel oracle on, submission totals include the reference render too.
 `idle_pool_peak_bytes` includes inactive draw items. `damage_projected` and
 `damage_staged_bytes` distinguish bounds work from staged input copies;
 `checked_lists` and `reused_lists` report validation and subtree reuse.
+`skipped_passes` counts unchanged window and texture passes that needed no
+GPU submission. The EGL pixel oracle deliberately renders those window
+frames to compare the previous pixels against a fresh full render.
 `synthetic_hover` counts stationary pointer refreshes. `editor_shaped_rows`
 and `editor_reused_rows` cover editing. `layout_quanta`, `layout_cancelled`,
 `layout_wait_us` and `layout_cancelled_us` report asynchronous layout slices,

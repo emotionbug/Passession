@@ -4,6 +4,7 @@ use {
         font::FontId,
         font_atlas::FontAtlas,
         font_family::FontFamilyId,
+        image::{Bgra, R},
         layouter::{self, LaidoutText, LayoutParams, Layouter},
         loader::{FontDefinition, FontFamilyDefinition},
         rasterizer::Rasterizer,
@@ -19,10 +20,58 @@ pub struct Fonts {
     pub(super) async_service: Option<Arc<Service>>,
     pub(super) settings: layouter::Settings,
     pub(super) trace_layout: bool,
-    needs_prepare_atlases: bool,
     placeholder: Texture,
-    grayscale_textures: Vec<Option<Texture>>,
-    color_textures: Vec<Option<Texture>>,
+    grayscale_textures: AtlasTextures,
+    color_textures: AtlasTextures,
+}
+
+#[derive(Debug, Default)]
+struct AtlasTextures {
+    pages: Vec<Option<Texture>>,
+    candidates: Rc<RefCell<Vec<usize>>>,
+}
+
+impl AtlasTextures {
+    fn get_or_create(&mut self, cx: &mut Cx, page: usize, format: impl FnOnce() -> TextureFormat) -> &Texture {
+        if page >= self.pages.len() { self.pages.resize_with(page + 1, || None); }
+        self.pages[page].get_or_insert_with(|| {
+            let mut texture = Texture::new_with_format(cx, format());
+            texture.watch_atlas_readers(page, &self.candidates);
+            texture
+        })
+    }
+
+    fn retire<T: Clone + Default>(&mut self, atlas: &mut FontAtlas<T>) {
+        for page in self.candidates.borrow_mut().drain(..) {
+            if self.pages[page].as_ref().unwrap().atlas_unused() {
+                self.pages[page] = None;
+                atlas.release_page(page);
+            }
+        }
+        self.pages.truncate(atlas.page_count());
+    }
+}
+
+fn grayscale_format(size: super::geom::Size<usize>) -> TextureFormat {
+    TextureFormat::VecRu8 {
+        width: size.width, height: size.height, data: None,
+        unpack_row_length: None, updated: TextureUpdated::Empty,
+    }
+}
+
+fn color_format(size: super::geom::Size<usize>) -> TextureFormat {
+    TextureFormat::VecBGRAu8_32 {
+        width: size.width, height: size.height, data: None, updated: TextureUpdated::Empty,
+    }
+}
+
+// The image types are repr(transparent) wrappers around the texture pixels.
+fn grayscale_pixels<'a>(texture: &Texture, cx: &'a mut Cx) -> &'a mut [R] {
+    unsafe { mem::transmute(texture.atlas_u8_mut(cx)) }
+}
+
+fn color_pixels<'a>(texture: &Texture, cx: &'a mut Cx) -> &'a mut [Bgra] {
+    unsafe { mem::transmute(texture.atlas_u32_mut(cx)) }
 }
 
 impl Fonts {
@@ -35,15 +84,14 @@ impl Fonts {
             async_service: None,
             trace_layout: !cfg!(target_arch = "wasm32") && cx.frame_trace_enabled(),
             settings,
-            needs_prepare_atlases: false,
             placeholder: cx.null_texture(),
-            grayscale_textures: Vec::new(),
-            color_textures: Vec::new(),
+            grayscale_textures: AtlasTextures::default(),
+            color_textures: AtlasTextures::default(),
         }
     }
 
     pub fn atlas_textures(&self) -> impl Iterator<Item = &Texture> {
-        self.grayscale_textures.iter().chain(&self.color_textures).flatten()
+        self.grayscale_textures.pages.iter().chain(&self.color_textures.pages).flatten()
     }
 
     pub fn rasterizer(&self) -> &Rc<RefCell<Rasterizer>> {
@@ -54,31 +102,22 @@ impl Fonts {
         let Some(size) = self.rasterizer().borrow().grayscale_atlas().page_size(page) else {
             return &self.placeholder;
         };
-        if page >= self.grayscale_textures.len() {
-            self.grayscale_textures.resize_with(page + 1, || None);
-        }
-        if self.grayscale_textures[page].is_none() {
-            self.grayscale_textures[page] = Some(Texture::new_with_format(cx, TextureFormat::VecRu8 {
-                width: size.width, height: size.height, data: None,
-                unpack_row_length: None, updated: TextureUpdated::Empty,
-            }));
-        }
-        self.grayscale_textures[page].as_ref().unwrap()
+        self.grayscale_textures.get_or_create(cx, page, || grayscale_format(size))
     }
 
     pub fn color_texture(&mut self, cx: &mut Cx, page: usize) -> &Texture {
         let Some(size) = self.rasterizer().borrow().color_atlas().page_size(page) else {
             return &self.placeholder;
         };
-        if page >= self.color_textures.len() {
-            self.color_textures.resize_with(page + 1, || None);
-        }
-        if self.color_textures[page].is_none() {
-            self.color_textures[page] = Some(Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
-                width: size.width, height: size.height, data: None, updated: TextureUpdated::Empty,
-            }));
-        }
-        self.color_textures[page].as_ref().unwrap()
+        self.color_textures.get_or_create(cx, page, || color_format(size))
+    }
+
+    pub(super) fn grayscale_pixels<'a>(&self, cx: &'a mut Cx, page: usize) -> &'a mut [R] {
+        grayscale_pixels(self.grayscale_textures.pages[page].as_ref().unwrap(), cx)
+    }
+
+    pub(super) fn color_pixels<'a>(&self, cx: &'a mut Cx, page: usize) -> &'a mut [Bgra] {
+        color_pixels(self.color_textures.pages[page].as_ref().unwrap(), cx)
     }
 
     pub fn is_font_family_known(&self, id: FontFamilyId) -> bool {
@@ -160,7 +199,6 @@ impl Fonts {
     }
 
     pub fn prepare_textures(&mut self, cx: &mut Cx) {
-        assert!(!self.needs_prepare_atlases);
         cx.frame_trace_layout(|| {
             let (quanta, cancelled, wait_us, cancelled_us) = self.async_service.as_ref()
                 .map_or((0, 0, 0, 0), |service| service.take_metrics());
@@ -171,71 +209,30 @@ impl Fonts {
         });
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
         cx.frame_trace_text(|| (rasterizer.take_new_glyph_count(), self.layouter.cached_bytes()));
-        let color_pages = rasterizer.color_atlas().page_count();
-        let grayscale_pages = rasterizer.grayscale_atlas().page_count();
-        drop(rasterizer);
-        for page in 0..color_pages {
-            if !self.rasterizer().borrow().color_atlas().has_page(page) {
-                continue;
-            }
-            self.color_texture(cx, page);
-            let mut rasterizer = self.layouter.rasterizer().borrow_mut();
-            let atlas = rasterizer.color_atlas_mut();
-            let (dirty, overwrite) = atlas.take_updates(page);
-            let pixels: Vec<u32> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.color_textures[page].as_ref().unwrap().put_atlas_u32(cx, pixels, dirty, overwrite);
+        let atlas = rasterizer.color_atlas_mut();
+        while let Some(page) = atlas.next_dirty() {
+            let size = atlas.page_size(page).unwrap();
+            let texture = self.color_textures.get_or_create(cx, page, || color_format(size));
+            let target = &mut *cx;
+            let pixels = atlas.publish(page, move || color_pixels(texture, target));
+            let (dirty, patches) = atlas.take_updates(page);
+            texture.put_atlas_u32(cx, unsafe { mem::transmute(pixels) }, dirty, patches);
         }
-        for page in 0..grayscale_pages {
-            if !self.rasterizer().borrow().grayscale_atlas().has_page(page) {
-                continue;
-            }
-            self.grayscale_texture(cx, page);
-            let mut rasterizer = self.layouter.rasterizer().borrow_mut();
-            let atlas = rasterizer.grayscale_atlas_mut();
-            let (dirty, overwrite) = atlas.take_updates(page);
-            let pixels: Vec<u8> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.grayscale_textures[page].as_ref().unwrap().put_atlas_u8(cx, pixels, dirty, overwrite);
+        let atlas = rasterizer.grayscale_atlas_mut();
+        while let Some(page) = atlas.next_dirty() {
+            let size = atlas.page_size(page).unwrap();
+            let texture = self.grayscale_textures.get_or_create(cx, page, || grayscale_format(size));
+            let target = &mut *cx;
+            let pixels = atlas.publish(page, move || grayscale_pixels(texture, target));
+            let (dirty, patches) = atlas.take_updates(page);
+            texture.put_atlas_u8(cx, unsafe { mem::transmute(pixels) }, dirty, patches);
         }
-        self.needs_prepare_atlases = true;
     }
 
-    pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx) {
-        if !self.needs_prepare_atlases {
-            return;
-        }
+    pub(crate) fn retire_atlas_pages(&mut self) {
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
-        // R and Bgra are transparent wrappers around the renderer's u8/u32.
-        restore_pages(rasterizer.grayscale_atlas_mut(), &mut self.grayscale_textures, |texture| {
-            unsafe { mem::transmute(texture.take_vec_u8(cx)) }
-        });
-        restore_pages(rasterizer.color_atlas_mut(), &mut self.color_textures, |texture| {
-            unsafe { mem::transmute(texture.take_vec_u32(cx)) }
-        });
-        self.needs_prepare_atlases = false;
-    }
-}
-
-fn restore_pages<T: Clone + Default>(
-    atlas: &mut FontAtlas<T>,
-    textures: &mut Vec<Option<Texture>>,
-    mut take: impl FnMut(&Texture) -> Vec<T>,
-) {
-    // Retained draw calls own their sampled textures. Only recycle slots
-    // without a reader, including page zero; invalidate all retired keys once.
-    let mut retired = false;
-    for (page, slot) in textures.iter_mut().enumerate() {
-        let Some(texture) = slot.as_ref() else { continue };
-        let pixels = take(texture);
-        if texture.is_unique() {
-            *slot = None;
-            retired = true;
-        } else {
-            unsafe { atlas.replace_pixels(page, pixels); }
-        }
-    }
-    if retired {
-        atlas.retain_pages(|page| textures[page].is_some());
-        textures.truncate(atlas.page_count());
+        self.grayscale_textures.retire(rasterizer.grayscale_atlas_mut());
+        self.color_textures.retire(rasterizer.color_atlas_mut());
     }
 }
 
@@ -249,6 +246,37 @@ mod tests {
     };
 
     #[test]
+    fn rebind_before_retirement_preserves_pixels_and_staged_explicit_glyphs() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut settings = layouter::Settings::default();
+        settings.loader.rasterizer.grayscale_atlas_size = Size::new(8, 8);
+        let mut fonts = Fonts::new(&mut cx, settings);
+        let add = |fonts: &Fonts, glyph_id, value| {
+            let key = GlyphImageKey { font_id: FontId::from(9), glyph_id, size: Size::new(4, 4) };
+            let mut rasterizer = fonts.rasterizer().borrow_mut();
+            let (_, GlyphImage::Allocated(mut image)) = rasterizer.grayscale_atlas_mut()
+                .get_or_allocate_glyph_image(key).unwrap() else { panic!() };
+            image[Point::new(0, 0)] = R::new(value);
+        };
+        add(&fonts, 1, 12);
+        let reader = fonts.grayscale_texture(&mut cx, 0).clone();
+        fonts.prepare_textures(&mut cx);
+        fonts.retire_atlas_pages();
+        let id = reader.texture_id();
+        drop(reader);
+        let rebound = fonts.grayscale_texture(&mut cx, 0).clone();
+        fonts.retire_atlas_pages();
+        assert_eq!(rebound.texture_id(), id);
+        add(&fonts, 2, 34);
+        fonts.prepare_textures(&mut cx);
+        let TextureFormat::VecRu8 { data: Some(pixels), .. } = rebound.get_format(&cx) else { panic!() };
+        assert_eq!((pixels[0], pixels[4]), (12, 34));
+        drop(rebound);
+        fonts.retire_atlas_pages();
+        assert_eq!(fonts.grayscale_texture(&mut cx, 0), &cx.null_texture());
+    }
+
+    #[test]
     fn placeholder_never_owns_atlas_pixels_and_reused_pages_upload_as_new_textures() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut fonts = Fonts::new(&mut cx, layouter::Settings::default());
@@ -257,7 +285,7 @@ mod tests {
         assert_eq!(fonts.grayscale_texture(&mut cx, 0), &placeholder);
         fonts.prepare_textures(&mut cx);
         assert_eq!(fonts.atlas_textures().count(), 0);
-        fonts.prepare_atlases_if_needed(&mut cx);
+        fonts.retire_atlas_pages();
 
         let key = GlyphImageKey { font_id: FontId::from(9), glyph_id: 5, size: Size::new(3, 3) };
         {
@@ -273,13 +301,14 @@ mod tests {
         let TextureFormat::VecRu8 { data: Some(pixels), width, height, .. } = retained.get_format(&cx) else { panic!() };
         assert_eq!(pixels.len(), width * height);
         assert_eq!(pixels[0], 41);
-        fonts.prepare_atlases_if_needed(&mut cx);
+        fonts.retire_atlas_pages();
 
         let mut old_color_id = None;
         for value in [63, 125] {
             {
                 let mut rasterizer = fonts.rasterizer().borrow_mut();
-                assert_eq!(rasterizer.grayscale_atlas().image(0)[Point::new(0, 0)], R::new(41));
+                let TextureFormat::VecRu8 { data: Some(pixels), .. } = retained.get_format(&cx) else { panic!() };
+                assert_eq!(pixels[0], 41);
                 let (_, GlyphImage::Allocated(mut image)) = rasterizer.color_atlas_mut()
                     .get_or_allocate_glyph_image(key.clone()).unwrap() else { panic!() };
                 image[Point::new(0, 0)] = Bgra { bits: value };
@@ -294,12 +323,12 @@ mod tests {
             assert_eq!(pixels[0], value);
             assert!(matches!(updated, TextureUpdated::Full));
             drop(color);
-            fonts.prepare_atlases_if_needed(&mut cx);
+            fonts.retire_atlas_pages();
             assert_eq!(fonts.color_texture(&mut cx, 0), &placeholder);
         }
         drop(retained);
         fonts.prepare_textures(&mut cx);
-        fonts.prepare_atlases_if_needed(&mut cx);
+        fonts.retire_atlas_pages();
         assert_eq!(fonts.atlas_textures().count(), 0);
         assert_eq!(fonts.rasterizer().borrow().grayscale_atlas().page_count(), 0);
     }
