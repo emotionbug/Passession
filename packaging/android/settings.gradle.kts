@@ -9,12 +9,11 @@ pluginManagement {
 }
 
 plugins {
-    id("com.android.application") version "9.5.1" apply false
-    id("com.google.gms.google-services") version "4.4.4" apply false
-    // Not applied: selects the Kotlin Gradle plugin behind AGP's built-in Kotlin
-    // support. The default one AGP 9.5.1 brings calls Configuration.setVisible,
-    // which Gradle 9.9 deprecates.
-    id("org.jetbrains.kotlin.android") version "2.4.21" apply false
+    id("com.android.application") version "9.5.3" apply false
+    id("com.google.gms.google-services") version "4.6.0" apply false
+    // Select the plugin behind AGP's built-in Kotlin without applying it.
+    // AGP's default Kotlin 2.2.10 calls Configuration.setVisible, deprecated in Gradle 9.9.
+    id("org.jetbrains.kotlin.android") version "2.5.0" apply false
 }
 
 dependencyResolutionManagement {

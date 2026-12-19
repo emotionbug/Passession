@@ -13,7 +13,7 @@
   },
   "tailscale": {
     "repository": "https://github.com/tailscale/tailscale",
-    "version": "v1.106.5",
+    "version": "v1.106.7",
     "tsnetSourceSha256": "c9882b4de500a16bb1b4df7318185336a006114c759ef67d44b8b2a10af03613",
     "license": "tsnet/LICENSE"
   },
