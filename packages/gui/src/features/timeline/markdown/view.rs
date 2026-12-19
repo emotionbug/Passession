@@ -15,7 +15,7 @@ use series::{MIN_ROWS, Nested, Series};
 
 use super::super::canvas::*;
 use super::super::highlight;
-use super::super::images::{self, ImageState};
+use super::super::images;
 use super::super::links::FileLinkSourceType;
 use super::super::paint::{Draw, Look};
 use super::directives::Diff;
@@ -24,6 +24,7 @@ use super::worker::{
     INTERACTIVE_SOURCE_BYTES, InlinePreparation, ParagraphKey, ParsedChunk, ParsedSnapshot,
     SemanticParagraph,
 };
+use crate::features::files::images::metrics::Metrics;
 use makepad_widgets::makepad_draw::text::AsyncLayout;
 use makepad_widgets::makepad_draw::text::layouter::{LaidoutText, Span as FontSpan};
 use makepad_widgets::makepad_draw::text::selection::Cursor;
@@ -210,8 +211,8 @@ pub struct ParagraphCache {
     snapshot: Option<Rc<ParsedChunk>>,
     entries: ParagraphEntries,
     dynamic_height: bool,
-    /// An asynchronous image/diagram can reflow without a new source.
-    volatile: bool,
+    images: images::InlineImages,
+    has_images: bool,
     diagram: bool,
     nested: Option<Box<Nested>>,
     pending: bool,
@@ -253,6 +254,7 @@ impl ParagraphCache {
     }
 
     pub(super) fn set_owner(&mut self, owner: Option<Rc<Vec<Block>>>) -> Option<Rc<Vec<Block>>> {
+        self.images.prune();
         self.entries
             .borrow_mut()
             .retain(|_, entry| entry.owner.strong_count() > 0);
@@ -1398,10 +1400,20 @@ fn image(
     para: &Para,
     link: Option<&(String, FileLinkSourceType)>,
 ) -> f64 {
-    d.state.markdown_paragraphs.dynamic_height = true;
-    d.state.markdown_paragraphs.volatile = true;
-    let owner = d.result_owner(cx);
-    let state = images::fitted_image(
+    // Dry table passes can use (0, 0) for every cell. Only the final paint
+    // knows which image boxes intersect the viewport and nested clips.
+    let paint = !d.dry() && !d.canvas.recording;
+    let owner = paint.then(|| d.result_owner(cx)).flatten();
+    let viewport = d.kit.viewport.or(d.canvas.viewport);
+    let clip = d
+        .canvas
+        .clip_stack
+        .last()
+        .map(|r| r.translate(d.canvas.origin));
+    let cache = &mut d.state.markdown_paragraphs;
+    cache.dynamic_height = true;
+    cache.has_images = true;
+    let (state, texture) = cache.images.measure(
         cx,
         opts.core,
         opts.host_id,
@@ -1410,10 +1422,28 @@ fn image(
         opts.key,
         owner,
         w,
+        |metrics| {
+            if !paint {
+                return false;
+            }
+            let bounds = match *metrics {
+                Metrics::Loading => rect_xywh(x, y, w, 320.0),
+                Metrics::Ready(width, height) => image_bounds(width, height, x, y, w),
+                Metrics::Alt | Metrics::Error(_) => return false,
+            };
+            let mut visible = bounds;
+            for rect in [viewport, clip, cx.turtle_paint_clip()]
+                .into_iter()
+                .flatten()
+            {
+                visible = visible.clip((rect.pos, rect.pos + rect.size));
+            }
+            visible.size.x > 0.0 && visible.size.y > 0.0
+        },
     );
     match state {
-        ImageState::Loading => 320.0,
-        ImageState::Failed => {
+        Metrics::Loading => 320.0,
+        Metrics::Alt => {
             if alt.is_empty() {
                 return 0.0;
             }
@@ -1421,7 +1451,7 @@ fn image(
             rich.push(alt, Font::Regular, para.size, para.color);
             draw_rich(cx, d, opts, rich, x, y, w, 1.4)
         }
-        ImageState::Error(error) => {
+        Metrics::Error(error) => {
             let mut rich = Rich::default();
             rich.push(
                 &crate::common::tr_args("tailnet.imageFailed", &[("error", &error)]),
@@ -1431,14 +1461,12 @@ fn image(
             );
             draw_rich(cx, d, opts, rich, x, y, w, 1.4)
         }
-        ImageState::Ready {
-            texture,
-            width,
-            height,
-        } => {
+        Metrics::Ready(width, height) => {
             let r = image_bounds(width, height, x, y, w);
-            d.kit.texture(cx, r, &texture, 8.0);
-            d.canvas.add_hit(r, image_hit(url, alt, link));
+            if let Some(texture) = texture {
+                d.kit.texture(cx, r, &texture, 8.0);
+                d.canvas.add_hit(r, image_hit(url, alt, link));
+            }
             r.size.y
         }
     }
@@ -2279,7 +2307,6 @@ fn code_block(
 ) -> f64 {
     if lang.trim().eq_ignore_ascii_case("mermaid") {
         d.state.markdown_paragraphs.dynamic_height = true;
-        d.state.markdown_paragraphs.volatile = true;
         d.state.markdown_paragraphs.diagram = true;
         let diagram = super::super::mermaid::draw(cx, d, opts, text, x, y, w);
         if diagram.show_source {
@@ -2703,11 +2730,13 @@ mod preparation_pass_tests {
 }
 
 #[cfg(test)]
-mod font_epoch_tests {
+pub(in crate::features::timeline) mod font_epoch_tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    fn with_native_draw(f: impl FnOnce(&mut Cx2d, &mut Draw, &mut MdOpts)) {
+    pub(in crate::features::timeline) fn with_native_draw(
+        f: impl FnOnce(&mut Cx2d, &mut Draw, &mut MdOpts),
+    ) {
         use crate::features::timeline::paint::RowState;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));

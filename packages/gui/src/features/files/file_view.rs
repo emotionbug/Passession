@@ -25,7 +25,7 @@ use super::html_preview::HtmlPreview;
 use super::i18n::{l, lf, t, ta};
 use super::images::{self, ImageSlot, ImageUri};
 use super::kit::{self, Kit, rect, spec};
-use super::markdown::{ImageState, MarkdownLook, MarkdownPreview, PreviewEvent};
+use super::markdown::{ImageResolver, MarkdownLook, MarkdownPreview, PreviewEvent};
 use super::model::{Conflict, FileEditorStatus};
 use super::path::{
     FileLocation, parse_link_fragment, remote_absolute, remote_basename, remote_parent,
@@ -181,8 +181,6 @@ pub struct FileView {
     match_index: usize,
     focus: Focus,
     markdown: MarkdownPreview,
-    /// Store epoch and the corresponding layout fingerprint of the preview's image sources.
-    markdown_image_epochs: Option<(u64, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
     html: Option<HtmlPreview>,
     overlays: HashMap<u64, Pending>,
@@ -250,7 +248,6 @@ impl FileView {
             match_index: 0,
             focus: Focus::None,
             markdown: MarkdownPreview::default(),
-            markdown_image_epochs: None,
             #[cfg(not(target_arch = "wasm32"))]
             html: None,
             overlays: HashMap::new(),
@@ -312,7 +309,6 @@ impl FileView {
         self.editor_session = None;
         self.session_id = None;
         self.markdown = MarkdownPreview::default();
-        self.markdown_image_epochs = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut html) = self.html.take() {
             html.close();
@@ -559,7 +555,7 @@ impl FileView {
             self.http_scope = format!("{host}\0{generation:?}");
             self.http_host = host;
             self.http_generation = generation;
-            self.markdown_image_epochs = None;
+            self.markdown.reset_web_images();
         }
         self.http_core.get_or_insert_with(|| ui.core.clone());
     }
@@ -576,7 +572,7 @@ impl FileView {
                 continue;
             }
             if ImageUri::is_data(uri) {
-                continue; // Oversized; reported directly by markdown_image_state.
+                continue; // Oversized; reported directly by markdown_image_key.
             }
             let source: &str = uri;
             if source.starts_with("http://") || source.starts_with("https://") {
@@ -634,27 +630,25 @@ impl FileView {
         Some(remote_absolute(&remote_parent(&file), &decoded))
     }
 
-    fn markdown_image_state(&self, target: &FileTarget, uri: &ImageUri) -> ImageState {
+    fn markdown_image_key(
+        &self,
+        target: &FileTarget,
+        uri: &ImageUri,
+    ) -> Result<String, std::rc::Rc<str>> {
         if let Some(identity) = uri.inline_key() {
-            return slot_state(images::peek(&format!("{}\0inline\0{identity}", self.owner)));
+            return Ok(format!("{}\0inline\0{identity}", self.owner));
         }
         if ImageUri::is_data(uri) {
-            return ImageState::Failed(images::TOO_LARGE.to_owned());
+            return Err(images::TOO_LARGE.into());
         }
         let source: &str = uri;
         if source.starts_with("http://") || source.starts_with("https://") {
-            let key = images::web_key(&format!("{}\0{source}", self.http_scope));
-            let slot = images::peek(&key);
-            if matches!(slot, Some(ImageSlot::Failed(_))) && !self.http_images.contains_key(source)
-            {
-                return ImageState::Loading;
-            }
-            return slot_state(slot);
+            return Ok(images::web_key(&format!("{}\0{source}", self.http_scope)));
         }
         let Some(path) = self.resolve_link_path(target, source) else {
-            return ImageState::Failed(l("Unsupported image URI").to_owned());
+            return Err(l("Unsupported image URI").into());
         };
-        slot_state(images::peek(&store::asset_key(&self.owner, &path)))
+        Ok(store::asset_key(&self.owner, &path))
     }
 
     /// Flutter `_link`.
@@ -2424,9 +2418,7 @@ impl FileView {
             .editor_session
             .zip(self.editor.as_ref())
             .map(|(session, editor)| ((session, editor.buffer.revision), editor.text()));
-        if self.markdown.prepare(show_markdown, editor_source) {
-            self.markdown_image_epochs = None;
-        }
+        self.markdown.prepare(show_markdown, editor_source);
         if !show_markdown {
             self.markdown.hide_images();
         }
@@ -2436,13 +2428,18 @@ impl FileView {
                 typography: ty,
                 compact_width: area.size.x < 768.0,
             };
-            let images_epoch = self.markdown_images_epoch(target);
             let mut markdown = std::mem::take(&mut self.markdown);
-            {
-                let this = &*self;
-                let resolver = |source: &ImageUri| this.markdown_image_state(target, source);
-                markdown.draw(cx, kit, area, &look, &resolver, images_epoch, widget_area);
-            }
+            let resolver = ImageResolver {
+                resolve: &|source, changes| {
+                    let key = self.markdown_image_key(target, source)?;
+                    Ok(images::observe(&key, changes))
+                },
+                retry_web: &|source| {
+                    (source.starts_with("http://") || source.starts_with("https://"))
+                        && !self.http_images.contains_key(source)
+                },
+            };
+            markdown.draw(cx, kit, area, &look, &resolver, widget_area);
             self.markdown = markdown;
             self.hits.push(area, Hot::Preview);
             return;
@@ -2494,30 +2491,6 @@ impl FileView {
             editor.draw(cx, kit, area, &look, widget_area);
             self.hits.push(area, Hot::Editor);
         }
-    }
-
-    fn markdown_images_epoch(&mut self, target: &FileTarget) -> u64 {
-        if self.markdown.image_keys().is_empty() {
-            return 0;
-        }
-        let store_epoch = store::with(|s| s.epoch);
-        if let Some((cached_store_epoch, image_epoch)) = self.markdown_image_epochs
-            && cached_store_epoch == store_epoch
-        {
-            return image_epoch;
-        }
-        let mut epoch = 0u64;
-        for source in self.markdown.image_keys() {
-            epoch = epoch.wrapping_mul(31).wrapping_add(
-                match self.markdown_image_state(target, source) {
-                    ImageState::Loading => 1,
-                    ImageState::Ready { width, height, .. } => 2 + (width * 7 + height) as u64,
-                    ImageState::Failed(_) => 3,
-                },
-            );
-        }
-        self.markdown_image_epochs = Some((store_epoch, epoch));
-        epoch
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3188,22 +3161,6 @@ fn has_scheme(value: &str) -> bool {
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn slot_state(slot: Option<ImageSlot>) -> ImageState {
-    match slot {
-        Some(ImageSlot::Ready {
-            texture,
-            width,
-            height,
-        }) => ImageState::Ready {
-            texture,
-            width,
-            height,
-        },
-        Some(ImageSlot::Failed(error)) => ImageState::Failed(error),
-        _ => ImageState::Loading,
-    }
 }
 
 #[cfg(test)]

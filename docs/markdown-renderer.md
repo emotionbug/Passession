@@ -106,6 +106,10 @@ the visible blocks, including visible rows of long lists and tables. Count
 overhanging glyphs as visible even outside their line's advance. Row and glyph
 indexes then cull text, including giant unwrapped code lines, before rasterization.
 
+Measuring an image may use its known dimensions but must not fetch, decode
+or keep its pixels hot. Visible images request pixels at the current scale.
+Only documents that use a changed image need to revisit its layout.
+
 Keep the whole published message available for selection, copy and Find. A
 match outside the viewport must still supply its scroll destination. Reuse
 positions only while the source and layout agree: a disclosure, a newly loaded

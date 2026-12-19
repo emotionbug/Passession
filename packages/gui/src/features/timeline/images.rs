@@ -10,12 +10,16 @@
 use super::links::is_absolute_file_path;
 use crate::common::host_http::{IMAGE_MAX_BYTES, MAX_BASE64_BYTES};
 pub use crate::features::files::images::ImageUri;
-use crate::features::files::images::{self as decoder, Consumer, Input, MAX_SIDE, Work};
+use crate::features::files::images::metrics::{Changes, Metrics, Resource, Resources};
+use crate::features::files::images::{
+    self as decoder, Consumer, Input, MAX_SIDE, WeakImageUri, Work,
+};
 use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
 use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// acquisition-cache.ts: at most 500 acquisitions, least recently used first.
@@ -289,6 +293,7 @@ struct HttpImage {
 #[derive(Default)]
 struct Images {
     entries: HashMap<String, Entry>,
+    resources: Resources,
     /// Use clock ordering entries for least-recently-used eviction.
     tick: u64,
     /// Texture bytes of every ready entry.
@@ -319,6 +324,10 @@ thread_local! {
 
 pub fn version() -> u64 {
     IMAGES.with(|i| i.borrow().version)
+}
+
+pub(super) fn generation(host: &str) -> Option<u64> {
+    IMAGES.with(|i| i.borrow().generations.get(host).copied().flatten())
 }
 
 fn host_generations(state: &serde_json::Value) -> HashMap<String, Option<u64>> {
@@ -450,6 +459,7 @@ fn touch(images: &mut Images) -> u64 {
 fn forget(images: &mut Images, key: &str) {
     if let Some(entry) = images.entries.remove(key) {
         images.bytes -= entry.bytes;
+        images.resources.remove(key);
     }
     images.queued.retain(|queued| queued.key != key);
     if let Some(active) = images.active.remove(key) {
@@ -502,6 +512,7 @@ fn settle(
     fit: Option<Fit>,
 ) {
     let last_used = touch(images);
+    images.resources.settle(key, || state.metrics());
     let entry = Entry {
         state,
         bytes,
@@ -551,7 +562,6 @@ fn wait(owner: Option<DrawListId>, images: &mut Images, key: &str) {
 fn acquisition(
     resolved: ImageSource<'_>,
     source: &ImageUri,
-    svg: bool,
     core: Option<&CoreHandle>,
     host_id: &str,
 ) -> Result<Source, ImageState> {
@@ -559,12 +569,6 @@ fn acquisition(
         ImageSource::Direct(uri) => {
             if source.inline_key().is_some() {
                 return Ok(Source::Data(source.clone()));
-            }
-            let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
-            if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) || svg
-            {
-                // blob: URLs belong to a browser page; remote SVGs show their alt text.
-                return Err(ImageState::Failed);
             }
             let Some(core) = core else {
                 return Err(ImageState::Loading);
@@ -804,32 +808,149 @@ fn acquire(
     fit: Fit,
 ) -> ImageState {
     let owner = owner.or_else(|| cx.get_current_draw_list_id());
-    if source.len() > decoder::MAX_URI_BYTES {
-        return ImageState::Error(decoder::too_large());
+    match resolve(host_id, workspace_root, source, occurrence) {
+        Ok(image) => request(image, core, host_id, owner, fit),
+        Err(state) => state,
     }
-    // source.ts: SVGs show their alt text where the renderer cannot draw
-    // them (Android/iOS) and are never fetched over http(s).
+}
+
+impl ImageState {
+    fn metrics(&self) -> Metrics {
+        match self {
+            Self::Loading => Metrics::Loading,
+            Self::Ready { width, height, .. } => Metrics::Ready(*width, *height),
+            Self::Failed => Metrics::Alt,
+            Self::Error(error) => Metrics::Error(error.as_str().into()),
+        }
+    }
+}
+
+struct Resolved<'a> {
+    key: Cow<'a, str>,
+    source: &'a ImageUri,
+    resolved: ImageSource<'a>,
+}
+
+fn resolve<'a>(
+    host_id: &str,
+    workspace_root: Option<&str>,
+    source: &'a ImageUri,
+    occurrence: &str,
+) -> Result<Resolved<'a>, ImageState> {
+    if source.len() > decoder::MAX_URI_BYTES {
+        return Err(ImageState::Error(decoder::too_large()));
+    }
     let svg = is_svg(source);
     if svg && super::paint::MOBILE {
-        return ImageState::Failed;
+        return Err(ImageState::Failed);
     }
-    let Some(resolved) = resolve_image_source(source, workspace_root) else {
-        return ImageState::Failed;
-    };
+    let resolved = resolve_image_source(source, workspace_root).ok_or(ImageState::Failed)?;
     let key = match &resolved {
         ImageSource::Direct(uri) => {
             if let Some(identity) = source.inline_key() {
                 Cow::Borrowed(identity)
             } else {
-                let generation = IMAGES
-                    .with(|images| images.borrow().generations.get(host_id).copied().flatten());
-                Cow::Owned(http_cache_key(host_id, generation, uri))
+                // Unsupported sources need their alt run even in dry layout.
+                let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
+                if svg
+                    || !(scheme.eq_ignore_ascii_case("http")
+                        || scheme.eq_ignore_ascii_case("https"))
+                {
+                    return Err(ImageState::Failed);
+                }
+                Cow::Owned(http_cache_key(host_id, generation(host_id), uri))
             }
         }
         ImageSource::File { cwd, path } => {
             Cow::Owned(format!("{host_id}\u{0}{occurrence}\u{0}{cwd}\u{0}{path}"))
         }
     };
+    Ok(Resolved {
+        key,
+        source,
+        resolved,
+    })
+}
+
+/// A document retains only sizes/errors, not textures, encoded bytes or permits.
+#[derive(Default)]
+pub(super) struct InlineImages {
+    resources: HashMap<Rc<str>, (Rc<Resource>, WeakImageUri)>,
+    changes: Changes,
+}
+
+impl InlineImages {
+    pub(super) fn prune(&mut self) {
+        self.resources.retain(|_, (_, uri)| uri.upgrade().is_some());
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.changes.take()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn measure(
+        &mut self,
+        cx: &Cx2d,
+        core: Option<&CoreHandle>,
+        host_id: &str,
+        workspace_root: Option<&str>,
+        source: &ImageUri,
+        occurrence: &str,
+        owner: Option<DrawListId>,
+        width: f64,
+        visible: impl FnOnce(&Metrics) -> bool,
+    ) -> (Metrics, Option<Texture>) {
+        let image = match resolve(host_id, workspace_root, source, occurrence) {
+            Ok(image) => image,
+            Err(state) => return (state.metrics(), None),
+        };
+        let metrics = if let Some((resource, _)) = self.resources.get(image.key.as_ref()) {
+            resource.metrics()
+        } else {
+            let resource = IMAGES.with(|cell| {
+                let images = cell.borrow();
+                images.resources.observe(&image.key, &self.changes, || {
+                    images
+                        .entries
+                        .get(image.key.as_ref())
+                        .map_or(Metrics::Loading, |entry| entry.state.metrics())
+                })
+            });
+            let metrics = resource.metrics();
+            self.resources
+                .insert(resource.key.clone(), (resource, source.downgrade()));
+            metrics
+        };
+        let texture = if visible(&metrics) {
+            let dpi = if cx.inside_pass() {
+                cx.current_dpi_factor()
+            } else {
+                2.0
+            };
+            match request(image, core, host_id, owner, Fit::inline(width, dpi)) {
+                ImageState::Ready { texture, .. } => Some(texture),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (metrics, texture)
+    }
+}
+
+fn request(
+    image: Resolved<'_>,
+    core: Option<&CoreHandle>,
+    host_id: &str,
+    owner: Option<DrawListId>,
+    fit: Fit,
+) -> ImageState {
+    let Resolved {
+        key,
+        source,
+        resolved,
+    } = image;
     IMAGES.with(|cell| {
         let images = &mut *cell.borrow_mut();
         let last_used = touch(images);
@@ -850,7 +971,7 @@ fn acquire(
                     || images.queued.iter().any(|queued| queued.key == key)
                 {
                     wait(owner, images, &key);
-                } else if let Ok(source) = acquisition(resolved, source, svg, core, host_id)
+                } else if let Ok(source) = acquisition(resolved, source, core, host_id)
                     && let Some(work) = reserve(images, owner, &source, sharper)
                 {
                     wait(owner, images, &key);
@@ -865,7 +986,7 @@ fn acquire(
             }
             return state;
         }
-        let source = match acquisition(resolved, source, svg, core, host_id) {
+        let source = match acquisition(resolved, source, core, host_id) {
             Ok(source) => source,
             Err(state) => return state,
         };
@@ -1020,7 +1141,7 @@ mod http_tests {
         assert!(!is_svg("data:image/png;base64,AQIDBA=="));
         let uri = ImageUri::from("DATA:IMAGE/PNG;BASE64,AQIDBA==");
         let inline = resolve_image_source(&uri, None).unwrap();
-        let Ok(Source::Data(queued)) = acquisition(inline, &uri, false, None, "") else {
+        let Ok(Source::Data(queued)) = acquisition(inline, &uri, None, "") else {
             panic!("expected an inline PNG source")
         };
         assert_eq!(queued.as_ptr(), uri.as_ptr());
@@ -1031,6 +1152,66 @@ mod http_tests {
             (bytes.as_slice(), mime.as_str()),
             (&[1, 2, 3, 4][..], "image/png")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn markdown_measures_without_touching_pixels_and_only_hits_visible_textures() {
+        use super::super::canvas::{HitTarget, rect_xywh};
+        use super::super::markdown::{self, view::font_epoch_tests::with_native_draw};
+
+        with_native_draw(|cx, d, opts| {
+            let source = "![a](https://example.org/a.png)\n\n![b](https://example.org/b.png)";
+            let first = http_cache_key(opts.host_id, None, "https://example.org/a.png");
+            let second = http_cache_key(opts.host_id, None, "https://example.org/b.png");
+            IMAGES.with(|cell| {
+                let mut images = cell.borrow_mut();
+                for key in [&first, &second] {
+                    let texture = ImageBuffer::new(&[255; 32], 4, 2)
+                        .unwrap()
+                        .into_new_texture(cx);
+                    settle(
+                        cx,
+                        &mut images,
+                        key,
+                        ImageState::Ready {
+                            texture,
+                            width: 4,
+                            height: 2,
+                        },
+                        32,
+                        None,
+                    );
+                }
+            });
+            let before = IMAGES.with(|cell| cell.borrow().tick);
+            let height =
+                d.measure(|d| markdown::draw(cx, d, opts, source, 0.0, 0.0, 200.0, false, false));
+            assert_eq!(IMAGES.with(|cell| cell.borrow().tick), before);
+            d.kit.viewport = Some(rect_xywh(0.0, 0.0, 200.0, 80.0));
+            d.canvas.begin(DVec2::default());
+            assert_eq!(
+                markdown::draw(cx, d, opts, source, 0.0, 0.0, 200.0, false, false),
+                height
+            );
+            assert!(matches!(
+                d.canvas.hit_at(dvec2(10.0, 10.0)),
+                Some(HitTarget::Image { .. })
+            ));
+            assert!(d.canvas.hit_at(dvec2(10.0, height - 10.0)).is_none());
+            IMAGES.with(|cell| {
+                let mut images = cell.borrow_mut();
+                assert!(images.entries[&first].last_used > images.entries[&second].last_used);
+                forget(&mut images, &first);
+            });
+            d.canvas.begin(DVec2::default());
+            assert_eq!(
+                markdown::draw(cx, d, opts, source, 0.0, 0.0, 200.0, false, false),
+                height
+            );
+            assert!(d.canvas.hit_at(dvec2(10.0, 10.0)).is_none());
+            IMAGES.with(|cell| forget(&mut cell.borrow_mut(), &second));
+        });
     }
 
     #[test]

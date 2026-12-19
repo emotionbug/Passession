@@ -15,6 +15,22 @@ struct Position {
     nested: Option<Box<Nested>>,
 }
 
+struct ImageScope {
+    host: String,
+    generation: Option<u64>,
+    root: Option<String>,
+    occurrence: String,
+}
+
+impl ImageScope {
+    fn matches(&self, opts: &MdOpts) -> bool {
+        self.host == opts.host_id
+            && self.generation == images::generation(opts.host_id)
+            && self.root.as_deref() == opts.workspace_root
+            && self.occurrence == opts.key
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
     blocks: Vec<Position>,
@@ -28,12 +44,11 @@ pub(super) struct Projection {
     // each side, including when several blocks can paint into the same gap.
     above: f64,
     below: f64,
-    volatile: Vec<usize>,
+    diagrams: Vec<usize>,
     locale: &'static str,
-    image_version: u64,
+    image_scope: Option<ImageScope>,
     owner: Option<DrawListId>,
     dpi: f64,
-    diagram: bool,
     // A published prefix can move into a successor only after publication;
     // while preparing, the previous revision must remain fully selectable.
     extend: Option<PrefixMeasurement>,
@@ -61,7 +76,7 @@ impl Projection {
         if let Some(first) = self.blocks.get(n) {
             Rc::make_mut(&mut self.runs).truncate(first.first_run);
             self.blocks.truncate(n);
-            self.volatile.retain(|&i| i < n);
+            self.diagrams.retain(|&i| i < n);
         }
         self.height = measured.height;
         self.counter = measured.counter;
@@ -130,22 +145,18 @@ impl DocumentLayout {
         )
     }
 
-    // An image can switch from a placeholder to alt text, even at exactly
-    // the same height. Compare the source and inner geometry, not just height.
-    fn dynamic_changed(
+    // Diagram source and export status can change synchronously on a tap.
+    fn diagrams_changed(
         &self,
         cx: &mut Cx2d,
         d: &mut Draw,
         opts: &mut MdOpts,
         projection: &Projection,
     ) -> bool {
-        if projection.volatile.is_empty() {
-            return false;
-        }
         let dry = std::mem::replace(&mut d.kit.dry, true);
         let mut scratch = std::mem::take(d.canvas);
         let find_y = d.state.find_y.take();
-        let changed = projection.volatile.iter().any(|&index| {
+        let changed = projection.diagrams.iter().any(|&index| {
             let p = &projection.blocks[index];
             d.canvas.begin(DVec2::default());
             d.canvas.recording = true;
@@ -194,11 +205,10 @@ impl DocumentLayout {
             }
         }
         projection.locale = crate::common::locale_tag();
-        projection.image_version = images::version();
         projection.owner = d.result_owner(cx);
         projection.dpi = cx.current_dpi_factor();
         projection.origin = pos - d.canvas.origin;
-        d.state.markdown_paragraphs.diagram = false;
+        d.state.markdown_paragraphs.has_images = false;
         let origin = std::mem::take(&mut d.canvas.origin);
         let pos = projection.origin;
         std::mem::swap(&mut d.canvas.runs, &mut projection.runs);
@@ -219,12 +229,12 @@ impl DocumentLayout {
                     first_run: d.canvas.runs.len(),
                     nested: None,
                 };
-                d.state.markdown_paragraphs.volatile = false;
+                d.state.markdown_paragraphs.diagram = false;
                 let h = self.draw_at(cx, d, opts, &p, pos);
                 p.bottom += h;
                 p.nested = d.state.markdown_paragraphs.nested.take();
-                if d.state.markdown_paragraphs.volatile {
-                    projection.volatile.push(projection.blocks.len());
+                if d.state.markdown_paragraphs.diagram {
+                    projection.diagrams.push(projection.blocks.len());
                 }
                 for run in &d.canvas.runs[p.first_run..] {
                     if let Some((a, b)) = run.laidout.paint_y_bounds() {
@@ -250,7 +260,12 @@ impl DocumentLayout {
                 projection.blocks.push(p);
             }
         }
-        projection.diagram = d.state.markdown_paragraphs.diagram;
+        projection.image_scope = d.state.markdown_paragraphs.has_images.then(|| ImageScope {
+            host: opts.host_id.to_owned(),
+            generation: images::generation(opts.host_id),
+            root: opts.workspace_root.map(str::to_owned),
+            occurrence: opts.key.to_owned(),
+        });
         d.kit.dry = false;
         d.canvas.recording = false;
         d.canvas.origin = origin;
@@ -306,25 +321,35 @@ impl DocumentLayout {
         let cache = &mut d.state.markdown_paragraphs;
         let entries = cache.entries.clone();
         let frozen = std::mem::replace(&mut cache.frozen, true);
+        std::mem::swap(&mut cache.images, &mut self.cache.images);
+        let changed = cache.images.changed();
         let mut projection = self.projection.take();
         if let Some(old) = &mut projection {
             let moved = !d.dry() && old.origin != pos - d.canvas.origin;
-            // A re-mounted row must register the new draw-list owner even
-            // when the dimensions of an outstanding image haven't changed.
-            // Mermaid export status can change synchronously on a tap.
-            let refresh = !old.volatile.is_empty()
+            // Only a change to this document's measured dimensions or error
+            // text can invalidate image geometry (including nested rows).
+            // Visible replay always binds the current owner and DPI, even
+            // when a sharper texture has exactly the previous dimensions.
+            let rerouted = old
+                .image_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.matches(opts));
+            if rerouted {
+                d.state.markdown_paragraphs.images = images::InlineImages::default();
+            }
+            let refresh = !old.diagrams.is_empty()
                 && old.extend.is_none()
-                && (old.image_version != images::version()
-                    || old.owner != d.result_owner(cx)
+                && (old.owner != d.result_owner(cx)
                     || old.dpi != cx.current_dpi_factor()
-                    || (old.diagram && d.dry()));
+                    || d.dry());
             if old.locale != crate::common::locale_tag()
                 || moved
-                || (refresh && self.dynamic_changed(cx, d, opts, old))
+                || rerouted
+                || changed
+                || (refresh && self.diagrams_changed(cx, d, opts, old))
             {
                 projection = None;
             } else if refresh {
-                old.image_version = images::version();
                 old.owner = d.result_owner(cx);
                 old.dpi = cx.current_dpi_factor();
             }
@@ -363,6 +388,7 @@ impl DocumentLayout {
         };
         self.projection = projection;
         let cache = &mut d.state.markdown_paragraphs;
+        std::mem::swap(&mut cache.images, &mut self.cache.images);
         cache.entries = entries;
         cache.frozen = frozen;
         cache.owner = None;

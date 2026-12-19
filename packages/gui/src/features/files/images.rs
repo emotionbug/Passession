@@ -18,8 +18,10 @@ use super::icons_data::{EXTENSION_TO_ICON, SVG_ICONS};
 use crate::common::host_http::{IMAGE_MAX_BYTES, MAX_BASE64_BYTES};
 
 mod input;
+pub(crate) mod metrics;
 pub use input::ImageUri;
 pub(crate) use input::{Consumer, Input, MAX_URI_BYTES, TOO_LARGE, WeakImageUri, Work};
+use metrics::{Changes, Metrics, Resource, Resources};
 
 /// Decoded RGBA pixels (straight alpha).
 pub struct Decoded {
@@ -365,6 +367,7 @@ struct Slot {
 #[derive(Default)]
 struct Slots {
     entries: HashMap<String, Slot>,
+    resources: Resources,
     clock: u64,
     bytes: usize,
 }
@@ -391,6 +394,7 @@ impl Slots {
     fn remove(&mut self, key: &str) {
         if let Some(slot) = self.entries.remove(key) {
             self.bytes -= slot.bytes;
+            self.resources.remove(key);
             if let Some(tag) = slot.decode {
                 cancel_decode(tag);
             }
@@ -432,6 +436,7 @@ impl Slots {
             _ => 0,
         };
         self.bytes += slot.bytes;
+        self.resources.settle(key, || metrics(&state));
         slot.state = state;
         self.evict(MAX_BYTES);
     }
@@ -450,13 +455,19 @@ impl Slots {
         }
     }
 
-    fn get(&mut self, key: &str, touch: bool) -> Option<&ImageSlot> {
+    fn get(&mut self, key: &str) -> Option<&ImageSlot> {
         let slot = self.entries.get_mut(key)?;
-        if touch {
-            self.clock += 1;
-            slot.last_used = self.clock;
-        }
+        self.clock += 1;
+        slot.last_used = self.clock;
         Some(&slot.state)
+    }
+
+    fn observe(&self, key: &str, changes: &Changes) -> std::rc::Rc<Resource> {
+        self.resources.observe(key, changes, || {
+            self.entries
+                .get(key)
+                .map_or(Metrics::Loading, |slot| metrics(&slot.state))
+        })
     }
 }
 
@@ -473,7 +484,7 @@ pub(super) struct Fetch {
 pub(super) fn begin_fetch(key: &str, retry_failed: bool) -> Option<Fetch> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(slot) = cache.slots.get(key, true)
+        if let Some(slot) = cache.slots.get(key)
             && !(retry_failed && matches!(slot, ImageSlot::Failed(_)))
         {
             return None;
@@ -549,7 +560,7 @@ fn submit(cache: &mut Cache, key: &str, fetch: Fetch, input: Input, display: Dis
 fn request_input(key: &str, input: Input, bytes: usize, display: Display) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.slots.get(key, true).is_some() {
+        if cache.slots.get(key).is_some() {
             return;
         }
         let limit = if matches!(input, Input::Inline(_)) {
@@ -592,12 +603,19 @@ pub(super) fn request_inline(key: &str, uri: &ImageUri) {
 }
 
 pub fn slot(key: &str) -> Option<ImageSlot> {
-    CACHE.with(|cache| cache.borrow_mut().slots.get(key, true).cloned())
+    CACHE.with(|cache| cache.borrow_mut().slots.get(key).cloned())
 }
 
-/// Measuring the whole document is not a use of its offscreen textures.
-pub(super) fn peek(key: &str) -> Option<ImageSlot> {
-    CACHE.with(|cache| cache.borrow_mut().slots.get(key, false).cloned())
+fn metrics(slot: &ImageSlot) -> Metrics {
+    match slot {
+        ImageSlot::Ready { width, height, .. } => Metrics::Ready(*width, *height),
+        ImageSlot::Decoding => Metrics::Loading,
+        ImageSlot::Failed(error) => Metrics::Error(error.as_str().into()),
+    }
+}
+
+pub(super) fn observe(key: &str, changes: &Changes) -> std::rc::Rc<Resource> {
+    CACHE.with(|cache| cache.borrow().slots.observe(key, changes))
 }
 
 pub fn forget_prefix(prefix: &str) {
@@ -618,11 +636,13 @@ pub fn forget_prefix(prefix: &str) {
 
 pub(super) fn forget_failed_reads() {
     CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .slots
-            .entries
-            .retain(|_, slot| !slot.retry_on_connect);
+        let slots = &mut cache.borrow_mut().slots;
+        slots.entries.retain(|key, slot| {
+            if slot.retry_on_connect {
+                slots.resources.remove(key);
+            }
+            !slot.retry_on_connect
+        });
     });
 }
 
@@ -778,12 +798,15 @@ mod tests {
                 false,
             );
         }
-        let held = slots.get(local, true).cloned();
-        let _ = slots.get(file, false); // A layout probe must not refresh this entry.
+        let held = slots.get(local).cloned();
+        let changes = Changes::default();
+        let measured = slots.observe(file, &changes);
         slots.evict(32);
         assert!(!slots.entries.contains_key(file));
+        assert_eq!(measured.metrics(), Metrics::Ready(2, 2));
+        assert!(!changes.take());
         assert_eq!(slots.bytes, 32);
-        let _ = slots.get(web, true);
+        let _ = slots.get(web);
         slots.evict(16);
         assert!(!slots.entries.contains_key(local));
         assert!(matches!(
