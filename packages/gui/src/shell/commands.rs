@@ -1293,7 +1293,23 @@ pub fn page_route(page: &Page) -> Route {
     }
 }
 
+fn retire_page(shell: &mut PsessShell, cx: &mut Cx) {
+    if let Some((Page::Schedules { .. }, widget)) = shell.data.page_root.take() {
+        shell.data.schedule_actions.retire(cx, &widget);
+    }
+}
+
 pub fn show_page(shell: &mut PsessShell, cx: &mut Cx, page: Page) {
+    // Sessions is drawn by the shell and never mounts a replacement widget.
+    // Retire on navigation, before any input or timers can reach the old page.
+    if shell
+        .data
+        .page_root
+        .as_ref()
+        .is_some_and(|(old, _)| old != &page)
+    {
+        retire_page(shell, cx);
+    }
     if let Some(mut history) = shell.data.history.take() {
         history.close(cx);
     }
@@ -1345,7 +1361,7 @@ pub(crate) fn show_sessions(
 
 pub fn close_page(shell: &mut PsessShell, cx: &mut Cx) {
     shell.data.page = None;
-    shell.data.page_root = None;
+    retire_page(shell, cx);
     if let Some(mut history) = shell.data.history.take() {
         history.close(cx);
     }

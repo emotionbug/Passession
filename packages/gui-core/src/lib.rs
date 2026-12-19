@@ -109,23 +109,36 @@ impl DirectoryAgents {
         self.pages.iter().flat_map(|page| page.iter().flatten())
     }
 
+    /// Physical slots survive replacements. Deletions leave holes, so these are not
+    /// the dense positions returned by `iter().enumerate()`.
+    pub fn indexed(&self) -> impl Iterator<Item = (usize, &Arc<Value>)> {
+        self.pages.iter().enumerate().flat_map(|(page, rows)| {
+            rows.iter().enumerate().filter_map(move |(index, row)| {
+                Some((page * AGENT_PAGE_SIZE + index, row.as_ref()?))
+            })
+        })
+    }
+
     /// Visits row replacements for snapshots with unchanged order, skipping shared pages.
     /// Returns false without visiting when insertion, removal or hydration changed the order.
     pub fn for_each_replacement(
         &self,
         old: &Self,
-        mut visit: impl FnMut(&Arc<Value>, &Arc<Value>),
+        mut visit: impl FnMut(usize, &Arc<Value>, &Arc<Value>),
     ) -> bool {
         if !Arc::ptr_eq(&self.order, &old.order) {
             return false;
         }
         if !Arc::ptr_eq(&self.pages, &old.pages) {
-            for (old, new) in old.pages.iter().zip(self.pages.iter()) {
-                if !Arc::ptr_eq(old, new) {
-                    for (old, new) in old.iter().flatten().zip(new.iter().flatten()) {
-                        if !Arc::ptr_eq(old, new) {
-                            visit(old, new);
-                        }
+            for (page, (old, new)) in old.pages.iter().zip(self.pages.iter()).enumerate() {
+                if Arc::ptr_eq(old, new) {
+                    continue;
+                }
+                for (index, (old, new)) in old.iter().zip(new.iter()).enumerate() {
+                    if let (Some(old), Some(new)) = (old, new)
+                        && !Arc::ptr_eq(old, new)
+                    {
+                        visit(page * AGENT_PAGE_SIZE + index, old, new);
                     }
                 }
             }
@@ -137,7 +150,9 @@ impl DirectoryAgents {
         self.slots
     }
 
-    pub(crate) fn row_at(&self, slot: usize) -> &Arc<Value> {
+    /// Read a slot from `indexed` on this snapshot or one with unchanged order.
+    /// Panics for a removed or out-of-range slot.
+    pub fn row_at(&self, slot: usize) -> &Arc<Value> {
         self.pages[slot / AGENT_PAGE_SIZE][slot % AGENT_PAGE_SIZE]
             .as_ref()
             .expect("indexed directory agent")

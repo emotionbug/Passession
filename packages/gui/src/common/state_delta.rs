@@ -162,17 +162,7 @@ impl StateDelta {
         old: &DirectorySnapshot,
         new: &DirectorySnapshot,
     ) -> bool {
-        let rows_differ = |old: &Arc<Vec<Arc<Value>>>, new: &Arc<Vec<Arc<Value>>>| {
-            !Arc::ptr_eq(old, new)
-                && (old.len() != new.len()
-                    || old
-                        .iter()
-                        .zip(new.iter())
-                        .any(|(old, new)| !Arc::ptr_eq(old, new)))
-        };
-        if rows_differ(&old.projects, &new.projects)
-            || rows_differ(&old.workspaces, &new.workspaces)
-        {
+        if catalog_changed(old, new) {
             self.workspace_catalog = true;
             return true;
         }
@@ -200,7 +190,7 @@ impl StateDelta {
         let mut content = false;
         if new
             .agents
-            .for_each_replacement(&old.agents, |old, new| content |= inspect(old, new))
+            .for_each_replacement(&old.agents, |_, old, new| content |= inspect(old, new))
         {
             return content;
         }
@@ -225,6 +215,110 @@ impl StateDelta {
             content |= inspect(previous, row);
         }
         content
+    }
+}
+
+fn catalog_changed(old: &DirectorySnapshot, new: &DirectorySnapshot) -> bool {
+    let rows_differ = |old: &Arc<Vec<Arc<Value>>>, new: &Arc<Vec<Arc<Value>>>| {
+        !Arc::ptr_eq(old, new)
+            && (old.len() != new.len()
+                || old
+                    .iter()
+                    .zip(new.iter())
+                    .any(|(old, new)| !Arc::ptr_eq(old, new)))
+    };
+    rows_differ(&old.projects, &new.projects) || rows_differ(&old.workspaces, &new.workspaces)
+}
+
+/// The directory versions a session list actually projected. A retained or hidden list
+/// can skip many publications, so the last event's StateDelta alone is not sufficient.
+#[derive(Default)]
+pub(crate) struct SessionDirectories {
+    hosts: Vec<SessionHost>,
+}
+
+struct SessionHost {
+    server: String,
+    label: String,
+    key: Option<u64>,
+    directory: Option<Arc<DirectorySnapshot>>,
+}
+
+impl SessionDirectories {
+    pub(crate) fn capture(state: &CoreState) -> Self {
+        let hosts = j::array(state, "hosts")
+            .iter()
+            .map(|host| {
+                let key = host["directoryKey"].as_u64();
+                SessionHost {
+                    server: j::text(host, "serverId").to_owned(),
+                    label: super::host_display_name(host).to_owned(),
+                    key,
+                    directory: key.and_then(|key| state.directories.get(&key)).cloned(),
+                }
+            })
+            .collect();
+        Self { hosts }
+    }
+
+    /// Visit only timestamps that changed since the previous presentation. Host and
+    /// physical slot preserve directory tie order, including duplicate agent IDs.
+    /// On false, discard the projection (including any visits) and capture it afresh.
+    pub(crate) fn refresh(
+        &mut self,
+        state: &CoreState,
+        mut visit: impl FnMut(usize, usize, &Value),
+    ) -> bool {
+        let hosts = j::array(state, "hosts");
+        if self.hosts.len() != hosts.len() {
+            return false;
+        }
+        for (index, (cached, host)) in self.hosts.iter_mut().zip(hosts).enumerate() {
+            if cached.server != j::text(host, "serverId")
+                || cached.label != super::host_display_name(host)
+                || cached.key != host["directoryKey"].as_u64()
+            {
+                return false;
+            }
+            let current = cached.key.and_then(|key| state.directories.get(&key));
+            let (old, new) = match (&cached.directory, current) {
+                (None, None) => continue,
+                (Some(old), Some(new)) if Arc::ptr_eq(old, new) => continue,
+                (Some(old), Some(new)) => (old, new),
+                _ => return false,
+            };
+            if catalog_changed(old, new) || old.agents.len() != new.agents.len() {
+                return false;
+            }
+            let mut content = false;
+            let mut inspect = |slot, previous: &Arc<Value>, row: &Arc<Value>| {
+                if !content {
+                    match agent_difference(previous, row) {
+                        Difference::Content => content = true,
+                        Difference::Activity => visit(index, slot, j::agent_of(row)),
+                        Difference::None => {}
+                    }
+                }
+            };
+            if !new.agents.for_each_replacement(&old.agents, &mut inspect) {
+                // A fresh baseline may still have identical slots and content.
+                for ((before, previous), (slot, row)) in
+                    old.agents.indexed().zip(new.agents.indexed())
+                {
+                    if slot != before {
+                        return false;
+                    }
+                    if !Arc::ptr_eq(previous, row) {
+                        inspect(slot, previous, row);
+                    }
+                }
+            }
+            if content {
+                return false;
+            }
+            cached.directory = Some(Arc::clone(new));
+        }
+        true
     }
 }
 

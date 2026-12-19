@@ -16,6 +16,7 @@ use super::results::{
 use super::time_ago;
 use crate::common::paint::{Font, Painter, TextSpec, rect};
 use crate::common::provider_icon::ProviderIconWidgetRefExt;
+use crate::common::state_delta::SessionDirectories;
 use crate::common::widgets::{StatusMarkWidgetRefExt, SurfaceRole, SurfaceWidgetRefExt};
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect};
 use crate::features::files::kit::DrawFilesImage;
@@ -88,6 +89,10 @@ pub struct CommandCenterPanel {
     scroll_reset: bool,
     #[rust]
     projection: Option<Projection>,
+    #[rust]
+    session_directories: SessionDirectories,
+    #[rust]
+    recency_timer: Timer,
     #[rust]
     compact: bool,
     #[rust]
@@ -434,20 +439,103 @@ fn listed_agent(agent: &Value) -> bool {
         && crate::shell::hosts::parent_agent_id(agent).is_empty()
 }
 
-fn sessions<'a>(hosts: &'a [host::Host<'a>]) -> impl Iterator<Item = results::Session<'a>> + 'a {
+fn sessions<'a>(
+    state: &'a psess_gui_core::CoreState,
+    hosts: &'a [host::Host<'a>],
+) -> impl Iterator<Item = results::Session<'a>> + 'a {
     let show_host = hosts.len() > 1;
-    hosts.iter().flat_map(move |host| {
+    hosts.iter().enumerate().flat_map(move |(index, host)| {
         let server = host.id();
         let label = show_host.then(|| crate::common::host_display_name(host.raw()));
-        host.agents().filter_map(move |entry| {
-            let agent = agent_of(entry);
-            listed_agent(agent).then_some(results::Session {
-                server,
-                label,
-                agent,
+        state
+            .directory(host.raw())
+            .into_iter()
+            .flat_map(|directory| directory.agents.indexed())
+            .filter_map(move |(slot, entry)| {
+                let agent = agent_of(entry);
+                listed_agent(agent).then_some(results::Session {
+                    order: (index, slot),
+                    server,
+                    label,
+                    agent,
+                })
             })
-        })
     })
+}
+
+fn active_position(projection: &Projection, active: Option<&str>) -> Option<usize> {
+    let active = active?;
+    projection
+        .rows
+        .iter()
+        .position(|row| row_id(row) == Some(active))
+}
+
+/// Follow the best match until the user moves the highlight. Preserve that identity
+/// across both late search results and activity moving sessions within their section.
+fn reconcile_active(
+    projection: &Projection,
+    old_position: Option<usize>,
+    active: &mut Option<String>,
+    moved: &mut bool,
+    reveal: &mut bool,
+) {
+    if *moved && let Some(position) = active_position(projection, active.as_deref()) {
+        *reveal |= old_position != Some(position);
+        return;
+    }
+    let first = projection
+        .selectable
+        .first()
+        .and_then(|&i| row_id(&projection.rows[i]));
+    if first != active.as_deref() {
+        *active = first.map(str::to_owned);
+    }
+    *moved = false;
+}
+
+/// Session recency is the only change that can be patched without rebuilding the list.
+/// Keep the affected interval even on a later cache miss: some rows may have moved.
+#[derive(Default)]
+struct RecencyChange {
+    dirty: std::ops::Range<usize>,
+    rebuild: bool,
+}
+
+fn refresh_sessions(
+    directories: &mut SessionDirectories,
+    state: &psess_gui_core::CoreState,
+    projection: &mut Projection,
+    recent: bool,
+) -> RecencyChange {
+    let mut change = RecencyChange::default();
+    let hosts = crate::common::json::array(state, "hosts");
+    let compatible = directories.refresh(state, |index, slot, agent| {
+        if change.rebuild || !listed_agent(agent) {
+            return;
+        }
+        let host = &hosts[index];
+        let session = results::Session {
+            order: (index, slot),
+            server: str_of(host, "serverId"),
+            label: (hosts.len() > 1).then(|| crate::common::host_display_name(host)),
+            agent,
+        };
+        match projection.refresh_session(session, recent) {
+            Some(range) if !range.is_empty() => {
+                if change.dirty.is_empty() {
+                    change.dirty = range;
+                } else {
+                    change.dirty.start = change.dirty.start.min(range.start);
+                    change.dirty.end = change.dirty.end.max(range.end);
+                }
+            }
+            Some(_) => {}
+            None => change.rebuild = true,
+        }
+    });
+    change.rebuild |= !compatible;
+    change
 }
 
 fn same_row(a: &ListRow, b: &ListRow) -> bool {
@@ -613,7 +701,6 @@ impl CommandCenterPanel {
             || delta.sections.contains("hostSet")
             || !delta.hosts.is_empty()
             || !delta.directories.is_empty()
-            || !delta.agent_activity.is_empty()
             || ctx.events.iter().any(|event| {
                 matches!(
                     event,
@@ -624,7 +711,69 @@ impl CommandCenterPanel {
         if self.open && (changed || relevant) {
             self.present(cx, ctx);
             self.view.widget(id!(list)).redraw(cx);
+        } else if self.open
+            && !delta.agent_activity.is_empty()
+            && self.recency_timer.is_empty()
+            && self
+                .projection
+                .as_ref()
+                .is_some_and(Projection::has_sessions)
+        {
+            // A single leading deadline, not a debounce that starves during a stream.
+            self.recency_timer = cx.start_timeout(crate::shell::RECENCY_INTERVAL);
         }
+    }
+
+    fn refresh_recency(&mut self, cx: &mut Cx, ctx: &UiContext) {
+        let Some(projection) = self.projection.as_mut() else {
+            return;
+        };
+        let recent = self.filter == Filter::All && self.query.trim().is_empty();
+        let old_position = if self.moved {
+            active_position(projection, self.active_id.as_deref())
+        } else {
+            None
+        };
+        let RecencyChange { mut dirty, rebuild } = refresh_sessions(
+            &mut self.session_directories,
+            &ctx.state,
+            projection,
+            recent,
+        );
+        let list = self.view.portal_list(id!(list));
+        if rebuild {
+            // An earlier visit may already have moved rows. Reconcile against the
+            // selection's original position even when the cached order was discarded.
+            self.present(cx, ctx);
+            if self.moved
+                && let Some(projection) = &self.projection
+            {
+                self.reveal_pending |=
+                    old_position != active_position(projection, self.active_id.as_deref());
+            }
+        } else if dirty.is_empty() {
+            return;
+        } else {
+            reconcile_active(
+                projection,
+                old_position,
+                &mut self.active_id,
+                &mut self.moved,
+                &mut self.reveal_pending,
+            );
+            if old_position.is_some()
+                && !self.moved
+                && let Some(&first) = projection.selectable.first()
+            {
+                dirty.start = dirty.start.min(first);
+            }
+        }
+        for index in dirty {
+            if let Some((_, item)) = list.get_item(index) {
+                item.redraw(cx);
+            }
+        }
+        list.redraw(cx);
     }
 
     fn shortcut(ctx: &UiContext, help_id: &str) -> String {
@@ -726,7 +875,7 @@ impl CommandCenterPanel {
             false,
             "new-agent",
         ));
-        if let Some(effect) = next_attention(&hosts, selected.as_ref()) {
+        if let Some(effect) = next_attention(&ctx.state, &hosts, selected.as_ref()) {
             out.push(root(
                 "next-attention",
                 3,
@@ -1559,7 +1708,7 @@ impl CommandCenterPanel {
     fn session_section(&self, ctx: &UiContext) -> Section {
         let hosts = host::hosts(&ctx.state);
         let results = results::rank_built_in(
-            sessions(&hosts),
+            sessions(&ctx.state, &hosts),
             &self.query,
             self.filter == Filter::Sessions,
         );
@@ -1644,23 +1793,23 @@ impl CommandCenterPanel {
         let previous_active = self.active_id.clone();
         let projection = results::project_rows(self.sections(ctx));
         self.height_key = None;
-        // Late file/model results may outrank commands. Follow the best match
-        // until the user has moved the highlight, then preserve their choice.
-        if !self.moved || !projection.rows.iter().any(|row| {
-            matches!(row, ListRow::Result(result) if Some(&result.id) == self.active_id.as_ref())
-        }) {
-            self.active_id = projection.selectable.first()
-                .and_then(|i| row_id(&projection.rows[*i]))
-                .map(str::to_owned);
-            self.moved = false;
-        } else if let Some(old) = &self.projection {
-            // Inserting async sections above a keyboard selection can push it
-            // off screen even when the selected identity itself didn't change.
-            let position = |projection: &Projection| {
-                projection.rows.iter().position(|row| row_id(row) == self.active_id.as_deref())
-            };
-            self.reveal_pending |= position(old) != position(&projection);
-        }
+        self.session_directories = if projection.has_sessions() {
+            SessionDirectories::capture(&ctx.state)
+        } else {
+            SessionDirectories::default()
+        };
+        let old_position = self
+            .projection
+            .as_ref()
+            .filter(|_| self.moved)
+            .and_then(|old| active_position(old, self.active_id.as_deref()));
+        reconcile_active(
+            &projection,
+            old_position,
+            &mut self.active_id,
+            &mut self.moved,
+            &mut self.reveal_pending,
+        );
         let query_changed = self.row_query != self.query;
         let list = self.view.portal_list(id!(list));
         for (index, row) in projection.rows.iter().enumerate() {
@@ -1750,6 +1899,9 @@ impl CommandCenterPanel {
         if self.open {
             self.open = false;
             self.focus_query = false;
+            self.cancel_recency(cx);
+            self.session_directories = SessionDirectories::default();
+            self.projection = None;
             self.pending_search = None;
             self.file_request = None;
             self.file_loading = false;
@@ -1792,7 +1944,15 @@ impl CommandCenterPanel {
         self.view.widget(id!(list)).redraw(cx);
     }
 
+    fn cancel_recency(&mut self, cx: &mut Cx) {
+        if !self.recency_timer.is_empty() {
+            cx.stop_timer(self.recency_timer);
+            self.recency_timer = Timer::empty();
+        }
+    }
+
     fn present(&mut self, cx: &mut Cx, ctx: &UiContext) {
+        self.cancel_recency(cx);
         let view = self.root();
         self.compact = ctx.compact;
         self.presentation_key = Some((ctx.layout.selected.clone(), crate::theme::epoch()));
@@ -2162,9 +2322,13 @@ fn row_id(row: &ListRow) -> Option<&str> {
 
 /// "Next session needing input": across hosts, the top-level session that needs attention
 /// most (permission, error, finished; oldest first), skipping the session already shown.
-fn next_attention(hosts: &[host::Host<'_>], selected: Option<&PanelTarget>) -> Option<UiEffect> {
+fn next_attention(
+    state: &psess_gui_core::CoreState,
+    hosts: &[host::Host<'_>],
+    selected: Option<&PanelTarget>,
+) -> Option<UiEffect> {
     let current = selected.filter(|t| t.kind == "agent");
-    let chosen = results::pick_attention_agent(sessions(hosts).filter(|session| {
+    let chosen = results::pick_attention_agent(sessions(state, hosts).filter(|session| {
         !current.is_some_and(|target| {
             target.server_id == session.server
                 && target.id.as_deref() == Some(str_of(session.agent, "id"))
@@ -2473,6 +2637,10 @@ impl Widget for CommandCenterPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Some(ctx) = scope.data.get_mut::<UiContext>() {
             self.handle_core(cx, ctx);
+            if self.recency_timer.is_event(event).is_some() {
+                self.recency_timer = Timer::empty();
+                self.refresh_recency(cx, ctx);
+            }
             if self.file_timer.is_event(event).is_some() {
                 self.file_timer = Timer::default();
                 self.run_file_search(ctx);
@@ -2716,6 +2884,7 @@ impl CommandCenterPanelRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        inner.cancel_recency(cx);
         inner.open = true;
         inner.presentation_key = None;
         inner.filter = if files { Filter::Files } else { Filter::All };
@@ -2762,6 +2931,62 @@ mod redraw_tests {
         assert!(!listed_agent(
             &json!({"id":"child","labels":{"paseo.parent-agent-id":"parent"}})
         ));
+    }
+
+    #[test]
+    fn recency_across_hosts_preserves_keyboard_selection_and_reveals_its_new_position() {
+        use psess_gui_core::{CoreState, DirectorySnapshot};
+        use std::sync::Arc;
+
+        let mut state = CoreState::new(json!({"hosts":[
+            {"serverId":"one","directoryKey":1},
+            {"serverId":"two","directoryKey":2}
+        ]}));
+        let directory = |at: &str| {
+            Arc::new(DirectorySnapshot {
+                agents: [Arc::new(json!({"agent":{
+                    "id":"same", "title":"Build", "updatedAt":at
+                }}))]
+                .into_iter()
+                .collect(),
+                ..DirectorySnapshot::default()
+            })
+        };
+        state.directories = Arc::new(HashMap::from([
+            (1, directory("2026-01-01T00:00:02Z")),
+            (2, directory("2026-01-01T00:00:01Z")),
+        ]));
+        let mut directories = SessionDirectories::capture(&state);
+        let hosts = host::hosts(&state);
+        let rows = results::rank_built_in(sessions(&state, &hosts), "build", true);
+        let mut projection = results::project_rows(vec![Section {
+            id: "sessions".into(),
+            band: 0,
+            rank: 0,
+            title: Some("Sessions".into()),
+            score: rows[0].score,
+            results: rows,
+        }]);
+        let mut active = row_id(&projection.rows[2]).map(str::to_owned);
+        let selected = active.clone();
+        let mut moved = true;
+        let mut reveal = false;
+        let old = active_position(&projection, active.as_deref());
+        assert_eq!(old, Some(2));
+
+        Arc::make_mut(&mut state.directories).insert(2, directory("2026-01-01T00:00:03Z"));
+        let change = refresh_sessions(&mut directories, &state, &mut projection, false);
+        assert!(!change.rebuild);
+        assert_eq!(change.dirty, 1..3);
+        reconcile_active(&projection, old, &mut active, &mut moved, &mut reveal);
+        assert_eq!(active, selected);
+        assert_eq!(active_position(&projection, active.as_deref()), Some(1));
+        assert!(moved && reveal);
+
+        let change = refresh_sessions(&mut directories, &state, &mut projection, false);
+        assert!(!change.rebuild && change.dirty.is_empty());
+        state.value_mut()["hosts"][1]["config"] = json!({"label":"Renamed"});
+        assert!(refresh_sessions(&mut directories, &state, &mut projection, false).rebuild);
     }
 
     #[test]

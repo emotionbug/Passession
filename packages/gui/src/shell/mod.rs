@@ -215,7 +215,7 @@ pub enum Page {
 }
 
 /// Cadence (seconds) for repainting recency lists after activity-only state changes.
-const RECENCY_INTERVAL: f64 = 1.0;
+pub(crate) const RECENCY_INTERVAL: f64 = 1.0;
 
 /// What a core response we issued means to the shell.
 #[derive(Clone, Debug)]
@@ -308,6 +308,7 @@ pub struct Data {
     layout_snapshot: Option<(u64, Rc<LayoutSnapshot>)>,
     visibility_sync_pending: bool,
     pub page_root: Option<(Page, WidgetRef)>,
+    schedule_actions: crate::features::schedules::panel::DetachedActions,
     pub command_center: Option<WidgetRef>,
     pub command_center_open: bool,
     pub header_git: Option<WidgetRef>,
@@ -595,6 +596,7 @@ impl PsessShell {
 
     /// Shell-level reactions to the core batch (identity remaps, responses).
     fn handle_core_batch(&mut self, cx: &mut Cx, ui: &mut UiContext) {
+        self.data.schedule_actions.settle(ui);
         let events = std::mem::take(&mut ui.events);
         let mut published = false;
         for event in &events {
@@ -1577,6 +1579,18 @@ mod dispatch_tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn mounted_shell() -> (Cx, PsessShell) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        PsessShell::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        cx.live_scan_dependencies();
+        cx.native_load_dependencies();
+        let shell = PsessShell::new_local(&mut cx);
+        (cx, shell)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn back_closes_command_center_above_compact_sidebar() {
         let dir = std::env::temp_dir().join(format!("psess-search-{}", uuid::Uuid::new_v4()));
@@ -1591,13 +1605,7 @@ mod dispatch_tests {
         )
         .unwrap();
         let mut ui = UiContext::new(core.handle());
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        PsessShell::register_main_module(&mut cx);
-        crate::app::live_design(&mut cx);
-        cx.live_expand();
-        cx.live_scan_dependencies();
-        cx.native_load_dependencies();
-        let mut shell = PsessShell::new_local(&mut cx);
+        let (mut cx, mut shell) = mounted_shell();
         shell.data.compact = true;
         shell.data.layout.show_sidebar(true, true);
         let palette = panels::command_center(&mut cx, &shell.templates);
@@ -1619,17 +1627,26 @@ mod dispatch_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn sessions_navigation_unmounts_the_previous_page_before_input_dispatch() {
+        let (mut cx, mut shell) = mounted_shell();
+        let page = Page::Schedules {
+            host_id: "server".into(),
+        };
+        commands::show_page(&mut shell, &mut cx, page.clone());
+        let widget = panels::page_widget(&mut cx, &shell.templates, &page);
+        shell.data.page_root = Some((page, widget));
+        commands::show_sessions(&mut shell, &mut cx, "server", false, "", "");
+        assert!(shell.data.history.is_some());
+        assert!(shell.data.page_root.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn compact_reentry_redraws_retained_transcript_on_first_frame() {
         use crate::common::PanelTarget;
         use crate::features::timeline::ChatPanelWidgetRefExt;
 
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        PsessShell::register_main_module(&mut cx);
-        crate::app::live_design(&mut cx);
-        cx.live_expand();
-        cx.live_scan_dependencies();
-        cx.native_load_dependencies();
-        let mut shell = PsessShell::new_local(&mut cx);
+        let (mut cx, mut shell) = mounted_shell();
         shell.data.compact = true;
         let target = PanelTarget::agent("srv", "ws", "/w", "streaming", "");
         let panel = panels::mount(&mut cx, &shell.templates, Rc::new(target.clone())).unwrap();

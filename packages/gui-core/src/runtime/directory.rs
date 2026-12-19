@@ -1453,8 +1453,9 @@ mod tests {
         assert!(
             after
                 .agents
-                .for_each_replacement(&before.agents, |old, new| {
+                .for_each_replacement(&before.agents, |slot, old, new| {
                     replacements += 1;
+                    assert!(Arc::ptr_eq(after.agents.row_at(slot), new));
                     assert_eq!(old["id"], target);
                     assert!(old["pendingPermissions"].is_null());
                     assert_eq!(new["pendingPermissions"][0]["id"], "pending");
@@ -1468,6 +1469,34 @@ mod tests {
                 .enumerate()
                 .all(|(id, row)| row["id"] == id)
         );
+    }
+
+    #[test]
+    fn replacement_slots_still_address_the_same_agent_after_removals() {
+        let mut directory = Directory::default();
+        directory.replace_agents((0..70).map(|id| Arc::new(json!({"id": id}))).collect());
+        directory.remove_agent(&json!(0));
+        directory.remove_agent(&json!(34));
+        let before = directory.snapshot();
+        assert!(directory.upsert_agent(json!({"id": 38, "updatedAt": "later"})));
+        directory.changed();
+        let after = directory.snapshot();
+        let (slot, row) = before
+            .agents
+            .indexed()
+            .find(|(_, row)| row["id"] == 38)
+            .unwrap();
+        let mut replacement = None;
+        assert!(
+            after
+                .agents
+                .for_each_replacement(&before.agents, |index, old, new| {
+                    assert!(Arc::ptr_eq(old, row));
+                    replacement = Some((index, new["id"].clone()));
+                })
+        );
+        assert_eq!(replacement, Some((slot, json!(38))));
+        assert_eq!(after.agents.row_at(slot)["updatedAt"], "later");
     }
 
     #[test]

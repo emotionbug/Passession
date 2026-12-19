@@ -11,6 +11,7 @@ use makepad_widgets::*;
 use serde_json::{Value, json};
 
 use crate::common::paint::{Font, HitViewport, rect};
+use crate::common::state_delta::SessionDirectories;
 use crate::common::widgets::{
     PTextFieldWidgetRefExt, RowMetrics, StatusBucket, agent_awaiting_background_work,
     agent_live_status_bucket, paint_static_status_badge, paint_status_badge,
@@ -352,8 +353,10 @@ pub struct ProjectGroup {
     pub collapsed: bool,
     /// The search matches the project's name or path.
     pub matches: bool,
-    /// Sessions the search keeps, in display order.
-    pub sessions: Vec<SessionRow>,
+    /// Slots in the host's current directory, not copies of the rows at sort time.
+    sessions: Vec<usize>,
+    /// Workspace order for live terminals. The streams can change independently.
+    workspaces: Vec<usize>,
     /// Sessions waiting on the user, search aside (the collapsed row's badge).
     pub waiting: usize,
 }
@@ -361,6 +364,7 @@ pub struct ProjectGroup {
 /// One host of the session tree, in sidebar order with the host/project filters applied.
 pub struct HostGroup {
     pub server_id: String,
+    source_index: usize,
     pub collapsed: bool,
     pub matches: bool,
     /// The host lists any project (else the tree offers "Add project").
@@ -369,13 +373,20 @@ pub struct HostGroup {
 }
 
 impl HostGroup {
+    /// Slots belong to this exact directory, not to a host matched by connection alias.
+    fn host<'a>(&self, state: &'a psess_gui_core::CoreState) -> Host<'a> {
+        let record = &j::array(state, "hosts")[self.source_index];
+        Host(record, state.directory(record))
+    }
+
     pub fn waiting(&self) -> usize {
         self.projects.iter().map(|p| p.waiting).sum()
     }
 }
 
-pub struct SessionRow {
-    row: Arc<Value>,
+struct Candidate<'a> {
+    slot: usize,
+    agent: &'a Value,
     /// When the user last sent the session a message, else when it was created. Agent output
     /// moves `updatedAt`, so running sessions sorted by it would keep trading places.
     prompted_at: i64,
@@ -383,10 +394,16 @@ pub struct SessionRow {
     waiting: bool,
 }
 
-impl SessionRow {
+pub struct SessionRow<'a>(&'a Value);
+
+impl SessionRow<'_> {
     pub(super) fn agent(&self) -> &Value {
-        j::agent_of(&self.row)
+        self.0
     }
+}
+
+fn session_at<'a>(host: &Host<'a>, slot: usize) -> &'a Value {
+    j::agent_of(host.1.expect("session directory").agents.row_at(slot))
 }
 
 #[derive(Default)]
@@ -403,75 +420,12 @@ impl SessionTree {
     }
 }
 
-struct HostKey {
-    server_id: String,
-    directory_key: Option<u64>,
-    revision: Option<u64>,
-    label: String,
-    endpoint: String,
-    hostname: String,
-}
-
-impl HostKey {
-    fn matches(&self, state: &psess_gui_core::CoreState, host: &Value) -> bool {
-        self.server_id == j::text(host, "serverId")
-            && self.directory_key == host.get("directoryKey").and_then(Value::as_u64)
-            && self.revision == state.directory(host).map(|directory| directory.revision)
-            && self.label == j::text(j::object(host, "config"), "label")
-            && self.endpoint == j::text(j::object(host, "config"), "endpoint")
-            && self.hostname == j::text(j::object(host, "serverInfo"), "hostname")
-    }
-}
-
 struct PresentationKey {
-    hosts: Vec<HostKey>,
+    directories: SessionDirectories,
     navigation: Value,
     query: String,
-    held: Option<HashMap<String, Vec<String>>>,
-}
-
-impl PresentationKey {
-    fn matches(
-        &self,
-        state: &psess_gui_core::CoreState,
-        query: &str,
-        held: Option<&HashMap<String, Vec<String>>>,
-    ) -> bool {
-        let hosts = j::array(state, "hosts");
-        self.query == query
-            && self.held.as_ref() == held
-            && &self.navigation == j::object(j::object(state, "preferences"), "navigation")
-            && self.hosts.len() == hosts.len()
-            && self
-                .hosts
-                .iter()
-                .zip(hosts)
-                .all(|(key, host)| key.matches(state, host))
-    }
-
-    fn new(
-        state: &psess_gui_core::CoreState,
-        query: &str,
-        held: Option<&HashMap<String, Vec<String>>>,
-    ) -> Self {
-        let hosts = j::array(state, "hosts")
-            .iter()
-            .map(|host| HostKey {
-                server_id: j::text(host, "serverId").to_string(),
-                directory_key: host.get("directoryKey").and_then(Value::as_u64),
-                revision: state.directory(host).map(|directory| directory.revision),
-                label: j::text(j::object(host, "config"), "label").to_string(),
-                endpoint: j::text(j::object(host, "config"), "endpoint").to_string(),
-                hostname: j::text(j::object(host, "serverInfo"), "hostname").to_string(),
-            })
-            .collect();
-        Self {
-            hosts,
-            navigation: nav_prefs(state),
-            query: query.to_string(),
-            held: held.cloned(),
-        }
-    }
+    /// A structural change while pointing at the tree may have frozen a non-natural order.
+    held: bool,
 }
 
 #[derive(Default)]
@@ -485,15 +439,37 @@ impl PresentationCache {
         &mut self,
         state: &psess_gui_core::CoreState,
         query: &str,
-        held: Option<&HashMap<String, Vec<String>>>,
+        holding: bool,
+        held: &mut HashMap<String, Vec<String>>,
     ) -> Arc<SessionTree> {
-        if !self
-            .key
-            .as_ref()
-            .is_some_and(|key| key.matches(state, query, held))
-        {
-            self.tree = Arc::new(session_tree(state, query, held));
-            self.key = Some(PresentationKey::new(state, query, held));
+        let navigation = j::object(j::object(state, "preferences"), "navigation");
+        if !self.key.as_mut().is_some_and(|key| {
+            key.query == query
+                && (!key.held || holding)
+                && &key.navigation == navigation
+                && key.directories.refresh(state, |_, _, _| {})
+        }) {
+            let tree = session_tree(state, query, holding.then_some(&*held));
+            // This is also the order used by keyboard navigation. It only changes
+            // when membership or sorting changes, never on a scroll or age repaint.
+            held.clear();
+            for group in &tree.hosts {
+                let host = group.host(state);
+                for project in &group.projects {
+                    let ids = project
+                        .sessions
+                        .iter()
+                        .map(|&slot| j::text(session_at(&host, slot), "id").to_owned());
+                    held.insert(project.key.clone(), ids.collect());
+                }
+            }
+            self.tree = Arc::new(tree);
+            self.key = Some(PresentationKey {
+                directories: SessionDirectories::capture(state),
+                navigation: navigation.clone(),
+                query: query.to_owned(),
+                held: holding,
+            });
         }
         Arc::clone(&self.tree)
     }
@@ -527,15 +503,16 @@ fn session_tree(
     let pf: HashSet<_> = project_filters(state, prefs).into_iter().collect();
     let labels = label_filters(prefs);
     let show_background = j::boolean(prefs, "showBackground", false);
-    let mut all = hosts::hosts(state);
-    all.sort_by_key(|h| {
+    let mut all: Vec<_> = j::array(state, "hosts").iter().enumerate().collect();
+    all.sort_by_key(|(_, record)| {
         host_order
             .iter()
-            .position(|id| id == h.server_id())
+            .position(|id| id == j::text(record, "serverId"))
             .unwrap_or(host_order.len())
     });
     let mut out = SessionTree::default();
-    for host in all {
+    for (source_index, record) in all {
+        let host = Host(record, state.directory(record));
         let sid = host.server_id();
         if !hf.is_empty() && !hf.contains(sid) {
             continue;
@@ -555,11 +532,11 @@ fn session_tree(
             })
             .map(|workspace| (j::text(workspace, "id"), workspace))
             .collect();
-        let mut by_project: HashMap<&str, Vec<SessionRow>> = HashMap::new();
-        for row in host
+        let mut by_project: HashMap<&str, Vec<Candidate<'_>>> = HashMap::new();
+        for (slot, row) in host
             .1
             .into_iter()
-            .flat_map(|directory| directory.agents.iter())
+            .flat_map(|directory| directory.agents.indexed())
         {
             let agent = j::agent_of(row);
             if !top_level(agent) {
@@ -572,8 +549,9 @@ fn session_tree(
             by_project
                 .entry(j::text(workspace, "projectId"))
                 .or_default()
-                .push(SessionRow {
-                    row: Arc::clone(row),
+                .push(Candidate {
+                    slot,
+                    agent,
                     prompted_at: match time_ms(agent, "lastUserMessageAt") {
                         0 => created_at,
                         prompted => prompted,
@@ -582,6 +560,7 @@ fn session_tree(
                     waiting: needs_input(agent),
                 });
         }
+        let mut workspace_slots = workspaces_by_project(host.workspaces().iter().map(Arc::as_ref));
         let mut projects = Vec::with_capacity(ordered.len());
         for project in ordered {
             let key = project_key(&host, &project);
@@ -602,7 +581,7 @@ fn session_tree(
             let waiting = rows.iter().filter(|row| row.waiting).count();
             if !host_matches && !matches {
                 rows.retain(|row| {
-                    let agent = row.agent();
+                    let agent = row.agent;
                     let workspace = workspaces[j::text(agent, "workspaceId")];
                     format!(
                         "{} {} {} {}",
@@ -621,7 +600,7 @@ fn session_tree(
                     .cmp(&a.waiting)
                     .then_with(|| b.prompted_at.cmp(&a.prompted_at))
                     .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| j::text(a.agent(), "id").cmp(j::text(b.agent(), "id")))
+                    .then_with(|| j::text(a.agent, "id").cmp(j::text(b.agent, "id")))
             });
             if let Some(order) = held.and_then(|held| held.get(&key)) {
                 let ranks: HashMap<&str, usize> = order
@@ -629,15 +608,18 @@ fn session_tree(
                     .enumerate()
                     .map(|(index, id)| (id.as_str(), index + 1))
                     .collect();
-                rows.sort_by_key(|row| ranks.get(j::text(row.agent(), "id")).copied().unwrap_or(0));
+                rows.sort_by_key(|row| ranks.get(j::text(row.agent, "id")).copied().unwrap_or(0));
             }
             let collapsed = query.is_empty() && collapsed.contains(key.as_str());
             projects.push(ProjectGroup {
+                workspaces: workspace_slots
+                    .remove(j::text(&project, "projectId"))
+                    .unwrap_or_default(),
                 project,
                 key,
                 collapsed,
                 matches,
-                sessions: rows,
+                sessions: rows.into_iter().map(|row| row.slot).collect(),
                 waiting,
             });
         }
@@ -651,12 +633,13 @@ fn session_tree(
                     project
                         .sessions
                         .iter()
-                        .map(|row| j::text(row.agent(), "id").to_string()),
+                        .map(|&slot| j::text(session_at(&host, slot), "id").to_owned()),
                 );
             }
         }
         out.hosts.push(HostGroup {
             server_id: sid.to_string(),
+            source_index,
             collapsed,
             matches: host_matches,
             has_projects,
@@ -668,17 +651,18 @@ fn session_tree(
 
 /// Sessions in the order the sidebar shows them (session switching, Ctrl+1–9): rows inside a
 /// collapsed host or project are skipped unless `include_collapsed`.
-pub fn navigation_sessions(
-    state: &psess_gui_core::CoreState,
+pub fn navigation_sessions<'a>(
+    state: &'a psess_gui_core::CoreState,
     query: &str,
     held: Option<&HashMap<String, Vec<String>>>,
     include_collapsed: bool,
-) -> Vec<(Arc<str>, SessionRow)> {
+) -> Vec<(Arc<str>, SessionRow<'a>)> {
     let mut out = Vec::new();
     for group in session_tree(state, query, held).hosts {
         if group.collapsed && !include_collapsed {
             continue;
         }
+        let host = group.host(state);
         let server_id: Arc<str> = group.server_id.into();
         for project in group.projects {
             if project.collapsed && !include_collapsed {
@@ -688,7 +672,7 @@ pub fn navigation_sessions(
                 project
                     .sessions
                     .into_iter()
-                    .map(|row| (server_id.clone(), row)),
+                    .map(|slot| (server_id.clone(), SessionRow(session_at(&host, slot)))),
             );
         }
     }
@@ -971,13 +955,13 @@ pub fn terminal_label(terminal: &Value) -> String {
 
 fn workspaces_by_project<'a>(
     workspaces: impl IntoIterator<Item = &'a Value>,
-) -> HashMap<&'a str, Vec<&'a Value>> {
-    let mut projects: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for workspace in workspaces {
+) -> HashMap<&'a str, Vec<usize>> {
+    let mut projects: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (slot, workspace) in workspaces.into_iter().enumerate() {
         projects
             .entry(j::text(workspace, "projectId"))
             .or_default()
-            .push(workspace);
+            .push(slot);
     }
     projects
 }
@@ -1538,13 +1522,10 @@ fn draw_tree(
     let host_count = j::array(state, "hosts").len();
     // While the pointer rests on the tree, rows keep the order they were drawn in.
     let holding = pointer_on_tree(shell.data.pointer.hover.as_deref());
-    let mut held = std::mem::take(&mut shell.data.sidebar.held);
-    let tree = shell
-        .data
-        .sidebar
+    let sidebar = &mut shell.data.sidebar;
+    let tree = sidebar
         .presentation
-        .tree(state, &query, holding.then_some(&held));
-    let mut drawn_order: HashMap<String, Vec<String>> = HashMap::new();
+        .tree(state, &query, holding, &mut sidebar.held);
     let selected = shell.data.layout.selected().cloned();
     let hints = shell.data.sidebar.modifier_held && !shell.data.compact;
     let reveal = shell.data.sidebar.reveal_host.take();
@@ -1605,7 +1586,7 @@ fn draw_tree(
     // Position in the session-switch order (Ctrl+1–9), counted like `navigation_sessions`.
     let mut nav_index = 0usize;
     for host_group in &tree.hosts {
-        let host = hosts::host(state, &host_group.server_id).expect("cached sidebar host");
+        let host = host_group.host(state);
         let host = &host;
         let sid = host.server_id();
         let label = host.display_label();
@@ -1620,16 +1601,21 @@ fn draw_tree(
         };
         // Visible project blocks first (search may hide the host); live terminals follow the
         // directory's sessions and search matches their label.
-        let workspaces = (!host_collapsed && terminals.by_host.contains_key(sid))
-            .then(|| workspaces_by_project(host.workspaces().iter().map(Arc::as_ref)));
+        let workspaces = host.workspaces();
         let mut blocks: Vec<(&ProjectGroup, Vec<TerminalRow>)> = Vec::new();
         for project in &host_group.projects {
-            let project_workspaces = workspaces
-                .as_ref()
-                .filter(|_| !project.collapsed)
-                .and_then(|groups| groups.get(j::text(&project.project, "projectId")))
-                .map_or(&[][..], Vec::as_slice);
-            let mut terms = terminal_rows(&terminals, sid, project_workspaces.iter().copied());
+            let mut terms = if host_collapsed || project.collapsed {
+                Vec::new()
+            } else {
+                terminal_rows(
+                    &terminals,
+                    sid,
+                    project
+                        .workspaces
+                        .iter()
+                        .map(|&slot| workspaces[slot].as_ref()),
+                )
+            };
             if !query.is_empty() && !host_matches && !project.matches {
                 terms.retain(|row| row.label.to_lowercase().contains(&query));
             }
@@ -1640,17 +1626,6 @@ fn draw_tree(
                 && terms.is_empty()
             {
                 continue;
-            }
-            let ids = project
-                .sessions
-                .iter()
-                .map(|row| j::text(row.agent(), "id"));
-            if let Some((key, order)) = held.remove_entry(&project.key)
-                && ids.clone().eq(order.iter().map(String::as_str))
-            {
-                drawn_order.insert(key, order);
-            } else {
-                drawn_order.insert(project.key.clone(), ids.map(str::to_owned).collect());
             }
             blocks.push((project, terms));
         }
@@ -1878,8 +1853,7 @@ fn draw_tree(
             if project.collapsed {
                 continue;
             }
-            for session in &project.sessions {
-                let agent = session.agent();
+            for &slot in &project.sessions {
                 let index = nav_index;
                 nav_index += 1;
                 let row = rect(x0 + session_x, y, w - session_x - 8.0, session_h);
@@ -1888,6 +1862,7 @@ fn draw_tree(
                 if row.pos.y + row.size.y <= band.pos.y || row.pos.y >= band.pos.y + band.size.y {
                     continue;
                 }
+                let agent = session_at(host, slot);
                 let agent_id = j::text(agent, "id");
                 let id = format!("session:{sid}:{agent_id}");
                 let is_selected = selected.as_ref().is_some_and(|t| {
@@ -2152,7 +2127,6 @@ fn draw_tree(
     ui.hits.set_clip(None);
     cx.end_turtle();
     cx.end_pass_sized_turtle_no_clip();
-    shell.data.sidebar.held = drawn_order;
     shell.data.sidebar.terminals = terminals;
     shell.data.sidebar.content_height = y - list.pos.y;
     let max = (shell.data.sidebar.content_height - list.size.y).max(0.0);
@@ -2544,7 +2518,9 @@ mod tests {
         for project in ["p", "q", "", "empty"] {
             let old: Vec<_> = workspaces
                 .iter()
-                .filter(|workspace| j::text(workspace, "projectId") == project)
+                .enumerate()
+                .filter(|(_, workspace)| j::text(workspace, "projectId") == project)
+                .map(|(slot, _)| slot)
                 .collect();
             assert_eq!(
                 buckets.get(project).map_or(&[][..], Vec::as_slice),
@@ -2797,41 +2773,65 @@ mod tests {
         }))
     }
 
-    fn ids(list: &[(Arc<str>, SessionRow)]) -> Vec<String> {
+    fn ids(list: &[(Arc<str>, SessionRow<'_>)]) -> Vec<String> {
         list.iter()
             .map(|(_, row)| j::text(row.agent(), "id").to_string())
             .collect()
     }
 
     #[test]
-    fn sidebar_model_reuses_unchanged_inputs_and_rebuilds_on_directory_revision() {
+    fn sidebar_model_reuses_activity_but_rebuilds_for_prompt_and_navigation_changes() {
         let mut state = tree_state(json!({"collapsed": ["host:a", "project:b:q"]}));
         let mut cache = PresentationCache::default();
-        let initial = cache.tree(&state, "", None);
-        assert!(Arc::ptr_eq(&initial, &cache.tree(&state, "", None)));
+        let mut held = HashMap::new();
+        let initial = cache.tree(&state, "", false, &mut held);
+        assert!(Arc::ptr_eq(
+            &initial,
+            &cache.tree(&state, "", false, &mut held)
+        ));
         assert!(initial.touches_activity(&HashSet::from([("b".into(), "old".into())])));
         assert!(!initial.touches_activity(&HashSet::from([
             ("a".into(), "first".into()),
             ("b".into(), "alpha".into()),
         ])));
 
-        let directory = Arc::make_mut(Arc::make_mut(&mut state.directories).get_mut(&1).unwrap());
-        directory.revision += 1;
-        directory.agents = directory
-            .agents
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let mut row = row.clone();
-                if index == 0 {
-                    Arc::make_mut(&mut row)["lastUserMessageAt"] = "2027-01-01T00:00:00Z".into();
-                }
-                row
-            })
-            .collect();
-        let updated = cache.tree(&state, "", None);
-        assert!(!Arc::ptr_eq(&initial, &updated));
-        assert!(Arc::ptr_eq(&updated, &cache.tree(&state, "", None)));
+        let change = |state: &mut psess_gui_core::CoreState, field: &str, time: &str| {
+            let directory =
+                Arc::make_mut(Arc::make_mut(&mut state.directories).get_mut(&1).unwrap());
+            directory.revision += 1;
+            directory.agents = directory
+                .agents
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let mut row = row.clone();
+                    if index == 0 {
+                        Arc::make_mut(&mut row)[field] = time.into();
+                    }
+                    row
+                })
+                .collect();
+        };
+        change(&mut state, "updatedAt", "2026-07-01T00:00:00Z");
+        change(&mut state, "lastActivityAt", "2026-08-01T00:00:00Z");
+        let active = cache.tree(&state, "", true, &mut held);
+        assert!(Arc::ptr_eq(&initial, &active));
+        let slot = active.hosts[0].projects[1].sessions[2];
+        let agent = session_at(&hosts::host(&state, "b").unwrap(), slot);
+        assert_eq!(agent["id"], "old");
+        assert_eq!(agent["updatedAt"], "2026-07-01T00:00:00Z");
+        assert_eq!(agent["lastActivityAt"], "2026-08-01T00:00:00Z");
+
+        change(&mut state, "lastUserMessageAt", "2027-01-01T00:00:00Z");
+        let frozen = cache.tree(&state, "", true, &mut held);
+        assert!(!Arc::ptr_eq(&initial, &frozen));
+        assert_eq!(held["project:b:p"], ["asks", "new", "old"]);
+        let updated = cache.tree(&state, "", false, &mut held);
+        assert!(!Arc::ptr_eq(&frozen, &updated));
+        assert!(Arc::ptr_eq(
+            &updated,
+            &cache.tree(&state, "", false, &mut held)
+        ));
         let project = updated
             .hosts
             .iter()
@@ -2841,25 +2841,28 @@ mod tests {
             .iter()
             .find(|project| project.key == "project:b:p")
             .unwrap();
+        let host = hosts::host(&state, "b").unwrap();
         let order: Vec<&str> = project
             .sessions
             .iter()
-            .map(|row| j::text(row.agent(), "id"))
+            .map(|&slot| j::text(session_at(&host, slot), "id"))
             .collect();
         assert_eq!(order, ["asks", "old", "new"]);
 
         state.value_mut()["preferences"]["navigation"]["collapsed"] = json!([]);
-        let expanded = cache.tree(&state, "", None);
+        let expanded = cache.tree(&state, "", false, &mut held);
         assert!(!Arc::ptr_eq(&updated, &expanded));
         assert!(expanded.touches_activity(&HashSet::from([("a".into(), "first".into())])));
-        let searched = cache.tree(&state, "alp", None);
+        let searched = cache.tree(&state, "alp", false, &mut held);
         assert!(!Arc::ptr_eq(&expanded, &searched));
         assert!(searched.touches_activity(&HashSet::from([("b".into(), "alpha".into())])));
         assert!(!searched.touches_activity(&HashSet::from([("b".into(), "old".into())])));
-        let held = HashMap::from([("project:b:p".to_string(), vec!["old".to_string()])]);
-        let holding = cache.tree(&state, "", Some(&held));
+        let holding = cache.tree(&state, "", true, &mut held);
         assert!(!Arc::ptr_eq(&searched, &holding));
-        assert!(Arc::ptr_eq(&holding, &cache.tree(&state, "", Some(&held))));
+        assert!(Arc::ptr_eq(
+            &holding,
+            &cache.tree(&state, "", true, &mut held)
+        ));
     }
 
     #[test]

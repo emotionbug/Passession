@@ -2,6 +2,8 @@
 //! with recency tie-breaks and keyboard reveal geometry.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ops::Range;
 
 use serde_json::Value;
 
@@ -94,6 +96,8 @@ pub struct ResultRow {
     pub subtitle: String,
     /// Activity time in ms since epoch.
     pub activity_at: Option<i64>,
+    /// Stable tie-breaker across recency changes: host order, then directory slot.
+    session_order: (usize, usize),
     pub shortcut: String,
     pub icon: Icon,
     pub score: Option<Score>,
@@ -108,6 +112,7 @@ impl ResultRow {
             title: title.into(),
             subtitle: String::new(),
             activity_at: None,
+            session_order: (0, 0),
             shortcut: String::new(),
             icon: Icon::None,
             score: None,
@@ -148,13 +153,20 @@ pub(super) fn compare(a: &Score, b: &Score) -> Ordering {
         .then_with(|| compare_scores(&a.matched, &b.matched))
 }
 
-/// Most recent first; rows without a time sort after every row with one.
-fn by_recency(a: &ResultRow, b: &ResultRow) -> Ordering {
-    b.activity_at.unwrap_or(0).cmp(&a.activity_at.unwrap_or(0))
+fn session_order(a: &ResultRow, b: &ResultRow) -> Ordering {
+    match (&a.score, &b.score) {
+        (Some(a), Some(b)) => compare(a, b),
+        _ => Ordering::Equal,
+    }
+    .then_with(|| b.activity_at.unwrap_or(0).cmp(&a.activity_at.unwrap_or(0)))
+    .then_with(|| a.session_order.cmp(&b.session_order))
 }
+
+const RECENT: usize = 5;
 
 #[derive(Clone, Copy)]
 pub(super) struct Session<'a> {
+    pub order: (usize, usize),
     pub server: &'a str,
     pub label: Option<&'a str>,
     pub agent: &'a Value,
@@ -211,6 +223,7 @@ impl Session<'_> {
         row.subtitle = subtitle;
         row.score = score;
         row.activity_at = activity();
+        row.session_order = self.order;
         row.icon = Icon::Provider {
             provider: provider.to_owned(),
             bucket: Some(agent_status_bucket(agent)),
@@ -226,7 +239,6 @@ pub(super) fn rank_built_in<'a>(
     query: &str,
     show_all: bool,
 ) -> Vec<ResultRow> {
-    const RECENT: usize = 5;
     let mut matcher = Matcher::new(query, false);
     if matcher.is_empty() && !show_all {
         // Stable ties follow host and directory order, even at the cutoff.
@@ -249,13 +261,7 @@ pub(super) fn rank_built_in<'a>(
     let mut rows: Vec<_> = sessions
         .filter_map(|s| s.row(&mut matcher, || s.activity()))
         .collect();
-    if matcher.is_empty() {
-        rows.sort_by(by_recency);
-    } else {
-        rows.sort_by(|a, b| {
-            compare(&a.score.unwrap(), &b.score.unwrap()).then_with(|| by_recency(a, b))
-        });
-    }
+    rows.sort_unstable_by(session_order);
     rows
 }
 
@@ -387,6 +393,72 @@ pub struct Projection {
     pub rows: Vec<ListRow>,
     /// Row index of each selectable result, in order.
     pub selectable: Vec<usize>,
+    sessions: Range<usize>,
+    positions: HashMap<(usize, usize), usize>,
+}
+
+impl Projection {
+    pub(super) fn has_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    /// Activity cannot change match scores, section order, heights or selectable indices.
+    /// Rotate the affected slice of boxed rows, retaining the matched text and tab targets.
+    /// `None` means a recent row may have fallen behind an unprojected sixth session.
+    pub(super) fn refresh_session(
+        &mut self,
+        session: Session<'_>,
+        recent: bool,
+    ) -> Option<Range<usize>> {
+        fn row(item: &ListRow) -> &ResultRow {
+            match item {
+                ListRow::Result(row) => row,
+                ListRow::Section { .. } => unreachable!(),
+            }
+        }
+        let range = self.sessions.clone();
+        let existing = self.positions.get(&session.order).copied();
+        if range.is_empty() || (!recent && existing.is_none()) {
+            return Some(0..0);
+        }
+        let at = session.activity();
+        if recent && range.len() == RECENT {
+            let last = row(&self.rows[range.end - 1]);
+            let time = at.unwrap_or(0);
+            let cutoff = last.activity_at.unwrap_or(0);
+            if time < cutoff || (time == cutoff && session.order > last.session_order) {
+                return existing.is_none().then_some(0..0);
+            }
+        }
+        let index = existing.unwrap_or(range.end - 1);
+        let ListRow::Result(result) = &mut self.rows[index] else {
+            unreachable!()
+        };
+        if existing.is_some() {
+            if result.activity_at == at {
+                return Some(0..0);
+            }
+            result.activity_at = at;
+        } else {
+            // Only a new member of the recent five needs its own navigation target.
+            self.positions.remove(&result.session_order);
+            **result = session.row(&mut Matcher::new("", false), || at).unwrap();
+        }
+        let current = row(&self.rows[index]);
+        let before = |item: &ListRow| session_order(row(item), current).is_lt();
+        let start = range.start + self.rows[range.start..index].partition_point(before);
+        let end = index + 1 + self.rows[index + 1..range.end].partition_point(before);
+        if start < index {
+            self.rows[start..=index].rotate_right(1);
+        } else if end > index + 1 {
+            self.rows[index..end].rotate_left(1);
+        }
+        for position in start..end {
+            self.positions
+                .insert(row(&self.rows[position]).session_order, position);
+        }
+        Some(start..end)
+    }
 }
 
 pub fn project_rows(mut sections: Vec<Section>) -> Projection {
@@ -394,6 +466,8 @@ pub fn project_rows(mut sections: Vec<Section>) -> Projection {
     sections.sort_by(compare_sections);
     let mut rows = Vec::new();
     let mut selectable = Vec::new();
+    let mut sessions = 0..0;
+    let mut positions = HashMap::new();
     for (index, section) in sections.into_iter().enumerate() {
         let divider = index > 0;
         if divider || section.title.is_some() {
@@ -402,12 +476,24 @@ pub fn project_rows(mut sections: Vec<Section>) -> Projection {
                 divider,
             });
         }
+        if section.id == "sessions" {
+            sessions = rows.len()..rows.len() + section.results.len();
+            positions.reserve(section.results.len());
+            for (index, result) in sessions.clone().zip(&section.results) {
+                positions.insert(result.session_order, index);
+            }
+        }
         for result in section.results {
             selectable.push(rows.len());
             rows.push(ListRow::Result(Box::new(result)));
         }
     }
-    Projection { rows, selectable }
+    Projection {
+        rows,
+        selectable,
+        sessions,
+        positions,
+    }
 }
 
 /// A section's rule band: 8px either side of the 1px rule.
@@ -587,7 +673,8 @@ mod tests {
     }
 
     fn sessions(agents: &[Value]) -> impl Iterator<Item = Session<'_>> {
-        agents.iter().map(|agent| Session {
+        agents.iter().enumerate().map(|(slot, agent)| Session {
+            order: (0, slot),
             server: str_of(agent, "serverId"),
             label: None,
             agent,
@@ -638,6 +725,87 @@ mod tests {
         );
         let matches = rank_built_in(sessions(&agents[4093..]), "distinct-model", false);
         assert_eq!(matches[0].title, "4094");
+    }
+
+    fn projected(agents: &[Value], query: &str, show_all: bool) -> Projection {
+        let results = rank_built_in(sessions(agents), query, show_all);
+        project_rows(vec![Section {
+            id: "sessions".into(),
+            band: 0,
+            rank: 0,
+            title: Some("Sessions".into()),
+            score: results.first().and_then(|row| row.score),
+            results,
+        }])
+    }
+
+    fn projected_slots(projection: &Projection) -> Vec<usize> {
+        projection
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                ListRow::Result(result) => Some(result.session_order.1),
+                ListRow::Section { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recency_keeps_search_scores_and_restores_directory_order_on_ties() {
+        let mut agents = [
+            agent(0, "build", 1),
+            agent(1, "build", 2),
+            agent(2, "rebuild", 3),
+            agent(3, "other", 4),
+        ];
+        let mut projection = projected(&agents, "build", false);
+        assert_eq!(projected_slots(&projection), [1, 0, 2]);
+        agents[0]["lastActivityAt"] = agents[1]["updatedAt"].clone();
+        let first = sessions(&agents).next().unwrap();
+        assert_eq!(projection.refresh_session(first, false), Some(1..3));
+        assert_eq!(projected_slots(&projection), [0, 1, 2]);
+        agents[0]["updatedAt"] = serde_json::json!("2026-02-01T00:00:00Z");
+        let first = sessions(&agents).next().unwrap();
+        assert_eq!(projection.refresh_session(first, false), Some(0..0));
+        agents[0]["lastActivityAt"] = serde_json::json!("2025-01-01T00:00:00Z");
+        let first = sessions(&agents).next().unwrap();
+        assert_eq!(projection.refresh_session(first, false), Some(1..3));
+        assert_eq!(projected_slots(&projection), [1, 0, 2]);
+        let unmatched = sessions(&agents).last().unwrap();
+        assert_eq!(projection.refresh_session(unmatched, false), Some(0..0));
+    }
+
+    #[test]
+    fn recency_promotes_unlisted_sessions_at_the_recent_cutoff_and_evicts_old_targets() {
+        let mut agents: Vec<_> = (0..7).map(|id| agent(id, "Build", 1)).collect();
+        let mut projection = projected(&agents, "", false);
+        assert_eq!(projected_slots(&projection), [0, 1, 2, 3, 4]);
+        for slot in [6, 4] {
+            agents[slot]["updatedAt"] = serde_json::json!("2026-02-01T00:00:00Z");
+            let promoted = sessions(&agents).nth(slot).unwrap();
+            assert_eq!(projection.refresh_session(promoted, true), Some(1..6));
+        }
+        assert_eq!(projected_slots(&projection), [4, 6, 0, 1, 2]);
+        let ListRow::Result(first) = &projection.rows[1] else {
+            panic!()
+        };
+        let Run::Effect(UiEffect::OpenTab { target, .. }) = &first.run else {
+            panic!()
+        };
+        assert_eq!(target.id.as_deref(), Some("4"));
+        assert_eq!(
+            first.activity_at,
+            super::super::parse_ms(agents[4].get("updatedAt"))
+        );
+
+        // A clock correction can let a previously unlisted session back in.
+        agents[4]["updatedAt"] = serde_json::json!("2025-01-01T00:00:00Z");
+        let corrected = sessions(&agents).nth(4).unwrap();
+        assert!(projection.refresh_session(corrected, true).is_none());
+        assert_eq!(
+            projected_slots(&projected(&agents, "", false)),
+            [6, 0, 1, 2, 3]
+        );
     }
 
     #[test]

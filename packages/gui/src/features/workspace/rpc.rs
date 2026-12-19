@@ -343,6 +343,16 @@ impl<K> Pending<K> {
         self.entries.retain(|_, (_, key)| !predicate(key));
     }
 
+    /// Retire a view without cancelling submitted work. Keep only the information
+    /// its new owner needs to report completion, including the original RPC domain.
+    pub(crate) fn handoff<T>(&mut self, to: &mut Pending<T>, keep: impl Fn(K) -> Option<T>) {
+        for (id, (response, key)) in self.entries.drain() {
+            if let Some(key) = keep(key) {
+                to.entries.insert(id, (response, key));
+            }
+        }
+    }
+
     /// Takes this widget's answers, checking RPC domains and preserving operation results.
     pub fn take(&mut self, events: &[CoreEvent]) -> Vec<(K, RpcResult)> {
         self.take_with(events, settle)

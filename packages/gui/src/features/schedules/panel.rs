@@ -24,7 +24,7 @@ use crate::features::workspace::kit::{
     BadgeVariant, WaButtonWidgetRefExt, WaInputWidgetRefExt, WaRepeatWidgetRefExt, clicked_in,
     set_badge, set_optional, sync_input,
 };
-use crate::features::workspace::rpc::{Pending, array_of, object_of, str_of};
+use crate::features::workspace::rpc::{Pending, RpcResult, array_of, object_of, str_of};
 use crate::features::workspace::select::{
     Leading, SelectOption, SelectRequest, WaSelectWidgetExt, WaSelectWidgetRefExt,
 };
@@ -115,6 +115,50 @@ pub struct SchedulesPanel {
     /// Whether the body is centred for an empty state.
     #[rust]
     body_centred: Option<bool>,
+}
+
+/// A page can close between submitting a mutation and receiving its result.
+#[derive(Default)]
+pub(crate) struct DetachedActions(Pending<String>);
+
+impl DetachedActions {
+    pub(crate) fn retire(&mut self, cx: &mut Cx, widget: &WidgetRef) {
+        let panel = widget.as_schedules_panel();
+        let Some(mut panel) = panel.borrow_mut() else {
+            return;
+        };
+        cx.stop_timer(std::mem::take(&mut panel.timer));
+        panel.pending.handoff(&mut self.0, |req| match req {
+            Req::Action { action, .. } => Some(action),
+            Req::List { .. } | Req::Logs { .. } => None,
+        });
+    }
+
+    pub(crate) fn settle(&mut self, ctx: &mut UiContext) {
+        for (action, result) in self.0.take(&ctx.events) {
+            report_action(ctx, &action, &result);
+        }
+    }
+}
+
+fn report_action(ctx: &mut UiContext, action: &str, result: &RpcResult) {
+    let message = match result {
+        Err(error) => {
+            let key = match action {
+                "pause" => "workspace.schedules.errors.pause",
+                "resume" => "workspace.schedules.errors.resume",
+                "delete" => "workspace.schedules.errors.delete",
+                _ => "workspace.schedules.errors.runOnce",
+            };
+            ta(key, &[("reason", &error.to_string())])
+        }
+        Ok(_) if action == "run-once" => t("workspace.schedules.runStarted"),
+        Ok(_) => return,
+    };
+    ctx.effects.push(UiEffect::Toast {
+        message,
+        is_error: result.is_err(),
+    });
 }
 
 fn row_key(schedule: &Value) -> String {
@@ -266,31 +310,10 @@ impl SchedulesPanel {
                     previous,
                 } => {
                     self.presentation_dirty = true;
-                    match &result {
-                        // A failed pause, resume or delete rolls back and says why.
-                        Err(error) => {
-                            if action != "run-once" {
-                                restore_row(&mut self.schedules, &key, previous);
-                            }
-                            let key = match action.as_str() {
-                                "pause" => "workspace.schedules.errors.pause",
-                                "resume" => "workspace.schedules.errors.resume",
-                                "delete" => "workspace.schedules.errors.delete",
-                                _ => "workspace.schedules.errors.runOnce",
-                            };
-                            ctx.effects.push(UiEffect::Toast {
-                                message: ta(key, &[("reason", &error.to_string())]),
-                                is_error: true,
-                            });
-                        }
-                        Ok(_) if action == "run-once" => {
-                            ctx.effects.push(UiEffect::Toast {
-                                message: t("workspace.schedules.runStarted"),
-                                is_error: false,
-                            });
-                        }
-                        Ok(_) => {}
+                    if result.is_err() && action != "run-once" {
+                        restore_row(&mut self.schedules, &key, previous);
                     }
+                    report_action(ctx, &action, &result);
                     self.finish_row_action(&key, &action);
                     self.load(ctx);
                 }
@@ -979,6 +1002,42 @@ impl Widget for SchedulesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retiring_a_schedule_page_stops_polling_but_settles_run_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = SchedulesPanel::new(&mut cx);
+        panel.timer = cx.start_timeout(30.0);
+        panel.pending.track(
+            "run".into(),
+            "schedule/run-once",
+            Req::Action {
+                key: "host:a".into(),
+                action: "run-once".into(),
+                previous: Value::Null,
+            },
+        );
+        panel.pending.track(
+            "logs".into(),
+            "schedule/logs",
+            Req::Logs {
+                key: "host:a".into(),
+            },
+        );
+        let widget = WidgetRef::new_with_inner(Box::new(panel));
+        let mut detached = DetachedActions::default();
+        detached.retire(&mut cx, &widget);
+        assert_eq!(widget.as_schedules_panel().borrow().unwrap().timer.0, 0);
+        let events = ["logs", "run"].map(|id| psess_gui_core::CoreEvent::Response {
+            host_id: "host".into(),
+            request_id: id.into(),
+            result: Ok(json!({"success": true})),
+        });
+        let results = detached.0.take(&events);
+        assert!(matches!(&results[..], [(action, Ok(_))] if action == "run-once"));
+        assert!(detached.0.take(&events).is_empty());
+    }
 
     #[test]
     fn concurrent_schedule_mutations_keep_their_own_optimistic_state() {

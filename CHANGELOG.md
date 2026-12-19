@@ -11,6 +11,11 @@
 
 ### Fixed
 
+- Long replies, code blocks and busy terminals reuse earlier content as history grows. Reconnecting a terminal or log can restore its screen without transferring individual cells.
+- Large file searches run in the background. Closing Schedules stops background refresh without losing the result of a pending action.
+- Editing long drafts and scrolling through long source lines, diffs and chat code blocks avoids redrawing text outside the viewport. File and issue suggestions no longer offer results from an earlier query or directory.
+- Terminal search highlights wide characters correctly, and starting another Korean syllable immediately after Enter no longer clears the new composition. Filtered input and pasted line endings keep the selection in place.
+- Icons survive atlas overflow and Android graphics context loss. On iOS, a cancelled touch or another finger no longer activates the original control.
 - Long search terms and other single-line inputs scroll sideways with the cursor instead of wrapping below the field. Multiline drafts and selectable settings text still wrap.
 - Editing a long draft and moving the cursor on Android no longer require sending the entire draft across the keyboard bridge on every update.
 - Text rendering allocates glyph textures as needed and reuses unchanged paragraphs while editing. Animated panels keep their position in the web client.
