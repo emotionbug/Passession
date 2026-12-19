@@ -683,6 +683,40 @@ fn remote_desktop_app_update_leaves_feature_negotiation_and_legacy_requests_comp
 }
 
 #[test]
+fn terminal_ansi_snapshots_are_optional_and_keep_the_snapshot_envelope() {
+    let mut request = json!({"type":"subscribe_terminal_request","terminalId":"t","requestId":"r"});
+    for (preference, valid) in [
+        (None, true),
+        (Some(json!(true)), true),
+        (Some(json!(false)), true),
+        (Some(json!("true")), false),
+    ] {
+        if let Some(value) = preference {
+            request["preferAnsiSnapshot"] = value;
+        }
+        assert_eq!(
+            validate_session(&request, Direction::Inbound).is_ok(),
+            valid
+        );
+        let ws = serde_json::to_vec(&json!({"type":"session","message":request})).unwrap();
+        assert_eq!(parse_envelope(&ws, Direction::Inbound).is_ok(), valid);
+    }
+
+    let mut state = json!({"rows":1,"cols":2,"grid":[[{"char":"x"}]],"scrollback":[],
+        "cursor":{"row":0,"col":1}});
+    for ansi in [None, Some("x\x1b[1;2H\x1b[?2004h")] {
+        if let Some(text) = ansi {
+            state["grid"] = json!([]);
+            state["ansi"] = json!(text);
+        }
+        let bytes = encode_terminal_snapshot(&state).unwrap();
+        assert_eq!(decode_terminal_snapshot(&bytes).unwrap(), state);
+    }
+    state["ansi"] = json!(false);
+    assert!(validate_terminal_snapshot(&state).is_err());
+}
+
+#[test]
 fn terminal_wire_bytes_and_borrowed_demultiplexing() {
     let bytes = encode_terminal_frame(TerminalOpcode::Input, 255, b"\x1b[A");
     assert_eq!(bytes, [2, 255, 27, 91, 65]);

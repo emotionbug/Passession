@@ -1,4 +1,7 @@
-use super::screen::Screen;
+use super::{
+    screen::{HISTORY_LINES, Screen},
+    streams::{RestoreFrame, RestoreMode},
+};
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
@@ -44,10 +47,19 @@ type Input = (Vec<u8>, oneshot::Sender<Result<()>>);
 struct Display {
     screen: Screen,
     revision: u64,
+    restore: Option<RestoreFrame>,
     rows: u16,
     cols: u16,
     raw_tail: std::collections::VecDeque<u8>,
 }
+
+impl Display {
+    fn advance(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.restore = None;
+    }
+}
+
 struct Metadata {
     name: String,
     title: Option<String>,
@@ -63,6 +75,7 @@ pub struct Terminal {
     pub(crate) activity_token: String,
     metadata: Mutex<Metadata>,
     display: Arc<Mutex<Display>>,
+    restoring: tokio::sync::Mutex<()>,
     commands: mpsc::Sender<Command>,
     input: mpsc::Sender<Input>,
     lifecycle: broadcast::Sender<TerminalEvent>,
@@ -139,6 +152,7 @@ impl Terminal {
         let display = Arc::new(Mutex::new(Display {
             screen: Screen::new(rows, cols)?,
             revision: 0,
+            restore: None,
             rows,
             cols,
             raw_tail: std::collections::VecDeque::new(),
@@ -156,6 +170,7 @@ impl Terminal {
                 exit_info: None,
             }),
             display,
+            restoring: tokio::sync::Mutex::new(()),
             commands,
             input: input.clone(),
             lifecycle,
@@ -205,7 +220,7 @@ impl Terminal {
                     let mut display = terminal.display.lock().unwrap();
                     let effects = display.screen.process(&buffer[..count]);
                     display.raw_tail.extend(&buffer[..count]);let excess=display.raw_tail.len().saturating_sub(64000);display.raw_tail.drain(..excess);
-                    display.revision = display.revision.wrapping_add(1);
+                    display.advance();
                     let revision=display.revision;
                     let _ = terminal.events.send(TerminalEvent::Output { revision, data: effects.output });
                     drop(display);
@@ -338,22 +353,45 @@ impl Terminal {
         }
     }
     pub async fn snapshot(&self, wrapped: bool) -> Result<Value> {
-        Ok(self.display.lock().unwrap().screen.snapshot(wrapped))
+        let display = self.display.clone();
+        tokio::task::spawn_blocking(move || {
+            let image = display.lock().unwrap().screen.image(HISTORY_LINES);
+            Ok(serde_json::to_value(image.snapshot(wrapped, None))?)
+        })
+        .await?
     }
-    pub(crate) fn restore_frame(
-        &self,
-        mode: Option<&str>,
-        scrollback: usize,
-        wrapped: bool,
-    ) -> Result<(u64, u8, Vec<u8>)> {
-        let display = self.display.lock().unwrap();
-        let (opcode, data) = if let Some(mode) = mode {
-            (5, display.screen.restore(mode, scrollback))
-        } else {
-            (4, serde_json::to_vec(&display.screen.snapshot(wrapped))?)
-        };
-        Ok((display.revision, opcode, data))
+
+    pub(super) async fn restore_frame(&self, mode: RestoreMode, slot: u8) -> Result<RestoreFrame> {
+        // Serialize encoders per PTY, not PTY writes. Followers can reuse the last
+        // encoded revision and never queue their own full grid on the blocking pool.
+        let _encoding = self.restoring.lock().await;
+        let display = self.display.clone();
+        tokio::task::spawn_blocking(move || {
+            let (revision, image) = {
+                let display = display.lock().unwrap();
+                if let Some(frame) = &display.restore
+                    && frame.mode == mode
+                {
+                    let frame = frame.clone();
+                    drop(display);
+                    return Ok(frame.into_slot(slot));
+                }
+                (display.revision, display.screen.image(mode.history()))
+            };
+            let frame = RestoreFrame::encode(image, revision, mode, slot)?;
+            // Keep at most one ordinary restore per idle PTY. In particular, a
+            // large legacy grid must not stay pinned for the life of a script.
+            if frame.bytes.len() <= 16 * 1024 * 1024 {
+                let mut display = display.lock().unwrap();
+                if display.revision == revision {
+                    display.restore = Some(frame.clone());
+                }
+            }
+            Ok(frame)
+        })
+        .await?
     }
+
     pub async fn capture(
         &self,
         start: Option<f64>,
@@ -636,7 +674,7 @@ impl Owner {
                     if result.is_ok() && changed {
                         display.rows = rows;
                         display.cols = cols;
-                        display.revision = display.revision.wrapping_add(1);
+                        display.advance();
                     }
                     let _ = tx.send(result);
                 }
@@ -796,7 +834,9 @@ impl IoReadiness {
             if duplicate < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            Ok(Self::from_fd(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) })?)
+            Ok(Self::from_fd(unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(duplicate)
+            })?)
         }
         #[cfg(windows)]
         {

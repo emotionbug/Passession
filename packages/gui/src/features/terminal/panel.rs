@@ -734,7 +734,7 @@ impl TerminalPanel {
                     .or_else(|| session.and_then(|s| s.error.clone())),
                 sticky: view.as_ref().map(|v| v.sticky()).unwrap_or_default(),
                 keyboard: view.as_ref().is_some_and(|v| v.keyboard_requested()),
-                matches: view.as_ref().map(|v| v.find.matches.len()).unwrap_or(0),
+                matches: view.as_ref().map_or(0, |v| v.find.count()),
                 active: view.as_ref().and_then(|v| v.find.active),
             }
         };

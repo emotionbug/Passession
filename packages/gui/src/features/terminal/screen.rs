@@ -3,8 +3,8 @@
 //!
 //! The client never answers terminal queries (`respond: false`): the daemon's own screen
 //! replies to the PTY, so a second answer from any observer would corrupt the program's
-//! input. Row reads cross the Ghostty FFI once per cell, so presented lines are cached
-//! until the next mutation (output, resize, replacement).
+//! input. Row reads cross the Ghostty FFI once per cell, so immutable history is cached
+//! separately from the active rows programs can rewrite.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,12 +22,62 @@ fn next_search_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Default)]
+struct LineCache {
+    active: HashMap<usize, Line>,
+    history: HashMap<usize, Line>,
+    start: Option<HistoryStart>,
+    first: usize,
+}
+
+impl LineCache {
+    fn after_write(&mut self, emulator: &Emulator) {
+        self.active.clear();
+        if self.history.is_empty() {
+            return;
+        }
+        let shift = self
+            .start
+            .as_mut()
+            .and_then(|s| emulator.advance_history(s));
+        let Some(shift) = shift else {
+            self.clear();
+            return;
+        };
+        let first = self.first + shift;
+        // Keys are absolute. Removing a small trim must not visit the rest
+        // of the cache, nor should a burst cost more than the cache itself.
+        if shift <= self.history.len() {
+            for row in self.first..first {
+                self.history.remove(&row);
+            }
+        } else {
+            self.history.retain(|&row, _| row >= first);
+        }
+        self.first = first;
+    }
+
+    fn clear(&mut self) {
+        self.active.clear();
+        self.history.clear();
+        self.start = None;
+        self.first = 0;
+    }
+
+    fn get(&self, row: usize, history: usize) -> Option<&Line> {
+        if row < history {
+            self.history.get(&(self.first + row))
+        } else {
+            self.active.get(&row)
+        }
+    }
+}
+
 pub struct Screen {
     emulator: Option<Emulator>,
     /// Presented scrollback rows (`Options::scrollback`).
     scrollback: usize,
-    /// Presented lines by row index, valid until the next mutation.
-    lines: HashMap<usize, Line>,
+    lines: LineCache,
     title: String,
     revision: u64,
     /// Raw row changes, including writes and reflow not yet published.
@@ -56,7 +106,7 @@ impl Screen {
         Ok(Self {
             emulator: Some(emulator(DEFAULT_ROWS, DEFAULT_COLS, scrollback)?),
             scrollback,
-            lines: HashMap::new(),
+            lines: LineCache::default(),
             title: String::new(),
             revision: 0,
             row_revision: 0,
@@ -74,7 +124,7 @@ impl Screen {
             return;
         };
         emulator.write(bytes);
-        self.lines.clear();
+        self.lines.after_write(emulator);
         self.row_revision = self.row_revision.wrapping_add(1);
     }
 
@@ -88,6 +138,7 @@ impl Screen {
     ) -> Result<(), Error> {
         let (rows, cols) = size.unwrap_or((self.rows(), self.cols()));
         self.emulator = Some(emulator(rows, cols, self.scrollback)?);
+        self.lines.clear();
         self.search_epoch = next_search_epoch();
         self.has_dimensions = true;
         self.write(text.as_bytes());
@@ -151,27 +202,12 @@ impl Screen {
     /// The wrapper exposes no VT formatter; styled state returns from the daemon snapshot.
     pub fn release(&mut self) -> Box<str> {
         let mut replay = String::from("\x1b[?7h");
-        let mut previous_wraps = false;
-        let mut start = 0;
-        while start < self.line_count {
-            let lines = self.read_uncached(start, 512.min(self.line_count - start));
-            if lines.is_empty() {
-                break;
-            }
-            for (index, line) in lines.iter().enumerate() {
-                if start + index > 0 && !previous_wraps {
-                    replay.push_str("\r\n");
-                }
-                replay.push_str(&line.text);
-                previous_wraps = line.wraps_next;
-            }
-            start += lines.len();
-        }
+        self.append_text(&mut replay, self.line_count, "\r\n");
         replay.push_str("\x1b[?25l");
         self.dormant_size = (self.rows(), self.cols());
         self.dormant_history = self.history();
         self.emulator = None;
-        self.lines = HashMap::new();
+        self.lines = LineCache::default();
         self.has_dimensions = false;
         self.search_epoch = next_search_epoch();
         self.revision += 1;
@@ -197,6 +233,10 @@ impl Screen {
 
     pub(super) fn history_start(&self) -> Option<HistoryStart> {
         self.emulator.as_ref()?.history_start()
+    }
+
+    pub(super) fn advance_history(&self, start: &mut HistoryStart) -> Option<usize> {
+        self.emulator.as_ref()?.advance_history(start)
     }
 
     pub(super) fn has_history_start(&self, start: &HistoryStart) -> bool {
@@ -292,53 +332,61 @@ impl Screen {
         let Some(emulator) = self.emulator.as_ref() else {
             return Vec::new();
         };
-        let end = start.saturating_add(count).min(self.total_rows());
-        if self.lines.len() > CACHE_LIMIT {
-            self.lines.clear();
+        let history = emulator.history();
+        let end = start
+            .saturating_add(count)
+            .min(history + usize::from(emulator.rows()));
+        let cache = &mut self.lines;
+        if cache.history.len() + cache.active.len() > CACHE_LIMIT {
+            cache.clear();
+        }
+        if start < history && start < end && cache.history.is_empty() {
+            cache.start = emulator.history_start();
         }
         for row in start..end {
-            self.lines.entry(row).or_insert_with(|| emulator.line(row));
+            let entry = if row < history {
+                cache.history.entry(cache.first + row)
+            } else {
+                cache.active.entry(row)
+            };
+            entry.or_insert_with(|| emulator.line(row));
         }
-        (start..end).map(|row| &self.lines[&row]).collect()
+        (start..end)
+            .map(|row| self.lines.get(row, history).unwrap())
+            .collect()
     }
 
-    /// Presented rows `start..start+count` read past the cache: bulk readers (find, copy
-    /// all) visit every row once.
-    pub fn read_uncached(&self, start: usize, count: usize) -> Vec<Line> {
+    /// Bulk reads borrow any cached rows without populating the viewport cache.
+    pub(super) fn visit_lines(&self, start: usize, end: usize, mut visit: impl FnMut(&Line)) {
         let Some(emulator) = self.emulator.as_ref() else {
-            return Vec::new();
+            return;
         };
-        let end = start.saturating_add(count).min(self.total_rows());
-        (start..end)
-            .map(|row| {
-                self.lines
-                    .get(&row)
-                    .cloned()
-                    .unwrap_or_else(|| emulator.line(row))
-            })
-            .collect()
+        let history = emulator.history();
+        for row in start..end.min(history + usize::from(emulator.rows())) {
+            if let Some(line) = self.lines.get(row, history) {
+                visit(line);
+            } else {
+                visit(&emulator.line(row));
+            }
+        }
+    }
+
+    fn append_text(&self, text: &mut String, count: usize, separator: &str) {
+        let mut previous_wraps = true;
+        self.visit_lines(0, count, |line| {
+            if !previous_wraps {
+                text.push_str(separator);
+            }
+            text.push_str(&line.text);
+            previous_wraps = line.wraps_next;
+        });
     }
 
     /// `renderedText`: the first `count` presented rows as logical lines, soft wraps
     /// rejoined.
     pub fn rendered_text(&self, count: usize) -> String {
         let mut text = String::new();
-        let mut previous_wraps = false;
-        let mut start = 0;
-        while start < count {
-            let chunk = self.read_uncached(start, 512.min(count - start));
-            if chunk.is_empty() {
-                break;
-            }
-            for (index, line) in chunk.iter().enumerate() {
-                if start + index > 0 && !previous_wraps {
-                    text.push('\n');
-                }
-                text.push_str(&line.text);
-                previous_wraps = line.wraps_next;
-            }
-            start += chunk.len();
-        }
+        self.append_text(&mut text, count, "\n");
         text
     }
 }
@@ -383,6 +431,39 @@ mod tests {
         assert_eq!(screen.read(0, 1)[0].text, "old");
         screen.write(b"\rnew");
         assert_eq!(screen.read(0, 1)[0].text, "new");
+    }
+
+    #[test]
+    fn cached_history_survives_active_edits_and_moves_with_the_window() {
+        let mut screen = Screen::new(3).unwrap();
+        screen
+            .replace(
+                "0\r\n1\r\n\x1b[31m한글\x1b[0m\r\nold\r\nlast",
+                Some((2, 12)),
+                None,
+            )
+            .unwrap();
+        let text = screen.read(0, 5)[2].text.as_ptr();
+
+        screen.write(b"\x1b[Hnew");
+        assert_eq!(screen.lines.history.len(), 3);
+        let lines = screen.read(2, 2);
+        assert_eq!(lines[0].text.as_ptr(), text);
+        assert_eq!(lines[1].text, "new");
+        assert_eq!(screen.cursor().row, 0);
+
+        for (row, suffix) in [(1, "A"), (0, "B")] {
+            screen.write(format!("\x1b[2;1H\r\n{suffix}").as_bytes());
+            screen.publish();
+            let line = screen.read(row, 1)[0];
+            assert_eq!(line.text.as_ptr(), text);
+            assert_eq!(line.columns, [0, 2]);
+            assert_eq!(line.runs[0].style.fg, psess_terminal::Color::Indexed(1));
+        }
+        assert_eq!(screen.rendered_text(5), "한글\nnew\nlast\nA\nB");
+
+        screen.write(b"\x1b[3J\r\nC\r\nD\r\nE");
+        assert_eq!(screen.read(0, 1)[0].text, "A");
     }
 
     #[test]

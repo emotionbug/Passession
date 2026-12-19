@@ -562,6 +562,14 @@ pub(crate) fn handle_binary(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, b
             let Some(text) = slots.get_mut(&frame.slot) else {
                 return;
             };
+            // A snapshot replaces dropped bytes, including any unfinished UTF-8
+            // character from before the gap. It must not prefix the next output.
+            if matches!(
+                frame.opcode,
+                TerminalOpcode::Snapshot | TerminalOpcode::Restore
+            ) {
+                *text = SlotText::default();
+            }
             let mut payload = json!({"slot": frame.slot});
             match frame.opcode {
                 TerminalOpcode::Output | TerminalOpcode::Restore => {

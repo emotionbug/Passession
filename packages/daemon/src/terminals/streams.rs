@@ -1,4 +1,7 @@
-use super::{Terminal, TerminalEvent, TerminalService, dimensions, required};
+use super::{
+    Terminal, TerminalEvent, TerminalService, dimensions, required,
+    screen::{HISTORY_LINES, Image},
+};
 use crate::transport::{OwnedSubscription, RequestContext};
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -73,12 +76,11 @@ pub(super) async fn subscribe(
         if context.is_modern(){payload["subscriptionId"]=json!(owner.response_id());}
         context.send(json!({"type":"subscribe_terminal_response","payload":payload})).await?;
         owner.activate().await?;
-        let mode=message["restore"]["mode"].as_str().map(str::to_owned);
-        let scrollback=message["restore"]["scrollbackLines"].as_u64().unwrap_or(200).min(500) as usize;
-        let wrapped=has_wrap(context.capabilities());let registrations=service.streams.clone();
+        let (mode, live) = RestoreMode::for_request(message, context.capabilities());
+        let registrations=service.streams.clone();
         let runner_owner=owner.clone();let runner_terminal=terminal.clone();
         tokio::spawn(async move {
-            let result=run_stream(&runner_terminal,&runner_owner,slot,receiver,mode,scrollback,wrapped).await;
+            let result=run_stream(&runner_terminal,&runner_owner,slot,receiver,mode,live).await;
             if let Err(error)=result&& !runner_owner.cancellation().is_cancelled(){let _=runner_owner.emit(json!({"type":"terminal_stream_exit","payload":{"terminalId":runner_terminal.id,"error":error.to_string()}})).await;}
             cleanup(&registrations,&runner_owner,slot);
             let _=runner_owner.release().await;
@@ -101,47 +103,128 @@ fn cleanup(registrations: &Registrations, owner: &OwnedSubscription, slot: u8) {
         registrations.remove(&key);
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RestoreMode {
+    Cells { wrapped: bool },
+    AnsiSnapshot,
+    BareAnsi { history: usize },
+}
+
+impl RestoreMode {
+    fn for_request(message: &Value, capabilities: &Value) -> (Self, bool) {
+        let restore = &message["restore"];
+        let mode = restore["mode"].as_str();
+        let encoding = match mode {
+            // Live starts with modes only. On a gap it uses a visible restore.
+            Some("live" | "visible-snapshot") => Self::BareAnsi {
+                history: restore["scrollbackLines"].as_u64().unwrap_or(200).min(500) as usize,
+            },
+            Some(_) => Self::BareAnsi {
+                history: HISTORY_LINES,
+            },
+            None if message["preferAnsiSnapshot"].as_bool() == Some(true) => Self::AnsiSnapshot,
+            None => Self::Cells {
+                wrapped: has_wrap(capabilities),
+            },
+        };
+        (encoding, mode == Some("live"))
+    }
+
+    pub(super) fn history(self) -> usize {
+        match self {
+            Self::BareAnsi { history } => history,
+            _ => HISTORY_LINES,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RestoreFrame {
+    pub(super) mode: RestoreMode,
+    revision: u64,
+    pub(super) bytes: Bytes,
+    preamble: Bytes,
+}
+
+impl RestoreFrame {
+    pub(super) fn encode(image: Image, revision: u64, mode: RestoreMode, slot: u8) -> Result<Self> {
+        let mut preamble = Bytes::new();
+        let bytes = match mode {
+            RestoreMode::BareAnsi { .. } => {
+                // Slot bytes above 127 are not UTF-8. Fill the header in place
+                // after rendering so the body never needs a second buffer.
+                let mut text = String::from("\x05\0");
+                image.write_restore(&mut text);
+                let mut bytes = text.into_bytes();
+                bytes[1] = slot;
+                bytes
+            }
+            RestoreMode::Cells { wrapped } => {
+                let mut bytes = vec![4, slot];
+                serde_json::to_writer(&mut bytes, &image.snapshot(wrapped, None))?;
+                preamble = image.preamble.into();
+                bytes
+            }
+            RestoreMode::AnsiSnapshot => {
+                let ansi = image.restore();
+                let mut bytes = Vec::with_capacity(ansi.len() + 256);
+                bytes.extend_from_slice(&[4, slot]);
+                serde_json::to_writer(&mut bytes, &image.snapshot(false, Some(ansi)))?;
+                bytes
+            }
+        };
+        Ok(Self {
+            mode,
+            revision,
+            bytes: bytes.into(),
+            preamble,
+        })
+    }
+
+    /// The slot belongs to the requesting connection, not the terminal.
+    pub(super) fn into_slot(mut self, slot: u8) -> Self {
+        if self.bytes[1] != slot {
+            self.bytes = frame(self.bytes[0], slot, &self.bytes[FRAME_HEADER_BYTES..]);
+        }
+        self
+    }
+}
+
 async fn snapshot(
     terminal: &Terminal,
     owner: &OwnedSubscription,
     slot: u8,
-    mode: Option<&str>,
-    scrollback: usize,
-    wrapped: bool,
+    mode: RestoreMode,
 ) -> Result<u64> {
-    if mode == Some("live") {
-        let preamble = terminal.replay_preamble().await?;
-        if !preamble.is_empty() {
-            owner
-                .emit_binary(frame(1, slot, preamble.as_bytes()))
-                .await?;
-        }
-        return Ok(0);
+    let restore = terminal.restore_frame(mode, slot).await?;
+    owner.emit_binary(restore.bytes).await?;
+    if !restore.preamble.is_empty() {
+        owner.emit_binary(frame(1, slot, &restore.preamble)).await?;
     }
-    let (revision, opcode, data) = terminal.restore_frame(mode, scrollback, wrapped)?;
-    owner.emit_binary(frame(opcode, slot, &data)).await?;
-    if mode.is_none() {
-        let preamble = terminal.replay_preamble().await?;
-        if !preamble.is_empty() {
-            owner
-                .emit_binary(frame(1, slot, preamble.as_bytes()))
-                .await?;
-        }
-    }
-    Ok(revision)
+    Ok(restore.revision)
 }
+
 async fn run_stream(
     terminal: &Terminal,
     owner: &OwnedSubscription,
     slot: u8,
     mut receiver: broadcast::Receiver<TerminalEvent>,
-    mut mode: Option<String>,
-    scrollback: usize,
-    wrapped: bool,
+    mode: RestoreMode,
+    live: bool,
 ) -> Result<()> {
     let cancel = owner.cancellation();
-    let mut revision =
-        snapshot(terminal, owner, slot, mode.as_deref(), scrollback, wrapped).await?;
+    let mut revision = if live {
+        let preamble = terminal.replay_preamble().await?;
+        if !preamble.is_empty() {
+            owner
+                .emit_binary(frame(1, slot, preamble.as_bytes()))
+                .await?;
+        }
+        0
+    } else {
+        snapshot(terminal, owner, slot, mode).await?
+    };
     if terminal.is_exited() && receiver.is_empty() {
         let code = terminal.wait().await?;
         owner.emit(exit_event(terminal, code)).await?;
@@ -160,7 +243,7 @@ async fn run_stream(
             _=cancel.cancelled()=>return Ok(()),
             drained=owner.context().backlog_at_most(RESUME_BACKLOG_BYTES),if stale=>{
                 drained?;
-                revision=snapshot(terminal,owner,slot,mode.as_deref(),scrollback,wrapped).await?;
+                revision=snapshot(terminal,owner,slot,mode).await?;
                 produced=0;stale=false;
             },
             event=receiver.recv()=>match event {
@@ -175,14 +258,13 @@ async fn run_stream(
                     }
                 },
                 Ok(TerminalEvent::Exit(code))=>{
-                    resync_or_flush(terminal,owner,slot,&mut pending,stale,mode.as_deref(),scrollback,wrapped).await?;
+                    resync_or_flush(terminal,owner,slot,&mut pending,stale,mode).await?;
                     owner.emit(exit_event(terminal,code)).await?;return Ok(());
                 },
                 Ok(TerminalEvent::Error(error))=>return Err(anyhow!(error)),
                 Ok(_)=>{},
                 Err(broadcast::error::RecvError::Lagged(_))=>{
                     pending.clear();stale=true;
-                    if mode.as_deref()==Some("live"){mode=Some("visible-snapshot".into());}
                 },
                 Err(broadcast::error::RecvError::Closed)=>return Err(anyhow!("Terminal event owner closed")),
             },
@@ -195,9 +277,6 @@ async fn run_stream(
             {
                 pending.clear();
                 stale = true;
-                if mode.as_deref() == Some("live") {
-                    mode = Some("visible-snapshot".into());
-                }
             } else if pending.len() >= FRAME_HEADER_BYTES + 16 * 1024 || flush_due {
                 flush(owner, &mut pending).await?;
             }
@@ -208,17 +287,7 @@ async fn run_stream(
             deadline = Some(tokio::time::Instant::now() + Duration::from_millis(8));
         }
         if terminal.is_exited() && receiver.is_empty() {
-            resync_or_flush(
-                terminal,
-                owner,
-                slot,
-                &mut pending,
-                stale,
-                mode.as_deref(),
-                scrollback,
-                wrapped,
-            )
-            .await?;
+            resync_or_flush(terminal, owner, slot, &mut pending, stale, mode).await?;
             let code = terminal.wait().await?;
             owner.emit(exit_event(terminal, code)).await?;
             return Ok(());
@@ -230,23 +299,20 @@ const MAX_BACKLOG_BYTES: usize = 4 * 1024 * 1024;
 /// A stream that fell behind sends its replacement snapshot once the backlog is this small.
 const RESUME_BACKLOG_BYTES: usize = 1024 * 1024;
 /// The final output before an exit: a snapshot if output was dropped, else what is pending.
-#[allow(clippy::too_many_arguments)]
 async fn resync_or_flush(
     terminal: &Terminal,
     owner: &OwnedSubscription,
     slot: u8,
     pending: &mut BytesMut,
     stale: bool,
-    mode: Option<&str>,
-    scrollback: usize,
-    wrapped: bool,
+    mode: RestoreMode,
 ) -> Result<()> {
     if stale {
         owner
             .context()
             .backlog_at_most(RESUME_BACKLOG_BYTES)
             .await?;
-        snapshot(terminal, owner, slot, mode, scrollback, wrapped).await?;
+        snapshot(terminal, owner, slot, mode).await?;
         Ok(())
     } else {
         flush(owner, pending).await

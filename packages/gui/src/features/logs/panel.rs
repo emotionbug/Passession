@@ -404,7 +404,7 @@ impl ExecutionLogPanel {
                     .clone()
                     .or_else(|| session.and_then(|s| s.error.clone())),
                 follow: view.as_ref().is_some_and(|v| v.follow),
-                total: view.as_ref().map(|v| v.find.matches.len()).unwrap_or(0),
+                total: view.as_ref().map_or(0, |v| v.find.count()),
                 active: view.as_ref().and_then(|v| v.find.active),
             }
         };

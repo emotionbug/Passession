@@ -5,6 +5,9 @@
     "alternateScreen": {
       "type": "boolean"
     },
+    "ansi": {
+      "type": "string"
+    },
     "rows": {
       "type": "number"
     },

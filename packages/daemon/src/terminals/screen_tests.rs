@@ -1,4 +1,11 @@
 use super::*;
+use serde_json::{Value, json};
+
+impl Screen {
+    fn snapshot(&self, wrapped: bool) -> Value {
+        serde_json::to_value(self.image(HISTORY_LINES).snapshot(wrapped, None)).unwrap()
+    }
+}
 
 fn screen(rows: u16, cols: u16) -> Screen {
     Screen::new(rows, cols).expect("Ghostty screen")
@@ -128,10 +135,6 @@ fn replay_preamble_reflects_current_input_modes() {
     assert_eq!(
         screen.replay_preamble(),
         "\x1b[=1;1u\x1b[?9001h\x1b[?1h\x1b[?2004h"
-    );
-    assert_eq!(
-        screen.restore("live", 0),
-        screen.replay_preamble().into_bytes()
     );
     screen.process(b"\x1b[=7;1u");
     assert!(screen.replay_preamble().starts_with("\x1b[=7;1u"));
@@ -266,13 +269,12 @@ fn editing_and_scroll_regions_operate_on_cells_not_append_only_lines() {
 fn restore_roundtrips_styles_wide_characters_wraps_and_cursor() {
     let mut source = screen(3, 8);
     source.process("\x1b[2;3;9;38;5;42mabcdefghij\x1b[0m\r\n好e\u{301}\r\n\x1b[44m  \x1b[0m\x1b[4 q\x1b[?25l\x1b[?1;2004h".as_bytes());
-    let restore = source.restore("full-snapshot", 0);
-    let text = String::from_utf8(restore.clone()).unwrap();
+    let text = source.image(HISTORY_LINES).restore();
     assert!(text.contains("\x1b[0;2;3;9;38;5;42mabcdefgh"), "{text:?}");
     assert!(text.contains("\x1b[0m\x1b[4 q"), "{text:?}");
     assert!(text.ends_with("\x1b[?25l\x1b[?1h\x1b[?2004h"), "{text:?}");
     let mut restored = screen(3, 8);
-    restored.process(&restore);
+    restored.process(text.as_bytes());
     assert_eq!(restored.snapshot(true), source.snapshot(true));
     assert_eq!(restored.replay_preamble(), source.replay_preamble());
 }
@@ -283,21 +285,56 @@ fn restore_keeps_alternate_buffer_and_mouse_modes() {
     source.process(b"\x1b[?1049h\x1b[?1000;1006happlication");
     assert_eq!(source.snapshot(true)["alternateScreen"], true);
     let mut restored = screen(3, 8);
-    restored.process(&source.restore("full-snapshot", 0));
+    restored.process(source.image(HISTORY_LINES).restore().as_bytes());
     assert_eq!(restored.snapshot(true), source.snapshot(true));
     assert_eq!(restored.replay_preamble(), source.replay_preamble());
 }
 
 #[test]
-fn visible_restore_limits_history_while_full_restore_ignores_limit() {
+fn visible_restore_limits_history_while_full_restore_keeps_it() {
     let mut source = screen(2, 8);
     source.process(b"a\r\nb\r\nc\r\nd");
     let mut visible = screen(2, 8);
-    visible.process(&source.restore("visible-snapshot", 1));
+    visible.process(source.image(1).restore().as_bytes());
     assert_eq!(lines(&visible), ["b", "c", "d"]);
     let mut full = screen(2, 8);
-    full.process(&source.restore("full-snapshot", 0));
+    full.process(source.image(HISTORY_LINES).restore().as_bytes());
     assert_eq!(lines(&full), ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn ansi_snapshot_keeps_pending_wrap_for_the_first_live_character() {
+    for last in ["cd", "한", "  "] {
+        let mut source = screen(2, 4);
+        source.process(format!("ab\x1b[31;44m{last}\x1b[0m").as_bytes());
+        let mut restored = screen(2, 4);
+        restored.process(source.image(HISTORY_LINES).restore().as_bytes());
+        for terminal in [&mut source, &mut restored] {
+            terminal.process(b"x");
+        }
+        assert_eq!(lines(&restored)[1], "x");
+        assert_eq!(restored.snapshot(true), source.snapshot(true));
+    }
+}
+
+#[test]
+fn ansi_snapshot_keeps_title_out_of_vt_and_freezes_modes_with_the_cells() {
+    let mut source = screen(2, 4);
+    source.process("\x1b]2;build;log\x07abc한e\u{301}\r\n\x1b[?2004h\x1b[?25l".as_bytes());
+    let before = source.snapshot(true);
+    let image = source.image(HISTORY_LINES);
+    source.process(b"later\x1b[?2004l");
+    let state = serde_json::to_value(image.snapshot(false, Some(image.restore()))).unwrap();
+    assert_eq!(state["title"], "build;log");
+    assert_eq!(state["cursor"], before["cursor"]);
+    let text = state["ansi"].as_str().unwrap();
+    assert!(!text.contains("build;log"));
+    let mut restored = screen(2, 4);
+    restored.process(text.as_bytes());
+    assert_eq!(restored.replay_preamble(), "\x1b[?2004h");
+    let mut actual = restored.snapshot(true);
+    actual["title"] = state["title"].clone();
+    assert_eq!(actual, before);
 }
 
 #[test]

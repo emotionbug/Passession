@@ -10230,6 +10230,9 @@
         "requestId": {
           "type": "string"
         },
+        "preferAnsiSnapshot": {
+          "type": "boolean"
+        },
         "restore": {
           "type": "object",
           "properties": {

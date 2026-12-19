@@ -6,16 +6,14 @@
 //! Ghostty does not model; it never attempts to emulate the display.
 
 use std::fmt::Write as _;
-use std::ops::Range;
 
 use bytes::Bytes;
 use psess_terminal::{
     CellStyle, CellWidth, Color, Cursor, CursorShape, Emulator, Options, Row, RowCell, ThreadBound,
 };
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer, ser::SerializeMap};
 
-const HISTORY_LINES: usize = 1000;
-const MAX_VISIBLE_HISTORY: usize = 500;
+pub(super) const HISTORY_LINES: usize = 1000;
 
 #[derive(Debug, Default)]
 pub struct ScreenEffects {
@@ -53,24 +51,16 @@ impl Screen {
             .call(move |state| state.emulator.resize(rows, cols))
     }
 
-    pub fn snapshot(&self, wrapped: bool) -> Value {
-        self.state.call(move |state| state.snapshot(wrapped))
+    /// Read the cells and modes together. Serialization and VT rendering use
+    /// only this immutable image, never the screen thread or the display lock.
+    pub(super) fn image(&self, history: usize) -> Image {
+        self.state.call(move |state| state.image(history))
     }
 
     /// Matches TerminalInputModeTracker.getPreamble, including its ordering and
     /// replacement (rather than bitwise) semantics for CSI = flags ; mode u.
     pub fn replay_preamble(&self) -> String {
         self.state.call(|state| state.replay_preamble())
-    }
-
-    /// ANSI rendering follows protocol/terminal-snapshot.ts. The caller resets
-    /// its rendering surface before applying a snapshot; live restores carry
-    /// only the input preamble. The caller supplies 200 for an absent visible
-    /// scrollback limit. Full snapshots always contain all retained history.
-    pub fn restore(&self, mode: &str, scrollback: usize) -> Vec<u8> {
-        let mode = mode.to_owned();
-        self.state
-            .call(move |state| state.restore(&mode, scrollback))
     }
 
     /// Source capture is plain rendered cell text even with stripAnsi=false:
@@ -161,55 +151,28 @@ impl State {
         }
     }
 
-    fn snapshot(&mut self, wrapped: bool) -> Value {
+    fn image(&mut self, history: usize) -> Image {
         let extent = self.extent();
-        let snapshot_rows = |range: Range<usize>| {
-            let mut wraps = Vec::new();
-            let rows = range
-                .map(|index| {
-                    let row = self.emulator.row(index);
-                    if wrapped {
-                        wraps.push(Value::Bool(row.wrapped));
-                    }
-                    row_json(&row)
-                })
-                .collect();
-            (Value::Array(rows), Value::Array(wraps))
-        };
-        let (scrollback, scrollback_wraps) = snapshot_rows(0..extent.history);
-        let (grid, grid_wraps) = snapshot_rows(extent.history..extent.total());
-        // Move the cell trees into place; json! would serialize every cell a second time.
-        let mut state = json!({"rows": extent.rows, "cols": self.emulator.cols()});
-        state["grid"] = grid;
-        state["scrollback"] = scrollback;
-        state["cursor"] = self.cursor_json();
-        if self.emulator.modes().alternate_screen {
-            state["alternateScreen"] = json!(true);
-        }
-        if let Some(title) = &self.title {
-            state["title"] = json!(title);
-        }
-        if wrapped {
-            state["gridWrapped"] = grid_wraps;
-            state["scrollbackWrapped"] = scrollback_wraps;
-        }
-        state
-    }
-
-    fn cursor_json(&mut self) -> Value {
+        let first = extent.history.saturating_sub(history);
         let cursor = self.emulator.cursor();
         let (row, col) = cursor_position(&cursor);
-        let mut value = json!({ "row": row, "col": col });
-        if !cursor.visible {
-            value["hidden"] = json!(true);
+        Image {
+            rows: extent.rows,
+            cols: self.emulator.cols(),
+            lines: (first..extent.total())
+                .map(|index| WireRow(self.emulator.row(index)))
+                .collect(),
+            cursor: WireCursor {
+                row,
+                col,
+                hidden: (!cursor.visible).then_some(true),
+                style: self.cursor_style(&cursor),
+                blink: self.cursor_blink(&cursor),
+            },
+            alternate_screen: self.emulator.modes().alternate_screen,
+            title: self.title.clone(),
+            preamble: self.replay_preamble(),
         }
-        if let Some(style) = self.cursor_style(&cursor) {
-            value["style"] = json!(style);
-        }
-        if let Some(blink) = self.cursor_blink(&cursor) {
-            value["blink"] = json!(blink);
-        }
-        value
     }
 
     /// Presentation is reported only once a program chose it (DECSCUSR, or
@@ -243,50 +206,6 @@ impl State {
         }
         result.push_str(&self.emulator.mouse_mode_preamble());
         result
-    }
-
-    fn restore(&mut self, mode: &str, scrollback: usize) -> Vec<u8> {
-        if mode == "live" {
-            return self.replay_preamble().into_bytes();
-        }
-        let extent = self.extent();
-        let history = if mode == "visible-snapshot" {
-            extent.history.min(scrollback.min(MAX_VISIBLE_HISTORY))
-        } else {
-            extent.history
-        };
-        let mut output = String::new();
-        if self.emulator.modes().alternate_screen {
-            output.push_str("\x1b[?1049h");
-        }
-        let last = extent.total() - 1;
-        for physical in extent.history - history..=last {
-            let row = self.emulator.row(physical);
-            render_row(&row, &mut output);
-            if physical < last && !row.wrapped {
-                output.push_str("\r\n");
-            }
-        }
-        output.push_str("\x1b[0m");
-        let cursor = self.emulator.cursor();
-        if let Some(style) = self.cursor_style(&cursor) {
-            let base = match style {
-                "underline" => 3,
-                "bar" => 5,
-                _ => 1,
-            };
-            let code = base + usize::from(self.cursor_blink(&cursor) == Some(false));
-            let _ = write!(output, "\x1b[{code} q");
-        }
-        let (row, col) = cursor_position(&cursor);
-        let _ = write!(output, "\x1b[{};{}H", row + 1, col + 1);
-        output.push_str(if cursor.visible {
-            "\x1b[?25h"
-        } else {
-            "\x1b[?25l"
-        });
-        output.push_str(&self.replay_preamble());
-        output.into_bytes()
     }
 
     fn capture(&self, start: Option<f64>, end: Option<f64>) -> (Vec<String>, usize) {
@@ -383,37 +302,173 @@ fn row_text(row: &Row) -> String {
     text
 }
 
-fn row_json(row: &Row) -> Value {
-    Value::Array(
-        row.cells
-            .iter()
-            .enumerate()
-            .map(|(column, cell)| {
-                let style = wire_style(cell.style);
-                let mut value = json!({
-                    "char": cell_text(&row.cells, column),
-                    "bold": style.bold,
-                    "italic": style.italic,
-                    "underline": style.underline,
-                    "dim": style.dim,
-                    "inverse": style.inverse,
-                    "strikethrough": style.strike,
-                });
-                for (field, mode_field, color) in
-                    [("fg", "fgMode", style.fg), ("bg", "bgMode", style.bg)]
-                {
-                    if let Some((mode, color)) = wire_color(color) {
-                        value[field] = json!(color);
-                        value[mode_field] = json!(mode);
-                    }
-                }
-                value
-            })
-            .collect(),
-    )
+pub(super) struct Image {
+    rows: usize,
+    cols: u16,
+    lines: Vec<WireRow>,
+    cursor: WireCursor,
+    alternate_screen: bool,
+    title: Option<String>,
+    pub(super) preamble: String,
 }
 
-fn render_row(row: &Row, output: &mut String) {
+impl Image {
+    pub(super) fn snapshot(&self, wrapped: bool, ansi: Option<String>) -> Snapshot<'_> {
+        let (scrollback, grid) = if ansi.is_some() {
+            (&[][..], &[][..])
+        } else {
+            self.lines.split_at(self.lines.len() - self.rows)
+        };
+        let wraps = |rows: &[WireRow]| wrapped.then(|| rows.iter().map(|r| r.0.wrapped).collect());
+        Snapshot {
+            rows: self.rows,
+            cols: self.cols,
+            grid,
+            scrollback,
+            cursor: &self.cursor,
+            alternate_screen: self.alternate_screen.then_some(true),
+            title: self.title.as_deref(),
+            grid_wrapped: wraps(grid),
+            scrollback_wrapped: wraps(scrollback),
+            ansi,
+        }
+    }
+
+    pub(super) fn restore(&self) -> String {
+        let mut output = String::new();
+        self.write_restore(&mut output);
+        output
+    }
+
+    /// Both the sized snapshot and bare opcode 5 restore a fresh emulator.
+    pub(super) fn write_restore(&self, output: &mut String) {
+        if self.alternate_screen {
+            output.push_str("\x1b[?1049h");
+        }
+        let mut continuation = false;
+        for (index, WireRow(row)) in self.lines.iter().enumerate() {
+            if index > 0 && !continuation {
+                output.push_str("\r\n");
+            }
+            render_row(row, continuation, output);
+            continuation = row.wrapped;
+        }
+        output.push_str("\x1b[0m");
+        let cursor = &self.cursor;
+        if let Some(style) = cursor.style {
+            let base = match style {
+                "underline" => 3,
+                "bar" => 5,
+                _ => 1,
+            };
+            let code = base + usize::from(cursor.blink == Some(false));
+            let _ = write!(output, "\x1b[{code} q");
+        } else if let Some(blink) = cursor.blink {
+            output.push_str(if blink { "\x1b[?12h" } else { "\x1b[?12l" });
+        }
+        let row = cursor.row + 1;
+        if cursor.col == usize::from(self.cols) {
+            // CUP clamps at the right margin and clears pending wrap. Reprint
+            // the last glyph so the next live byte wraps instead of overwriting it.
+            let cells = &self.lines[self.lines.len() - self.rows + cursor.row]
+                .0
+                .cells;
+            let mut col = cursor.col - 1;
+            if cell_text(cells, col).is_empty() {
+                col -= 1;
+            }
+            let _ = write!(output, "\x1b[{row};{}H", col + 1);
+            let style = wire_style(cells[col].style);
+            if !style.is_default() {
+                write_ansi(style, output);
+            }
+            output.push_str(cell_text(cells, col));
+            if !style.is_default() {
+                output.push_str("\x1b[0m");
+            }
+        } else {
+            let _ = write!(output, "\x1b[{row};{}H", cursor.col + 1);
+        }
+        output.push_str(if cursor.hidden.is_some() {
+            "\x1b[?25l"
+        } else {
+            "\x1b[?25h"
+        });
+        output.push_str(&self.preamble);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Snapshot<'a> {
+    rows: usize,
+    cols: u16,
+    grid: &'a [WireRow],
+    scrollback: &'a [WireRow],
+    cursor: &'a WireCursor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alternate_screen: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grid_wrapped: Option<Vec<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scrollback_wrapped: Option<Vec<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ansi: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireCursor {
+    row: usize,
+    col: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blink: Option<bool>,
+}
+
+struct WireRow(Row);
+
+impl Serialize for WireRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let cells = &self.0.cells;
+        serializer.collect_seq(cells.iter().enumerate().map(|(col, cell)| WireCell {
+            text: cell_text(cells, col),
+            style: cell.style,
+        }))
+    }
+}
+
+struct WireCell<'a> {
+    text: &'a str,
+    style: CellStyle,
+}
+
+impl Serialize for WireCell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let style = self.style;
+        let mut cell = serializer.serialize_map(None)?;
+        cell.serialize_entry("char", self.text)?;
+        cell.serialize_entry("bold", &style.bold)?;
+        cell.serialize_entry("italic", &style.italic)?;
+        cell.serialize_entry("underline", &style.underline)?;
+        cell.serialize_entry("dim", &style.dim)?;
+        cell.serialize_entry("inverse", &style.inverse)?;
+        cell.serialize_entry("strikethrough", &style.strike)?;
+        for (field, mode_field, color) in [("fg", "fgMode", style.fg), ("bg", "bgMode", style.bg)] {
+            if let Some((mode, color)) = wire_color(color) {
+                cell.serialize_entry(field, &color)?;
+                cell.serialize_entry(mode_field, &mode)?;
+            }
+        }
+        cell.end()
+    }
+}
+
+fn render_row(row: &Row, continuation: bool, output: &mut String) {
     let default = CellStyle::default();
     let length = if row.wrapped {
         row.cells.len()
@@ -427,12 +482,14 @@ fn render_row(row: &Row, output: &mut String) {
             })
             .map_or(0, |column| column + 1)
     };
+    // A pending soft wrap needs a printable cell even when the continuation
+    // was erased. Ghostty inserts its own padding before a wrapped wide glyph.
     let mut previous = default;
-    for column in 0..length {
-        let text = cell_text(&row.cells, column);
-        if text.is_empty() {
+    for column in 0..length.max(usize::from(continuation)) {
+        if row.cells[column].width == CellWidth::Spacer {
             continue;
         }
+        let text = cell_text(&row.cells, column);
         let style = wire_style(row.cells[column].style);
         if style != previous {
             write_ansi(style, output);

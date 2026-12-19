@@ -149,14 +149,14 @@ impl Stream {
         self.attaching = true;
         self.error = None;
         self.slot = None;
-        // No restore options: the default opcode-4 snapshot carries the authoritative PTY
-        // dimensions and the input-mode preamble follows it.
+        // A bare opcode-5 restore has no PTY dimensions. Keep the sized snapshot
+        // envelope; older daemons ignore the encoding preference and send cells.
         self.observation = Some(Observation::start(
             core,
             &self.host_id,
             "subscribe_terminal_request",
             "subscribe_terminal_response",
-            json!({ "terminalId": self.terminal_id }),
+            json!({ "terminalId": self.terminal_id, "preferAnsiSnapshot": true }),
         ));
     }
 
@@ -348,7 +348,7 @@ impl Stream {
                 self.output_pending = true;
                 false
             }
-            // Snapshot: a JSON cell grid with authoritative dimensions.
+            // Both snapshot encodings carry authoritative dimensions.
             "snapshot" => match frame.get("snapshot") {
                 Some(state) if state.is_object() => {
                     let size = |key| {
@@ -510,6 +510,48 @@ mod tests {
         stream.publish();
         assert_eq!(stream.read(0, 1)[0].text, "hi!");
         assert!(!stream.frame(&json!({"slot": 4, "opcode": "output", "text": "x"})));
+    }
+
+    #[test]
+    fn sized_ansi_snapshot_replaces_history_modes_and_cursor_before_live_output() {
+        let mut stream = stream();
+        stream.acknowledge(&json!({"terminalId":"t","slot":3}));
+        let title = "build\x1b[2J";
+        assert!(stream.frame(&json!({
+            "slot":3, "opcode":"snapshot",
+            "snapshot":{
+                "rows":2, "cols":4, "grid":[], "scrollback":[], "title":title,
+                "cursor":{"row":1,"col":0,"hidden":true},
+                "ansi":"\x1b[31mabcd한\x1b[0m\r\n\x1b[2;1H\x1b[?25l\x1b[?2004h"
+            }
+        })));
+        assert_eq!((stream.screen.rows(), stream.screen.cols()), (2, 4));
+        assert_eq!(stream.title(), title);
+        assert!(stream.screen.modes().bracketed_paste);
+        assert!(!stream.screen.cursor().visible);
+        let history = stream.read(0, 2);
+        assert_eq!(history[0].text, "abcd");
+        assert!(history[0].wraps_next);
+        assert_eq!(history[1].text, "한");
+        assert_eq!(
+            history[1].runs[0].style.fg,
+            psess_terminal::Color::Indexed(1)
+        );
+
+        assert!(stream.frame(&json!({
+            "slot":3, "opcode":"snapshot",
+            "snapshot":{
+                "rows":3, "cols":12, "grid":[], "scrollback":[], "title":"shell",
+                "cursor":{"row":0,"col":2}, "ansi":"ok\x1b[1;3H"
+            }
+        })));
+        assert_eq!((stream.screen.rows(), stream.screen.cols()), (3, 12));
+        assert_eq!(stream.title(), "shell");
+        assert!(!stream.screen.modes().bracketed_paste);
+        assert!(stream.screen.cursor().visible);
+        stream.frame(&json!({"slot":3,"opcode":"output","text":"!"}));
+        stream.publish();
+        assert_eq!(stream.rendered_text(), "ok!");
     }
 
     #[test]

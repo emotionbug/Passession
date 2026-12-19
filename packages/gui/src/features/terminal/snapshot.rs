@@ -1,14 +1,17 @@
 //! Port of `features/logs/terminal_snapshot.dart` (itself `protocol/src/terminal-snapshot.ts`).
-//! Opcode 4 carries a JSON cell grid; this renders it to ANSI so the headless parser
-//! rebuilds the screen. Opcode 5 (restore) is ANSI already.
+//! Opcode 4 carries either the daemon's rendering or a cell grid to render locally.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use serde_json::Value;
 
 use crate::features::workspace::rpc::{array_of, flag, int_of, object_of, str_of};
 
-pub fn render_terminal_snapshot(state: &Value) -> String {
+pub fn render_terminal_snapshot(state: &Value) -> Cow<'_, str> {
+    if let Some(ansi) = state.get("ansi").and_then(Value::as_str) {
+        return Cow::Borrowed(ansi);
+    }
     let grid = array_of(state, "grid");
     let history = array_of(state, "scrollback");
     let row_count = history.len() + grid.len();
@@ -98,7 +101,7 @@ pub fn render_terminal_snapshot(state: &Value) -> String {
     if !has_wraps {
         out.push_str("\x1b[?7h");
     }
-    out
+    Cow::Owned(out)
 }
 
 fn styled(cell: &Value) -> bool {

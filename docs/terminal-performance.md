@@ -18,11 +18,12 @@ Output that outruns the client's link is dropped, not queued: once more than 4 M
 
 Terminal and log Find index the folded text of the presented rows separately from
 the query. Extending a query filters earlier candidates; changing it searches the
-index without fetching scrollback from Ghostty again. Live refresh rereads the
-previously editable screen rows and newly appended rows while the history origin
-is intact, then searches only where matches could have changed. Reflow, replacement,
-and trimming invalidate the cached history coordinates. Refresh keeps the active
-match near the reader without scrolling.
+index without fetching scrollback from Ghostty again. At the scrollback limit,
+the view and Find drop the oldest rows and reuse the history that remains.
+Live refresh rereads previously editable screen rows and new rows, then searches
+only where matches could have changed. Reflow, replacement, erasure or loss of
+the tracked history origin forces a fresh read. Refresh follows the active
+match as rows shift without scrolling the view.
 
 `perf_terminal_find_cold_extension_and_append` (ignored by default; run with
 `--profile dev-fast -- --ignored --nocapture`) measured on Linux x64 with 100,000

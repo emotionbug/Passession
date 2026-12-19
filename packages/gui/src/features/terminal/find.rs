@@ -6,6 +6,8 @@
 //! Output keeps arriving while the card is open: the panel refreshes the search after a
 //! debounce and keeps the active match nearby. Navigation reuses the current matches.
 
+use std::collections::VecDeque;
+
 use makepad_widgets::*;
 use psess_terminal::HistoryStart;
 
@@ -105,8 +107,12 @@ struct IndexStamp {
 #[derive(Default)]
 struct SearchIndex {
     // Single-character folds keep search positions in presented character units.
-    text: Vec<char>,
-    rows: Vec<RowStart>,
+    text: VecDeque<char>,
+    rows: VecDeque<RowStart>,
+    // Row starts, candidates and matches use absolute coordinates. Sliding
+    // the window never renumbers the surviving text or hits.
+    first_position: usize,
+    first_row: usize,
     last_wraps: bool,
     stamp: Option<IndexStamp>,
     history: usize,
@@ -137,24 +143,38 @@ impl SearchIndex {
             && self
                 .stamp
                 .is_some_and(|old| old.row_revision == stamp.row_revision);
-        let same_history = same_layout
-            && self
-                .history_start
-                .as_ref()
-                .is_some_and(|start| screen.has_history_start(start));
-        let history = screen.history();
-        // VT output can rewrite any active row, not only the last one. Previously
-        // scrolled rows are immutable as long as their history origin survives.
-        let stable_rows = if same_rows {
-            self.rows.len()
-        } else if same_history {
-            self.history.min(history)
+        let shift = if !same_layout {
+            None
+        } else if same_rows || self.history == 0 {
+            Some(0)
         } else {
-            0
+            self.history_start
+                .as_mut()
+                .and_then(|start| screen.advance_history(start))
+        };
+        let history = screen.history();
+        let mut changed = usize::MAX;
+        // Any previously active row could have been rewritten before scrolling
+        // into history, even if the final cursor is on the last row.
+        let stable_rows = match shift {
+            Some(0) if same_rows => self.rows.len(),
+            Some(0) => self.history.min(history),
+            Some(n) if n < self.history.min(self.rows.len()) => {
+                self.drop_rows(n);
+                (self.history - n).min(history)
+            }
+            _ => {
+                self.rows.clear();
+                self.text.clear();
+                self.first_row = 0;
+                self.first_position = 0;
+                changed = 0;
+                0
+            }
         };
         self.stamp = Some(stamp);
         self.history = history;
-        if !same_history {
+        if shift.is_none() || self.history_start.is_none() {
             self.history_start = screen.history_start();
         }
 
@@ -162,80 +182,91 @@ impl SearchIndex {
         let mut position = self
             .rows
             .get(row)
-            .map_or(self.text.len(), |start| start.position());
+            .map_or(self.first_position + self.text.len(), |start| {
+                start.position()
+            });
         let mut previous_wraps = row > 0
             && self
                 .rows
                 .get(row)
                 .map_or(self.last_wraps, |start| !start.has_break());
-        let mut changed = usize::MAX;
-        while row < stamp.count {
-            let chunk = screen.read_uncached(row, 1024.min(stamp.count - row));
-            if chunk.is_empty() {
-                break;
-            }
+        screen.visit_lines(row, stamp.count, |line| {
             #[cfg(test)]
             {
-                self.rows_read += chunk.len();
+                self.rows_read += 1;
             }
-            for line in chunk {
-                let has_break = row > 0 && !previous_wraps;
-                let start = RowStart::new(position, has_break);
-                if let Some(old) = self.rows.get_mut(row) {
-                    if *old != start {
-                        changed = changed.min(position.min(old.position()));
-                        *old = start;
+            let has_break = row > 0 && !previous_wraps;
+            let start = RowStart::new(position, has_break);
+            if let Some(old) = self.rows.get_mut(row) {
+                if *old != start {
+                    changed = changed.min(position.min(old.position()));
+                    *old = start;
+                }
+            } else {
+                self.rows.push_back(start);
+            }
+            let separator = has_break.then_some('\n');
+            for ch in separator.into_iter().chain(line.text.chars().map(fold)) {
+                if let Some(old) = self.text.get_mut(position - self.first_position) {
+                    if *old != ch {
+                        changed = changed.min(position);
+                        *old = ch;
                     }
                 } else {
-                    self.rows.push(start);
+                    changed = changed.min(position);
+                    self.text.push_back(ch);
                 }
-                let separator = has_break.then_some('\n');
-                for ch in separator.into_iter().chain(line.text.chars().map(fold)) {
-                    if let Some(old) = self.text.get_mut(position) {
-                        if *old != ch {
-                            changed = changed.min(position);
-                            *old = ch;
-                        }
-                    } else {
-                        changed = changed.min(position);
-                        self.text.push(ch);
-                    }
-                    position += 1;
-                }
-                previous_wraps = line.wraps_next;
-                row += 1;
+                position += 1;
             }
-        }
-        if position < self.text.len() {
+            previous_wraps = line.wraps_next;
+            row += 1;
+        });
+        let len = position - self.first_position;
+        if len < self.text.len() {
             changed = changed.min(position);
-            self.text.truncate(position);
+            self.text.truncate(len);
         }
         self.rows.truncate(row);
         self.last_wraps = previous_wraps;
         (changed != usize::MAX).then_some(changed)
     }
 
+    fn drop_rows(&mut self, count: usize) {
+        self.rows.drain(..count);
+        let first = self.rows[0];
+        // A hard break before the new first row belonged to the discarded
+        // prefix. A soft wrap contributes no separator.
+        let position = first.position() + usize::from(first.has_break());
+        self.text.drain(..position - self.first_position);
+        self.rows[0] = RowStart::new(position, false);
+        self.first_position = position;
+        self.first_row += count;
+    }
+
+    fn project(&self, row: &mut usize, position: usize, len: usize) -> FindMatch {
+        let (start_row, start_offset) = self.coordinate(row, position);
+        let (end_row, end_offset) = self.coordinate(row, position + len - 1);
+        FindMatch {
+            start_row,
+            start_offset,
+            end_row,
+            end_offset: end_offset + 1,
+            position,
+        }
+    }
+
     fn coordinate(&self, row: &mut usize, position: usize) -> (usize, usize) {
-        // Positions increase, but extension can leave sparse hits. Exponentially
-        // bound the lookup so nearby hits are cheap and gaps need no row scan.
-        let remaining = &self.rows[*row + 1..];
-        if remaining
-            .first()
-            .is_some_and(|start| start.position() <= position)
-        {
-            let mut bound = 2;
-            while remaining
-                .get(bound - 1)
-                .is_some_and(|start| start.position() <= position)
-            {
-                bound *= 2;
+        // Dense hits usually stay on the same or the very next row.
+        let reached = |start: &RowStart| start.position() <= position;
+        if self.rows.get(*row + 1).is_some_and(reached) {
+            *row += 1;
+            if self.rows.get(*row + 1).is_some_and(reached) {
+                *row = self.rows.partition_point(reached) - 1;
             }
-            *row += remaining[..bound.min(remaining.len())]
-                .partition_point(|start| start.position() <= position);
         }
         let start = self.rows[*row];
         (
-            *row,
+            self.first_row + *row,
             position.saturating_sub(start.position() + usize::from(start.has_break())),
         )
     }
@@ -267,13 +298,13 @@ impl Needle {
         matched + usize::from(self.chars[matched] == ch)
     }
 
-    fn scan(&self, text: &[char], from: usize, starts: &mut Vec<usize>) {
+    fn scan(&self, index: &SearchIndex, from: usize, starts: &mut VecDeque<usize>) {
         let len = self.chars.len();
         let mut matched = 0;
-        for (offset, &ch) in text[from..].iter().enumerate() {
+        for (offset, &ch) in index.text.range(from - index.first_position..).enumerate() {
             matched = self.advance(matched, ch);
             if matched == len {
-                starts.push(from + offset + 1 - len);
+                starts.push_back(from + offset + 1 - len);
                 matched = self.prefixes[len - 1];
             }
         }
@@ -310,14 +341,14 @@ pub fn next_index(
 
 /// The match closest to `anchor` (rows first, then the offset in the row): new output
 /// keeps the active match where the reader was.
-pub fn nearest_index(matches: &[FindMatch], anchor: FindMatch) -> Option<usize> {
+fn nearest_index(matches: &VecDeque<FindMatch>, anchor: FindMatch) -> Option<usize> {
     let middle = matches.partition_point(|m| m.start_row < anchor.start_row);
     let first = middle.checked_sub(1).map_or(0, |index| {
         let row = matches[index].start_row;
-        matches[..middle].partition_point(|m| m.start_row < row)
+        matches.partition_point(|m| m.start_row < row)
     });
     let last = matches.get(middle).map_or(middle, |m| {
-        middle + matches[middle..].partition_point(|other| other.start_row == m.start_row)
+        matches.partition_point(|other| other.start_row <= m.start_row)
     });
     (first..last).min_by_key(|&index| {
         let m = matches[index];
@@ -329,8 +360,8 @@ pub fn nearest_index(matches: &[FindMatch], anchor: FindMatch) -> Option<usize> 
 }
 
 /// Highlight ranges of `row` (`_rowHighlights`): every match and the active one.
-pub fn row_highlights(
-    matches: &[FindMatch],
+fn row_highlights(
+    matches: &VecDeque<FindMatch>,
     active: Option<usize>,
     row: usize,
     length: usize,
@@ -374,7 +405,7 @@ pub enum SearchMode {
 /// The matches a view paints.
 #[derive(Default)]
 pub struct FindHits {
-    pub matches: Vec<FindMatch>,
+    matches: VecDeque<FindMatch>,
     pub active: Option<usize>,
     revision: u64,
     index: SearchIndex,
@@ -382,7 +413,7 @@ pub struct FindHits {
     needle: Needle,
     // Keep overlapping candidates as well. Extending "aa" to "aab" in "aaab"
     // must find the start that the shorter query's visible results skipped.
-    starts: Vec<usize>,
+    starts: VecDeque<usize>,
     #[cfg(test)]
     chars_scanned: usize,
 }
@@ -400,8 +431,25 @@ impl FindHits {
         self.active = None;
     }
 
+    pub fn count(&self) -> usize {
+        self.matches.len()
+    }
+
     pub fn row(&self, row: usize, length: usize) -> Vec<(usize, usize, bool)> {
-        row_highlights(&self.matches, self.active, row, length)
+        row_highlights(
+            &self.matches,
+            self.active,
+            self.index.first_row + row,
+            length,
+        )
+    }
+
+    fn presented(&self, index: usize) -> FindMatch {
+        let mut found = self.matches[index];
+        found.start_row -= self.index.first_row;
+        found.end_row -= self.index.first_row;
+        found.position -= self.index.first_position;
+        found
     }
 
     /// Searches `stream` for `query`; returns the match to reveal.
@@ -413,28 +461,50 @@ impl FindHits {
         let revision = stream.revision();
         let same_output = self.revision == revision;
         self.revision = revision;
-        let anchor = self
+        let mut anchor = self
             .active
             .and_then(|index| self.matches.get(index))
             .copied();
+        let old_first = self.index.first_row;
         let changed = self.index.sync(stream);
+        let trimmed = self.index.first_row > old_first;
+        if let Some(anchor) = &mut anchor {
+            if self.index.first_row < old_first {
+                // A replacement or reflow starts a new coordinate space.
+                anchor.start_row -= old_first;
+            } else {
+                anchor.start_row = anchor.start_row.max(self.index.first_row);
+            }
+        }
         if self.query != query {
-            self.set_query(query, changed.is_none());
-        } else if let Some(changed) = changed {
-            let from = changed.saturating_sub(self.needle.chars.len() - 1);
-            let keep = self.starts.partition_point(|&start| start < from);
-            self.starts.truncate(keep);
-            self.matches
-                .truncate(self.matches.partition_point(|m| m.position < from));
-            self.scan_from(from);
-            self.project_from(keep);
+            self.set_query(query, changed.is_none() && !trimmed);
+        } else {
+            if trimmed {
+                self.trim_candidates();
+            }
+            if let Some(changed) = changed {
+                let from = changed
+                    .saturating_sub(self.needle.chars.len() - 1)
+                    .max(self.index.first_position);
+                let keep = self.starts.partition_point(|&start| start < from);
+                self.starts.truncate(keep);
+                self.matches
+                    .truncate(self.matches.partition_point(|m| m.position < from));
+                if trimmed {
+                    self.repair_overlap();
+                }
+                self.scan_from(from);
+                self.project_from(keep);
+            } else if trimmed {
+                self.repair_overlap();
+            }
         }
         let total = self.matches.len();
         let nearest = || anchor.and_then(|anchor| nearest_index(&self.matches, anchor));
         let active = match mode {
             SearchMode::Reset { previous } => next_index(None, total, previous, true),
             SearchMode::Step { previous } => {
-                let base = if same_output {
+                let base = if same_output && !trimmed && changed.is_none() {
                     self.active.filter(|index| *index < total)
                 } else {
                     nearest()
@@ -446,8 +516,44 @@ impl FindHits {
         self.active = active;
         match mode {
             SearchMode::Refresh => None,
-            _ => active.map(|index| self.matches[index]),
+            _ => active.map(|index| self.presented(index)),
         }
+    }
+
+    fn trim_candidates(&mut self) {
+        let first = self.index.first_position;
+        let candidates = self.starts.partition_point(|&start| start < first);
+        self.starts.drain(..candidates);
+        let hits = self.matches.partition_point(|m| m.position < first);
+        self.matches.drain(..hits);
+    }
+
+    /// A hit crossing the cut may have hidden an overlapping candidate. Only
+    /// reproject until the greedy selection agrees with the old hits again.
+    fn repair_overlap(&mut self) {
+        let len = self.needle.chars.len();
+        let mut next = self.index.first_position;
+        let mut row = 0;
+        let mut added = 0;
+        for &position in &self.starts {
+            if position < next {
+                continue;
+            }
+            next = position + len;
+            if self.matches.len() > added {
+                let retained = self.matches[0].position;
+                if retained == position {
+                    break;
+                }
+                if retained < next {
+                    self.matches.pop_front();
+                }
+            }
+            self.matches
+                .push_back(self.index.project(&mut row, position, len));
+            added += 1;
+        }
+        self.matches.rotate_right(added);
     }
 
     fn set_query(&mut self, query: &str, same_index: bool) {
@@ -463,32 +569,38 @@ impl FindHits {
         self.matches.clear();
         if extends {
             let suffix = &self.needle.chars[previous_len..];
-            self.starts
-                .retain(|&start| self.index.text[start + previous_len..].starts_with(suffix));
+            self.starts.retain(|&start| {
+                let offset = start - self.index.first_position + previous_len;
+                self.index
+                    .text
+                    .range(offset..)
+                    .take(suffix.len())
+                    .eq(suffix)
+            });
         } else {
             self.starts.clear();
-            self.scan_from(0);
+            self.scan_from(self.index.first_position);
         }
         self.project_from(0);
     }
 
     fn scan_from(&mut self, from: usize) {
-        if self.index.text.len() - from < self.needle.chars.len() {
+        let remaining = self.index.first_position + self.index.text.len() - from;
+        if remaining < self.needle.chars.len() {
             return;
         }
         #[cfg(test)]
         {
-            self.chars_scanned += self.index.text.len() - from;
+            self.chars_scanned += remaining;
         }
-        self.needle.scan(&self.index.text, from, &mut self.starts);
+        self.needle.scan(&self.index, from, &mut self.starts);
     }
 
     fn project_from(&mut self, candidate: usize) {
         let len = self.needle.chars.len();
-        let mut next = self.matches.last().map_or(0, |m| m.position + len);
-        let starts = &self.starts[candidate..];
-        let first = starts.partition_point(|&position| position < next);
-        let Some(&position) = starts.get(first) else {
+        let mut next = self.matches.back().map_or(0, |m| m.position + len);
+        let first = candidate.max(self.starts.partition_point(|&position| position < next));
+        let Some(&position) = self.starts.get(first) else {
             return;
         };
         let mut row = self
@@ -496,20 +608,13 @@ impl FindHits {
             .rows
             .partition_point(|start| start.position() <= position)
             - 1;
-        for &position in &starts[first..] {
+        for &position in self.starts.range(first..) {
             if position < next {
                 continue;
             }
-            let (start_row, start_offset) = self.index.coordinate(&mut row, position);
+            self.matches
+                .push_back(self.index.project(&mut row, position, len));
             next = position + len;
-            let (end_row, end_offset) = self.index.coordinate(&mut row, next - 1);
-            self.matches.push(FindMatch {
-                start_row,
-                start_offset,
-                end_row,
-                end_offset: end_offset + 1,
-                position,
-            });
         }
     }
 }
@@ -729,7 +834,7 @@ mod tests {
     fn fresh_matches(stream: &Stream, query: &str) -> Vec<FindMatch> {
         let mut hits = FindHits::default();
         hits.search(stream, query, RESET);
-        hits.matches
+        hits.matches.into()
     }
 
     fn stream(text: &str) -> Stream {
@@ -758,7 +863,7 @@ mod tests {
 
     #[test]
     fn highlights_cover_matches_crossing_rows() {
-        let matches = [
+        let matches = VecDeque::from([
             FindMatch {
                 start_row: 0,
                 start_offset: 2,
@@ -773,7 +878,7 @@ mod tests {
                 end_offset: 7,
                 position: 9,
             },
-        ];
+        ]);
         assert_eq!(row_highlights(&matches, Some(1), 0, 4), vec![(2, 4, false)]);
         assert_eq!(
             row_highlights(&matches, Some(1), 1, 10),
@@ -967,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn trim_and_erase_then_regrow_rebuild_history_coordinates() {
+    fn trim_reuses_history_but_erase_then_regrow_rebuilds_coordinates() {
         let mut terminal = session::open("h", "t", 4).unwrap();
         terminal.screen.resize(3, 80).unwrap();
         terminal
@@ -982,11 +1087,10 @@ mod tests {
         terminal.screen.write(b"\r\n7");
         terminal.publish();
         hits.search(&terminal, "target", SearchMode::Refresh);
-        let [kept] = hits.matches.as_slice() else {
-            panic!("expected only the retained target");
-        };
+        assert_eq!(hits.count(), 1);
+        let kept = hits.presented(0);
         assert_eq!((kept.start_row, kept.start_offset), (0, 5));
-        assert_eq!(hits.index.rows_read - reads, terminal.line_count());
+        assert_eq!(hits.index.rows_read - reads, 4);
         let reads = hits.index.rows_read;
 
         terminal
@@ -994,11 +1098,62 @@ mod tests {
             .write(b"\x1b[3J\r\nnew target\r\nrow\r\nrow\r\nrow");
         terminal.publish();
         hits.search(&terminal, "target", SearchMode::Refresh);
-        let [new] = hits.matches.as_slice() else {
-            panic!("expected only the new target");
-        };
+        assert_eq!(hits.count(), 1);
+        let new = hits.presented(0);
         assert_eq!((new.start_row, new.start_offset), (3, 4));
         assert_eq!(hits.index.rows_read - reads, terminal.line_count());
+    }
+
+    #[test]
+    fn repeated_trims_keep_the_active_hit_and_search_only_new_text() {
+        let mut terminal = session::open("h", "t", 12).unwrap();
+        terminal.screen.resize(2, 16).unwrap();
+        terminal.screen.write("한 hit\r\n".repeat(13).as_bytes());
+        terminal.screen.write("한 hit".as_bytes());
+        terminal.publish();
+        let mut hits = FindHits::default();
+        hits.search(&terminal, "hit", SearchMode::Reset { previous: true });
+        for dropped in 1..=36 {
+            let reads = hits.index.rows_read;
+            let scanned = hits.chars_scanned;
+            terminal.screen.write("\r\n한 hit".as_bytes());
+            terminal.publish();
+            hits.search(&terminal, "hit", SearchMode::Refresh);
+            assert_eq!(hits.count(), 14);
+            assert_eq!(hits.active, Some(13usize.saturating_sub(dropped)));
+            assert_eq!(hits.index.rows_read - reads, 3);
+            assert_eq!(hits.chars_scanned - scanned, 8);
+            assert_eq!(hits.row(0, 5), [(2, 5, dropped >= 13)]);
+            let last = hits.presented(13);
+            assert_eq!((last.start_row, last.start_offset), (13, 2));
+            assert_eq!(last.start_column(&mut terminal), 3);
+        }
+        let found = hits.search(&terminal, "한", RESET).unwrap();
+        assert_eq!((found.start_row, found.position), (0, 0));
+        let extended = hits.search(&terminal, "한 hit", RESET).unwrap();
+        assert_eq!(extended.end_offset, 5);
+        assert_eq!(hits.count(), 14);
+    }
+
+    #[test]
+    fn trim_into_soft_wrap_exposes_overlaps_and_removes_only_the_leading_break() {
+        let mut terminal = session::open("h", "t", 4).unwrap();
+        terminal.screen.resize(2, 3).unwrap();
+        terminal.screen.write(b"aaaaaaaaa\r\nabc\r\ndef\r\nghi");
+        terminal.publish();
+        let mut hits = FindHits::default();
+        let mut breaks = FindHits::default();
+        hits.search(&terminal, "aa", RESET);
+        breaks.search(&terminal, "\n", RESET);
+        for next in [b"\r\njkl", b"\r\nmno", b"\r\npqr", b"\r\nstu"] {
+            terminal.screen.write(next);
+            terminal.publish();
+            for (state, query) in [(&mut hits, "aa"), (&mut breaks, "\n")] {
+                state.search(&terminal, query, SearchMode::Refresh);
+                let visible: Vec<_> = (0..state.count()).map(|i| state.presented(i)).collect();
+                assert_eq!(visible, fresh_matches(&terminal, query));
+            }
+        }
     }
 
     #[test]
@@ -1123,10 +1278,13 @@ mod tests {
             position: 0,
         };
         assert_eq!(
-            nearest_index(&[at(0, 0), at(4, 9), at(5, 0)], at(4, 2)),
+            nearest_index(&[at(0, 0), at(4, 9), at(5, 0)].into(), at(4, 2)),
             Some(1)
         );
-        assert_eq!(nearest_index(&[at(2, 6), at(4, 4)], at(3, 5)), Some(0));
-        assert_eq!(nearest_index(&[], at(4, 2)), None);
+        assert_eq!(
+            nearest_index(&[at(2, 6), at(4, 4)].into(), at(3, 5)),
+            Some(0)
+        );
+        assert_eq!(nearest_index(&VecDeque::new(), at(4, 2)), None);
     }
 }

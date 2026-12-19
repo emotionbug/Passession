@@ -47,6 +47,17 @@ Remote model tools gate this capability once; they do not fall back to a
 provider-starting read. Existing UI/SDK requests omit the flag and retain their
 history preparation behavior. Older clients still parse the unchanged response.
 
+### Terminal snapshots
+
+`subscribe_terminal_request` can set `preferAnsiSnapshot: true` without `restore`.
+The daemon may then send the full rendering and input modes in the `ansi` string of
+an opcode-4 snapshot, with empty `grid` and `scrollback` arrays. Size, title and cursor
+still travel in the same frame. Apply the rendering at that size, including on recovery.
+A bare opcode-5 restore has no size and cannot initialize a new screen.
+
+Older daemons ignore the preference and send cells. Clients without the preference
+still get cells and a separate mode preamble. Explicit `restore.mode` takes precedence.
+
 ### Stopping a turn
 
 Check `server_info.features.turnScopedStop` before sending a scoped `cancel_agent_request`.

@@ -366,6 +366,72 @@ async fn an_output_flood_waits_for_a_slow_socket_instead_of_disconnecting_it() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn reattach_uses_the_observers_slot_and_refreshes_after_resize_and_output() {
+    use psess_protocol::binary_frames::{
+        TerminalOpcode, decode_terminal_frame, decode_terminal_snapshot,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let terminal = shell(
+        &home,
+        vec![
+            "-c".into(),
+            r#"printf before; read answer; printf 'after:%s' "$answer""#.into(),
+        ],
+    )
+    .await;
+    let mode = streams::RestoreMode::AnsiSnapshot;
+    let snapshot = |slot| {
+        let terminal = terminal.clone();
+        async move {
+            let restore = terminal.restore_frame(mode, slot).await.unwrap();
+            let frame = decode_terminal_frame(&restore.bytes).unwrap();
+            assert_eq!(frame.slot, slot);
+            assert_eq!(frame.opcode, TerminalOpcode::Snapshot);
+            decode_terminal_snapshot(frame.payload).unwrap()
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut changes = terminal.subscribe();
+        loop {
+            if snapshot(1).await["ansi"]
+                .as_str()
+                .unwrap()
+                .contains("before")
+            {
+                break;
+            }
+            changes.recv().await.unwrap();
+        }
+        let before = snapshot(255).await;
+        assert_eq!(before["cols"], 80);
+        terminal.resize("owner", 10, 32, true).await.unwrap();
+        let resized = snapshot(2).await;
+        assert_eq!(resized["cols"], 32);
+        assert_eq!(resized["rows"], 10);
+        terminal.input(b"ready\r").await.unwrap();
+        terminal.wait().await.unwrap();
+        let after = snapshot(1).await;
+        assert!(after["ansi"].as_str().unwrap().contains("after:ready"));
+        let bare = terminal
+            .restore_frame(
+                streams::RestoreMode::BareAnsi {
+                    history: screen::HISTORY_LINES,
+                },
+                255,
+            )
+            .await
+            .unwrap();
+        let frame = decode_terminal_frame(&bare.bytes).unwrap();
+        assert_eq!(frame.slot, 255);
+        assert_eq!(frame.opcode, TerminalOpcode::Restore);
+        assert_eq!(frame.payload, after["ansi"].as_str().unwrap().as_bytes());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn update_without_claim_does_not_take_terminal_size() {
     let home = tempfile::tempdir().unwrap();
     let terminal = shell(&home, vec![]).await;
@@ -462,12 +528,21 @@ async fn workspace_terminal_cleanup_continues_after_a_missing_script_terminal() 
     script_terminal.terminate().await.unwrap();
     app.terminals.shutdown().await.unwrap();
 
-    assert!(cleanup.unwrap_err().to_string().contains("no longer available"));
+    assert!(
+        cleanup
+            .unwrap_err()
+            .to_string()
+            .contains("no longer available")
+    );
     assert!(forgotten);
 }
 
 #[cfg(unix)]
-async fn subscribe_to_finished_script(service: &TerminalService, terminal_id: &str) {
+async fn subscribe_to_finished_script(
+    service: &TerminalService,
+    terminal_id: &str,
+    expected_ansi: Option<&str>,
+) {
     use crate::transport::OutboundFrame;
     use std::collections::HashSet;
 
@@ -482,10 +557,13 @@ async fn subscribe_to_finished_script(service: &TerminalService, terminal_id: &s
         app_version: None,
         cancel: tokio_util::sync::CancellationToken::new(),
     });
-    let message = json!({
+    let mut message = json!({
         "type":"subscribe_terminal_request", "terminalId":terminal_id,
         "requestId":"finished-log"
     });
+    if expected_ansi.is_some() {
+        message["preferAnsiSnapshot"] = json!(true);
+    }
     let request = context.for_request(message.clone());
     service.handle(&request, &message).await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -511,7 +589,23 @@ async fn subscribe_to_finished_script(service: &TerminalService, terminal_id: &s
                 }
                 OutboundFrame::Binary(bytes) => {
                     assert!(acknowledged);
-                    restored |= bytes[0] == 4;
+                    if bytes[0] == 4 {
+                        let state =
+                            psess_protocol::binary_frames::decode_terminal_snapshot(&bytes[2..])
+                                .unwrap();
+                        if let Some(expected) = expected_ansi {
+                            let ansi = state["ansi"].as_str().unwrap();
+                            assert!(ansi.contains("script-log-1\r\n"));
+                            assert!(ansi.contains(expected));
+                            assert_eq!(state["grid"], json!([]));
+                            assert_eq!(state["scrollback"], json!([]));
+                        } else {
+                            assert!(state.get("ansi").is_none());
+                            assert!(state["grid"][0][0]["char"].is_string());
+                            assert!(state["gridWrapped"].is_array());
+                        }
+                        restored = true;
+                    }
                 }
                 _ => {}
             }
@@ -612,7 +706,12 @@ async fn configured_script_exit_tracks_process_and_retains_logs() {
                 .iter()
                 .any(|line| line.trim() == format!("FINAL-{expected_code}"))
         );
-        subscribe_to_finished_script(&app.terminals, terminal_id).await;
+        subscribe_to_finished_script(
+            &app.terminals,
+            terminal_id,
+            Some(&format!("FINAL-{expected_code}")),
+        )
+        .await;
         previous_terminal = Some(terminal_id.to_owned());
     }
     app.terminals.kill_workspace(&workspace_id).await.unwrap();
@@ -692,7 +791,7 @@ async fn configured_service_exit_and_stop_release_routes_but_retain_logs() {
         let retained = app.terminals.get(terminal_id).await.unwrap();
         let (lines, _) = retained.capture(None, None, true).await.unwrap();
         assert!(lines.iter().any(|line| line.trim() == "SERVICE_LOG"));
-        subscribe_to_finished_script(&app.terminals, terminal_id).await;
+        subscribe_to_finished_script(&app.terminals, terminal_id, None).await;
     }
     let scripts = app.terminals.script_list(&workspace_id).await.unwrap();
     let terminal_id = scripts[0]["terminalId"].as_str().unwrap();
