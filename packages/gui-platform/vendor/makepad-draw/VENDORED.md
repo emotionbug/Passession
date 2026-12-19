@@ -12,6 +12,7 @@ MIT OR Apache-2.0.
 
 Geometry and shader Live defaults specify `f32` rather than relying on Rust's
 float fallback. The platform prelude already re-exports Live derives.
+Both manifests omit the unused `fxhash` and `unicode-bidi` dependencies.
 
 ## Line breaking
 

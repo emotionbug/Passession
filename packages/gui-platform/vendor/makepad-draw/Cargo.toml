@@ -36,9 +36,6 @@ path = "src/lib.rs"
 [dependencies.ab_glyph_rasterizer]
 version = "0.1.8"
 
-[dependencies.fxhash]
-version = "0.2.1"
-
 [dependencies.makepad-html]
 version = "1.0.0"
 
@@ -59,9 +56,6 @@ version = "0.2.1"
 
 [dependencies.ttf-parser]
 version = "0.25.1"
-
-[dependencies.unicode-bidi]
-version = "0.3"
 
 [dependencies.unicode-linebreak]
 version = "0.1.5"

@@ -129,7 +129,7 @@ async fn handle(AxumState(server): AxumState<Arc<Server>>, request: Request<Body
     }
     if parts.method == Method::GET {
         if parts.uri.path() == "/sse" {
-            let (sender, receiver) = mpsc::channel::<Bytes>(32);
+            let (sender, mut receiver) = mpsc::channel::<Bytes>(32);
             let endpoint = if server.bad_endpoint {
                 "http://invalid.example/messages"
             } else {
@@ -141,8 +141,8 @@ async fn handle(AxumState(server): AxumState<Arc<Server>>, request: Request<Body
                 )))
                 .unwrap();
             *server.events.lock().unwrap() = Some(sender);
-            let stream =
-                tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
+            let stream = futures_util::stream::poll_fn(move |cx| receiver.poll_recv(cx))
+                .map(Ok::<_, Infallible>);
             return (
                 [("content-type", "text/event-stream")],
                 Body::from_stream(stream),

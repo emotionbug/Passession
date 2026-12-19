@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 
 fn options(args: &[String]) -> Result<BTreeMap<String, String>> {
     let (pairs, remainder) = args.as_chunks::<2>();
-    ensure!(remainder.is_empty(), "Probe options require --name value pairs");
+    ensure!(
+        remainder.is_empty(),
+        "Probe options require --name value pairs"
+    );
     let mut options = BTreeMap::new();
     for [flag, value] in pairs {
         ensure!(
@@ -29,7 +32,9 @@ fn options(args: &[String]) -> Result<BTreeMap<String, String>> {
         );
         ensure!(!value.is_empty(), "Empty probe option {flag}");
         ensure!(
-            options.insert(flag[2..].to_owned(), value.clone()).is_none(),
+            options
+                .insert(flag[2..].to_owned(), value.clone())
+                .is_none(),
             "Duplicate probe option {flag}"
         );
     }
@@ -111,7 +116,7 @@ pub(super) async fn run(
     let key = setting("daemon-public-key-b64", "PSESS_DAEMON_PUBLIC_KEY_B64")
         .context("Provide --daemon-public-key-b64 or PSESS_DAEMON_PUBLIC_KEY_B64")?;
     let endpoint = setting("relay-endpoint", "PSESS_RELAY_ENDPOINT")
-        .unwrap_or_else(|| "relay.paseo.sh:443".into());
+        .unwrap_or_else(|| psess_protocol::routing::DEFAULT_RELAY_ENDPOINT.into());
     let timeout = Duration::from_millis(number(
         &args,
         "timeout-ms",

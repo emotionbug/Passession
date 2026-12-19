@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-const RELAY_ENDPOINT: &str = "relay.paseo.sh:443";
+use psess_protocol::routing::DEFAULT_RELAY_ENDPOINT;
+
 const APP_BASE_URL: &str = "https://app.paseo.sh";
 
 fn ev<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -162,7 +163,7 @@ pub fn resolve_with_options(
         "PSESS_RELAY_ENDPOINT",
         persisted,
         "/daemon/relay/endpoint",
-        json!(RELAY_ENDPOINT),
+        json!(DEFAULT_RELAY_ENDPOINT),
     );
     let public_endpoint = pick(
         env,
@@ -180,7 +181,7 @@ pub fn resolve_with_options(
                 .pointer("/daemon/relay/useTls")
                 .and_then(Value::as_bool)
         })
-        .unwrap_or(endpoint.as_str() == Some(RELAY_ENDPOINT));
+        .unwrap_or(endpoint.as_str() == Some(DEFAULT_RELAY_ENDPOINT));
     let public_tls = ev(env, "PSESS_RELAY_PUBLIC_USE_TLS")
         .map(|v| boolean(Some(v)).unwrap_or(false))
         .or_else(|| {

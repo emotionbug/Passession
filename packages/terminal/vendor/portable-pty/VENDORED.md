@@ -5,8 +5,14 @@ SHA-256 `b4a596a2b3d2752d94f51fac2d4a96737b8705dddd311a32b9af47211f08671e`
 (upstream `wezterm/wezterm` commit `f8921727a11b9f8b073e8c24821d72fd41283500`,
 path `pty`). 0.9.0 is the latest published release. The root workspace patches
 this crate and excludes the vendor directory. The archive's Cargo.lock,
-.cargo_vcs_info.json and .cargo-ok are omitted. `src/`, `examples/`,
+.cargo_vcs_info.json and .cargo-ok are omitted. `examples/`,
 `LICENSE.md` and `Cargo.toml.orig` are unchanged; the manifest declares MIT.
+
+## Windows dependencies
+
+`src/win/psuedocon.rs` initializes the ConPTY function table with
+`std::sync::LazyLock`. The normalized manifest omits the direct `lazy_static`
+dependency and the unused Windows `bitflags` dependency.
 
 ## Shared nix and winreg
 

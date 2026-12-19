@@ -1,7 +1,7 @@
 use super::storage;
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use psess_protocol::crypto::KeyPair;
+use psess_protocol::{crypto::KeyPair, routing::DEFAULT_RELAY_ENDPOINT};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -97,13 +97,13 @@ pub(super) fn pairing_offer(identity: &Value, config: &Value, include_qr: bool) 
     // (hosted relay only) carries over to the public endpoint unless overridden.
     let relay_endpoint = config["relayEndpoint"]
         .as_str()
-        .unwrap_or("relay.paseo.sh:443");
+        .unwrap_or(DEFAULT_RELAY_ENDPOINT);
     let endpoint = config["relayPublicEndpoint"]
         .as_str()
         .unwrap_or(relay_endpoint);
     let relay_use_tls = config["relayUseTls"]
         .as_bool()
-        .unwrap_or(relay_endpoint == "relay.paseo.sh:443");
+        .unwrap_or(relay_endpoint == DEFAULT_RELAY_ENDPOINT);
     let use_tls = config["relayPublicUseTls"]
         .as_bool()
         .unwrap_or(relay_use_tls);

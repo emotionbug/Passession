@@ -330,7 +330,7 @@ impl Clipboard {
             let result = (|| {
                 let ptr = GlobalLock(memory).cast::<u16>();
                 if ptr.is_null() {
-                    return Err(Error::from_win32());
+                    return Err(Error::from_thread());
                 }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                 let _ = GlobalUnlock(memory);

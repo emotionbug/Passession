@@ -97,7 +97,7 @@ version = "0.4.0"
 version = "1.0.0"
 
 [target."cfg(windows)".dependencies.windows]
-version = "0.61"
+version = "0.62"
 features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -143,10 +143,7 @@ features = [
 ]
 
 [target."cfg(windows)".dependencies.windows-core]
-version = "0.61"
-
-[target."cfg(windows)".dependencies.windows-future]
-version = "0.2"
+version = "0.62"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.makepad-wasm-bridge]
 version = "1.0.0"

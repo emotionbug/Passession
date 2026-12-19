@@ -3,25 +3,23 @@
 //! `<details>` blocks) becomes Markdown before rendering, so no content is
 //! dropped and code keeps its original spelling.
 
-use fancy_regex::Regex as FancyRegex;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
 const ATTRIBUTE: &str = r#"\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?"#;
 
-static HTML: LazyLock<FancyRegex> = LazyLock::new(|| {
-    let tag =
-        format!(r"<(?:[A-Za-z][A-Za-z0-9-]*(?:{ATTRIBUTE})*\s*/?|/[A-Za-z][A-Za-z0-9-]*\s*)>");
-    FancyRegex::new(&format!(
-        r"(?i)(?<!\\)(?:<!--[\s\S]*?-->|<code\b[^>]*>[\s\S]*?</code\s*>|<summary\b[^>]*>[\s\S]*?</summary\s*>|{tag})"
+static TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)^<(?:[A-Za-z][A-Za-z0-9-]*(?:{ATTRIBUTE})*\s*/?|/[A-Za-z][A-Za-z0-9-]*\s*)>"
     ))
-    .expect("html pattern")
+    .unwrap()
 });
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^<!--(?:(.*?)-->)?").unwrap());
 static SUMMARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^<summary\b[^>]*>([\s\S]*?)</summary\s*>$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?is)^<summary\b(?:[^>]*>(.*?)</summary\s*>)?").unwrap());
 static CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^<code\b[^>]*>([\s\S]*?)</code\s*>$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?is)^<code\b(?:[^>]*>(.*?)</code\s*>)?").unwrap());
 static TAG_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?([\w-]+)").unwrap());
 static BLANK_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n").unwrap());
 static NEXT_CLOSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*</([\w-]+)").unwrap());
@@ -64,6 +62,22 @@ fn emphasis(name: &str) -> Option<&'static str> {
     }
 }
 
+// Each pattern matches its opener even if the closing delimiter is missing.
+// In that case no later opener of this kind can close either. Stop searching
+// for the pair, but still let the ordinary tag grammar handle the opener.
+fn paired_bodies<'a>(pattern: &'static Regex) -> impl FnMut(&'a str) -> Option<(usize, &'a str)> {
+    let mut captures = Some(pattern.capture_locations());
+    move |text| {
+        let slots = captures.as_mut()?;
+        let matched = pattern.captures_read(slots, text)?;
+        let Some((start, end)) = slots.get(1) else {
+            captures = None;
+            return None;
+        };
+        Some((matched.end(), &text[start..end]))
+    }
+}
+
 pub fn normalize_markdown_html(source: &str) -> String {
     if !source.contains('<') {
         return source.to_owned();
@@ -73,32 +87,52 @@ pub fn normalize_markdown_html(source: &str) -> String {
     let mut links: Vec<Option<String>> = Vec::new();
     let mut previous_tag: Option<(String, usize)> = None;
     let mut result = String::with_capacity(source.len());
+    let mut comment = paired_bodies(&COMMENT);
+    let mut code = paired_bodies(&CODE);
+    let mut summary = paired_bodies(&SUMMARY);
     let mut cursor = 0;
-    for found in HTML.find_iter(source).filter_map(Result::ok) {
-        if found.start() < cursor {
-            continue;
-        }
-        // Both streams advance in source order. Even nested protected
-        // ranges are visited at most once across all HTML tags.
-        while ranges.peek().is_some_and(|&(_, end)| end <= found.start()) {
+    let mut scan = 0;
+    while let Some(next) = source[scan..].find('<') {
+        let start = scan + next;
+        // Skip protected and escaped openers before looking for a close:
+        // a literal `<code>` in a backtick span must not swallow later HTML.
+        while ranges.peek().is_some_and(|&(_, end)| end <= start) {
             ranges.next();
         }
-        if ranges
-            .peek()
-            .is_some_and(|&(start, _)| start <= found.start())
+        if let Some(&(from, end)) = ranges.peek()
+            && from <= start
         {
+            scan = end;
             continue;
         }
-        result.push_str(&source[cursor..found.start()]);
-        let converted = convert(
-            source,
-            found.as_str(),
-            found.start(),
-            &mut links,
-            &mut previous_tag,
-        );
+        scan = start + 1;
+        if source[..start].ends_with('\\') {
+            continue;
+        }
+        let rest = &source[start..];
+        let (len, converted) = if let Some((len, _)) = comment(rest) {
+            (len, String::new())
+        } else if let Some((len, body)) = code(rest) {
+            (len, inline_code(&decode_entities(body)))
+        } else if let Some((len, body)) = summary(rest) {
+            let title = normalize_markdown_html(body);
+            let inline = BLANK_SPLIT
+                .split(title.trim())
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (len, format!("**{inline}**\n\n"))
+        } else if let Some(tag) = TAG.find(rest) {
+            let converted = convert(source, tag.as_str(), start, &mut links, &mut previous_tag);
+            (tag.end(), converted)
+        } else {
+            continue;
+        };
+        result.push_str(&source[cursor..start]);
         result.push_str(&converted);
-        cursor = found.end();
+        cursor = start + len;
+        scan = cursor;
     }
     result.push_str(&source[cursor..]);
     result
@@ -111,22 +145,6 @@ fn convert(
     links: &mut Vec<Option<String>>,
     previous_tag: &mut Option<(String, usize)>,
 ) -> String {
-    if raw.starts_with("<!--") {
-        return String::new();
-    }
-    if let Some(summary) = SUMMARY.captures(raw) {
-        let title = normalize_markdown_html(&summary[1]);
-        let inline = BLANK_SPLIT
-            .split(title.trim())
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return format!("**{inline}**\n\n");
-    }
-    if let Some(code) = CODE.captures(raw) {
-        return inline_code(&decode_entities(&code[1]));
-    }
     let closing = raw.starts_with("</");
     let name = TAG_NAME
         .captures(raw)
@@ -467,6 +485,43 @@ fn named_entity(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_and_protected_openers_do_not_claim_later_tags() {
+        assert_eq!(
+            normalize_markdown_html(r"\<b>한글\</b> `<code>` <i>ok</i> <CODE>a &lt; b</CODE>"),
+            r"\<b>한글\</b> `<code>` *ok* `a < b`"
+        );
+        assert_eq!(
+            normalize_markdown_html(r"\<!-- <b>not hidden</b> --> <!-- <i>hidden</i> -->done"),
+            r"\<!-- **not hidden** --> done"
+        );
+    }
+
+    #[test]
+    fn paired_tags_precede_ordinary_tags_and_stop_at_the_first_close() {
+        assert_eq!(
+            normalize_markdown_html(
+                "<SuMmArY open><i>one</i>\n\ntwo</summary >after <code>`</code><code>x</code>"
+            ),
+            "***one* two**\n\nafter `` ` ```x`"
+        );
+        assert_eq!(
+            normalize_markdown_html(r#"<a href="a>b" title='한글'>go</a>"#),
+            "[go](<a%3Eb>)"
+        );
+    }
+
+    #[test]
+    fn unterminated_pairs_leave_later_markup_visible() {
+        let source = format!("{}<b>end</b>", "<code>".repeat(8192));
+        assert_eq!(normalize_markdown_html(&source), "**end**");
+        let comments = "<!--".repeat(8192);
+        assert_eq!(
+            normalize_markdown_html(&format!("{comments}<i>end</i>")),
+            format!("{comments}*end*")
+        );
+    }
 
     #[test]
     fn mixed_html_skips_only_commonmark_protected_ranges() {

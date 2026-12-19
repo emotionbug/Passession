@@ -6,7 +6,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tokio::fs;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
 pub(super) fn reserved_path(path: &str) -> bool {
@@ -173,7 +172,7 @@ async fn open_asset(
 /// Decodes a gzip-only asset for a client that refuses gzip. A corrupt file ends the body
 /// with an error, so the transfer fails instead of delivering a truncated asset.
 fn gunzip(file: std::fs::File) -> Body {
-    let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
     tokio::task::spawn_blocking(move || {
         let mut decoder = flate2::read::GzDecoder::new(file);
         loop {
@@ -192,5 +191,7 @@ fn gunzip(file: std::fs::File) -> Body {
             }
         }
     });
-    Body::from_stream(ReceiverStream::new(receiver))
+    Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        receiver.poll_recv(cx)
+    }))
 }

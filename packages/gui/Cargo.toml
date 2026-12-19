@@ -31,7 +31,6 @@ psess-terminal = { path = "../terminal" }
 anyhow = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-fancy-regex = "0.20"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 indexmap = "2"

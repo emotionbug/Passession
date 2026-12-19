@@ -12,7 +12,6 @@ include = ["src/**/*.rs", "Cargo.toml"]
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.23"
-bytes = "1"
 psess-client = { version = "0.13.1", path = "../client" }
 psess-protocol = { version = "0.13.1", path = "../protocol" }
 node-semver = "2.2"

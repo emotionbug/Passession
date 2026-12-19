@@ -13,13 +13,12 @@ chrono = { version = "0.4", features = ["serde"] }
 ctrlc = { version = "3", features = ["termination"] }
 dirs = "7"
 flate2 = "1"
-futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.4"
 hex = "0.4"
 psess-client = { path = "../packages/client" }
 psess-protocol = { path = "../packages/protocol" }
-rand = "0.10"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

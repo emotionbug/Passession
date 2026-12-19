@@ -1,4 +1,4 @@
-//! Opaque WebSocket relay, wire-compatible with the v1/v2 Cloudflare adapter.
+//! Opaque WebSocket relay for the v1 and v2 wire protocols.
 //!
 //! `/ws?serverId=...&role=server|client&v=1|2&connectionId=...` is a routing
 //! interface, not authentication. Daemon identity and owner admission remain at
@@ -575,7 +575,10 @@ async fn upgrade(
     } else {
         let id = params.connection.trim();
         if params.role == Role::Client && id.is_empty() {
-            format!("conn_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
+            let Ok(random) = getrandom::u64() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            format!("conn_{random:016x}")
         } else {
             id.to_owned()
         }

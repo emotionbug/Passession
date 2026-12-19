@@ -10,7 +10,6 @@ members = [
     "packages/terminal",
     "xtask",
     "plugin-examples/workspace-inspector",
-    "packages/relay-cloudflare",
     "packages/gui-core",
     "packages/gui-platform",
     "packages/gui",

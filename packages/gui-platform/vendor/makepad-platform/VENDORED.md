@@ -862,14 +862,14 @@ These patches only remove compiler warnings; they change no behavior.
   reasoned `#[allow(dead_code)]`, since only its `_start_colocation_*`
   placeholders reference it.
 
-## windows 0.61
+## windows 0.62
 
-`Cargo.toml` and `Cargo.toml.orig` move `windows` and `windows-core` from 0.56 to
-the 0.61 the GUI already uses, drop the `implement` feature and the direct
-`windows-targets` 0.48 dependency, and add `windows-future` 0.2. The lockfile no
-longer carries a second `windows` generation.
+`windows` and `windows-core` share the native client's 0.62 bindings. Unlike
+0.61, the default `std` feature enables `windows-future/std`, needed for WinRT
+HTTP and MIDI awaits. The separate `implement` feature and direct
+`windows-targets` 0.48 dependency are no longer needed.
 
-The `os/windows/*.rs` changes follow the 0.61 API: COM `*_Impl` traits are
+The `os/windows/*.rs` changes follow the newer API: COM `*_Impl` traits are
 implemented on the generated `*_Impl` types, interface parameters arrive as
 `Ref<'_, T>`, optional handles are `Option` (`Some(hwnd)`, `None` for a null
 window), `BOOL` comes from `windows::core`, `PROPERTYKEY` from
@@ -883,7 +883,8 @@ Three changes are not mechanical:
 - `win32_window.rs` maps a failed `CreateWindowExW`, now a `Result`, to the
   null `HWND` 0.56 returned on failure.
 
-`winrt_midi.rs` stores the WinRT event token as the `i64` 0.61 returns.
+`winrt_midi.rs` stores the WinRT event token as an `i64`. Clipboard writes
+use `Error::from_thread()` to capture a failed `GlobalLock` before cleanup.
 
 ## CPU-backed texture uploads
 
@@ -955,6 +956,9 @@ partial presentation; explicit depth targets still bind a depth view.
 `damage.rs` compares the ordered render tree with the last successful present,
 including old/new bounds, draw-list transform/clip/shift, rebuild and retained
 instance/uniform revisions, texture/geometry content, and broad invalidations.
+A retained scene indexes which lists read each texture or geometry slot. Each
+presenter consumes writes since its own last successful frame. If that interval
+falls outside the bounded write history, it validates the retained headers instead.
 Resource uploads cannot accidentally acknowledge visual damage. Clip-bounded
 vertex paths opt in by source, and unsupported transforms, changed unknown
 lists, time-varying or external pixels, and unclassified repaint requests fall

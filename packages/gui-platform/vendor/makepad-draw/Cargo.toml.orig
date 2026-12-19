@@ -15,10 +15,8 @@ makepad-vector = { path = "./vector", version = "1.0.0" }
 makepad-html ={ path = "../libs/html", version = "1.0.0" }
 
 rustybuzz = "0.20"
-unicode-bidi = "0.3"
 ab_glyph_rasterizer = "0.1.8"
 sdfer = "0.2.1"
-fxhash = "0.2.1"
 unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.11.0"
 png = "0.18"

@@ -3,9 +3,6 @@
 # Run ONE machine: routing state is process-local. Before an existing-app
 # cutover, verify its machine count and scale to one in the approved operation.
 # Do not enable autoscaling or multiple regions without shared routing storage.
-# The Cloudflare Rust/WASM adapter forwards relay.paseo.sh to this app.
-# Build it with cargo xtask relay-cloudflare build; upload only with explicit
-# approval using cargo xtask relay-cloudflare deploy --confirm-upload.
 # Keep the existing custom domain, TLS and DNS unchanged.
 app = "paseo-relay-next"
 primary_region = "iad"

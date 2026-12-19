@@ -701,42 +701,71 @@ const LOCATION: &str = r"(?:(?:/|~/)?[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)+|(?
 static LOCATION_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{LOCATION}$")).unwrap());
 
-/// source.ts FILE_PATTERN: http(s) URLs and file paths (with an optional
-/// `:line[:col][-line[:col]]` suffix) that stand alone in prose.
-pub static ASSISTANT_LINKIFY_PATTERN: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-    let path_character = r"[a-zA-Z0-9\x{80}-\x{FFFF}_@.%+-]";
-    let path_letter = r"[a-zA-Z]";
-    let path_segment = format!(r"{path_character}*[a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+-]");
-    let position =
-        r":[0-9]+(?::[0-9]+)?(?:[-–][0-9]+(?::[0-9]+)?)?(?:,[0-9]{1,7}(?:[-–][0-9]{1,7})?)*";
-    let extensions = ASSISTANT_FILE_EXTENSIONS
-        .iter()
-        .map(|e| {
-            e.chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() {
-                        format!("[{c}{}]", c.to_ascii_uppercase())
-                    } else {
-                        c.to_string()
-                    }
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("|");
-    let path_prefix = r"(?:[A-Za-z]:[\\/]|\.{0,2}/|~/)";
-    let has_path_letter = format!(r"(?={path_character}*(?:[\\/]{path_character}*)*{path_letter})");
-    let separated_path = format!(r"{path_segment}(?:[\\/]{path_segment})+");
-    let file_name = format!(r"{path_segment}\.(?:{extensions})");
-    let prose_path = format!(
-        r"(?:{path_prefix}{has_path_letter}{separated_path}|{has_path_letter}(?:{path_segment}(?:[\\/]{path_segment})*[\\/]{file_name}|{path_segment}(?:[\\/]{path_segment}){{2,}}|{separated_path}(?=:)))"
+const POSITION: &str =
+    r":[0-9]+(?::[0-9]+)?(?:[-–][0-9]+(?::[0-9]+)?)?(?:,[0-9]{1,7}(?:[-–][0-9]{1,7})?)*";
+// Include the delimiter in the match so a malformed suffix can still leave
+// a valid shorter match, e.g. the comma in `main.rs:1,2nd` is punctuation.
+const FILE_END: &str =
+    r"(?:$|[^a-zA-Z0-9\x{80}-\x{FFFF}_@.%+:/\\-]|\.(?:$|[^a-zA-Z0-9\x{80}-\x{FFFF}_@.%+-]))";
+
+static BARE_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{}", web_links::PATTERN)).unwrap());
+static LOCATED_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{LOCATION}{POSITION}{FILE_END}")).unwrap());
+static PROSE_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    let segment = r"[a-zA-Z0-9\x{80}-\x{FFFF}_@.%+-]*[a-zA-Z0-9\x{80}-\x{FFFF}_@%+-]";
+    let prefix = r"(?:[A-Za-z]:[\\/]|\.{0,2}/|~/)";
+    let separated = format!(r"{segment}(?:[\\/]{segment})+");
+    let extensions = ASSISTANT_FILE_EXTENSIONS.join("|");
+    let file = format!(r"{segment}\.(?i-u:{extensions})");
+    let prose = format!(
+        r"{prefix}{separated}|{segment}(?:[\\/]{segment})*[\\/]{file}|{segment}(?:[\\/]{segment}){{2,}}|{file}"
     );
-    let pattern = format!(
-        r"(?:{}|(?<![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@.%+~:/\\-])(?!(?i:www\.))(?:(?:{prose_path}|{file_name})(?:{position})?|{LOCATION}{position})(?![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+:/\\-]|\.{path_character}))",
-        web_links::PATTERN
-    );
-    fancy_regex::Regex::new(&pattern).expect("linkify pattern")
+    Regex::new(&format!(
+        r"^(?:(?:{prose})(?:{POSITION})?|(?:{separated}|{LOCATION}){POSITION}){FILE_END}"
+    ))
+    .unwrap()
 });
+
+fn segment_end(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '\u{80}'..='\u{ffff}' | '_' | '@' | '%' | '+' | '-')
+}
+
+fn path_character(c: char) -> bool {
+    segment_end(c) || matches!(c, '.' | '/' | '\\')
+}
+
+fn file_boundary(c: char) -> bool {
+    !path_character(c) && !matches!(c, '~' | ':')
+}
+
+fn prose_file_len(text: &str) -> Option<usize> {
+    if text
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("www."))
+    {
+        return None;
+    }
+    // A drive letter doesn't count. Only the narrower OMP location
+    // grammar admits paths with no ASCII letters, such as `1/2:3`.
+    let path = if let Some(drive) = DRIVE_ABSOLUTE.find(text) {
+        &text[drive.end()..]
+    } else {
+        text.strip_prefix("~/").unwrap_or(text)
+    };
+    let has_letter = path
+        .chars()
+        .take_while(|&c| path_character(c))
+        .any(|c| c.is_ascii_alphabetic());
+    let pattern = if has_letter {
+        &PROSE_FILE
+    } else {
+        &LOCATED_FILE
+    };
+    let matched = pattern.find(text)?.as_str();
+    // Neither a path segment nor a line number can end in a delimiter.
+    Some(matched.trim_end_matches(|c| !segment_end(c)).len())
+}
 
 static INLINE_CODE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^https?://[^\s<>]+$").unwrap());
@@ -754,17 +783,37 @@ pub fn is_inline_code_file_link(code: &str, workspace_root: Option<&str>) -> boo
 
 /// Every linkified range of `text` (byte offsets).
 pub fn linkify_ranges(text: &str) -> Vec<(usize, usize)> {
-    ASSISTANT_LINKIFY_PATTERN
-        .find_iter(text)
-        .filter_map(Result::ok)
-        .filter_map(|m| {
-            if m.as_str().contains("://") {
-                web_links::bare_range(text, m.start(), m.end())
-            } else {
-                Some((m.start(), m.end()))
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    let mut can_start_file = true;
+    while let Some(c) = text[cursor..].chars().next() {
+        let rest = &text[cursor..];
+        // Web links can start inside a rejected path. Consume the full
+        // candidate even when bare_range rejects it or trims punctuation.
+        if matches!(c, 'h' | 'H')
+            && let Some(url) = BARE_URL.find(rest)
+        {
+            let end = cursor + url.end();
+            if let Some(range) = web_links::bare_range(text, cursor, end) {
+                ranges.push(range);
             }
-        })
-        .collect()
+            can_start_file = url.as_str().ends_with(file_boundary);
+            cursor = end;
+            continue;
+        }
+        let boundary = file_boundary(c);
+        if can_start_file
+            && !boundary
+            && let Some(len) = prose_file_len(rest)
+        {
+            ranges.push((cursor, cursor + len));
+            cursor += len;
+        } else {
+            cursor += c.len_utf8();
+        }
+        can_start_file = boundary;
+    }
+    ranges
 }
 
 // ---- Resolution (resolver.ts) ----
@@ -915,4 +964,60 @@ pub fn link_tooltip(href: &str, cwd: Option<&str>) -> Option<String> {
         }
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(text: &str) -> Vec<&str> {
+        linkify_ranges(text)
+            .into_iter()
+            .map(|(start, end)| &text[start..end])
+            .collect()
+    }
+
+    #[test]
+    fn web_links_take_precedence_and_keep_balanced_punctuation() {
+        let text = "WWW.site.rs/a/b xhttps://site.dev/a/b (HTTPS://site.dev/a_(b)). \
+                    x@http://host/src/main.rs, ok.rs!";
+        assert_eq!(
+            tokens(text),
+            ["HTTPS://site.dev/a_(b)", "http://host/src/main.rs", "ok.rs"]
+        );
+    }
+
+    #[test]
+    fn prose_boundaries_distinguish_paths_locations_and_sentence_dots() {
+        assert_eq!(
+            tokens(
+                r"한글/파일.RS. C:\src\lib.ts:1:2–4:5,7 ../x/y ~/a/b 1/2/3 1/2:3 src/BUILD:4 file.abc:5,2nd"
+            ),
+            [
+                "한글/파일.RS",
+                r"C:\src\lib.ts:1:2–4:5,7",
+                "../x/y",
+                "~/a/b",
+                "1/2:3",
+                "src/BUILD:4",
+                "file.abc:5"
+            ]
+        );
+        assert_eq!(
+            tokens(
+                r"\foo.rs :a.rs foo.rs.. a.rs.bak foo.rs:1x C:\1\2 한글/파일/문서 [a.rs][b.TsX]"
+            ),
+            ["a.rs", "b.TsX"]
+        );
+    }
+
+    #[test]
+    fn malformed_paths_do_not_hide_later_links() {
+        let text = format!(
+            "{}invalid: {}x good.rs",
+            "dir/".repeat(8192),
+            "a.".repeat(8192)
+        );
+        assert_eq!(tokens(&text), ["good.rs"]);
+    }
 }

@@ -280,7 +280,10 @@ pub(crate) fn sign_mac(bundle: &Path, stage: &Path, image: MacImage) -> Result<(
             );
             let cert = temporary.path().join("certificate.p12");
             certificate(&source, &cert)?;
-            let password = hex::encode(rand::random::<[u8; 24]>());
+            let mut random = [0; 24];
+            getrandom::fill(&mut random)
+                .map_err(|e| anyhow::anyhow!("Generating keychain password: {e}"))?;
+            let password = hex::encode(random);
             // Even a failed creation may have created a keychain; always attempt cleanup.
             created = true;
             execute(
