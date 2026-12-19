@@ -1,6 +1,9 @@
 //! Bounded discovery handoff shared by UI and background text layout.
 use super::font_family::FontFamilyId;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex, Weak},
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MissingGlyph {
@@ -22,36 +25,85 @@ struct Pending {
 pub struct FallbackRequests {
     families: Vec<FontFamilyId>,
     pending: Mutex<Pending>,
+    drain_epoch: AtomicUsize,
+}
+
+// A shape can be shared by different family IDs with identical font lists.
+// A weak handle identifies a discovery epoch without keeping its bitmap alive.
+#[derive(Clone, Debug)]
+pub(super) struct Discovery {
+    family: FontFamilyId,
+    requests: Weak<FallbackRequests>,
+    retry_after: Option<usize>,
+}
+
+impl Discovery {
+    pub(super) fn current(&self, family: FontFamilyId, requests: &Arc<FallbackRequests>) -> bool {
+        self.family == family && self.requests.as_ptr() == Arc::as_ptr(requests)
+            && self.retry_after.is_none_or(|epoch| epoch == requests.drain_epoch.load(Ordering::Acquire))
+    }
 }
 
 impl FallbackRequests {
     pub fn new(families: Vec<FontFamilyId>) -> Self {
         let seen = vec![Vec::new(); families.len()];
-        Self { families, pending: Mutex::new(Pending { seen, ..Pending::default() }) }
+        Self {
+            families, pending: Mutex::new(Pending { seen, ..Pending::default() }),
+            drain_epoch: AtomicUsize::new(0),
+        }
     }
 
     pub fn request(&self, missing: MissingGlyph) {
-        let Some(family) = self.families.iter().position(|family| *family == missing.family) else { return };
-        if missing.character.is_control() { return; }
+        self.enqueue(missing.family, &[missing.character]);
+    }
+
+    pub(super) fn discover(
+        self: &Arc<Self>, family: FontFamilyId, characters: impl Iterator<Item = char>,
+    ) -> Discovery {
+        let mut discovery = Discovery { family, requests: Arc::downgrade(self), retry_after: None };
+        // Don't hold the shared lock while segmenting an arbitrary grapheme.
+        let mut batch = ['\0'; 128];
+        let mut count = 0;
+        for character in characters {
+            if count > 0 && batch[count - 1] == character { continue; }
+            batch[count] = character;
+            count += 1;
+            if count == batch.len() {
+                discovery.retry_after = self.enqueue(family, &batch);
+                if discovery.retry_after.is_some() { return discovery; }
+                count = 0;
+            }
+        }
+        if count != 0 { discovery.retry_after = self.enqueue(family, &batch[..count]); }
+        discovery
+    }
+
+    fn enqueue(&self, id: FontFamilyId, characters: &[char]) -> Option<usize> {
+        let family = self.families.iter().position(|family| *family == id)?;
         let mut pending = self.pending.lock().unwrap();
-        let codepoint = missing.character as usize;
-        let (word, mask) = (codepoint / 64, 1u64 << (codepoint % 64));
-        if pending.seen[family].is_empty() {
-            pending.seen[family].resize(0x110000 / 64, 0);
+        let was_empty = pending.queue.is_empty();
+        let mut retry_after = None;
+        for &character in characters {
+            if character.is_control() { continue; }
+            let codepoint = character as usize;
+            let (word, mask) = (codepoint / 64, 1u64 << (codepoint % 64));
+            if pending.seen[family].is_empty() {
+                pending.seen[family].resize(0x110000 / 64, 0);
+            }
+            if pending.seen[family][word] & mask != 0 { continue; }
+            if pending.queue.len() == 4096 {
+                pending.overflow = true;
+                retry_after = Some(self.drain_epoch.load(Ordering::Relaxed));
+                break;
+            }
+            pending.seen[family][word] |= mask;
+            pending.queue.push_back(MissingGlyph { family: id, character });
         }
-        if pending.seen[family][word] & mask != 0 { return; }
-        if pending.queue.len() == 4096 {
-            pending.overflow = true;
-            return;
-        }
-        pending.seen[family][word] |= mask;
-        pending.queue.push_back(missing);
-        // Worker completion drains the next batch. A full or already
-        // scheduled queue needs no further posts, even on a page of misses.
-        if pending.queue.len() == 1 {
+        if was_empty && !pending.queue.is_empty() {
             drop(pending);
             makepad_platform::SignalToUI::set_ui_signal();
         }
+        retry_after
     }
 
     /// At most 128 OS probes per worker batch. Overflow requires a fresh layout
@@ -62,6 +114,7 @@ impl FallbackRequests {
         let count = pending.queue.len().min(128);
         let requests = pending.queue.drain(..count).collect();
         let overflow = std::mem::take(&mut pending.overflow);
+        if overflow { self.drain_epoch.fetch_add(1, Ordering::Release); }
         (requests, overflow)
     }
 }
@@ -83,6 +136,22 @@ mod tests {
         let refreshed = FallbackRequests::new(vec![family]);
         refreshed.request(missing);
         assert_eq!(refreshed.drain().0, vec![missing]);
+    }
+
+    #[test]
+    fn cached_discovery_retries_only_an_overflow_after_space_opens() {
+        let family = FontFamilyId::from(1);
+        let other = FontFamilyId::from(2);
+        let requests = Arc::new(FallbackRequests::new(vec![family, other]));
+        let covered = requests.discover(family, (0x4000..0x5000).map(|n| char::from_u32(n).unwrap()));
+        let omitted = requests.discover(family, "𐐀".chars());
+        assert!(omitted.current(family, &requests));
+        assert!(!covered.current(other, &requests));
+        assert!(requests.drain().1);
+        assert!(covered.current(family, &requests));
+        assert!(!omitted.current(family, &requests));
+        requests.discover(family, "𐐀".chars());
+        assert_eq!(requests.pending.lock().unwrap().queue.back().unwrap().character, '𐐀');
     }
 
     #[test]

@@ -179,6 +179,16 @@ pixel buffers at the end of draw. Neither measures process memory or GPU
 allocations. `split_repairs` counts frames with two repair rectangles and
 `repair_pixels_saved` counts pixels excluded from their bounding box. With
 the pixel oracle on, submission totals include the reference render too.
+`instance_upload_bytes` measures transfers; `instance_cpu_peak_bytes` and
+`instance_gpu_peak_bytes` sample reserved instance capacity, not driver memory.
+`idle_pool_peak_bytes` includes inactive draw items. `damage_projected` and
+`damage_staged_bytes` distinguish bounds work from staged input copies;
+`checked_lists` and `reused_lists` report validation and subtree reuse.
+`synthetic_hover` counts stationary pointer refreshes. `editor_shaped_rows`
+and `editor_reused_rows` cover editing. `layout_quanta`, `layout_cancelled`,
+`layout_wait_us` and `layout_cancelled_us` report asynchronous layout slices,
+cancellations, cumulative queue delay and discarded processing time.
+`surface_sync_waits` and `surface_sync_wait_ms` cover synchronous Metal waits.
 `core_queue_peak` and `core_queue_oldest_ms` are the highest pending event count
 and oldest-event age sampled before a core drain during the interval.
 Without the opt-in, no reporter starts and the hooks do not sample clocks or

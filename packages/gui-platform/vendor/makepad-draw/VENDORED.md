@@ -68,6 +68,10 @@ the same widths; trailing tabs hang like other breakable whitespace.
 `psess_linebreak_tests` covers tab stops with cursor/selection geometry, the
 zero-width controls and wrapping.
 
+`Cx2d` recycles bounded turtle and layout scratch space per context.
+Retained transforms skip known unchanged descendants; reparenting and missed
+draw-list mutations require traversal again.
+
 ## Retained asynchronous layout
 
 `text::AsyncLayout` runs the existing exact layouter with an independent CPU font
@@ -95,11 +99,12 @@ worker. The application owns the UI continuation: an initial signal followed by
 one-shot 60 Hz timers while work remains, independent of drawing or the lifetime
 of the original row/window. Atlas preparation does not drive retirement.
 
-Without threads (the `wasm32` web build) `Service` keeps the same worker
-layouter on the UI thread: `AsyncLayout::poll` runs the oldest queued job before
-reading its mailbox and releases retired transfers, so a request followed by a
-poll completes in that call. Jobs still queued request another UI pass with the
-same signal a worker completion sends.
+Native workers and the single-threaded web build share cooperative layout
+slices. Up to four active layouts alternate with pending work. Replacements
+can interrupt obsolete shaping; continuous growth cannot starve a captured
+revision. Withdrawal, geometry and font changes still preempt it. On the web
+a poll advances bounded work and requests continuation instead of requiring
+a whole document to finish in one UI pass.
 
 Editor revisions reuse completed soft-wrapped rows before the edit, including
 continuations inside long words. Alignment and hit testing use the painted row
@@ -171,6 +176,7 @@ variations. Collection faces (`index` > 0) were already supported.
 UI and asynchronous font families share `FallbackRequests` through the font
 catalog. Missing shaped glyphs enqueue their source grapheme's Unicode scalars;
 the application resolves installed faces off-thread and extends the family.
+Shape-cache hits reuse discovery for the same family and request epoch.
 Queue overflow leaves omitted scalars eligible for a later layout. Per-family
 Unicode bitmaps prevent repeated negative lookups from cycling indefinitely.
 A fresh queue on appearance changes permits previously unavailable glyphs.

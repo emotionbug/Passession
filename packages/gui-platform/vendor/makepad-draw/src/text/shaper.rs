@@ -1,12 +1,14 @@
 use {
     super::{
+        async_layout::{immediate, Budget},
         cache::{vec_bytes, TextCache, RC_HEADER_BYTES},
         font::{Font, GlyphId},
         slice::SliceExt,
         substr::Substr,
     },
-    rustybuzz::{Direction, Language, Script, ShapePlan, UnicodeBuffer},
+    rustybuzz::{Direction, GlyphBuffer, Language, Script, ShapePlan, UnicodeBuffer},
     std::{
+        cell::RefCell,
         collections::VecDeque,
         fmt, mem,
         rc::{Rc, Weak},
@@ -54,20 +56,51 @@ impl Shaper {
     }
 
     pub fn get_or_shape(&mut self, params: ShapeParams) -> Rc<ShapedText> {
-        self.shape_run((params, 0))
+        self.shape_run((params, 0), None)
+    }
+
+    // Giant unwrapped lines still require one authoritative OpenType call.
+    // Prepare its cluster buffer and extract its glyphs in cancellable pieces.
+    // No shaper/plan borrow survives a yield to another owner's coroutine.
+    pub(super) async fn shape_cooperative(
+        shaper: &RefCell<Self>, params: ShapeParams, budget: &Budget,
+    ) -> Rc<ShapedText> {
+        if params.fonts.is_empty() {
+            return shaper.borrow_mut().get_or_shape(params);
+        }
+        let key = (params, 0);
+        let buffer = {
+            let mut shaper = shaper.borrow_mut();
+            if let Some(result) = shaper.lookup(&key) { return result; }
+            mem::take(&mut shaper.reusable_unicode_buffer)
+        };
+        let mut glyphs = Vec::new();
+        let font = &key.0.fonts[0];
+        let buffer = Self::shape_step(
+            &key.0.text, font, &mut glyphs, buffer,
+            |buffer| shaper.borrow_mut().shape_buffer(font, buffer), budget,
+        ).await;
+        let mut shaper = shaper.borrow_mut();
+        if key.0.text.len() <= MAX_REUSABLE_GLYPHS && glyphs.len() <= MAX_REUSABLE_GLYPHS {
+            shaper.reusable_unicode_buffer = buffer;
+        }
+        // Another owner could have filled this key while this task yielded.
+        shaper.shape_run(key, Some(glyphs))
+    }
+
+    fn lookup(&self, key: &(ShapeParams, usize)) -> Option<Rc<ShapedText>> {
+        let key_bytes = 2 * RC_HEADER_BYTES + mem::size_of_val(key.0.fonts.as_ref());
+        if !self.cache.accepts(key_bytes + key.0.text.len()) { return None; }
+        self.cache.get(key)
     }
 
     // A prefix and its neighbours often contain the exact same fallback
     // runs. Share those results within the normal count and byte limits.
-    fn shape_run(&mut self, mut key: (ShapeParams, usize)) -> Rc<ShapedText> {
+    fn shape_run(&mut self, mut key: (ShapeParams, usize), prepared: Option<Vec<ShapedGlyph>>) -> Rc<ShapedText> {
+        if let Some(result) = self.lookup(&key) { return result; }
         let key_bytes = 2 * RC_HEADER_BYTES + mem::size_of_val(key.0.fonts.as_ref());
-        if self.cache.accepts(key_bytes + key.0.text.len()) {
-            if let Some(result) = self.cache.get(&key) {
-                return result;
-            }
-        }
         let (params, first) = &mut key;
-        let glyphs = self.shape_recursive(params, *first);
+        let glyphs = self.shape_recursive(params, *first, prepared);
         let bytes = key_bytes + vec_bytes(&glyphs);
         if self.cache.accepts(bytes + params.text.len()) {
             params.text.compact_for_shaping();
@@ -78,17 +111,28 @@ impl Shaper {
             width_in_ems: glyphs.iter().map(|glyph| glyph.advance_in_ems).sum(),
             has_tabs: glyphs.iter().any(|glyph| glyph.is_tab),
             has_missing_glyphs: glyphs.iter().any(|glyph| glyph.id == 0),
+            discovery: Default::default(),
             glyphs,
         });
         self.cache.insert(key, &result, bytes);
         result
     }
 
-    fn shape_recursive(&mut self, params: &ShapeParams, mut first: usize) -> Vec<ShapedGlyph> {
+    fn shape_recursive(
+        &mut self, params: &ShapeParams, mut first: usize, mut prepared: Option<Vec<ShapedGlyph>>,
+    ) -> Vec<ShapedGlyph> {
         let text = &params.text;
         let mut glyphs = Vec::new();
         while let Some(font) = params.fonts.get(first) {
-            self.shape_step(text, font, &mut glyphs);
+            if let Some(first_face) = prepared.take() {
+                glyphs = first_face;
+            } else {
+                let buffer = mem::take(&mut self.reusable_unicode_buffer);
+                self.reusable_unicode_buffer = immediate(Self::shape_step(
+                    text, font, &mut glyphs, buffer, |buffer| self.shape_buffer(font, buffer),
+                    &Budget::unlimited(),
+                ));
+            }
             first += 1;
             if first == params.fonts.len() || !glyphs.iter().any(|g| g.id == 0) {
                 return glyphs;
@@ -123,7 +167,7 @@ impl Shaper {
                         fonts: params.fonts.clone(),
                     },
                     first,
-                ));
+                ), None);
                 out_glyphs.extend(fallback.glyphs.iter().cloned().map(|mut glyph| {
                     glyph.cluster += missing_start;
                     glyph
@@ -160,15 +204,24 @@ impl Shaper {
         &self.plans[0].compiled
     }
 
-    fn shape_step(
-        &mut self,
-        text: &str,
-        font: &Rc<Font>,
-        out_glyphs: &mut Vec<ShapedGlyph>,
-    ) {
-        let mut unicode_buffer = mem::take(&mut self.reusable_unicode_buffer);
+    fn shape_buffer(&mut self, font: &Rc<Font>, mut buffer: UnicodeBuffer) -> GlyphBuffer {
+        buffer.guess_segment_properties();
+        let plan = self.plan(font, &buffer);
+        rustybuzz::shape_with_plan(font.rustybuzz_face(), plan, buffer)
+    }
+
+    async fn shape_step(
+        text: &str, font: &Rc<Font>, out_glyphs: &mut Vec<ShapedGlyph>,
+        mut unicode_buffer: UnicodeBuffer, shape: impl FnOnce(UnicodeBuffer) -> GlyphBuffer,
+        budget: &Budget,
+    ) -> UnicodeBuffer {
         let mut has_controls = false;
+        let mut checkpoint = 0;
         for (cluster, grapheme) in text.grapheme_indices(true) {
+            if cluster >= checkpoint {
+                budget.spend((text.len() - cluster).min(512)).await;
+                checkpoint = cluster + 512;
+            }
             for char in grapheme.chars() {
                 // No font draws a control character: shaped as itself it becomes `.notdef`
                 // in every font of the family. It takes the blank space glyph instead and
@@ -177,9 +230,8 @@ impl Shaper {
                 unicode_buffer.add(if char.is_control() { ' ' } else { char }, cluster as u32);
             }
         }
-        unicode_buffer.guess_segment_properties();
-        let plan = self.plan(font, &unicode_buffer);
-        let glyph_buffer = rustybuzz::shape_with_plan(font.rustybuzz_face(), plan, unicode_buffer);
+        budget.spend(text.len()).await;
+        let glyph_buffer = shape(unicode_buffer);
         let shaped_glyph = |glyph_info: &rustybuzz::GlyphInfo, glyph_position: &rustybuzz::GlyphPosition| {
             let cluster = glyph_info.cluster as usize;
             let control = if has_controls {
@@ -199,13 +251,13 @@ impl Shaper {
                 is_tab: control == Some('\t'),
             }
         };
-        out_glyphs.extend(
-            glyph_buffer
-                .glyph_infos()
-                .iter()
-                .zip(glyph_buffer.glyph_positions())
-                .map(|(glyph_info, glyph_position)| shaped_glyph(glyph_info, glyph_position)),
-        );
+        out_glyphs.reserve(glyph_buffer.glyph_infos().len());
+        for (infos, positions) in glyph_buffer.glyph_infos().chunks(512)
+            .zip(glyph_buffer.glyph_positions().chunks(512))
+        {
+            budget.spend(infos.len()).await;
+            out_glyphs.extend(infos.iter().zip(positions).map(|(info, pos)| shaped_glyph(info, pos)));
+        }
 
         // The current line fitter consumes logical cluster order. Keep the real
         // shaped glyphs (including contextual RTL forms), not replacement boxes.
@@ -220,7 +272,9 @@ impl Shaper {
 
         // Don't retain a giant one-off in the scratch buffers either.
         if text.len() <= MAX_REUSABLE_GLYPHS && glyphs.len() <= MAX_REUSABLE_GLYPHS {
-            self.reusable_unicode_buffer = glyph_buffer.clear();
+            glyph_buffer.clear()
+        } else {
+            UnicodeBuffer::new()
         }
     }
 }
@@ -244,6 +298,7 @@ pub struct ShapedText {
     pub width_in_ems: f32,
     pub has_tabs: bool,
     pub has_missing_glyphs: bool,
+    pub(super) discovery: std::cell::RefCell<Option<super::fallback::Discovery>>,
     pub glyphs: Vec<ShapedGlyph>,
 }
 

@@ -1,5 +1,6 @@
 use {
     super::{
+        async_layout::{immediate, Budget},
         cache::{vec_bytes, RC_HEADER_BYTES},
         layouter::{LaidoutGlyph, LaidoutRow},
         substr::Substr,
@@ -26,79 +27,59 @@ pub(super) struct SourceIndex {
 
 impl SourceIndex {
     pub fn new(text: &Substr, rows: &[LaidoutRow]) -> Self {
-        let mut index = Self::default();
-        index.extend_rows(rows);
-        index.hashes.get_or_init(|| Self::hashes(text));
-        index.words.get_or_init(|| Self::words(text));
+        immediate(Self::build(text, rows, &Budget::unlimited()))
+    }
+
+    pub(super) async fn build(text: &Substr, rows: &[LaidoutRow], budget: &Budget) -> Self {
+        let mut index = Self {
+            row_bottoms: Vec::with_capacity(rows.len()),
+            row_tops: Vec::with_capacity(rows.len()),
+            cursor_boundaries: Vec::with_capacity(rows.len()),
+            ..Self::default()
+        };
+        let mut bottom = f32::NEG_INFINITY;
+        let mut boundary = f32::NEG_INFINITY;
+        for (i, row) in rows.iter().enumerate() {
+            if i % 128 == 0 { budget.spend((rows.len() - i).min(128)).await; }
+            index.row_allocations += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
+            bottom = bottom.max(row.paint_bottom());
+            index.row_bottoms.push(bottom);
+            boundary = boundary.max(row.cursor_boundary(rows.get(i + 1)));
+            index.cursor_boundaries.push(boundary);
+            index.row_tops.push(row.paint_top());
+        }
+        let mut top = f32::INFINITY;
+        for chunk in index.row_tops.rchunks_mut(512) {
+            budget.spend(chunk.len() / 4).await;
+            for value in chunk.iter_mut().rev() {
+                top = top.min(*value);
+                *value = top;
+            }
+        }
+        index.hashes = OnceLock::from(Self::hashes(text, budget).await);
+        index.words = OnceLock::from(Self::words(text, budget).await);
         index
     }
 
-    fn words(text: &str) -> Vec<usize> {
-        text.split_word_bound_indices().map(|(start, word)| start + word.len()).collect()
+    async fn words(text: &str, budget: &Budget) -> Vec<usize> {
+        let mut words = Vec::new();
+        for (start, word) in text.split_word_bound_indices() {
+            budget.spend(word.len()).await;
+            words.push(start + word.len());
+        }
+        words
     }
 
-    fn hashes(text: &str) -> Vec<u64> {
+    async fn hashes(text: &str, budget: &Budget) -> Vec<u64> {
         let mut hashes = Vec::with_capacity(text.len() / HASH_STRIDE + 1);
         let mut hash = 0u64;
         hashes.push(hash);
-        for (index, byte) in text.bytes().enumerate() {
-            hash = hash.wrapping_mul(257).wrapping_add(byte as u64 + 1);
-            if (index + 1) % HASH_STRIDE == 0 { hashes.push(hash); }
+        for chunk in text.as_bytes().chunks_exact(HASH_STRIDE) {
+            budget.spend(HASH_STRIDE / 8).await;
+            for &byte in chunk { hash = hash.wrapping_mul(257).wrapping_add(byte as u64 + 1); }
+            hashes.push(hash);
         }
         hashes
-    }
-
-    pub(super) fn take_prefix(&mut self, rows: &[LaidoutRow], first: usize) -> Self {
-        let mut prefix = std::mem::take(self);
-        prefix.hashes.take();
-        prefix.words.take();
-        // The old layout still owns the discarded tail until deferred disposal.
-        self.row_allocations = rows[first..].iter()
-            .map(|row| vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes()).sum();
-        prefix.row_allocations -= self.row_allocations;
-        prefix.row_bottoms.truncate(first);
-        prefix.row_tops.truncate(first);
-        // The midpoint before the changed row also depends on the new row.
-        prefix.cursor_boundaries.truncate(first.saturating_sub(1));
-        prefix
-    }
-
-    pub(super) fn extend_rows(&mut self, rows: &[LaidoutRow]) {
-        let first = self.row_bottoms.len();
-        let added = rows.len() - first;
-        self.row_bottoms.reserve(added);
-        self.row_tops.resize(rows.len(), f32::INFINITY);
-        self.cursor_boundaries.reserve(rows.len() - self.cursor_boundaries.len());
-        let mut bottom = self.row_bottoms.last().copied().unwrap_or(f32::NEG_INFINITY);
-        for row in &rows[first..] {
-            self.row_allocations += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
-            let row_bottom = (row.origin_in_lpxs.y - row.descender_in_lpxs)
-                .max(row.origin_in_lpxs.y + row.glyph_index.bottom);
-            bottom = bottom.max(row_bottom);
-            self.row_bottoms.push(bottom);
-        }
-        let mut boundary = self.cursor_boundaries.last().copied().unwrap_or(f32::NEG_INFINITY);
-        for index in self.cursor_boundaries.len()..rows.len() {
-            let row = &rows[index];
-            let spacing = rows.get(index + 1).map_or(0.0, |next| row.line_spacing_in_lpxs(next));
-            boundary = boundary.max(row.origin_in_lpxs.y + spacing * 0.5);
-            self.cursor_boundaries.push(boundary);
-        }
-        // An overhanging mark can change earlier suffix minima. Stop only
-        // when an unchanged row has the same minimum as before the edit.
-        let mut top = f32::INFINITY;
-        for index in (0..rows.len()).rev() {
-            let row = &rows[index];
-            top = top.min(row.origin_in_lpxs.y - row.ascender_in_lpxs)
-                .min(row.origin_in_lpxs.y + row.glyph_index.top);
-            if index < first && self.row_tops[index] == top { break; }
-            self.row_tops[index] = top;
-        }
-        if self.row_bottoms.capacity() > 1024 && self.row_bottoms.capacity() / 4 > rows.len() {
-            self.row_bottoms.shrink_to_fit();
-            self.row_tops.shrink_to_fit();
-            self.cursor_boundaries.shrink_to_fit();
-        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -110,14 +91,14 @@ impl SourceIndex {
     pub fn prefix_hash(&self, text: &str, end: usize) -> u64 {
         let end = end.min(text.len());
         let sample = end / HASH_STRIDE;
-        let hashes = self.hashes.get_or_init(|| Self::hashes(text));
+        let hashes = self.hashes.get_or_init(|| immediate(Self::hashes(text, &Budget::unlimited())));
         text.as_bytes()[sample * HASH_STRIDE..end].iter().fold(hashes[sample], |hash, byte| {
             hash.wrapping_mul(257).wrapping_add(*byte as u64 + 1)
         })
     }
 
     pub fn word_at(&self, byte: usize, text: &str) -> (usize, usize) {
-        let words = self.words.get_or_init(|| Self::words(text));
+        let words = self.words.get_or_init(|| immediate(Self::words(text, &Budget::unlimited())));
         if words.is_empty() { return (0, 0); }
         let index = words.partition_point(|&end| end <= byte.min(text.len() - 1));
         (if index == 0 { 0 } else { words[index - 1] }, words[index])
@@ -141,18 +122,19 @@ pub(super) struct GlyphIndex {
     lefts: Vec<f32>,
     // Source byte, caret x, monotone hit threshold.
     stops: Vec<(usize, f32, f32)>,
-    top: f32,
-    bottom: f32,
+    pub(super) top: f32,
+    pub(super) bottom: f32,
 }
 
 impl GlyphIndex {
-    pub fn new(text: &str, glyphs: &[LaidoutGlyph], width: f32) -> Self {
+    pub async fn new(text: &str, glyphs: &[LaidoutGlyph], width: f32, budget: &Budget) -> Self {
         let mut rights = Vec::with_capacity(glyphs.len());
         let mut lefts = Vec::with_capacity(glyphs.len());
         let mut right = f32::NEG_INFINITY;
         let mut top = f32::INFINITY;
         let mut bottom = f32::NEG_INFINITY;
-        for glyph in glyphs {
+        for (i, glyph) in glyphs.iter().enumerate() {
+            if i % 256 == 0 { budget.spend((glyphs.len() - i).min(256)).await; }
             let bounds = glyph.paint_bounds_in_lpxs();
             if bounds.size.height.is_finite() {
                 top = top.min(bounds.origin.y);
@@ -172,14 +154,25 @@ impl GlyphIndex {
             lefts.push(bounds.origin.x);
         }
         let mut left = f32::INFINITY;
-        for value in lefts.iter_mut().rev() { left = left.min(*value); *value = left; }
+        for chunk in lefts.rchunks_mut(512) {
+            budget.spend(chunk.len() / 4).await;
+            for value in chunk.iter_mut().rev() { left = left.min(*value); *value = left; }
+        }
         let mut stops = Vec::new();
         let mut group = 0;
         let mut threshold = f32::NEG_INFINITY;
+        let mut checkpoint = 0;
         while group < glyphs.len() {
+            if group >= checkpoint {
+                budget.spend((glyphs.len() - group).min(256)).await;
+                checkpoint = group + 256;
+            }
             let start = glyphs[group].cluster;
             let mut next = group + 1;
-            while next < glyphs.len() && glyphs[next].cluster == start { next += 1; }
+            while next < glyphs.len() && glyphs[next].cluster == start {
+                if next % 512 == 0 { budget.spend(128).await; }
+                next += 1;
+            }
             let end = glyphs.get(next).map_or(text.len(), |glyph| glyph.cluster);
             let mut x = glyphs[group].origin_in_lpxs.x;
             let end_x = glyphs.get(next).map_or(width, |glyph| glyph.origin_in_lpxs.x);

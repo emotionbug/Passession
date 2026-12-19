@@ -13,7 +13,7 @@ use {
         font_family::FontFamilyId,
         fonts::Fonts,
         geom::{Point, Rect, Size},
-        layouter::{LaidoutGlyph, LaidoutRow, LaidoutText, LayoutOptions, Layouter, Settings, Span},
+        layouter::{LaidoutGlyph, LaidoutRow, LaidoutText, LayoutOptions, Layouter, RowGlyphs, Settings, Span},
         loader::{FontDefinition, FontFamilyDefinition},
         source_index::{GlyphIndex, SourceIndex},
         substr::Substr,
@@ -22,8 +22,11 @@ use {
     std::{
         cell::{Cell, RefCell},
         collections::{HashMap, VecDeque},
+        future::{poll_fn, Future},
+        pin::Pin,
         rc::Rc,
         sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Condvar, Mutex},
+        task::{Context, Poll, Waker},
     },
 };
 
@@ -31,6 +34,48 @@ const RETIREMENT_BYTES: usize = 32 * 1024 * 1024;
 const RETIREMENT_BATCHES: usize = 64;
 const GLYPHS_PER_TICK: usize = 4096;
 const ROWS_PER_TICK: usize = 128;
+
+// The same layout algorithm runs synchronously for measurements and as a
+// worker-local coroutine for AsyncLayout. Never split an OpenType run to meet
+// a quota: a call into rustybuzz or one Unicode iterator step is indivisible.
+pub(super) struct Budget {
+    limit: Cell<usize>,
+    remaining: Cell<usize>,
+}
+
+impl Budget {
+    pub(super) fn unlimited() -> Self { Self::new(usize::MAX) }
+
+    pub(super) fn cooperative(&self) -> bool { self.limit.get() != usize::MAX }
+
+    fn new(limit: usize) -> Self { Self { limit: Cell::new(limit), remaining: Cell::new(limit) } }
+
+    fn reset(&self, limit: usize) {
+        self.limit.set(limit);
+        self.remaining.set(limit);
+    }
+
+    #[inline]
+    pub(super) async fn spend(&self, work: usize) {
+        if self.limit.get() == usize::MAX { return; }
+        if self.remaining.get() < work {
+            let mut yielded = false;
+            poll_fn(|_| {
+                if yielded { return Poll::Ready(()); }
+                yielded = true;
+                Poll::Pending
+            }).await;
+        }
+        self.remaining.set(self.remaining.get().saturating_sub(work));
+    }
+}
+
+pub(super) fn immediate<T>(future: impl Future<Output = T>) -> T {
+    match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("unlimited layout cannot suspend"),
+    }
+}
 
 struct RetiredRows {
     batches: VecDeque<(Vec<LaidoutRow>, usize)>,
@@ -80,10 +125,7 @@ pub fn collect_retired_layouts() -> bool {
         while let Some((rows, _)) = retired.batches.front_mut() {
             while let Some(row) = rows.last_mut() {
                 if row_budget == 0 { return true; }
-                let count = row.glyphs.len().min(glyph_budget);
-                row.glyphs.truncate(row.glyphs.len() - count);
-                glyph_budget -= count;
-                if !row.glyphs.is_empty() { return true; }
+                if !row.glyphs.retire(&mut glyph_budget) { return true; }
                 rows.pop();
                 row_budget -= 1;
             }
@@ -149,13 +191,26 @@ struct Transfer {
 
 impl Transfer {
     // Executed only by the worker. No Font, Rc, rasterizer, or texture escapes.
-    fn from_layout(key: Key, mut text: LaidoutText) -> Self {
-        Self {
-            key,
-            text: text.text.parent().clone(),
-            size: text.size_in_lpxs,
-            source_index: text.source_index.clone(),
-            rows: std::mem::take(&mut text.rows).into_iter().map(|row| TransferRow {
+    async fn from_layout(key: Key, mut text: LaidoutText, budget: &Budget) -> Self {
+        let mut rows = Vec::with_capacity(text.rows.len());
+        for row in std::mem::take(text.rows.flat_mut()) {
+            budget.spend(16).await;
+            let mut glyphs = Vec::with_capacity(row.glyphs.len());
+            for (index, glyph) in row.glyphs.into_owned().into_iter().enumerate() {
+                if index % 256 == 0 { budget.spend(64).await; }
+                glyphs.push(TransferGlyph {
+                    origin: glyph.origin_in_lpxs,
+                    font: glyph.font.id(),
+                    size: glyph.font_size_in_lpxs,
+                    color: glyph.color,
+                    id: glyph.id,
+                    cluster: glyph.cluster,
+                    advance: glyph.advance_in_ems,
+                    offset: glyph.offset_in_ems,
+                    bounds: glyph.paint_bounds_in_ems,
+                });
+            }
+            rows.push(TransferRow {
                 origin: row.origin_in_lpxs,
                 start: row.text.start_in_parent(),
                 end: row.text.end_in_parent(),
@@ -167,18 +222,15 @@ impl Transfer {
                 above: row.line_spacing_above_in_lpxs,
                 below: row.line_spacing_below_in_lpxs,
                 glyph_index: row.glyph_index,
-                glyphs: row.glyphs.into_iter().map(|glyph| TransferGlyph {
-                    origin: glyph.origin_in_lpxs,
-                    font: glyph.font.id(),
-                    size: glyph.font_size_in_lpxs,
-                    color: glyph.color,
-                    id: glyph.id,
-                    cluster: glyph.cluster,
-                    advance: glyph.advance_in_ems,
-                    offset: glyph.offset_in_ems,
-                    bounds: glyph.paint_bounds_in_ems,
-                }).collect(),
-            }).collect(),
+                glyphs,
+            });
+        }
+        Self {
+            key,
+            text: text.text.parent().clone(),
+            size: text.size_in_lpxs,
+            source_index: text.source_index.clone(),
+            rows,
         }
     }
 }
@@ -186,13 +238,15 @@ impl Transfer {
 #[derive(Debug, Default)]
 struct Mailbox {
     cancelled: AtomicBool,
-    requested: Mutex<Option<Key>>,
+    requested: Mutex<Option<(Key, usize)>>,
+    interrupted: AtomicBool,
     result: Mutex<Option<Transfer>>,
 }
 
 impl Mailbox {
     fn accepts(&self, key: Key) -> bool {
-        !self.cancelled.load(Ordering::Relaxed) && *self.requested.lock().unwrap() == Some(key)
+        !self.cancelled.load(Ordering::Relaxed)
+            && self.requested.lock().unwrap().is_some_and(|(requested, _)| requested == key)
     }
 }
 
@@ -204,15 +258,28 @@ struct Job {
     spans: Arc<Vec<Span>>,
     catalog: Arc<FontCatalog>,
     mailbox: Arc<Mailbox>,
+    submitted: Option<std::time::Instant>,
 }
 
 const MAX_QUEUED_LAYOUTS: usize = 64;
+const MAX_ACTIVE: usize = 4;
+const WORK_QUANTUM: usize = 4096;
+
+#[derive(Debug, Default)]
+struct Metrics {
+    quanta: usize,
+    cancelled: usize,
+    wait_us: u64,
+    cancelled_us: u64,
+}
 
 #[derive(Debug, Default)]
 struct Queue {
     jobs: VecDeque<Job>,
     garbage: Vec<Transfer>,
     garbage_bytes: usize,
+    catalog: u64,
+    metrics: Metrics,
     stopped: bool,
 }
 
@@ -235,40 +302,146 @@ fn apply_catalog_families(
     }
 }
 
-/// The CPU layouter that turns jobs into transfers: its own font loader and the
-/// font catalog it was last given.
-#[derive(Debug)]
+// Futures never leave the layout thread. A bounded set of in-flight jobs
+// shares a shaper and font catalog; no loader borrow crosses a suspension.
+struct Active {
+    owner: u64,
+    key: Key,
+    len: usize,
+    mailbox: Arc<Mailbox>,
+    task: Pin<Box<dyn Future<Output = Option<Transfer>>>>,
+    protect_growth: bool,
+    tracing: bool,
+    cpu_us: u64,
+}
+
+impl Active {
+    fn current(&self, catalog: u64) -> bool {
+        if self.key.fonts != catalog || self.mailbox.cancelled.load(Ordering::Relaxed) { return false; }
+        let Some((key, len)) = *self.mailbox.requested.lock().unwrap() else { return false };
+        if key == self.key { return true; }
+        // A burst can preempt one revision. Let the next captured layout
+        // progress round-robin while further growth coalesces behind it.
+        // Withdrawal, replacement by a shorter document, resize and catalog
+        // changes always preempt, even in that protected quantum sequence.
+        if key.fonts == self.key.fonts && key.options == self.key.options && len > self.len {
+            if self.protect_growth { return true; }
+            self.mailbox.interrupted.store(true, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
 struct Worker {
-    layouter: Layouter,
-    // The family lists this worker's layouter was given, to notice
-    // `Fonts::redefine_font_family` in a newer catalog.
+    layouter: Rc<RefCell<Layouter>>,
     applied_families: HashMap<FontFamilyId, FontFamilyDefinition>,
+    catalog: Option<u64>,
+    active: VecDeque<Active>,
+    prefer_active: bool,
+    budget: Rc<Budget>,
+}
+
+impl std::fmt::Debug for Worker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worker").field("active", &self.active.len()).finish_non_exhaustive()
+    }
 }
 
 impl Worker {
     fn new(mut settings: Settings) -> Self {
-        // CPU layout never rasterizes. Avoid allocating unused UI-sized atlases.
         settings.loader.rasterizer.grayscale_atlas_size = Size::new(1, 1);
         settings.loader.rasterizer.color_atlas_size = Size::new(1, 1);
-        Self { layouter: Layouter::new(settings), applied_families: HashMap::new() }
+        Self {
+            layouter: Rc::new(RefCell::new(Layouter::new(settings))),
+            applied_families: HashMap::new(), catalog: None,
+            active: VecDeque::new(), prefer_active: false,
+            budget: Rc::new(Budget::new(WORK_QUANTUM)),
+        }
     }
 
-    fn run(&mut self, job: Job) {
-        if !job.mailbox.accepts(job.key) { return; }
-        for (&id, definition) in &job.catalog.fonts {
-            if !self.layouter.is_font_known(id) { self.layouter.define_font(id, definition.clone()); }
+    fn admit(&mut self, job: Job) -> Active {
+        let Job { owner, key, text, spans, catalog, mailbox, submitted } = job;
+        if self.catalog != Some(key.fonts) {
+            let mut layouter = self.layouter.borrow_mut();
+            for (&id, definition) in &catalog.fonts {
+                if !layouter.is_font_known(id) { layouter.define_font(id, definition.clone()); }
+            }
+            apply_catalog_families(&mut layouter, &mut self.applied_families, &catalog);
+            self.catalog = Some(key.fonts);
         }
-        apply_catalog_families(&mut self.layouter, &mut self.applied_families, &job.catalog);
-        // Finish admitted work even when producers continuously update.
-        // At most one latest waiting request exists for each owner.
-        let text = self.layouter.layout_shared(job.text.into(), &job.spans, job.key.options);
-        if !job.mailbox.accepts(job.key) { return; }
-        let result = Transfer::from_layout(job.key, text);
-        if job.mailbox.accepts(job.key) {
-            let old = job.mailbox.result.lock().unwrap().replace(result);
-            drop(old);
-            SignalToUI::set_ui_signal();
+        let layouter = self.layouter.clone();
+        let destination = mailbox.clone();
+        let len = text.len();
+        let budget = self.budget.clone();
+        let task = Box::pin(async move {
+            let text = Layouter::layout_cooperative(&layouter, text.into(), &spans, key.options, &budget).await;
+            if !destination.accepts(key) { return None; }
+            Some(Transfer::from_layout(key, text, &budget).await)
+        });
+        Active {
+            owner, key, len, task, tracing: submitted.is_some(), cpu_us: 0,
+            protect_growth: mailbox.interrupted.swap(false, Ordering::Relaxed), mailbox,
         }
+    }
+
+    // A new owner can run before the next long slice, but a continuous supply
+    // of new work cannot starve a suspended iterator. Never run two revisions
+    // of one owner at once.
+    fn take_job(&mut self, queue: &mut Queue) -> Option<Job> {
+        if !self.active.is_empty() && (self.prefer_active || self.active.len() >= MAX_ACTIVE) {
+            return None;
+        }
+        let index = queue.jobs.iter().position(|job| !self.active.iter().any(|a| a.owner == job.owner))?;
+        queue.jobs.remove(index)
+    }
+
+    fn advance(&mut self, job: Option<Job>, catalog: u64, quantum: usize) -> Metrics {
+        let mut metrics = Metrics::default();
+        self.prefer_active = job.is_some();
+        let mut active = if let Some(job) = job {
+            if let Some(start) = job.submitted { metrics.wait_us = start.elapsed().as_micros() as u64; }
+            if job.key.fonts != catalog || !job.mailbox.accepts(job.key) {
+                metrics.cancelled = 1;
+                return metrics;
+            }
+            self.admit(job)
+        } else if let Some(active) = self.active.pop_front() {
+            active
+        } else {
+            return metrics;
+        };
+        if active.current(catalog) {
+            self.budget.reset(quantum);
+            let start = active.tracing.then(std::time::Instant::now);
+            let poll = active.task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            if let Some(start) = start { active.cpu_us += start.elapsed().as_micros() as u64; }
+            metrics.quanta = 1;
+            match poll {
+                Poll::Pending => {
+                    self.active.push_back(active);
+                    return metrics;
+                }
+                Poll::Ready(Some(result)) if active.mailbox.accepts(active.key) => {
+                    let old = active.mailbox.result.lock().unwrap().replace(result);
+                    drop(old);
+                    SignalToUI::set_ui_signal();
+                    return metrics;
+                }
+                Poll::Ready(_) => (),
+            }
+        }
+        metrics.cancelled = 1;
+        metrics.cancelled_us = active.cpu_us;
+        metrics
+    }
+}
+
+impl Queue {
+    fn account(&mut self, metrics: Metrics) {
+        self.metrics.quanta = self.metrics.quanta.saturating_add(metrics.quanta);
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(metrics.cancelled);
+        self.metrics.wait_us = self.metrics.wait_us.saturating_add(metrics.wait_us);
+        self.metrics.cancelled_us = self.metrics.cancelled_us.saturating_add(metrics.cancelled_us);
     }
 }
 
@@ -276,7 +449,7 @@ impl Worker {
 pub(super) struct Service {
     state: Arc<(Mutex<Queue>, Condvar)>,
     /// Without threads (the web build) the worker lives on the UI thread and
-    /// `AsyncLayout::poll` runs the oldest queued job.
+    /// `AsyncLayout::poll` advances one cooperative quantum.
     #[cfg(target_arch = "wasm32")]
     worker: RefCell<Worker>,
 }
@@ -288,23 +461,22 @@ impl Service {
         let worker_state = state.clone();
         std::thread::Builder::new().name("makepad-exact-layout".into()).spawn(move || {
             let mut worker = Worker::new(settings);
+            let mut metrics = Metrics::default();
             loop {
-                let (job, garbage) = {
+                let (job, garbage, catalog) = {
                     let (lock, wake) = &*worker_state;
                     let mut queue = lock.lock().unwrap();
-                    while queue.jobs.is_empty() && queue.garbage.is_empty() && !queue.stopped {
+                    queue.account(metrics);
+                    while worker.active.is_empty() && queue.jobs.is_empty() && queue.garbage.is_empty() && !queue.stopped {
                         queue = wake.wait(queue).unwrap();
                     }
                     if queue.stopped { return; }
                     queue.garbage_bytes = 0;
-                    (queue.jobs.pop_front(), std::mem::take(&mut queue.garbage))
+                    (worker.take_job(&mut queue), std::mem::take(&mut queue.garbage), queue.catalog)
                 };
                 drop(garbage);
-                let Some(job) = job else { continue };
-                // Admission capacity just opened, even if this job takes a long
-                // time or belongs to an owner that has since disappeared.
-                SignalToUI::set_ui_signal();
-                worker.run(job);
+                if job.is_some() { SignalToUI::set_ui_signal(); }
+                metrics = worker.advance(job, catalog, WORK_QUANTUM);
             }
         }).expect("failed to start exact text layout worker");
         Arc::new(Self { state })
@@ -315,24 +487,47 @@ impl Service {
         Arc::new(Self { state: Arc::default(), worker: RefCell::new(Worker::new(settings)) })
     }
 
-    /// Runs the oldest queued job on the calling (UI) thread. Jobs still
-    /// waiting ask for another UI pass, as the thread's completions do.
+    /// Advance at most one bounded quantum per web poll, not a document.
     #[cfg(target_arch = "wasm32")]
-    fn run_next(&self) {
-        let (job, more) = {
+    fn run_next(&self, glyphs: usize, rows: usize) {
+        if glyphs == 0 || rows == 0 { return; }
+        let mut worker = self.worker.borrow_mut();
+        let (job, catalog) = {
             let mut queue = self.state.0.lock().unwrap();
-            (queue.jobs.pop_front(), !queue.jobs.is_empty())
+            (worker.take_job(&mut queue), queue.catalog)
         };
-        if let Some(job) = job { self.worker.borrow_mut().run(job); }
-        if more { SignalToUI::set_ui_signal(); }
+        let quantum = WORK_QUANTUM.min(glyphs).min(rows.saturating_mul(32));
+        let metrics = worker.advance(job, catalog, quantum);
+        let mut queue = self.state.0.lock().unwrap();
+        queue.account(metrics);
+        if !queue.jobs.is_empty() || !worker.active.is_empty() { SignalToUI::set_ui_signal(); }
+    }
+
+    pub(super) fn take_metrics(&self) -> (usize, usize, u64, u64) {
+        let metrics = std::mem::take(&mut self.state.0.lock().unwrap().metrics);
+        (metrics.quanta, metrics.cancelled, metrics.wait_us, metrics.cancelled_us)
+    }
+
+    pub(super) fn invalidate_catalog(&self, revision: u64) {
+        let mut queue = self.state.0.lock().unwrap();
+        queue.catalog = revision;
+        let removed = queue.jobs.len();
+        queue.jobs.clear();
+        queue.metrics.cancelled = queue.metrics.cancelled.saturating_add(removed);
+        drop(queue);
+        #[cfg(target_arch = "wasm32")]
+        self.worker.borrow_mut().active.clear();
+        SignalToUI::set_ui_signal();
     }
 
     fn submit(&self, job: Job) -> Result<(), Job> {
         let (lock, wake) = &*self.state;
         let mut queue = lock.lock().unwrap();
+        queue.catalog = queue.catalog.max(job.key.fonts);
         queue.jobs.retain(|waiting| !waiting.mailbox.cancelled.load(Ordering::Relaxed));
         if let Some(waiting) = queue.jobs.iter_mut().find(|waiting| waiting.owner == job.owner) {
             *waiting = job;
+            queue.metrics.cancelled = queue.metrics.cancelled.saturating_add(1);
         } else {
             if queue.jobs.len() >= MAX_QUEUED_LAYOUTS { return Err(job); }
             queue.jobs.push_back(job);
@@ -342,6 +537,8 @@ impl Service {
     }
 
     fn withdraw(&self, owner: u64) {
+        #[cfg(target_arch = "wasm32")]
+        self.worker.borrow_mut().active.retain(|job| job.owner != owner);
         let opened_slot = {
             let mut queue = self.state.0.lock().unwrap();
             let previous_len = queue.jobs.len();
@@ -389,7 +586,7 @@ impl Hydration {
                 text: Substr::from(transfer.text.clone()),
                 size_in_lpxs: transfer.size,
                 // Reserve once: incremental pushes never copy all prior rows.
-                rows: Vec::with_capacity(transfer.rows.len()),
+                rows: Vec::with_capacity(transfer.rows.len()).into(),
                 source_index: transfer.source_index.clone(),
                 editor: None,
             },
@@ -412,12 +609,12 @@ impl Hydration {
                 line_spacing_above_in_lpxs: source.above,
                 line_spacing_below_in_lpxs: source.below,
                 // Includes the unwrapped giant-row case: no growing Vec copies.
-                glyphs: Vec::with_capacity(source.glyphs.len()),
+                glyphs: RowGlyphs::new(Vec::with_capacity(source.glyphs.len()), false),
                 glyph_index: source.glyph_index.clone(),
             });
             let end = row.glyphs.len().saturating_add(*glyph_budget).min(source.glyphs.len());
             for glyph in &source.glyphs[row.glyphs.len()..end] {
-                row.glyphs.push(LaidoutGlyph {
+                row.glyphs.owned_mut().push(LaidoutGlyph {
                     origin_in_lpxs: glyph.origin,
                     font: load_font(glyph.font),
                     font_size_in_lpxs: glyph.size,
@@ -431,7 +628,7 @@ impl Hydration {
                 *glyph_budget -= 1;
             }
             if row.glyphs.len() != source.glyphs.len() { return false; }
-            self.text.rows.push(self.row.take().unwrap());
+            self.text.rows.flat_mut().push(self.row.take().unwrap());
             *row_budget -= 1;
         }
         self.text.rows.len() == self.transfer.rows.len()
@@ -491,8 +688,9 @@ impl AsyncLayout {
                 self.withdraw();
                 return;
             }
-            *self.mailbox.requested.lock().unwrap() = Some(key);
+            *self.mailbox.requested.lock().unwrap() = Some((key, text.len()));
             self.pending_admission = Some(Job {
+                submitted: fonts.trace_layout.then(std::time::Instant::now),
                 owner: self.owner, key, text, spans,
                 catalog: fonts.catalog.clone(), mailbox: self.mailbox.clone(),
             });
@@ -503,6 +701,7 @@ impl AsyncLayout {
     fn withdraw(&mut self) {
         self.pending_admission = None;
         *self.mailbox.requested.lock().unwrap() = None;
+        self.mailbox.interrupted.store(false, Ordering::Relaxed);
         self.discard_hydration();
         if let Some(service) = &self.service {
             service.withdraw(self.owner);
@@ -514,7 +713,7 @@ impl AsyncLayout {
         if let Some(mut hydration) = self.hydration.take() {
             // A partially filled giant row needs the same paced drop as a
             // completed one. Its slot was reserved in Hydration::new.
-            if let Some(row) = hydration.row.take() { hydration.text.rows.push(row); }
+            if let Some(row) = hydration.row.take() { hydration.text.rows.flat_mut().push(row); }
             self.service.as_ref().unwrap().retire(hydration.transfer);
         }
     }
@@ -538,7 +737,7 @@ impl AsyncLayout {
         }
         self.retry_admission();
         #[cfg(target_arch = "wasm32")]
-        if let Some(service) = &self.service { service.run_next(); }
+        if let Some(service) = &self.service { service.run_next(max_glyphs, max_rows); }
         let mut glyphs = max_glyphs;
         let mut rows = max_rows;
         if self.hydration.is_none() {
@@ -670,6 +869,40 @@ mod tests {
     }
 
     #[test]
+    fn cached_shapes_report_each_family_and_retry_overflow_on_the_next_drain() {
+        use super::super::{fallback::{FallbackRequests, MissingGlyph}, layouter::BorrowedLayoutParams};
+        let (mut layouter, style) = fixture();
+        let family = style.font_family_id;
+        let alias = FontFamilyId::from(904);
+        layouter.define_font_family(alias, FontFamilyDefinition {
+            font_ids: vec![FontId::from(901), FontId::from(903)],
+        });
+        let requests = Arc::new(FallbackRequests::new(vec![family, alias]));
+        layouter.set_fallback_requests(Some(requests.clone()));
+        let missing = MissingGlyph { family, character: '𐐀' };
+        let text: Substr = "𐐀𐐀𐐀".into();
+        let spans = [Span { style, len: text.len() }];
+        for codepoint in 0x4000..0x5000 {
+            requests.request(MissingGlyph { family, character: char::from_u32(codepoint).unwrap() });
+        }
+        layouter.layout_shared(text.clone(), &spans, LayoutOptions::default());
+        assert!(requests.drain().1);
+        while !requests.drain().0.is_empty() {}
+        layouter.layout_shared(text.clone(), &spans, LayoutOptions::default());
+        assert_eq!(requests.drain().0, vec![missing]);
+        let other = [Span { style: Style { font_family_id: alias, ..style }, len: text.len() }];
+        layouter.layout_shared(text.clone(), &other, LayoutOptions::default());
+        assert_eq!(requests.drain().0, vec![MissingGlyph { family: alias, ..missing }]);
+        let params = BorrowedLayoutParams { text: &text, spans: &spans, options: LayoutOptions::default() };
+        layouter.get_or_layout(params);
+        assert!(requests.drain().0.is_empty());
+        let refreshed = Arc::new(FallbackRequests::new(vec![family]));
+        layouter.set_fallback_requests(Some(refreshed.clone()));
+        layouter.get_or_layout(params);
+        assert_eq!(refreshed.drain().0, vec![missing]);
+    }
+
+    #[test]
     fn transferable_geometry_is_send_and_hydrates_exactly_with_tiny_budgets() {
         fn assert_send<T: Send>() {}
         assert_send::<Transfer>();
@@ -690,9 +923,24 @@ mod tests {
             let background_text = text.clone();
             let background_spans = spans.clone();
             let transfer = std::thread::spawn(move || {
-                let (mut worker, _) = fixture();
-                let layout = worker.layout_shared(background_text.into(), &background_spans, options);
-                Transfer::from_layout(Key { revision: 1, fonts: 1, options }, layout)
+                let (layouter, _) = fixture();
+                let mut worker = Worker::new(Settings::default());
+                worker.layouter = Rc::new(RefCell::new(layouter));
+                let mailbox = Arc::new(Mailbox::default());
+                let key = Key { revision: 1, fonts: 1, options };
+                *mailbox.requested.lock().unwrap() = Some((key, background_text.len()));
+                let job = Job {
+                    owner: 1, key, text: background_text, spans: Arc::new(background_spans.into()),
+                    mailbox: mailbox.clone(), catalog: Arc::default(), submitted: None,
+                };
+                worker.advance(Some(job), key.fonts, WORK_QUANTUM);
+                assert!(mailbox.result.lock().unwrap().is_none(), "one poll consumed a giant layout");
+                for _ in 0..16384 {
+                    if worker.active.is_empty() { break; }
+                    worker.advance(None, key.fonts, WORK_QUANTUM);
+                }
+                let result = mailbox.result.lock().unwrap().take().expect("layout must resume to completion");
+                result
             }).join().unwrap();
             let mut hydration = Hydration::new(transfer);
             loop {
@@ -765,10 +1013,101 @@ mod tests {
     }
 
     #[test]
+    fn cooperative_slices_preserve_unicode_geometry_and_preempt_stale_owners() {
+        let (mut reference, style) = fixture();
+        let mut worker = Worker::new(Settings::default());
+        let (layouter, _) = fixture();
+        worker.layouter = Rc::new(RefCell::new(layouter));
+        let options = LayoutOptions {
+            wrap: true, max_width_in_lpxs: Some(94.0), first_row_indent_in_lpxs: 16.0,
+            align: 0.75, ..Default::default()
+        };
+        let job = |owner, text: Arc<str>| {
+            let key = Key { revision: 1, fonts: 0, options };
+            let mailbox = Arc::new(Mailbox::default());
+            *mailbox.requested.lock().unwrap() = Some((key, text.len()));
+            Job {
+                owner, key, spans: Arc::new(vec![Span { style, len: text.len() }]),
+                text, catalog: Arc::default(), mailbox, submitted: None,
+            }
+        };
+        let source: Arc<str> = ("abc\t 가🇰🇷 e\u{301} 👩‍💻 \n\n".repeat(12) + &"x".repeat(1024)).into();
+        let first = job(1, source.clone());
+        let first_result = first.mailbox.clone();
+        let obsolete = job(2, "word ".repeat(4096).into());
+        let cancelled = obsolete.mailbox.clone();
+        let short = job(3, "OK".into());
+        let short_result = short.mailbox.clone();
+        let mut queue = Queue::default();
+        queue.jobs.extend([first, obsolete, short]);
+        let mut slices = 0;
+        while !queue.jobs.is_empty() || !worker.active.is_empty() {
+            let job = worker.take_job(&mut queue);
+            let metrics = worker.advance(job, 0, 512);
+            if worker.active.iter().any(|a| a.owner == 2) {
+                cancelled.cancelled.store(true, Ordering::Relaxed);
+            }
+            queue.account(metrics);
+            slices += 1;
+            if slices == 10 {
+                assert_eq!(short_result.result.lock().unwrap().as_ref().unwrap().text.as_ref(), "OK");
+                assert!(first_result.result.lock().unwrap().is_none());
+                assert_eq!(queue.metrics.cancelled, 1);
+            }
+            assert!(slices < 10000, "suspended layout failed to advance");
+        }
+        assert!(cancelled.result.lock().unwrap().is_none());
+        let expected = reference.layout_shared(source.clone().into(), &[Span { style, len: source.len() }], options);
+        let mut hydrated = Hydration::new(first_result.result.lock().unwrap().take().unwrap());
+        let (mut glyphs, mut rows) = (usize::MAX, usize::MAX);
+        assert!(hydrated.advance(|id| reference.load_font(id), &mut glyphs, &mut rows));
+        compare(&expected, &hydrated.text);
+    }
+
+    #[test]
+    fn growing_stream_coalesces_after_preemption_but_withdrawal_always_stops_work() {
+        let (layouter, style) = fixture();
+        let mut worker = Worker::new(Settings::default());
+        worker.layouter = Rc::new(RefCell::new(layouter));
+        let mailbox = Arc::new(Mailbox::default());
+        let job = |revision, words| {
+            let key = Key { revision, fonts: 0, options: LayoutOptions {
+                wrap: true, max_width_in_lpxs: Some(50.0), ..Default::default()
+            }};
+            let text: Arc<str> = "abc ".repeat(words).into();
+            *mailbox.requested.lock().unwrap() = Some((key, text.len()));
+            Job {
+                owner: 1, key, spans: Arc::new(vec![Span { style, len: text.len() }]),
+                text, catalog: Arc::default(), mailbox: mailbox.clone(), submitted: None,
+            }
+        };
+        worker.advance(Some(job(1, 64)), 0, 128);
+        let next = job(2, 65);
+        assert_eq!(worker.advance(None, 0, 128).cancelled, 1);
+        worker.advance(Some(next), 0, 128);
+        let latest = job(3, 66);
+        assert_eq!(worker.advance(None, 0, 128).quanta, 1);
+        *mailbox.requested.lock().unwrap() = None;
+        assert_eq!(worker.advance(None, 0, 128).cancelled, 1);
+        assert!(mailbox.result.lock().unwrap().is_none());
+        *mailbox.requested.lock().unwrap() = Some((latest.key, latest.text.len()));
+        worker.advance(Some(latest), 0, 128);
+        for _ in 0..4096 {
+            if worker.active.is_empty() { break; }
+            worker.advance(None, 0, 128);
+        }
+        assert_eq!(mailbox.result.lock().unwrap().as_ref().unwrap().key.revision, 3);
+    }
+
+    #[test]
     fn queued_owners_keep_fifo_position_and_only_the_latest_revision() {
-        let service = Service { state: Arc::new((Mutex::new(Queue::default()), Condvar::new())) };
+        let service = Service {
+            state: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            #[cfg(target_arch = "wasm32")]
+            worker: RefCell::new(Worker::new(Settings::default())),
+        };
         let job = |owner, revision| Job {
-            owner,
+            owner, submitted: None,
             key: Key { revision, fonts: 0, options: LayoutOptions::default() },
             text: Arc::from("source"),
             spans: Arc::new(Vec::new()),
@@ -786,9 +1125,13 @@ mod tests {
 
     #[test]
     fn full_queue_preserves_demand_and_retries_admission() {
-        let service = Arc::new(Service { state: Arc::new((Mutex::new(Queue::default()), Condvar::new())) });
+        let service = Arc::new(Service {
+            state: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            #[cfg(target_arch = "wasm32")]
+            worker: RefCell::new(Worker::new(Settings::default())),
+        });
         let job = |owner| Job {
-            owner,
+            owner, submitted: None,
             key: Key { revision: 7, fonts: 0, options: LayoutOptions::default() },
             text: Arc::from("retained source"),
             spans: Arc::new(Vec::new()),

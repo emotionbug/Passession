@@ -50,28 +50,40 @@ impl FontFamily {
     }
 
     pub fn get_or_shape(&self, text: Substr) -> Rc<ShapedText> {
-        use unicode_segmentation::UnicodeSegmentation;
         let shaped = self.shaper.borrow_mut().get_or_shape(ShapeParams {
             text,
             fonts: self.fonts.clone(),
         });
-        if !shaped.has_missing_glyphs {
-            return shaped;
-        }
+        self.report_missing(&shaped);
+        shaped
+    }
+
+    pub(super) async fn shape_for_layout(
+        &self, text: Substr, budget: &super::async_layout::Budget,
+    ) -> Rc<ShapedText> {
+        if !budget.cooperative() || text.len() <= 1024 { return self.get_or_shape(text); }
+        let shaped = Shaper::shape_cooperative(&self.shaper, ShapeParams {
+            text, fonts: self.fonts.clone(),
+        }, budget).await;
+        self.report_missing(&shaped);
+        shaped
+    }
+
+    fn report_missing(&self, shaped: &ShapedText) {
+        use unicode_segmentation::UnicodeSegmentation;
+        if !shaped.has_missing_glyphs { return; }
         if let Some(requests) = &*self.fallback_requests.borrow() {
-            // Many missing combining marks can share one arbitrarily long
-            // grapheme. Enumerate its scalars only once per cluster.
-            let mut previous = None;
-            for glyph in shaped.glyphs.iter().filter(|glyph| glyph.id == 0) {
-                if previous.replace(glyph.cluster) == Some(glyph.cluster) { continue; }
-                if let Some(grapheme) = shaped.text[glyph.cluster..].graphemes(true).next() {
-                    for character in grapheme.chars() {
-                        requests.request(super::fallback::MissingGlyph { family: self.id, character });
-                    }
-                }
+            let mut discovery = shaped.discovery.borrow_mut();
+            if !discovery.as_ref().is_some_and(|seen| seen.current(self.id, requests)) {
+                // Multiple missing marks can share one arbitrarily long cluster.
+                let mut previous = None;
+                let characters = shaped.glyphs.iter().filter(|glyph| glyph.id == 0)
+                    .filter(|glyph| previous.replace(glyph.cluster) != Some(glyph.cluster))
+                    .filter_map(|glyph| shaped.text[glyph.cluster..].graphemes(true).next())
+                    .flat_map(str::chars);
+                *discovery = Some(requests.discover(self.id, characters));
             }
         }
-        shaped
     }
 
     pub fn fonts(&self) -> &[Rc<Font>] {

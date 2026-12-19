@@ -202,7 +202,7 @@ impl DrawText {
             cx,
             Point::new(pos.x as f32, pos.y as f32),
             text,
-            &text.rows[rows],
+            rows,
             true,
             None,
         );
@@ -231,7 +231,7 @@ impl DrawText {
             cx,
             Point::new(pos.x as f32, pos.y as f32),
             text,
-            &text.rows[rows],
+            rows,
             true,
             Some(viewport),
         );
@@ -463,7 +463,7 @@ impl DrawText {
     }
 
     fn draw_text(&mut self, cx: &mut Cx2d, origin_in_lpxs: Point<f32>, text: &LaidoutText) {
-        self.draw_text_rows(cx, origin_in_lpxs, text, &text.rows, false, None);
+        self.draw_text_rows(cx, origin_in_lpxs, text, 0..text.rows.len(), false, None);
     }
 
     fn draw_text_rows(
@@ -471,7 +471,7 @@ impl DrawText {
         cx: &mut Cx2d,
         origin_in_lpxs: Point<f32>,
         text: &LaidoutText,
-        rows: &[LaidoutRow],
+        rows: std::ops::Range<usize>,
         full_area: bool,
         viewport: Option<makepad_platform::Rect>,
     ) {
@@ -479,7 +479,8 @@ impl DrawText {
         let mut instances = None;
         let mut pages = [None, None];
         self.glyph_depth = self.draw_depth;
-        for row in rows {
+        for index in rows {
+            let row = &text.rows[index];
             self.draw_row(
                 cx,
                 origin_in_lpxs + Size::from(row.origin_in_lpxs) * self.font_scale,

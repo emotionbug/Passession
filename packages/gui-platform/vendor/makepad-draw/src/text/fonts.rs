@@ -18,6 +18,7 @@ pub struct Fonts {
     pub(super) catalog: Arc<FontCatalog>,
     pub(super) async_service: Option<Arc<Service>>,
     pub(super) settings: layouter::Settings,
+    pub(super) trace_layout: bool,
     needs_prepare_atlases: bool,
     placeholder: Texture,
     grayscale_textures: Vec<Option<Texture>>,
@@ -32,6 +33,7 @@ impl Fonts {
             layouter,
             catalog: Arc::new(FontCatalog::default()),
             async_service: None,
+            trace_layout: !cfg!(target_arch = "wasm32") && cx.frame_trace_enabled(),
             settings,
             needs_prepare_atlases: false,
             placeholder: cx.null_texture(),
@@ -90,6 +92,7 @@ impl Fonts {
     pub fn define_font_family(&mut self, id: FontFamilyId, definition: FontFamilyDefinition) {
         let catalog = Arc::make_mut(&mut self.catalog);
         catalog.revision += 1;
+        if let Some(service) = &self.async_service { service.invalidate_catalog(catalog.revision); }
         catalog.families.insert(id, definition.clone());
         self.layouter.define_font_family(id, definition);
     }
@@ -97,6 +100,7 @@ impl Fonts {
     pub fn set_fallback_requests(&mut self, requests: Arc<super::fallback::FallbackRequests>) {
         let catalog = Arc::make_mut(&mut self.catalog);
         catalog.revision += 1;
+        if let Some(service) = &self.async_service { service.invalidate_catalog(catalog.revision); }
         catalog.fallback_requests = Some(requests.clone());
         self.layouter.set_fallback_requests(Some(requests));
     }
@@ -110,6 +114,7 @@ impl Fonts {
     pub fn redefine_font_family(&mut self, id: FontFamilyId, definition: FontFamilyDefinition) {
         let catalog = Arc::make_mut(&mut self.catalog);
         catalog.revision += 1;
+        if let Some(service) = &self.async_service { service.invalidate_catalog(catalog.revision); }
         catalog.families.insert(id, definition.clone());
         self.layouter.redefine_font_family(id, definition);
     }
@@ -134,6 +139,7 @@ impl Fonts {
     pub fn define_font(&mut self, id: FontId, definition: FontDefinition) {
         let catalog = Arc::make_mut(&mut self.catalog);
         catalog.revision += 1;
+        if let Some(service) = &self.async_service { service.invalidate_catalog(catalog.revision); }
         catalog.fonts.insert(id, definition.clone());
         self.layouter.define_font(id, definition);
     }
@@ -155,6 +161,14 @@ impl Fonts {
 
     pub fn prepare_textures(&mut self, cx: &mut Cx) {
         assert!(!self.needs_prepare_atlases);
+        cx.frame_trace_layout(|| {
+            let (quanta, cancelled, wait_us, cancelled_us) = self.async_service.as_ref()
+                .map_or((0, 0, 0, 0), |service| service.take_metrics());
+            (
+                mem::take(&mut self.layouter.editor_shaped), mem::take(&mut self.layouter.editor_reused),
+                quanta, cancelled, wait_us, cancelled_us,
+            )
+        });
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
         cx.frame_trace_text(|| (rasterizer.take_new_glyph_count(), self.layouter.cached_bytes()));
         let color_pages = rasterizer.color_atlas().page_count();
