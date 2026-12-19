@@ -14,6 +14,8 @@ pub struct Substr {
 
 impl Substr {
     pub fn split_at(self, index: usize) -> (Substr, Substr) {
+        assert!(self.as_str().is_char_boundary(index));
+        let index = self.start + index;
         (
             Self {
                 parent: self.parent.clone(),

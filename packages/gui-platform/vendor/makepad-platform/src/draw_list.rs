@@ -295,12 +295,59 @@ pub enum CxDrawKind{
     Empty
 }
 
+/// Moving a batch into and out of ManyInstances preserves its prefix. Any
+/// other mutable access (including a rebuild, truncation or area write) breaks
+/// that proof. Never infer it from a Vec address, length or upload dirty bit.
+#[derive(Debug, Default)]
+pub struct InstanceBuffer {
+    values: Vec<f32>,
+    lineage: std::cell::Cell<u64>,
+    observed: std::cell::Cell<usize>,
+}
+
+impl InstanceBuffer {
+    pub fn extend_from_slice(&mut self, tail: &[f32]) {
+        self.values.extend_from_slice(tail);
+    }
+
+    /// Layout can finish clipping or shifting a newly appended area without
+    /// touching any instance seen by a presenter (including an in-flight one).
+    pub fn suffix_mut(&mut self, start: usize) -> &mut [f32] {
+        if start < self.observed.get() {
+            *self.lineage.get_mut() = 0;
+        }
+        &mut self.values[start..]
+    }
+
+    pub(crate) fn lineage(&self) -> u64 {
+        // Allocate one identity per observed stream, not per turtle write.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if self.lineage.get() == 0 {
+            self.lineage.set(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
+        self.observed.set(self.values.len());
+        self.lineage.get()
+    }
+}
+
+impl std::ops::Deref for InstanceBuffer {
+    type Target = Vec<f32>;
+    fn deref(&self) -> &Self::Target { &self.values }
+}
+
+impl std::ops::DerefMut for InstanceBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.lineage.get_mut() = 0;
+        &mut self.values
+    }
+}
+
 pub struct CxDrawItem {
     pub redraw_id: u64,
     pub kind: CxDrawKind,
     // these values stick around to reduce buffer churn
     pub draw_item_id: usize,
-    pub instances: Option<Vec<f32 >>,
+    pub instances: Option<InstanceBuffer>,
     pub os: CxOsDrawCall
 }
 
@@ -517,7 +564,7 @@ impl CxDrawItems{
     }
 
     /// Instance-only writers cannot change the indexed material.
-    pub fn instance_stream_mut(&mut self, index: usize) -> (&CxDrawCall, &mut Option<Vec<f32>>) {
+    pub fn instance_stream_mut(&mut self, index: usize) -> (&CxDrawCall, &mut Option<InstanceBuffer>) {
         let item = &mut self.buffer[index];
         let call = item.kind.draw_call_mut().unwrap();
         call.mark_instances_changed();
@@ -580,7 +627,7 @@ impl CxDrawItems{
             self.buffer.push(CxDrawItem {
                 draw_item_id,
                 redraw_id,
-                instances: Some(Vec::new()),
+                instances: Some(InstanceBuffer::default()),
                 os: CxOsDrawCall::default(),
                 kind: kind,
             });

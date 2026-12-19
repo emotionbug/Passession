@@ -59,7 +59,11 @@ impl FontFamily {
             return shaped;
         }
         if let Some(requests) = &*self.fallback_requests.borrow() {
+            // Many missing combining marks can share one arbitrarily long
+            // grapheme. Enumerate its scalars only once per cluster.
+            let mut previous = None;
             for glyph in shaped.glyphs.iter().filter(|glyph| glyph.id == 0) {
+                if previous.replace(glyph.cluster) == Some(glyph.cluster) { continue; }
                 if let Some(grapheme) = shaped.text[glyph.cluster..].graphemes(true).next() {
                     for character in grapheme.chars() {
                         requests.request(super::fallback::MissingGlyph { family: self.id, character });

@@ -101,6 +101,12 @@ reading its mailbox and releases retired transfers, so a request followed by a
 poll completes in that call. Jobs still queued request another UI pass with the
 same signal a worker completion sends.
 
+Editor revisions reuse completed soft-wrapped rows before the edit, including
+continuations inside long words. Alignment and hit testing use the painted row
+origin. Mutable drafts bypass the shared layout cache. Each retirement queue
+holds at most 64 batches and 32 MiB; overflow is released synchronously rather
+than retaining unbounded snapshots behind a busy worker.
+
 ## Stable glyph pages and overlay depth
 
 `src/text/{font_atlas,rasterizer,fonts}.rs` retain existing glyph coordinates when
@@ -110,6 +116,11 @@ resize under live UVs. Pages can be retired when no retained draw references
 their textures. `Texture::is_unique` is provided by the adjacent platform patch.
 The atlas tests cover overflow pixel/coordinate preservation, safe page reuse
 and oversized glyph rejection.
+
+`src/icon_atlas.rs` uses separate, lazily allocated 2048-square render targets.
+An icon page can be reused only when no pending rasterization or retained draw
+needs it. Batches split on page changes. Context loss invalidates cached UVs
+so even previously drawn icons are rasterized into the replacement targets.
 
 `src/shader/draw_text.rs` splits instances at page changes without appending
 returning pages behind intervening batches. Multi-page text retains one aligned
@@ -203,8 +214,8 @@ retained color updates across atlas pages.
 The quad, text, and icon vertex implementations opt in to conservative
 fragment bounds. `DrawColor` and first-party shaders that inherit these
 vertex functions without replacing any of their callees inherit that
-guarantee. The terminal's synthesized italic shader shears after clipping
-and does not. Alignment edits mark both upload dirtiness and retained paint
+guarantee. Terminal italics constrain the sheared glyph to the clip as well,
+so the terminal can use partial repaint. Alignment edits mark both upload dirtiness and retained paint
 revision; view transforms schedule a repaint of their owning pass.
 
 ## Standard rustybuzz, ttf-parser and PNG

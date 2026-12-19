@@ -389,6 +389,16 @@ mod batch_tests {
             item
         }
 
+        fn stream(&mut self, x: f32) {
+            let items = &mut self.cx.draw_lists[self.root.id()].draw_items;
+            let (_, buffer) = items.instance_stream_mut(0);
+            let mut batch = buffer.take().unwrap();
+            let start = batch.len();
+            batch.extend_from_slice(&[x, 100.0, 32.0, 64.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+            batch.suffix_mut(start)[6..8].fill(1024.0);
+            *buffer = Some(batch);
+        }
+
         fn collect(&mut self) -> DamageRegion {
             self.frame.collect(&self.cx, self.pass.pass_id(), self.root.id(), SIZE, [0; 5])
         }
@@ -451,6 +461,124 @@ mod batch_tests {
         let damage = scene.collect();
         assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
         assert!(!damage.intersects(strip(500)));
+    }
+
+    #[test]
+    fn streamed_and_rebuilt_repairs_match_across_skipped_and_delayed_presents() {
+        let mut stream = Scene::new();
+        let mut rebuild = Scene::new();
+        let mut xs = vec![10.0; 128];
+        for scene in [&mut stream, &mut rebuild] {
+            scene.append(scene.root.id(), &xs);
+            scene.collect();
+            scene.frame.commit();
+        }
+        let root = rebuild.root.id();
+        for (x, present, staged) in [(940.0, false, 1), (944.0, true, 2), (948.0, true, 1)] {
+            stream.stream(x);
+            xs.push(x);
+            rebuild.cx.draw_lists[root].clear_draw_items(1);
+            rebuild.append(root, &xs);
+            let damage = stream.collect();
+            assert_eq!(damage, rebuild.collect());
+            assert!(damage.intersects(strip(960)) && !damage.intersects(strip(20)));
+            for scene in [&mut stream, &mut rebuild] {
+                assert!(!scene.frame.should_cull(0, strip(20)));
+                assert!(scene.frame.should_cull(0, strip(500)));
+                assert!(!scene.frame.should_cull(0, strip(960)));
+                assert_eq!(scene.frame.updates[0].next.values.len(), staged * 9);
+                if present { scene.frame.commit(); }
+            }
+        }
+
+        // The producer can advance before an asynchronous present completes.
+        stream.stream(500.0);
+        stream.collect();
+        let item = &mut stream.cx.draw_lists[stream.root.id()].draw_items[0];
+        item.instances.as_mut().unwrap().suffix_mut(xs.len() * 9)[0] = 950.0;
+        item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        stream.frame.commit();
+        let damage = stream.collect();
+        assert!(damage.intersects(strip(510)) && damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(20)));
+    }
+
+    #[test]
+    fn tail_edits_repair_the_prefix_when_required_and_truncation_drops_old_coverage() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        scene.append(root, &[10.0; 64]);
+        scene.collect();
+        scene.frame.commit();
+
+        let item = &mut scene.cx.draw_lists[root].draw_items[0];
+        item.instances.as_mut().unwrap().suffix_mut(61 * 9)[4] = -0.0;
+        scene.stream(950.0);
+        let damage = scene.collect();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(500)));
+        scene.frame.commit();
+
+        let call = scene.cx.draw_lists[root].draw_items[0].kind.draw_call_mut().unwrap();
+        call.user_uniforms[0] = 1.0;
+        call.mark_uniforms_changed();
+        scene.stream(952.0);
+        let damage = scene.collect();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
+        scene.frame.commit();
+
+        let (_, buffer) = scene.cx.draw_lists[root].draw_items.instance_stream_mut(0);
+        buffer.as_mut().unwrap().truncate(64 * 9);
+        let damage = scene.collect();
+        assert!(damage.intersects(strip(960)) && !damage.intersects(strip(20)));
+        assert!(scene.frame.should_cull(0, strip(960)));
+        scene.frame.commit();
+        scene.stream(500.0);
+        let damage = scene.collect();
+        assert!(damage.intersects(strip(510)) && !damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(20)));
+    }
+
+    #[test]
+    fn invalid_tails_and_external_pixels_veto_partial_replay() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        scene.append(root, &[10.0]);
+        scene.collect();
+        scene.frame.commit();
+        scene.stream(f32::NAN);
+        assert_eq!(scene.collect(), DamageRegion::full(SIZE));
+        assert!(!scene.frame.should_cull(0, strip(500)));
+        scene.frame.commit();
+
+        let item = &mut scene.cx.draw_lists[root].draw_items[0];
+        item.instances.as_mut().unwrap()[9] = 950.0;
+        item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        assert_eq!(scene.collect(), DamageRegion::full(SIZE));
+        scene.frame.commit();
+
+        let external = scene.cx.textures.alloc(crate::texture::TextureFormat::DepthD32 {
+            size: crate::texture::TextureSize::Auto, initial: false,
+        });
+        let call = scene.cx.draw_lists[root].draw_items[0].kind.draw_call_mut().unwrap();
+        call.texture_slots[0] = Some(external);
+        for x in [950.0, 952.0] {
+            scene.stream(x);
+            assert_eq!(scene.collect(), DamageRegion::full(SIZE));
+            scene.frame.commit();
+        }
+        let call = scene.cx.draw_lists[root].draw_items[0].kind.draw_call_mut().unwrap();
+        call.texture_slots[0] = None;
+        scene.collect();
+        scene.frame.commit();
+        scene.stream(500.0);
+        assert!(!scene.collect().intersects(strip(20)));
+        scene.frame.invalidate();
+        assert_eq!(scene.collect(), DamageRegion::full(SIZE));
+        scene.frame.commit();
+        scene.stream(504.0);
+        let damage = scene.collect();
+        assert!(damage.intersects(strip(510)) && !damage.intersects(strip(20)));
     }
 
     #[test]
@@ -634,18 +762,13 @@ struct ItemState {
     batch: Batch,
     redraw_id: u64,
     revision: u64,
+    lineage: u64,
     instance_len: usize,
 }
 
 impl ItemState {
     fn drawable(&self) -> bool {
         self.instance_len != 0 && self.batch.geometry.is_some() && self.batch.compiled.is_some()
-    }
-
-    fn same_source(&self, other: &Self) -> bool {
-        self.batch.list == other.batch.list && self.batch.slot == other.batch.slot
-            && self.redraw_id == other.redraw_id && self.revision == other.revision
-            && self.instance_len == other.instance_len
     }
 }
 
@@ -658,15 +781,57 @@ struct Inputs {
     values: Vec<f32>,
 }
 
-impl Inputs {
-    fn capture(&mut self, bindings: impl Iterator<Item = Option<TextureId>>, uniforms: &[f32], instances: &[f32]) {
-        self.textures.clear();
-        self.textures.extend(bindings);
-        self.values.clear();
-        self.values.reserve(uniforms.len() + instances.len());
-        self.values.extend_from_slice(uniforms);
-        self.values.extend_from_slice(instances);
+// A candidate can be replaced before presentation, or presented after the
+// producer has already written its next frame. Own only the changed inputs;
+// leave the committed snapshot untouched until the presenter acknowledges it.
+#[derive(Clone, Default)]
+struct InputUpdate {
+    ordinal: usize,
+    keep: usize,
+    changed_uniforms: usize,
+    next: Inputs,
+}
+
+impl InputUpdate {
+    fn capture(&mut self, bindings: impl Iterator<Item = Option<TextureId>>, uniforms: &[f32], instances: &[f32], common: usize, same_uniforms: bool) {
+        self.next.textures.clear();
+        self.next.textures.extend(bindings);
+        self.keep = if common == 0 { 0 } else { uniforms.len() + common };
+        self.changed_uniforms = if self.keep != 0 && same_uniforms { 0 } else { uniforms.len() };
+        let tail = &instances[common..];
+        let values = &mut self.next.values;
+        values.clear();
+        values.reserve(self.changed_uniforms + tail.len());
+        values.extend_from_slice(&uniforms[..self.changed_uniforms]);
+        values.extend_from_slice(tail);
     }
+
+    fn commit(&mut self, current: &mut Inputs) {
+        if self.keep == 0 {
+            std::mem::swap(current, &mut self.next);
+        } else {
+            std::mem::swap(&mut current.textures, &mut self.next.textures);
+            let (uniforms, tail) = self.next.values.split_at(self.changed_uniforms);
+            let values = &mut current.values;
+            values[..uniforms.len()].copy_from_slice(uniforms);
+            values.truncate(self.keep);
+            values.extend_from_slice(tail);
+        }
+        // A collapsed document must not pin its former peak indefinitely.
+        let values = &mut current.values;
+        if values.capacity() > 4096.max(values.len() * 4) {
+            values.shrink_to_fit();
+        }
+    }
+}
+
+// Rebuilt buffers have no append proof. Compare exact bits (including signed
+// zero and NaN payloads) once, in blocks, and carry the result into projection
+// and snapshot capture. A matching hash would not suffice.
+fn common_values(a: &[f32], b: &[f32]) -> usize {
+    let blocks = a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0);
+    let start = blocks.take_while(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)).count() * 16;
+    start + a[start..].iter().zip(&b[start..]).take_while(|(a, b)| a.to_bits() == b.to_bits()).count()
 }
 
 fn same_bits(a: &[f32], b: &[f32]) -> bool {
@@ -735,18 +900,28 @@ pub(crate) struct DamageFrame {
     pending_resources: u64,
     inputs: Vec<Inputs>,
     // Only modified batches need a second buffer before successful presentation.
-    updates: Vec<(usize, Inputs)>,
+    updates: Vec<InputUpdate>,
 }
 
 impl DamageFrame {
     pub fn invalidate(&mut self) {
-        self.previous_state = None;
+        *self = Self::default();
     }
 
     pub fn commit(&mut self) {
         self.inputs.resize_with(self.pending.len(), Inputs::default);
-        for (ordinal, update) in &mut self.updates {
-            std::mem::swap(&mut self.inputs[*ordinal], update);
+        // Keep scratch for small recurring edits, not a second copy of the
+        // previous scene or a large one-off replacement.
+        let mut scratch = 64 * 1024 / std::mem::size_of::<f32>();
+        for update in &mut self.updates {
+            update.commit(&mut self.inputs[update.ordinal]);
+            let values = &mut update.next.values;
+            if values.capacity() <= scratch {
+                scratch -= values.capacity();
+                values.clear();
+            } else {
+                *values = Vec::new();
+            }
         }
         std::mem::swap(&mut self.previous, &mut self.pending);
         self.previous_state = self.pending_state.take();
@@ -820,7 +995,9 @@ impl DamageFrame {
         self.pending.clear();
         self.subtrees.clear();
         self.pending_resources = RESOURCE_REVISION.with(Cell::get);
-        self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
+        if !draw_pass.dont_clear {
+            self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
+        }
         self.updates.truncate(damage.input_updates);
         if has_baseline && damage.region != DamageRegion::single(full) {
             // Order is significant even if only depth bias changed. Comparison at the
@@ -875,21 +1052,23 @@ impl DamageFrame {
                 || Resources::collect(cx, call.geometry_id, textures),
                 |old| old.state.batch.resources,
             );
-            let instances = item.instances.as_deref().unwrap_or_default();
+            let (instances, lineage) = item.instances.as_ref().map_or((&[][..], 0), |buffer| {
+                (buffer.as_slice(), buffer.lineage())
+            });
             let batch = Batch {
                 list: id, slot, resources, geometry: call.geometry_id, shader: call.draw_shader,
                 compiled: shader.os_shader_id, zbias: zbias.to_bits(), view,
             };
             let state = ItemState {
-                batch, redraw_id: item.redraw_id, revision: call.visual_revision, instance_len: instances.len(),
+                batch, redraw_id: item.redraw_id, revision: call.visual_revision, lineage, instance_len: instances.len(),
             };
             if shader.os_shader_id.is_some() {
                 *zbias += pass.zbias_step;
             }
-            if resources.external {
-                damage.full::<EXPLAIN>(full, FullDamageReason::ExternalTexture);
-            } else if mapping.uses_time {
-                damage.full::<EXPLAIN>(full, FullDamageReason::TimeUniform);
+            let dynamic = state.drawable() && (resources.external || mapping.uses_time);
+            if dynamic {
+                let reason = if resources.external { FullDamageReason::ExternalTexture } else { FullDamageReason::TimeUniform };
+                damage.full::<EXPLAIN>(full, reason);
             }
             let changed = !same_bindings || old.is_none_or(|old| old.state != state);
             let bounds = if !changed {
@@ -897,47 +1076,54 @@ impl DamageFrame {
             } else {
                 let uniforms = &call.user_uniforms[..mapping.user_uniforms.total_slots];
                 let prior = old.filter(|old| {
-                    old.bounds.is_some() && old.state.drawable() && old.state.batch.shader == batch.shader
+                    state.drawable() && !dynamic && old.bounds.is_some() && old.state.drawable()
+                        && old.state.batch.shader == batch.shader
                 });
-                let (same_uniforms, same_instances) = if let Some(old) = prior {
-                    if state.same_source(&old.state) {
-                        (true, true)
+                let (same_uniforms, prev_instances, common) = if let Some(old) = prior {
+                    let (prev_uniforms, prev_instances) = self.inputs[ordinal].values.split_at(uniforms.len());
+                    let common = if old.state.lineage == lineage {
+                        prev_instances.len()
                     } else {
-                        let (prev_uniforms, prev_instances) = self.inputs[ordinal].values.split_at(uniforms.len());
-                        (same_bits(prev_uniforms, uniforms), same_bits(prev_instances, instances))
-                    }
+                        common_values(prev_instances, instances)
+                    };
+                    (same_bits(prev_uniforms, uniforms), prev_instances, common)
                 } else {
-                    (false, false)
+                    (false, &[][..], 0)
                 };
+                let same_instances = common == instances.len() && common == prev_instances.len();
+                let same_values = same_uniforms && same_instances;
                 let same_batch = same_bindings && prior.is_some_and(|old| old.state.batch == batch);
                 // Bias, material and texture writes can change every pixel
                 // without moving a vertex. Only geometry can change the quad contract.
-                let reuse_bounds = same_instances && prior.is_some_and(|old| {
+                let reuse_prefix = common == prev_instances.len() && prior.is_some_and(|old| {
                     let prev = old.state.batch;
                     prev.geometry == batch.geometry && prev.resources.geometry_revision == resources.geometry_revision
                         && prev.view == batch.view && prev.compiled == batch.compiled
                 });
-                let track_instances = state.drawable() && same_batch && same_uniforms
-                    && !same_instances && damage.region != whole;
+                let track_instances = same_batch && same_uniforms && !same_instances && damage.region != whole;
                 let mut delta = DamageRegion::default();
                 let bounds = if !state.drawable() {
                     Some(DamageRegion::default())
-                } else if reuse_bounds {
+                } else if dynamic {
+                    None
+                } else if reuse_prefix && same_instances {
                     old.unwrap().bounds
                 } else {
-                    let previous = track_instances.then(|| {
-                        (&self.inputs[ordinal].values[uniforms.len()..], prior.unwrap().bounds.unwrap())
+                    let previous = (track_instances || reuse_prefix).then(|| {
+                        (prev_instances, prior.unwrap().bounds.unwrap(), common)
                     });
                     item_bounds(mapping, instances, &cx.geometries[batch.geometry.unwrap()], view,
                         &pass.pass_uniforms, full, previous, &mut delta)
                 };
-                let same_values = same_uniforms && same_instances;
-                if damage.region != whole && !(same_batch && same_values) {
-                    if track_instances && bounds.is_some() {
-                        damage.region.include(delta);
-                    } else {
-                        damage.add::<EXPLAIN>(bounds, full);
-                        if let Some(old) = old { damage.add::<EXPLAIN>(old.bounds, full); }
+                if !(same_batch && same_values) {
+                    list_changed = true;
+                    if damage.region != whole {
+                        if track_instances && bounds.is_some() {
+                            damage.region.include(delta);
+                        } else {
+                            damage.add::<EXPLAIN>(bounds, full);
+                            if let Some(old) = old { damage.add::<EXPLAIN>(old.bounds, full); }
+                        }
                     }
                 }
                 let store_values = state.drawable() && bounds.is_some();
@@ -946,20 +1132,19 @@ impl DamageFrame {
                 };
                 if !same_bindings || !reuse_values {
                     let next = damage.input_updates;
-                    if self.updates.len() == next { self.updates.push((ordinal, Inputs::default())); }
-                    let (index, inputs) = &mut self.updates[next];
-                    *index = ordinal;
+                    if self.updates.len() == next { self.updates.push(InputUpdate::default()); }
+                    let update = &mut self.updates[next];
+                    update.ordinal = ordinal;
                     if store_values {
-                        inputs.capture(bindings, uniforms, instances);
+                        update.capture(bindings, uniforms, instances, common, same_uniforms);
                     } else {
-                        inputs.capture(bindings, &[], &[]);
+                        update.capture(bindings, &[], &[], 0, false);
                     }
                     damage.input_updates += 1;
                 }
                 bounds
             };
             unknown_in_list |= bounds.is_none();
-            list_changed |= changed;
             if damage.region != whole { coverage.include(bounds.unwrap_or(whole)); }
             self.pending.push(Item { state, bounds, subtree: None });
         }
@@ -978,7 +1163,7 @@ impl DamageFrame {
 }
 
 fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGeometry, view: View, pass: &PassUniforms,
-    full: DamageRect, previous: Option<(&[f32], DamageRegion)>, delta: &mut DamageRegion) -> Option<DamageRegion> {
+    full: DamageRect, previous: Option<(&[f32], DamageRegion, usize)>, delta: &mut DamageRegion) -> Option<DamageRegion> {
     if !mapping.fragments_bounded_by_clip { return None; }
     let clip = mapping.draw_clip?;
     let position = mapping.rect_pos?;
@@ -1058,20 +1243,20 @@ fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGe
 
     // Streaming text often appends to the same draw call. Keep the proven
     // coverage of an identical prefix instead of reprojecting every glyph.
-    let (mut coverage, current, old) = match previous {
-        Some((prev, bounds)) if instances.len() > prev.len() && same_bits(&instances[..prev.len()], prev) => {
-            (bounds, &instances[prev.len()..], &[][..])
+    let (mut coverage, current, old, unchanged) = match previous {
+        Some((prev, bounds, common)) if common == prev.len() => {
+            (bounds, &instances[common..], &[][..], 0)
         }
-        Some((prev, _)) => (DamageRegion::default(), instances, prev),
-        None => (DamageRegion::default(), instances, &[][..]),
+        Some((prev, _, common)) => (DamageRegion::default(), instances, prev, common / stride),
+        None => (DamageRegion::default(), instances, &[][..], 0),
     };
     let mut old = old.chunks_exact(stride);
-    for instance in current.chunks_exact(stride) {
+    for (index, instance) in current.chunks_exact(stride).enumerate() {
         let rect = project(instance)?;
         coverage.add(rect);
         if previous.is_some() {
             if let Some(prev) = old.next() {
-                if same_bits(prev, instance) { continue; }
+                if index < unchanged || (index > unchanged && same_bits(prev, instance)) { continue; }
                 delta.add(project(prev)?);
             }
             delta.add(rect);

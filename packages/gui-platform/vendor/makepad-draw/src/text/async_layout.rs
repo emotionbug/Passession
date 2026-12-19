@@ -7,6 +7,7 @@
 //! reservation is also an allocator operation, not a claimed wall-clock bound.
 use {
     super::{
+        cache::vec_bytes,
         color::Color,
         font::{Font, FontId, GlyphId},
         font_family::FontFamilyId,
@@ -26,26 +27,45 @@ use {
     },
 };
 
+const RETIREMENT_BYTES: usize = 32 * 1024 * 1024;
+const RETIREMENT_BATCHES: usize = 64;
+const GLYPHS_PER_TICK: usize = 4096;
+const ROWS_PER_TICK: usize = 128;
+
+struct RetiredRows {
+    batches: VecDeque<(Vec<LaidoutRow>, usize)>,
+    bytes: usize,
+}
+
 thread_local! {
     static DEFER_LAYOUT_DROP: Cell<bool> = const { Cell::new(false) };
-    static RETIRED_ROWS: RefCell<VecDeque<Vec<LaidoutRow>>> = const { RefCell::new(VecDeque::new()) };
+    static RETIRED_ROWS: RefCell<RetiredRows> = const { RefCell::new(RetiredRows {
+        batches: VecDeque::new(), bytes: 0,
+    }) };
 }
 
 pub(super) fn enable_deferred_layout_drop() {
     DEFER_LAYOUT_DROP.with(|enabled| enabled.set(true));
 }
 
-pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>) {
-    if rows.is_empty() { return; }
+pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>, row_allocations: usize) {
     // Workers have no Fonts/UI and destroy their own local Rc values directly.
-    if DEFER_LAYOUT_DROP.try_with(Cell::get).unwrap_or(false) {
-        let _ = RETIRED_ROWS.try_with(|retired| {
-            let mut pending = retired.borrow_mut();
-            let wake = pending.is_empty();
-            pending.push_back(std::mem::take(rows));
-            if wake { SignalToUI::set_ui_signal(); }
-        });
-    }
+    if rows.is_empty() || !DEFER_LAYOUT_DROP.try_with(Cell::get).unwrap_or(false) { return; }
+    // A local edit or a small label shouldn't pin its whole source until a tick.
+    if rows.len() <= 4 && rows.iter().all(|row| row.glyphs.len() <= 64) { return; }
+    let bytes = vec_bytes(rows) + row_allocations + rows[0].text.parent().len();
+    let _ = RETIRED_ROWS.try_with(|retired| {
+        let mut pending = retired.borrow_mut();
+        // Backpressure: dispose this incoming snapshot on its owner instead of
+        // growing a backlog or forcing a synchronous drain of older snapshots.
+        if pending.batches.len() == RETIREMENT_BATCHES || bytes > RETIREMENT_BYTES - pending.bytes {
+            return;
+        }
+        let wake = pending.batches.is_empty();
+        pending.bytes += bytes;
+        pending.batches.push_back((std::mem::take(rows), bytes));
+        if wake { SignalToUI::set_ui_signal(); }
+    });
 }
 
 /// Drain deferred layout destruction on the owning UI thread without drawing.
@@ -53,19 +73,22 @@ pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>) {
 /// The caller must schedule another paced drain when true; this function never
 /// emits a UI signal. Retiring the first snapshot supplies the initial wakeup.
 pub fn collect_retired_layouts() -> bool {
-    let mut glyph_budget = 4096;
-    let mut row_budget = 128;
+    let mut glyph_budget = GLYPHS_PER_TICK;
+    let mut row_budget = ROWS_PER_TICK;
     RETIRED_ROWS.with(|retired| {
         let mut retired = retired.borrow_mut();
-        while let Some(rows) = retired.front_mut() {
+        while let Some((rows, _)) = retired.batches.front_mut() {
             while let Some(row) = rows.last_mut() {
                 if row_budget == 0 { return true; }
-                while !row.glyphs.is_empty() && glyph_budget > 0 { row.glyphs.pop(); glyph_budget -= 1; }
+                let count = row.glyphs.len().min(glyph_budget);
+                row.glyphs.truncate(row.glyphs.len() - count);
+                glyph_budget -= count;
                 if !row.glyphs.is_empty() { return true; }
                 rows.pop();
                 row_budget -= 1;
             }
-            retired.pop_front();
+            let (_, bytes) = retired.batches.pop_front().unwrap();
+            retired.bytes -= bytes;
         }
         false
     })
@@ -163,7 +186,14 @@ impl Transfer {
 #[derive(Debug, Default)]
 struct Mailbox {
     cancelled: AtomicBool,
+    requested: Mutex<Option<Key>>,
     result: Mutex<Option<Transfer>>,
+}
+
+impl Mailbox {
+    fn accepts(&self, key: Key) -> bool {
+        !self.cancelled.load(Ordering::Relaxed) && *self.requested.lock().unwrap() == Some(key)
+    }
 }
 
 #[derive(Debug)]
@@ -182,6 +212,7 @@ const MAX_QUEUED_LAYOUTS: usize = 64;
 struct Queue {
     jobs: VecDeque<Job>,
     garbage: Vec<Transfer>,
+    garbage_bytes: usize,
     stopped: bool,
 }
 
@@ -223,7 +254,7 @@ impl Worker {
     }
 
     fn run(&mut self, job: Job) {
-        if job.mailbox.cancelled.load(Ordering::Relaxed) { return; }
+        if !job.mailbox.accepts(job.key) { return; }
         for (&id, definition) in &job.catalog.fonts {
             if !self.layouter.is_font_known(id) { self.layouter.define_font(id, definition.clone()); }
         }
@@ -231,8 +262,9 @@ impl Worker {
         // Finish admitted work even when producers continuously update.
         // At most one latest waiting request exists for each owner.
         let text = self.layouter.layout_shared(job.text.into(), &job.spans, job.key.options);
+        if !job.mailbox.accepts(job.key) { return; }
         let result = Transfer::from_layout(job.key, text);
-        if !job.mailbox.cancelled.load(Ordering::Relaxed) {
+        if job.mailbox.accepts(job.key) {
             let old = job.mailbox.result.lock().unwrap().replace(result);
             drop(old);
             SignalToUI::set_ui_signal();
@@ -264,6 +296,7 @@ impl Service {
                         queue = wake.wait(queue).unwrap();
                     }
                     if queue.stopped { return; }
+                    queue.garbage_bytes = 0;
                     (queue.jobs.pop_front(), std::mem::take(&mut queue.garbage))
                 };
                 drop(garbage);
@@ -282,17 +315,14 @@ impl Service {
         Arc::new(Self { state: Arc::default(), worker: RefCell::new(Worker::new(settings)) })
     }
 
-    /// Runs the oldest queued job on the calling (UI) thread and releases
-    /// retired transfers. Jobs still waiting ask for another UI pass, as the
-    /// thread's completions do.
+    /// Runs the oldest queued job on the calling (UI) thread. Jobs still
+    /// waiting ask for another UI pass, as the thread's completions do.
     #[cfg(target_arch = "wasm32")]
     fn run_next(&self) {
-        let (job, garbage, more) = {
+        let (job, more) = {
             let mut queue = self.state.0.lock().unwrap();
-            let job = queue.jobs.pop_front();
-            (job, std::mem::take(&mut queue.garbage), !queue.jobs.is_empty())
+            (queue.jobs.pop_front(), !queue.jobs.is_empty())
         };
-        drop(garbage);
         if let Some(job) = job { self.worker.borrow_mut().run(job); }
         if more { SignalToUI::set_ui_signal(); }
     }
@@ -311,9 +341,28 @@ impl Service {
         Ok(())
     }
 
+    fn withdraw(&self, owner: u64) {
+        let opened_slot = {
+            let mut queue = self.state.0.lock().unwrap();
+            let previous_len = queue.jobs.len();
+            queue.jobs.retain(|job| job.owner != owner);
+            queue.jobs.len() != previous_len
+        };
+        if opened_slot { SignalToUI::set_ui_signal(); }
+    }
+
     fn retire(&self, transfer: Transfer) {
+        // Without a worker there may never be another poll to release garbage.
+        if cfg!(target_arch = "wasm32") { return; }
+        let bytes = transfer.text.len() + vec_bytes(&transfer.rows)
+            + transfer.source_index.retained_bytes() + transfer.source_index.row_allocations;
         let (lock, wake) = &*self.state;
-        lock.lock().unwrap().garbage.push(transfer);
+        let mut queue = lock.lock().unwrap();
+        if queue.garbage.len() == RETIREMENT_BATCHES || bytes > RETIREMENT_BYTES - queue.garbage_bytes {
+            return;
+        }
+        queue.garbage_bytes += bytes;
+        queue.garbage.push(transfer);
         wake.notify_one();
     }
 }
@@ -342,6 +391,7 @@ impl Hydration {
                 // Reserve once: incremental pushes never copy all prior rows.
                 rows: Vec::with_capacity(transfer.rows.len()),
                 source_index: transfer.source_index.clone(),
+                editor: None,
             },
             transfer,
             row: None,
@@ -433,13 +483,40 @@ impl AsyncLayout {
         }
         let key = Key { revision, fonts: fonts.catalog.revision, options };
         if self.requested != Some(key) {
+            self.discard_hydration();
             self.requested = Some(key);
+            if self.completed_key == Some(key) {
+                // A resize can return to the already published width before
+                // the intermediate request has finished.
+                self.withdraw();
+                return;
+            }
+            *self.mailbox.requested.lock().unwrap() = Some(key);
             self.pending_admission = Some(Job {
                 owner: self.owner, key, text, spans,
                 catalog: fonts.catalog.clone(), mailbox: self.mailbox.clone(),
             });
         }
         self.retry_admission();
+    }
+
+    fn withdraw(&mut self) {
+        self.pending_admission = None;
+        *self.mailbox.requested.lock().unwrap() = None;
+        self.discard_hydration();
+        if let Some(service) = &self.service {
+            service.withdraw(self.owner);
+            if let Some(result) = self.mailbox.result.lock().unwrap().take() { service.retire(result); }
+        }
+    }
+
+    fn discard_hydration(&mut self) {
+        if let Some(mut hydration) = self.hydration.take() {
+            // A partially filled giant row needs the same paced drop as a
+            // completed one. Its slot was reserved in Hydration::new.
+            if let Some(row) = hydration.row.take() { hydration.text.rows.push(row); }
+            self.service.as_ref().unwrap().retire(hydration.transfer);
+        }
     }
 
     fn retry_admission(&mut self) {
@@ -455,6 +532,10 @@ impl AsyncLayout {
     /// only when a fully hydrated, exactly current snapshot replaces `completed`.
     /// Call during measurement/event processing, not again for painting.
     pub fn poll(&mut self, fonts: &mut Fonts, max_glyphs: usize, max_rows: usize) -> bool {
+        if self.requested.is_some_and(|key| key.fonts != fonts.catalog.revision) {
+            self.withdraw();
+            return false;
+        }
         self.retry_admission();
         #[cfg(target_arch = "wasm32")]
         if let Some(service) = &self.service { service.run_next(); }
@@ -463,6 +544,10 @@ impl AsyncLayout {
         if self.hydration.is_none() {
             let result = self.mailbox.result.lock().unwrap().take();
             if let Some(result) = result {
+                if self.requested != Some(result.key) || self.completed_key == Some(result.key) {
+                    self.service.as_ref().unwrap().retire(result);
+                    return false;
+                }
                 self.hydration = Some(Hydration::new(result));
             }
         }
@@ -474,15 +559,9 @@ impl AsyncLayout {
         let hydration = self.hydration.take().unwrap();
         let key = hydration.transfer.key;
         self.service.as_ref().unwrap().retire(hydration.transfer);
-        let current = self.requested == Some(key) && key.fonts == fonts.catalog.revision;
-        if current {
-            self.completed = Some(Rc::new(hydration.text));
-            self.completed_key = Some(key);
-        } else {
-            drop(hydration.text);
-        }
-        if self.is_pending() { SignalToUI::set_ui_signal(); }
-        current
+        self.completed = Some(Rc::new(hydration.text));
+        self.completed_key = Some(key);
+        true
     }
 
     pub fn completed(&self) -> Option<&Rc<LaidoutText>> { self.completed.as_ref() }
@@ -493,21 +572,7 @@ impl AsyncLayout {
 impl Drop for AsyncLayout {
     fn drop(&mut self) {
         self.mailbox.cancelled.store(true, Ordering::Relaxed);
-        if let Some(service) = &self.service {
-            let (lock, _) = &*service.state;
-            let opened_slot = {
-                let mut queue = lock.lock().unwrap();
-                let previous_len = queue.jobs.len();
-                queue.jobs.retain(|job| job.owner != self.owner);
-                queue.jobs.len() != previous_len
-            };
-            if opened_slot { SignalToUI::set_ui_signal(); }
-            if let Some(mut hydration) = self.hydration.take() {
-                if let Some(row) = hydration.row.take() { hydration.text.rows.push(row); }
-                service.retire(hydration.transfer);
-            }
-            if let Some(result) = self.mailbox.result.lock().unwrap().take() { service.retire(result); }
-        }
+        self.withdraw();
     }
 }
 
@@ -646,6 +711,47 @@ mod tests {
     }
 
     #[test]
+    fn retirement_limits_glyphs_rows_and_retained_sources_without_losing_drains() {
+        // Exercise the same owner-thread retirement path as Fonts, isolated
+        // from any other tests using the platform's thread-local UI state.
+        std::thread::spawn(|| {
+            enable_deferred_layout_drop();
+            let (mut layouter, style) = fixture();
+            let mut retire = |text: Substr| {
+                let span = Span { style, len: text.len() };
+                let result = layouter.layout_shared(text, &[span], LayoutOptions::default());
+                Arc::downgrade(&result.rows[0].glyph_index)
+            };
+            let giant = retire("a".repeat(GLYPHS_PER_TICK + 1).into());
+            assert!(giant.upgrade().is_some());
+            assert!(collect_retired_layouts());
+            assert!(giant.upgrade().is_some());
+            assert!(!collect_retired_layouts());
+            assert!(giant.upgrade().is_none());
+
+            let empty = retire("\n".repeat(ROWS_PER_TICK).into());
+            assert!(collect_retired_layouts());
+            assert!(empty.upgrade().is_some());
+            assert!(!collect_retired_layouts());
+            assert!(empty.upgrade().is_none());
+
+            // Short slices still keep the whole backing document alive.
+            let source = Substr::from("a".repeat(RETIREMENT_BYTES / 8)).substr(..128);
+            let first = retire(source.clone());
+            for _ in 0..7 { retire(source.clone()); }
+            let pressure = retire(source.clone());
+            assert!(pressure.upgrade().is_none(), "over-budget snapshots must not accumulate");
+            assert!(first.upgrade().is_some());
+            assert!(!collect_retired_layouts());
+            assert!(first.upgrade().is_none());
+            let later = retire(source);
+            assert!(later.upgrade().is_some(), "released capacity must be usable again");
+            assert!(!collect_retired_layouts());
+            assert!(later.upgrade().is_none());
+        }).join().unwrap();
+    }
+
+    #[test]
     fn prefix_index_preserves_exact_bytes_across_samples() {
         let (mut layouter, style) = fixture();
         let text: Arc<str> = "aé🙂 ".repeat(1800).into();
@@ -723,6 +829,39 @@ mod tests {
         changed = original;
         changed.fonts += 1;
         assert_ne!(original, changed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_short_revision_overtakes_partial_hydration_of_a_giant_row() {
+        let mut cx = makepad_platform::Cx::new(Box::new(|_, _| {}));
+        let mut settings = Settings::default();
+        settings.loader.rasterizer.grayscale_atlas_size = Size::new(1, 1);
+        settings.loader.rasterizer.color_atlas_size = Size::new(1, 1);
+        let mut fonts = Fonts::new(&mut cx, settings);
+        let font = FontId::from(941);
+        let family = FontFamilyId::from(942);
+        fonts.define_font(font, FontDefinition {
+            data: Arc::new(include_bytes!("../../../makepad-widgets/resources/LiberationMono-Regular.ttf").to_vec()),
+            index: 0, variations: Vec::new(), ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
+        });
+        fonts.define_font_family(family, FontFamilyDefinition { font_ids: vec![font] });
+        let style = Style { font_family_id: family, font_size_in_pts: 12.0, color: None };
+        let mut layout = AsyncLayout::new();
+        let mut request = |layout: &mut AsyncLayout, revision, text: Arc<str>| {
+            let spans = Arc::new(vec![Span { style, len: text.len() }]);
+            layout.request(&mut fonts, revision, text, spans, LayoutOptions::default());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while layout.mailbox.result.lock().unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "worker never produced a layout");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            layout.poll(&mut fonts, 1, 1)
+        };
+        assert!(!request(&mut layout, 1, "a".repeat(8192).into()));
+        assert!(request(&mut layout, 2, "b".into()), "obsolete glyphs consumed the new frame's budget");
+        assert_eq!(layout.completed().unwrap().text.as_str(), "b");
+        assert!(!layout.is_pending());
     }
 
     #[test]

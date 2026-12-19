@@ -891,6 +891,12 @@ the material index. Changing a binding or user uniform still does.
 
 ## Retained window damage
 
+Instance buffers distinguish exact appends from arbitrary writes. Damage can
+stage only the appended tail while the prefix still matches the last presented
+frame. Prefix edits, truncations and ambiguous writes require the conservative
+comparison. Windows leaves ordinary 2D window passes depthless so they can use
+partial presentation; explicit depth targets still bind a depth view.
+
 `damage.rs` compares the ordered render tree with the last successful present,
 including old/new bounds, draw-list transform/clip/shift, rebuild and retained
 instance/uniform revisions, texture/geometry content, and broad invalidations.

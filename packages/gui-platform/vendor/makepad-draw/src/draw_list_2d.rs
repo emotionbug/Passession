@@ -295,7 +295,7 @@ impl<'a> CxDraw<'a> {
         Some((current_draw_list_id, slot))
     }
     
-    fn instance_stream(&mut self, draw_vars: &DrawVars) -> Option<(InstanceArea, usize, &mut Option<Vec<f32>>)> {
+    fn instance_stream(&mut self, draw_vars: &DrawVars) -> Option<(InstanceArea, usize, &mut Option<InstanceBuffer>)> {
         let (draw_list_id, draw_item_id) = self.draw_call_slot(true, draw_vars)?;
         let items = &mut self.draw_lists[draw_list_id].draw_items;
         let redraw_id = items[draw_item_id].redraw_id;
@@ -416,7 +416,7 @@ fn retained_parent_transform_is_reapplied_to_rebuilt_children_without_repainting
 pub struct ManyInstances {
     pub instance_area: InstanceArea,
     pub aligned: Option<usize>,
-    pub instances: Vec<f32>
+    pub instances: InstanceBuffer
 }
 
 #[derive(Clone)]

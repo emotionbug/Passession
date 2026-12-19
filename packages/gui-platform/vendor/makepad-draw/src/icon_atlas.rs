@@ -27,7 +27,7 @@ pub use {
 pub struct CxIconSlot {
     pub t1: Vec2,
     pub t2: Vec2,
-    pub chan: f32
+    page: usize,
 }
 
 #[derive(Clone)]
@@ -64,22 +64,55 @@ pub struct CxIconPathHash(LiveId);
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub struct CxIconEntryHash(LiveId);
 
+#[derive(Default)]
 pub struct CxIconAtlas {
-    pub texture: Texture,
-    pub clear_buffer: bool,
+    pages: Vec<IconPage>,
+    raster: Option<DrawTrapezoidVector>,
     svg_deps: HashMap<String, CxIconPathHash>,
     paths: HashMap<CxIconPathHash, Vec<CxIconPathCommands>>,
     entries: HashMap<CxIconEntryHash, CxIconEntry>,
-    alloc: CxIconAtlasAlloc
 }
 
-#[derive(Default)]
-pub struct CxIconAtlasAlloc {
-    pub texture_size: DVec2,
-    pub xpos: f64,
-    pub ypos: f64,
-    pub hmax: f64,
-    pub todo: Vec<CxIconEntryHash>,
+const ICON_SIZE: f64 = 2048.0;
+
+struct IconPage {
+    pass: Pass,
+    list: DrawList2d,
+    cursor: DVec2,
+    row_height: f64,
+    todo: Vec<CxIconEntryHash>,
+    clear: bool,
+}
+
+impl IconPage {
+    fn new(cx: &mut Cx) -> Self {
+        let pass = Pass::new(cx);
+        pass.set_size(cx, dvec2(ICON_SIZE, ICON_SIZE));
+        let texture = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Auto, initial: true,
+        });
+        pass.add_color_texture(cx, &texture, PassClearColor::InitWith(Vec4::default()));
+        Self {
+            pass, list: DrawList2d::new(cx), cursor: DVec2::default(),
+            row_height: 0., todo: Vec::new(), clear: true,
+        }
+    }
+
+    fn texture<'a>(&self, cx: &'a Cx) -> &'a Texture {
+        &cx.passes[self.pass.pass_id()].color_textures[0].texture
+    }
+
+    fn reserve(&mut self, size: DVec2) -> Option<DVec2> {
+        let mut pos = self.cursor;
+        if pos.x + size.x > ICON_SIZE {
+            pos = dvec2(0., pos.y + self.row_height + 1.);
+        }
+        if pos.y + size.y > ICON_SIZE { return None; }
+        if pos.x == 0. { self.row_height = 0.; }
+        self.row_height = self.row_height.max(size.y);
+        self.cursor = dvec2(pos.x + size.x + 1., pos.y);
+        Some(pos)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -106,23 +139,6 @@ impl CxIconArgs {
 }
 
 impl CxIconAtlas {
-    pub fn new(texture: Texture) -> Self {
-        Self {
-            texture,
-            clear_buffer: false,
-            entries: HashMap::new(),
-            svg_deps: HashMap::new(),
-            paths: HashMap::new(),
-            alloc: CxIconAtlasAlloc {
-                texture_size: DVec2 {x: 2048.0, y: 2048.0},
-                xpos: 0.0,
-                ypos: 0.0,
-                hmax: 0.0,
-                todo: Vec::new(),
-            }
-        }
-    }
-    
     pub fn parse_and_cache_path(&mut self, path_hash: CxIconPathHash, path: &[u8]) -> Option<(CxIconPathHash, Rect)> {
         match parse_svg_path(path) {
             Ok(path) => {
@@ -156,6 +172,9 @@ impl CxIconAtlas {
                     }
                 }
                 let bounds = Rect {pos: min, size: max - min};
+                if !min.x.is_finite() || !min.y.is_finite() || !bounds.size.x.is_finite() || !bounds.size.y.is_finite() {
+                    return None;
+                }
                 if let Some( foundpath) = self.paths.get_mut(&path_hash) {
                     foundpath.push(CxIconPathCommands {
                         bounds,
@@ -201,7 +220,7 @@ impl CxIconAtlas {
                 Ok(data)=>{        
 
                     let mut errors = Some(Vec::new());
-                    let svg_string = std::str::from_utf8(&data).unwrap();
+                    let svg_string = std::str::from_utf8(&data).ok()?;
                     let  doc = parse_html(svg_string, &mut errors, InternLiveId::No);
 
                     if errors.as_ref().unwrap().len()>0{
@@ -216,7 +235,9 @@ impl CxIconAtlas {
                                 // do something with clipping/transform groups here.
                             }                            
                             some_id!(path)=>{
-                                self.parse_and_cache_path(path_hash, node.find_attr_lc(live_id!(d)).unwrap().as_bytes());   
+                                if let Some(path) = node.find_attr_lc(live_id!(d)) {
+                                    self.parse_and_cache_path(path_hash, path.as_bytes());
+                                }
                                                         }         
                                                             
                             _=>()
@@ -254,7 +275,8 @@ impl CxIconAtlas {
         if path_str.len() == 0 {
             return None
         }
-        let path_hash = CxIconPathHash(LiveId(Arc::as_ptr(path_str) as u64));
+        // A released Arc's address can be reused for a different provider.
+        let path_hash = CxIconPathHash(LiveId::seeded().bytes_append(path_str.as_bytes()));
         if let Some(path) = self.paths.get(&path_hash) {
             let mut bounds:Rect = path[0].bounds;
             for i in 1..path.len(){
@@ -265,75 +287,57 @@ impl CxIconAtlas {
         self.parse_and_cache_path(path_hash, path_str.as_str().as_bytes())
     }
     
-    pub fn get_icon_slot(&mut self, args: CxIconArgs, path_hash: CxIconPathHash) -> CxIconSlot {
-        let entry_hash = CxIconEntryHash(path_hash.0.id_append(args.hash()));
-        
-        if let Some(entry) = self.entries.get(&entry_hash) {
-            return entry.slot
+    pub(crate) fn get_icon_slot(&mut self, cx: &mut Cx, args: CxIconArgs,
+        path_hash: CxIconPathHash) -> Option<CxIconSlot> {
+        let size = args.size;
+        if !(size.x > 0. && size.y > 0. && size.x <= ICON_SIZE && size.y <= ICON_SIZE
+            && args.scale.is_finite() && args.scale > 0.) { return None; }
+        let key = CxIconEntryHash(path_hash.0.id_append(args.hash()));
+        if let Some(entry) = self.entries.get(&key) {
+            return Some(entry.slot);
         }
-        let (slot,pos) = self.alloc.alloc_icon_slot(args.size.x as f64, args.size.y as f64);
-        self.entries.insert(
-            entry_hash,
-            CxIconEntry {
-                path_hash,
-                slot,
-                pos,
-                args
-            }
-        );
-        self.alloc.todo.push(entry_hash);
-        
-        return slot
+        let (page, pos) = self.reserve(cx, size);
+        let slot = CxIconSlot {
+            page, t1: (pos / ICON_SIZE).into(), t2: ((pos + size) / ICON_SIZE).into(),
+        };
+        self.entries.insert(key, CxIconEntry { path_hash, slot, pos, args });
+        self.pages[page].todo.push(key);
+        Some(slot)
     }
-    
-}
-impl CxIconAtlasAlloc {
-    pub fn alloc_icon_slot(&mut self, w: f64, h: f64) -> (CxIconSlot,DVec2) {
-        if w + self.xpos >= self.texture_size.x {
-            self.xpos = 0.0;
-            self.ypos += self.hmax + 1.0;
-            self.hmax = 0.0;
+
+    fn reserve(&mut self, cx: &mut Cx, size: DVec2) -> (usize, DVec2) {
+        for (i, page) in self.pages.iter_mut().enumerate().rev() {
+            if let Some(pos) = page.reserve(size) { return (i, pos); }
         }
-        if h + self.ypos >= self.texture_size.y {
-            error!("ICON ATLAS FULL, TODO FIX THIS {} > {},", h + self.ypos, self.texture_size.y);
+        // Only recycle a page when the pass itself is its last owner. A
+        // retained draw list may reference old UVs for many more frames.
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if page.todo.is_empty() && page.texture(cx).is_unique() {
+                self.entries.retain(|_, entry| entry.slot.page != i);
+                page.cursor = DVec2::default();
+                page.clear = true;
+                return (i, page.reserve(size).unwrap());
+            }
         }
-        if h > self.hmax {
-            self.hmax = h;
-        }
-        
-        let px = self.xpos;
-        let py = self.ypos;
-        
-        let tx1 = px / self.texture_size.x;
-        let ty1 = py / self.texture_size.y;
-        
-        self.xpos += w + 1.0;
-        
-        (CxIconSlot {
-            chan: 0.0,
-            t1: dvec2(tx1, ty1).into(),
-            t2: dvec2(tx1 + (w / self.texture_size.x), ty1 + (h / self.texture_size.y)).into()
-        },dvec2(px, py).into())
+        let mut page = IconPage::new(cx);
+        let pos = page.reserve(size).unwrap();
+        let index = self.pages.len();
+        self.pages.push(page);
+        (index, pos)
+    }
+
+    pub(crate) fn texture<'a>(&self, cx: &'a Cx, slot: CxIconSlot) -> &'a Texture {
+        self.pages[slot.page].texture(cx)
+    }
+
+    pub fn reset_icon_atlas(&mut self) {
+        self.entries.clear();
+        self.pages.clear();
     }
 }
 
 #[derive(Clone)]
-pub struct CxIconAtlasRc(pub Rc<RefCell<CxIconAtlas >>);
-
-impl CxIconAtlas {
-    pub fn reset_icon_atlas(&mut self) {
-        self.entries.clear();
-        self.alloc.xpos = 0.;
-        self.alloc.ypos = 0.;
-        self.alloc.hmax = 0.;
-        self.clear_buffer = true;
-    }
-    
-    pub fn get_internal_atlas_texture(&self) -> &Texture {
-        &self.texture
-    }
-}
-
+pub struct CxIconAtlasRc(pub Rc<RefCell<CxIconAtlas>>);
 
 impl DrawTrapezoidVector {
     // atlas drawing function used by CxAfterDraw
@@ -372,104 +376,76 @@ impl DrawTrapezoidVector {
     }
 }
 
-#[derive(Clone)]
-pub struct CxDrawIconAtlasRc(pub Rc<RefCell<CxDrawIconAtlas >>);
-
-pub struct CxDrawIconAtlas {
-    pub draw_trapezoid: DrawTrapezoidVector,
-    pub atlas_pass: Pass,
-    pub atlas_draw_list: DrawList2d,
-    pub atlas_texture: Texture,
-}
-
-impl CxDrawIconAtlas {
-    pub fn new(cx: &mut Cx) -> Self {
-        
-        let atlas_texture = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8{
-            size: TextureSize::Auto,
-            initial: true,
-        });
-        //cx.fonts_atlas.texture_id = Some(atlas_texture.texture_id());
-        
-        let draw_trapezoid = DrawTrapezoidVector::new_local(cx);
-        // ok we need to initialize drawtrapezoidtext from a live pointer.
-        Self {
-            draw_trapezoid,
-            atlas_pass: Pass::new(cx),
-            atlas_draw_list: DrawList2d::new(cx),
-            atlas_texture: atlas_texture
-        }
-    }
-}
-
 impl<'a> CxDraw<'a> {
     pub fn lazy_construct_icon_atlas(cx: &mut Cx) {
-        // ok lets fetch/instance our CxFontsAtlasRc
         if !cx.has_global::<CxIconAtlasRc>() {
-            
-            let draw_atlas = CxDrawIconAtlas::new(cx);
-            let texture = draw_atlas.atlas_texture.clone();
-            cx.set_global(CxDrawIconAtlasRc(Rc::new(RefCell::new(draw_atlas))));
-            
-            let atlas = CxIconAtlas::new(texture);
-            cx.set_global(CxIconAtlasRc(Rc::new(RefCell::new(atlas))));
+            cx.set_global(CxIconAtlasRc(Rc::new(RefCell::new(CxIconAtlas::default()))));
         }
     }
-    
+
     pub fn reset_icon_atlas(cx: &mut Cx) {
         if cx.has_global::<CxIconAtlasRc>() {
-            let mut fonts_atlas = cx.get_global::<CxIconAtlasRc>().0.borrow_mut();
-            fonts_atlas.reset_icon_atlas();
+            cx.get_global::<CxIconAtlasRc>().0.borrow_mut().reset_icon_atlas();
         }
     }
-    
+
     pub fn draw_icon_atlas(&mut self) {
-        let draw_atlas_rc = self.cx.get_global::<CxDrawIconAtlasRc>().clone();
-        let mut draw_atlas = draw_atlas_rc.0.borrow_mut();
         let atlas_rc = self.icon_atlas_rc.clone();
         let mut atlas = atlas_rc.0.borrow_mut();
-        let atlas = &mut*atlas;
-        //let start = Cx::profile_time_ns();
-        // we need to start a pass that just uses the texture
-        if atlas.alloc.todo.len()>0 {
-            self.begin_pass(&draw_atlas.atlas_pass, None);
-            
-            let texture_size = atlas.alloc.texture_size;
-            draw_atlas.atlas_pass.set_size(self.cx, texture_size);
-            
-            let clear = if atlas.clear_buffer {
-                atlas.clear_buffer = false;
+        let CxIconAtlas { pages, entries, paths, raster, .. } = &mut *atlas;
+        for page in pages.iter_mut().filter(|p| !p.todo.is_empty()) {
+            let raster = raster.get_or_insert_with(|| DrawTrapezoidVector::new_local(self.cx));
+            self.begin_pass(&page.pass, None);
+            let target = &mut self.cx.passes[page.pass.pass_id()].color_textures[0];
+            target.clear_color = if std::mem::take(&mut page.clear) {
                 PassClearColor::ClearWith(Vec4::default())
-            }
-            else {
+            } else {
                 PassClearColor::InitWith(Vec4::default())
             };
-            
-            draw_atlas.atlas_pass.clear_color_textures(self.cx);
-            draw_atlas.atlas_pass.add_color_texture(self.cx, &draw_atlas.atlas_texture, clear);
-            draw_atlas.atlas_draw_list.begin_always(self);
-            
-            let mut atlas_todo = Vec::new();
-            std::mem::swap(&mut atlas.alloc.todo, &mut atlas_todo);
-            
-            if let Some(mut many) = self.begin_many_instances(&draw_atlas.draw_trapezoid.draw_vars) {
-                for todo in atlas_todo {
-                    let entry = atlas.entries.get(&todo).unwrap();
-                    let path = atlas.paths.get(&entry.path_hash).unwrap();
-                    for i in 0..path.len(){                        
-                        draw_atlas.draw_trapezoid.draw_vector(entry, &path[i], &mut many);
+            page.list.begin_always(self);
+            if let Some(mut many) = self.begin_many_instances(&raster.draw_vars) {
+                for key in page.todo.drain(..) {
+                    let entry = &entries[&key];
+                    for path in &paths[&entry.path_hash] {
+                        raster.draw_vector(entry, path, &mut many);
                     }
-                    
                 }
-                
                 self.end_many_instances(many);
             }
-            draw_atlas.atlas_draw_list.end(self);
-            self.end_pass(&draw_atlas.atlas_pass);
+            page.list.end(self);
+            self.end_pass(&page.pass);
         }
     }
-    
-    
+}
+
+#[test]
+fn retained_icon_uvs_survive_overflow_and_context_loss_requeues_work() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut atlas = CxIconAtlas::default();
+    let args = CxIconArgs {
+        linearize: 0.5, size: dvec2(ICON_SIZE, ICON_SIZE),
+        translate: DVec2::default(), subpixel: DVec2::default(), scale: 1.,
+    };
+    let put = |cx: &mut Cx, atlas: &mut CxIconAtlas, id| {
+        atlas.get_icon_slot(cx, args.clone(), CxIconPathHash(LiveId(id))).unwrap()
+    };
+    let a = put(&mut cx, &mut atlas, 1);
+    let retained = atlas.texture(&cx, a).clone();
+    atlas.pages[a.page].todo.clear();
+    let b = put(&mut cx, &mut atlas, 2);
+    assert_ne!(atlas.texture(&cx, b), &retained);
+    let original = put(&mut cx, &mut atlas, 1);
+    assert_eq!(atlas.texture(&cx, original), &retained);
+    assert_eq!(b.t2, vec2(1., 1.));
+    drop(retained);
+    let c = put(&mut cx, &mut atlas, 3);
+    assert_eq!(c.page, a.page);
+    atlas.reset_icon_atlas();
+    let d = put(&mut cx, &mut atlas, 2);
+    assert_eq!(atlas.pages[d.page].todo.len(), 1);
+    assert_eq!(d.t1, vec2(0., 0.));
+    let oversized = CxIconArgs { size: dvec2(ICON_SIZE + 1., 16.), ..args };
+    assert!(atlas.get_icon_slot(&mut cx, oversized, CxIconPathHash(LiveId(4))).is_none());
 }
 
 pub fn parse_svg_path(path: &[u8]) -> Result<Vec<PathCommand>, String> {

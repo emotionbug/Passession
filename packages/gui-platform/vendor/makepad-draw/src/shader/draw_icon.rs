@@ -3,7 +3,7 @@ use {
         makepad_platform::*,
         draw_list_2d::ManyInstances,
         geometry::GeometryQuad2D,
-        icon_atlas::{CxIconAtlas, CxIconArgs},
+        icon_atlas::CxIconArgs,
         cx_2d::Cx2d,
         turtle::{Walk, Size}
     },
@@ -91,6 +91,7 @@ pub struct DrawIcon {
     #[live] pub translate: DVec2,
     #[live(1.0)] pub scale: f64,
     
+    #[rust] batching: bool,
     #[rust] pub many_instances: Option<ManyInstances>,
     #[live] pub geometry: GeometryQuad2D,
     #[deref] pub draw_vars: DrawVars,
@@ -124,15 +125,17 @@ impl DrawIcon {
         cx.new_draw_call(&self.draw_vars);
     }
     
-    pub fn begin_many_instances(&mut self, cx: &mut Cx2d) {
-        let icon_atlas_rc = cx.icon_atlas_rc.clone();
-        let icon_atlas = icon_atlas_rc.0.borrow();
-        let mi = cx.begin_many_aligned_instances(&self.draw_vars);
-        self.update_draw_call_vars(&*icon_atlas);
-        self.many_instances = mi;
+    pub fn begin_many_instances(&mut self, _cx: &mut Cx2d) {
+        // The first icon determines the page and therefore the draw call.
+        self.batching = true;
     }
-    
+
     pub fn end_many_instances(&mut self, cx: &mut Cx2d) {
+        self.batching = false;
+        self.flush_icons(cx);
+    }
+
+    fn flush_icons(&mut self, cx: &mut Cx2d) {
         if let Some(mi) = self.many_instances.take() {
             let new_area = cx.end_many_instances(mi);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
@@ -183,13 +186,13 @@ impl DrawIcon {
             );
             
             // ok now we need to snap our rect to real pixels
-            let slot = icon_atlas.get_icon_slot(CxIconArgs {
+            let Some(slot) = icon_atlas.get_icon_slot(cx, CxIconArgs {
                 linearize: self.linearize as f64,
                 size: snapped_size,
                 scale: self.scale * scale * dpi_factor,
                 translate: self.translate - bounds.pos,
                 subpixel: subpixel 
-            }, path_hash);
+            }, path_hash) else { return };
             
             // lets snap the pos/size to actual pixels
             self.rect_pos = (snapped_pos / dpi_factor).into();
@@ -198,21 +201,26 @@ impl DrawIcon {
             self.icon_t1 = slot.t1;
             self.icon_t2 = slot.t2;
             
+            let texture = icon_atlas.texture(cx, slot);
+            if self.draw_vars.texture_slots[0].as_ref() != Some(texture) {
+                let texture = texture.clone();
+                self.flush_icons(cx);
+                self.draw_vars.texture_slots[0] = Some(texture);
+            }
+            self.draw_vars.user_uniforms[0] = self.brightness;
+            self.draw_vars.user_uniforms[1] = self.curve;
+            if self.batching && self.many_instances.is_none() {
+                self.many_instances = cx.begin_many_aligned_instances(&self.draw_vars);
+            }
             if let Some(mi) = &mut self.many_instances {
                 mi.instances.extend_from_slice(self.draw_vars.as_slice());
             }
             else if self.draw_vars.can_instance() {
-                self.update_draw_call_vars(icon_atlas);
                 let new_area = cx.add_aligned_instance(&self.draw_vars);
                 self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
             }
         }
     }
     
-    pub fn update_draw_call_vars(&mut self, atlas: &CxIconAtlas) {
-        self.draw_vars.texture_slots[0] = Some(atlas.texture.clone());
-        self.draw_vars.user_uniforms[0] = self.brightness;
-        self.draw_vars.user_uniforms[1] = self.curve;
-    }
     
 }

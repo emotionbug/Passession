@@ -3330,8 +3330,8 @@ mod keyboard_edit_tests {
         input.set_text(&mut cx, "ab cd ef gh ij kl");
         let unscaled = input.text_layout(&mut cx, &input.text, Some(40.0));
         input.draw_text.font_scale = 2.0;
+        let measured = input.retained_text_layout(&mut cx, Some(80.0));
         input.update_text_layout(&mut cx, Some(80.0), true);
-        let measured = input.text_layout(&mut cx, &input.text, Some(80.0));
         let painted = input.laidout_text.as_ref().unwrap().clone();
         assert!(Rc::ptr_eq(&measured, &painted));
         assert_eq!(painted.rows.len(), unscaled.rows.len());
@@ -3349,7 +3349,8 @@ mod keyboard_edit_tests {
         }
         // The placeholder uses this same viewport-space width conversion.
         let placeholder = input.text_layout(&mut cx, "ab cd ef gh ij kl", Some(80.0));
-        assert!(Rc::ptr_eq(&placeholder, &painted));
+        assert_eq!(placeholder.size_in_lpxs, painted.size_in_lpxs);
+        assert!(placeholder.rows.iter().map(|r| &r.text).eq(painted.rows.iter().map(|r| &r.text)));
     }
 
     #[test]
@@ -3370,7 +3371,7 @@ mod keyboard_edit_tests {
             });
             fonts.redefine_font_family(0.into(), FontFamilyDefinition { font_ids: vec![font] });
         }
-        let measured = input.text_layout(&mut cx, &input.text, None);
+        let measured = input.retained_text_layout(&mut cx, None);
         input.ensure_text_layout(&mut cx).unwrap();
         let painted = input.laidout_text.as_ref().unwrap();
         assert!(!Rc::ptr_eq(&old, painted));

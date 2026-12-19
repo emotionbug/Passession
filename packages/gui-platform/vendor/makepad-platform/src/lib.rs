@@ -149,6 +149,7 @@ pub use {
         scope::*,
         draw_list::{
             CxDrawItem,
+            InstanceBuffer,
             CxRectArea,
             CxDrawCall,
             DrawList,

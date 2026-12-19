@@ -80,15 +80,19 @@ live_design! {
         }
         
         fn pixel(self) -> vec4 {
-            let dxt = length(dFdx(self.t) * self.grayscale_atlas_size);
-            let dyt = length(dFdy(self.t) * self.grayscale_atlas_size);
+            return self.sample_glyph(self.t);
+        }
+
+        fn sample_glyph(self, uv: vec2) -> vec4 {
+            let dxt = length(dFdx(uv) * self.grayscale_atlas_size);
+            let dyt = length(dFdy(uv) * self.grayscale_atlas_size);
             if self.texture_index == 0 {
                 let scale = (dxt + dyt) * 0.5;
-                let s = self.sdf(scale, self.t.xy);
+                let s = self.sdf(scale, uv);
                 let c = self.get_color();
                 return s * vec4(c.rgb * c.a, c.a);
             } else {
-                let c = sample2d(self.color_texture, self.t);
+                let c = sample2d(self.color_texture, uv);
                 return vec4(c.rgb * c.a, c.a);
             }
         }
@@ -116,6 +120,8 @@ pub struct DrawText {
     // their shader fields directly after this struct's contiguous float tail.
     #[rust]
     page_areas: Vec<Area>,
+    #[rust]
+    glyph_shear: f32,
 
     #[deref]
     pub draw_vars: DrawVars,
@@ -157,6 +163,14 @@ impl LiveHook for DrawText {
 }
 
 impl DrawText {
+    /// Reserve the right overhang for a pixel shader that inverse-shears
+    /// glyph sampling about the bottom edge. The vertex stays inside this quad.
+    pub fn set_glyph_shear(&mut self, cx: &Cx, shear: f32) {
+        assert!(shear.is_finite() && shear >= 0.0);
+        self.glyph_shear = shear;
+        self.draw_vars.set_uniform(cx, id!(glyph_shear), &[shear]);
+    }
+
     /// The latest text draw's glyph instances, including every atlas page.
     pub fn draw_areas(&self) -> impl Iterator<Item = Area> + '_ {
         self.page_areas.iter().copied().chain(
@@ -521,7 +535,8 @@ impl DrawText {
         pages: &mut [Option<usize>; 2],
         viewport: Option<makepad_platform::Rect>,
     ) {
-        let visible = viewport.filter(|_| self.font_scale > 0.0 && self.temp_y_shift == 0.0);
+        // Horizontal layout bounds do not include an oblique overhang.
+        let visible = viewport.filter(|_| self.font_scale > 0.0 && self.temp_y_shift == 0.0 && self.glyph_shear == 0.0);
         let glyph_range = if let Some(viewport) = visible {
             row.visible_glyph_range(
                 (viewport.pos.x as f32 - origin_in_lpxs.x) / self.font_scale,
@@ -666,7 +681,7 @@ impl DrawText {
         font_size_in_lpxs: f32,
         color: Option<Color>,
         glyph: RasterizedGlyph,
-        output: &mut Vec<f32>,
+        output: &mut InstanceBuffer,
     ) {
         fn tex_coord(point: Point<usize>, size: Size<usize>) -> Point<f32> {
             Point::new(
@@ -702,6 +717,9 @@ impl DrawText {
 
         self.rect_pos = vec2(bounds_in_lpxs.origin.x, bounds_in_lpxs.origin.y) + vec2(0.0,self.temp_y_shift* font_size_in_lpxs);
         self.rect_size = vec2(bounds_in_lpxs.size.width, bounds_in_lpxs.size.height);
+        if self.glyph_shear != 0.0 {
+            self.rect_size.x += self.rect_size.y * self.glyph_shear;
+        }
         if let Some(color) = color {
             self.color = vec4(
                 color.r as f32,

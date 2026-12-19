@@ -118,7 +118,6 @@ pub struct Window {
     #[rust(Overlay::new(cx))] overlay: Overlay,
     #[rust(DrawList2d::new(cx))] main_draw_list: DrawList2d,
     #[live] pass: Pass,
-    #[rust(Texture::new(cx))] depth_texture: Texture,
     #[live] hide_caption_on_fullscreen: bool, 
     #[live] show_performance_view: bool,
     #[rust(Mat4::nonuniform_scaled_translation(vec3(0.0004,-0.0004,-0.0004),vec3(-0.25,0.25,-0.5)))] xr_view_matrix: Mat4,
@@ -147,12 +146,16 @@ enum DrawState {
 impl LiveHook for Window {
     fn after_new_from_doc(&mut self, cx: &mut Cx) {
         self.window.set_pass(cx, &self.pass);
-        //self.pass.set_window_clear_color(cx, vec4(0.0,0.0,0.0,0.0));
-        self.depth_texture = Texture::new_with_format(cx, TextureFormat::DepthD32{
-            size:TextureSize::Auto,
-            initial: true,
-        });
-        self.pass.set_depth_texture(cx, &self.depth_texture, PassClearDepth::ClearWith(1.0));
+        // The D3D11 window has always painted in submission order without
+        // binding a DSV. A phantom depth attachment disables dirty presents.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let depth = Texture::new_with_format(cx, TextureFormat::DepthD32 {
+                size: TextureSize::Auto,
+                initial: true,
+            });
+            self.pass.set_depth_texture(cx, &depth, PassClearDepth::ClearWith(1.0));
+        }
         // check if we are ar/vr capable
         if cx.xr_capabilities().vr_supported {
             // lets show a VR button

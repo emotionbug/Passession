@@ -16,12 +16,13 @@ use {
     std::{
         borrow::Borrow,
         cell::RefCell,
+        collections::VecDeque,
         hash::{Hash, Hasher},
         mem::size_of_val,
-        rc::Rc,
+        rc::{Rc, Weak},
         sync::Arc,
     },
-    unicode_segmentation::UnicodeSegmentation,
+    unicode_segmentation::{GraphemeCursor, UnicodeSegmentation},
 };
 
 const LPXS_PER_INCH: f32 = 96.0;
@@ -106,20 +107,25 @@ impl Layouter {
     pub(super) fn layout_editor(
         &mut self, text: &str, style: Style, options: LayoutOptions, previous: Option<Rc<LaidoutText>>,
     ) -> Rc<LaidoutText> {
-        if !text.contains('\n') {
-            return self.get_or_layout(BorrowedLayoutParams {
-                text, spans: &[Span { style, len: text.len() }], options,
-            });
-        }
-        if let Some(old) = previous {
-            if old.text.as_str() == text { return old; }
-            let (prefix, suffix) = unchanged_paragraphs(&old.text, text);
-            if prefix != 0 || suffix != 0 {
-                return Rc::new(LayoutContext::new(&mut self.loader, text.into(), options)
-                    .reflow(style, old, prefix, suffix));
-            }
-        }
+        let family = self.loader.get_or_load_font_family(style.font_family_id);
+        let previous = previous.filter(|old| old.editor.as_ref().is_some_and(|editor| {
+            editor.style == style && editor.options == options && editor.family.as_ptr() == Rc::as_ptr(family)
+        }));
+        let edit = if let Some(old) = previous {
+            let (prefix, suffix) = common_edges(&old.text, text);
+            if prefix == old.text.len() && prefix == text.len() { return old; }
+            Some((old, prefix, suffix))
+        } else {
+            None
+        };
+        let editor = Editor {
+            family: Rc::downgrade(family), style, options, breaks: Vec::new(),
+        };
         let mut context = LayoutContext::new(&mut self.loader, text.into(), options);
+        context.editor = Some(Box::new(editor));
+        if let Some((old, prefix, suffix)) = edit {
+            return Rc::new(context.reflow(style, old, prefix, suffix));
+        }
         context.layout_span_multiline(&Span { style, len: text.len() }, true);
         Rc::new(context.finish_editor())
     }
@@ -141,12 +147,8 @@ impl Layouter {
         let params = params.to_owned();
         let result = Rc::new(self.layout_shared(params.text.clone(), &params.spans, params.options));
         // The keys, result and all rows share one source allocation.
-        let mut bytes = key_bytes + params.text.parent().len()
-            + vec_bytes(&result.rows) + result.source_index.retained_bytes();
-        for row in &result.rows {
-            if !self.cache.accepts(bytes) { return result; }
-            bytes += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
-        }
+        let bytes = key_bytes + params.text.parent().len() + vec_bytes(&result.rows)
+            + result.source_index.retained_bytes() + result.source_index.row_allocations;
         self.cache.insert(params, &result, bytes);
         result
     }
@@ -179,20 +181,35 @@ impl Default for Settings {
     }
 }
 
-// Hard breaks are the only boundaries independent of shaping, grapheme
-// segmentation, tab stops and soft wrapping. Keep the separator before the
-// suffix in the dirty range, even when inserting or removing entire lines.
-fn unchanged_paragraphs(old: &str, new: &str) -> (usize, usize) {
-    let prefix = old.split_inclusive('\n').zip(new.split_inclusive('\n'))
-        .take_while(|(a, b)| a.ends_with('\n') && a == b)
-        .map(|(line, _)| line.len()).sum::<usize>();
-    let mut suffix = 0;
-    let remaining = old.len().min(new.len()) - prefix;
-    for (a, b) in old[prefix..].rsplit('\n').zip(new[prefix..].rsplit('\n')) {
-        if a != b || suffix + a.len() >= remaining { break; }
-        suffix += a.len() + 1;
-    }
-    (prefix, suffix)
+#[derive(Clone, Debug)]
+pub(super) struct Editor {
+    family: Weak<FontFamily>,
+    style: Style,
+    options: LayoutOptions,
+    breaks: Vec<RowBreak>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RowBreak {
+    // Furthest probe affecting this break, relative to the start of the row.
+    // The following character must also agree (Unicode break before it).
+    inspected: usize,
+    continues_word: bool,
+}
+
+fn common_edges(old: &str, new: &str) -> (usize, usize) {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    // Compare blocks, not individual characters, over a long unchanged draft.
+    const BLOCK: usize = 256;
+    let mut prefix = a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b).count() * BLOCK;
+    prefix += a[prefix..].iter().zip(&b[prefix..]).take_while(|(a, b)| a == b).count();
+    let prefix = old.floor_char_boundary(prefix);
+    let mut suffix = a[prefix..].rchunks_exact(BLOCK).zip(b[prefix..].rchunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b).count() * BLOCK;
+    suffix += a[prefix..a.len() - suffix].iter().rev()
+        .zip(b[prefix..b.len() - suffix].iter().rev()).take_while(|(a, b)| a == b).count();
+    (prefix, old.len() - old.ceil_char_boundary(old.len() - suffix))
 }
 
 #[derive(Debug)]
@@ -205,6 +222,8 @@ struct LayoutContext<'a> {
     current_row_end: usize,
     rows: Vec<LaidoutRow>,
     glyphs: Vec<LaidoutGlyph>,
+    editor: Option<Box<Editor>>,
+    inspected: usize,
 }
 
 impl<'a> LayoutContext<'a> {
@@ -218,52 +237,93 @@ impl<'a> LayoutContext<'a> {
             current_row_end: 0,
             rows: Vec::new(),
             glyphs: Vec::new(),
+            editor: None,
+            inspected: 0,
         }
     }
 
-    fn reflow(mut self, style: Style, old: Rc<LaidoutText>, prefix: usize, suffix: usize) -> LaidoutText {
-        let old_end = old.text.len() - suffix;
-        let new_end = self.text.len() - suffix;
-        let first = old.rows.partition_point(|row| row.text.start_in_parent() < prefix);
-        let after = old.rows.partition_point(|row| row.text.start_in_parent() <= old_end);
-        // Normal edits move the glyph buffers. An external reader can still
-        // hold an immutable snapshot; copy only surviving rows in that case.
-        let tail = match Rc::try_unwrap(old) {
-            Ok(mut old) => {
-                let tail = old.rows.split_off(after);
+    fn reflow(mut self, style: Style, mut old: Rc<LaidoutText>, prefix: usize, suffix: usize) -> LaidoutText {
+        let old_breaks = &old.editor.as_ref().unwrap().breaks;
+        let first = old.rows.iter().zip(old_breaks)
+            .take_while(|(row, br)| row.text.start_in_parent() + br.inspected < prefix)
+            .count();
+        let mut in_word = first > 0 && old_breaks[first - 1].continues_word;
+        self.editor.as_mut().unwrap().breaks.extend_from_slice(&old_breaks[..first]);
+        // Move glyph buffers unless another reader still needs the old snapshot.
+        if first > 0 {
+            if let Some(old) = Rc::get_mut(&mut old) {
                 self.rows = std::mem::take(&mut old.rows);
                 old.rows = self.rows.split_off(first);
-                tail
-            }
-            Err(old) => {
+            } else {
                 self.rows.extend_from_slice(&old.rows[..first]);
-                old.rows[after..].to_vec()
             }
-        };
-        for row in &mut self.rows {
-            row.text = self.text.substr(row.text.start_in_parent()..row.text.end_in_parent());
-        }
-        if let Some(last) = self.rows.last() {
+            for row in &mut self.rows {
+                row.text = self.text.substr(row.text.start_in_parent()..row.text.end_in_parent());
+            }
+            let last = self.rows.last().unwrap();
             self.current_point_in_lpxs = Point::new(0.0, last.origin_in_lpxs.y);
+            self.current_row_start = last.text.end_in_parent() + usize::from(last.newline);
+            self.current_row_end = self.current_row_start;
         }
-        self.current_row_start = prefix;
-        self.current_row_end = prefix;
-        self.layout_span_multiline(&Span { style, len: new_end - prefix }, suffix == 0);
-        if suffix != 0 {
-            let family = self.loader.get_or_load_font_family(style.font_family_id).clone();
-            self.finish_current_row(&family, style, true);
-            for mut row in tail {
-                let start = new_end + (row.text.start_in_parent() - old_end);
-                self.current_row_end = start + row.text.len();
-                row.text = self.text.substr(start..self.current_row_end);
+
+        let old_breaks = &old.editor.as_ref().unwrap().breaks;
+        let removed = old_breaks.len() - old.rows.len();
+        let text = self.text.clone();
+        let family = self.loader.get_or_load_font_family(style.font_family_id).clone();
+        let mut tail = old.rows.len();
+        let mut converged = |start: usize, continues_word: bool| {
+            if start <= text.len() - suffix { return false; }
+            // A matching byte offset alone is insufficient: line breaking may
+            // depend on earlier context (e.g. RI pairs or punctuation + spaces).
+            // A common LF or a safe pair in the common suffix resets that state.
+            let context = &text[text.ceil_char_boundary(start.saturating_sub(64).max(text.len() - suffix))..start];
+            if !context.ends_with('\n') && unicode_linebreak::split_at_safe(context).0.is_empty() {
+                return false;
+            }
+            let offset = old.text.len() - (text.len() - start);
+            let index = old.rows.partition_point(|row| row.text.start_in_parent() < offset);
+            if index == 0 || index == old.rows.len() || old.rows[index].text.start_in_parent() != offset
+                || old_breaks[removed + index - 1].continues_word != continues_word
+            {
+                return false;
+            }
+            tail = index;
+            true
+        };
+        for line in text[self.current_row_start..].split('\n') {
+            if self.remaining_width_in_lpxs().is_some() {
+                if self.layout_span_by_word(&family, style, line.len(), in_word, &mut converged) { break; }
+            } else {
+                self.layout_span_directly(&family, style, line.len());
+            }
+            let newline = self.current_row_end < text.len();
+            self.finish_current_row(&family, style, newline, false);
+            if !newline || converged(self.current_row_start, false) { break; }
+            in_word = false;
+        }
+        if tail < old.rows.len() {
+            self.editor.as_mut().unwrap().breaks.extend_from_slice(&old_breaks[removed + tail..]);
+            let append = |mut row: LaidoutRow| {
+                self.current_row_end += row.text.len();
+                row.text = self.text.substr(self.current_row_start..self.current_row_end);
                 self.push_row(row);
+            };
+            if let Some(old) = Rc::get_mut(&mut old) {
+                old.rows.drain(tail..).for_each(append);
+            } else {
+                old.rows[tail..].iter().cloned().for_each(append);
             }
         }
         self.finish_editor()
     }
 
-    fn finish_editor(self) -> LaidoutText {
-        let source_index = Arc::new(SourceIndex::editor(&self.text, &self.rows));
+    fn finish_editor(mut self) -> LaidoutText {
+        // Moving the prefix also moves the old document's spare capacity.
+        // Release it after a large deletion, not on ordinary typing.
+        if self.rows.capacity() > 1024 && self.rows.capacity() / 4 > self.rows.len() {
+            self.rows.shrink_to_fit();
+        }
+        let source_index = Arc::new(SourceIndex::editor(&self.rows));
         self.finish_with_index(source_index)
     }
 
@@ -317,12 +377,12 @@ impl<'a> LayoutContext<'a> {
             .enumerate()
         {
             if line_index != 0 {
-                self.finish_current_row(&font_family, span.style, true);
+                self.finish_current_row(&font_family, span.style, true, false);
             }
             self.layout_span(&font_family, span.style, len);
         }
         if is_last {
-            self.finish_current_row(&font_family, span.style, false);
+            self.finish_current_row(&font_family, span.style, false, false);
         }
     }
 
@@ -330,50 +390,69 @@ impl<'a> LayoutContext<'a> {
         if self.remaining_width_in_lpxs().is_none() {
             self.layout_span_directly(font_family, style, len);
         } else {
-            self.layout_span_by_word(font_family, style, len);
+            self.layout_span_by_word(font_family, style, len, false, &mut |_, _| false);
         }
     }
 
-    fn layout_span_by_word(&mut self, font_family: &Rc<FontFamily>, style: Style, len: usize) {
-        let mut fitter = Fitter::new(
-            self.span_text(len),
-            font_family.clone(),
-            style.font_size_in_lpxs(),
-            SegmentKind::Word,
-        );
+    fn layout_span_by_word(
+        &mut self, font_family: &FontFamily, style: Style, len: usize,
+        in_word: bool, converged: &mut impl FnMut(usize, bool) -> bool,
+    ) -> bool {
+        if len == 0 { return false; }
+        let start = self.current_row_end;
+        let span = self.span_text(len);
+        // A soft restart keeps the original paragraph's UAX #14 context.
+        // Normal layout starts an independent break stream for each style span.
+        let source = self.text.clone();
+        let context = if self.editor.is_some() && start > 0 && source.as_bytes()[start - 1] != b'\n' {
+            unicode_linebreak::split_at_safe(&source[..start]).1.len()
+        } else {
+            0
+        };
+        let ends = unicode_linebreak::linebreaks(&source[start - context..start + len])
+            .filter_map(|(end, _)| end.checked_sub(context).filter(|&end| end != 0));
+        let mut fitter = Fitter::new(&span, font_family, style.font_size_in_lpxs(), ends, true);
+        if in_word && self.layout_span_by_grapheme(font_family, style, fitter.pop(), converged) {
+            return true;
+        }
         while !fitter.is_empty() {
-            match fitter.fit(self.current_point_in_lpxs.x, self.remaining_width_in_lpxs().unwrap()) {
-                Some(text) => self.append_text(style, &text),
-                None => {
-                    if self.current_row_is_empty() && !self.current_row_is_continuation() {
-                        self.layout_span_by_grapheme(font_family, style, fitter.pop());
-                    } else {
-                        self.finish_current_row(font_family, style, false);
-                    }
+            let fit = fitter.fit(self.current_point_in_lpxs.x, self.remaining_width_in_lpxs().unwrap());
+            self.inspected = self.inspected.max(start + fitter.inspected);
+            if let Some(text) = fit {
+                self.append_text(style, &text);
+            } else if self.current_row_is_empty() && !self.current_row_is_continuation() {
+                if self.layout_span_by_grapheme(font_family, style, fitter.pop(), converged) {
+                    return true;
                 }
+            } else {
+                self.finish_current_row(font_family, style, false, false);
+                if converged(self.current_row_start, false) { return true; }
             }
         }
+        false
     }
 
-    fn layout_span_by_grapheme(&mut self, font_family: &Rc<FontFamily>, style: Style, len: usize) {
-        let mut fitter = Fitter::new(
-            self.span_text(len),
-            font_family.clone(),
-            style.font_size_in_lpxs(),
-            SegmentKind::Grapheme,
-        );
+    fn layout_span_by_grapheme(
+        &mut self, font_family: &FontFamily, style: Style, len: usize,
+        converged: &mut impl FnMut(usize, bool) -> bool,
+    ) -> bool {
+        let start = self.current_row_end;
+        let span = self.span_text(len);
+        let ends = span.grapheme_indices(true).map(|(i, grapheme)| i + grapheme.len());
+        let mut fitter = Fitter::new(&span, font_family, style.font_size_in_lpxs(), ends, false);
         while !fitter.is_empty() {
-            match fitter.fit(self.current_point_in_lpxs.x, self.remaining_width_in_lpxs().unwrap()) {
-                Some(text) => self.append_text(style, &text),
-                None => {
-                    if self.current_row_is_empty() {
-                        self.layout_span_directly(font_family, style, fitter.pop());
-                    } else {
-                        self.finish_current_row(font_family, style, false);
-                    }
-                }
+            let fit = fitter.fit(self.current_point_in_lpxs.x, self.remaining_width_in_lpxs().unwrap());
+            self.inspected = self.inspected.max(start + fitter.inspected);
+            if let Some(text) = fit {
+                self.append_text(style, &text);
+            } else if self.current_row_is_empty() {
+                self.layout_span_directly(font_family, style, fitter.pop());
+            } else {
+                self.finish_current_row(font_family, style, false, true);
+                if converged(self.current_row_start, true) { return true; }
             }
         }
+        false
     }
 
     fn layout_span_directly(&mut self, font_family: &FontFamily, style: Style, len: usize) {
@@ -414,8 +493,16 @@ impl<'a> LayoutContext<'a> {
         fallback_font_family: &FontFamily,
         fallback_style: Style,
         newline: bool,
+        continues_word: bool,
     ) {
         use {super::num::Zero, std::mem};
+
+        if let Some(editor) = &mut self.editor {
+            editor.breaks.push(RowBreak {
+                inspected: self.inspected.max(self.current_row_end) - self.current_row_start,
+                continues_word,
+            });
+        }
 
         let glyphs = mem::take(&mut self.glyphs);
         let fallback_font = fallback_font_family.fonts().get(0);
@@ -496,6 +583,7 @@ impl<'a> LayoutContext<'a> {
     fn finish_with_index(self, source_index: Arc<SourceIndex>) -> LaidoutText {
         LaidoutText {
             source_index,
+            editor: self.editor,
             text: self.text,
             size_in_lpxs: Size::new(
                 self.rows
@@ -510,102 +598,106 @@ impl<'a> LayoutContext<'a> {
     }
 }
 
-#[derive(Debug)]
-struct Fitter {
-    text: Substr,
-    font_family: Rc<FontFamily>,
+// Stream opportunities into a sliding probe window. Materializing every
+// grapheme/break in the paragraph would defeat early suffix convergence.
+struct Fitter<'a, I> {
+    text: &'a Substr,
+    font_family: &'a FontFamily,
     font_size_in_lpxs: f32,
-    ends: Vec<usize>,
-    next: usize,
+    breaks: I,
+    ends: VecDeque<usize>,
+    start: usize,
+    inspected: usize,
     hang_spaces: bool,
 }
 
-impl Fitter {
+impl<'a, I: Iterator<Item = usize>> Fitter<'a, I> {
     fn new(
-        text: Substr,
-        font_family: Rc<FontFamily>,
-        font_size_in_lpxs: f32,
-        segment_kind: SegmentKind,
+        text: &'a Substr, font_family: &'a FontFamily, font_size_in_lpxs: f32,
+        breaks: I, hang_spaces: bool,
     ) -> Self {
-        let ends = match segment_kind {
-            SegmentKind::Word => unicode_linebreak::linebreaks(&text).map(|(end, _)| end).collect(),
-            SegmentKind::Grapheme => text.grapheme_indices(true)
-                .map(|(start, grapheme)| start + grapheme.len()).collect(),
-        };
         Self {
-            text, font_family, font_size_in_lpxs, ends, next: 0,
-            hang_spaces: matches!(segment_kind, SegmentKind::Word),
+            text, font_family, font_size_in_lpxs, breaks, ends: VecDeque::new(),
+            start: 0, inspected: 0, hang_spaces,
         }
     }
 
-    fn start(&self) -> usize {
-        if self.next == 0 { 0 } else { self.ends[self.next - 1] }
-    }
-
     fn is_empty(&self) -> bool {
-        self.start() == self.text.len()
+        self.start == self.text.len()
     }
 
     /// `x_in_lpxs` is where the fitted text starts in its row: TAB stops depend on it.
     fn fit(&mut self, x_in_lpxs: f32, wrap_width_in_lpxs: f32) -> Option<Rc<ShapedText>> {
-        // Start near a line's worth of text, not at one break. The estimate
-        // affects only probe order: every accepted boundary is shaped with
-        // actual kerning, fallback faces, tabs and hanging whitespace.
-        let ends = &self.ends[self.next..];
-        let start = self.start();
-        let target = start.saturating_add((2.0 * wrap_width_in_lpxs / self.font_size_in_lpxs) as usize);
-        let mut probe = ends.partition_point(|&end| end <= target).max(1);
+        let mut window = ((2.0 * wrap_width_in_lpxs / self.font_size_in_lpxs) as usize).clamp(1, 1024);
         let mut low = 0;
-        let mut step = 1;
-        while self.can_fit(ends[probe - 1], x_in_lpxs, wrap_width_in_lpxs) {
+        let mut probe;
+        loop {
+            let limit = self.start.saturating_add(window).min(self.text.len());
+            self.inspected = self.inspected.max(limit);
+            while self.ends.len() == low || self.ends.back().is_some_and(|&end| end < limit) {
+                self.ends.push_back(self.breaks.next().unwrap());
+            }
+            probe = self.ends.partition_point(|&end| end <= limit).max(low + 1);
+            let end = self.ends[probe - 1];
+            if !self.can_fit(end, x_in_lpxs, wrap_width_in_lpxs) { break; }
             low = probe;
-            if low == ends.len() { break; }
-            probe = (low + step).min(ends.len());
-            step *= 2;
+            if end == self.text.len() { break; }
+            window = window.max(end - self.start).saturating_mul(2);
         }
         while low + 1 < probe {
             let mid = low + (probe - low) / 2;
-            if self.can_fit(ends[mid - 1], x_in_lpxs, wrap_width_in_lpxs) {
+            if self.can_fit(self.ends[mid - 1], x_in_lpxs, wrap_width_in_lpxs) {
                 low = mid;
             } else {
                 probe = mid;
             }
         }
         if low == 0 { return None; }
-        self.next += low;
-        Some(self.font_family.get_or_shape(self.text.substr(start..ends[low - 1])))
+        let start = self.start;
+        self.start = self.ends[low - 1];
+        self.ends.drain(..low);
+        Some(self.font_family.get_or_shape(self.text.substr(start..self.start)))
     }
 
-    fn can_fit(&self, end: usize, x_in_lpxs: f32, wrap_width_in_lpxs: f32) -> bool {
-        let candidate = self.text.substr(self.start()..end);
-        // Fit the ink before trailing breakable whitespace, but return the complete
-        // shaped substring from `fit`: selection/copy offsets must keep those bytes.
-        // Nonbreaking spaces are part of the word, not hanging whitespace.
-        let measured_len = if self.hang_spaces {
-            candidate.trim_end_matches(|c: char| {
-                c.is_whitespace() && c != '\u{00a0}' && c != '\u{202f}'
-            }).len()
-        } else {
-            candidate.len()
-        };
-        if measured_len == 0 {
-            return true;
+    fn can_fit(&mut self, end: usize, x_in_lpxs: f32, width: f32) -> bool {
+        let candidate = &self.text[self.start..end];
+        // A single break opportunity can be megabytes away. Probe growing
+        // prefixes before shaping a whole oversized word. Trim each prefix so
+        // even arbitrarily long hanging whitespace cannot force a false wrap.
+        let mut probe = if self.hang_spaces { 128 } else { candidate.len() };
+        loop {
+            let mut len = candidate.ceil_char_boundary(probe);
+            if len < candidate.len() {
+                let mut cursor = GraphemeCursor::new(len, candidate.len(), true);
+                len = cursor.next_boundary(candidate, 0).unwrap().unwrap();
+            }
+            self.inspected = self.inspected.max(self.start + len);
+            let measured = if self.hang_spaces {
+                candidate[..len].trim_end_matches(|c: char| {
+                    c.is_whitespace() && c != '\u{00a0}' && c != '\u{202f}'
+                })
+            } else {
+                candidate
+            };
+            if !measured.is_empty() {
+                let shaped = self.font_family.get_or_shape(self.text.substr(self.start..self.start + measured.len()));
+                let advance = shaped.width_in_lpxs_at(x_in_lpxs, self.font_size_in_lpxs);
+                // A near fit needs the complete candidate (kerning, ligatures
+                // and contextual shaping can reduce its final advance).
+                if len == candidate.len() { return advance <= width; }
+                if advance > 2.0 * width.max(0.0) + 4.0 * self.font_size_in_lpxs { return false; }
+            }
+            if len == candidate.len() { return true; }
+            probe = len.saturating_mul(2);
         }
-        let text = self.font_family.get_or_shape(candidate.substr(..measured_len));
-        text.width_in_lpxs_at(x_in_lpxs, self.font_size_in_lpxs) <= wrap_width_in_lpxs
     }
 
     fn pop(&mut self) -> usize {
-        let len = self.ends[self.next] - self.start();
-        self.next += 1;
+        let end = self.ends.pop_front().unwrap_or_else(|| self.breaks.next().unwrap());
+        let len = end - self.start;
+        self.start = end;
         len
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SegmentKind {
-    Word,
-    Grapheme,
 }
 
 pub trait LayoutParams {
@@ -752,7 +844,7 @@ impl PartialEq for Style {
         if self.font_family_id != other.font_family_id {
             return false;
         }
-        if self.font_size_in_lpxs().to_bits() != other.font_size_in_lpxs().to_bits() {
+        if self.font_size_in_pts.to_bits() != other.font_size_in_pts.to_bits() {
             return false;
         }
         if self.color != other.color {
@@ -832,11 +924,12 @@ pub struct LaidoutText {
     pub size_in_lpxs: Size<f32>,
     pub rows: Vec<LaidoutRow>,
     pub(super) source_index: Arc<SourceIndex>,
+    pub(super) editor: Option<Box<Editor>>,
 }
 
 impl Drop for LaidoutText {
     fn drop(&mut self) {
-        super::async_layout::retire_rows(&mut self.rows);
+        super::async_layout::retire_rows(&mut self.rows, self.source_index.row_allocations);
     }
 }
 
@@ -851,10 +944,11 @@ impl LaidoutText {
             rows.iter().map(|row| row.width_in_lpxs).reduce(f32::max).unwrap_or(0.0),
             rows.last().map_or(0.0, |row| row.origin_in_lpxs.y - row.descender_in_lpxs),
         );
-        Self { text, size_in_lpxs, rows, source_index }
+        Self { text, size_in_lpxs, rows, source_index, editor: None }
     }
 
-    /// Hash of exactly the first `end` source bytes (at most 4095 bytes scanned).
+    /// Hash of exactly the first `end` source bytes. Editor snapshots build
+    /// samples on first use; indexed queries scan at most 4095 bytes.
     pub fn text_prefix_hash(&self, end: usize) -> u64 {
         self.source_index.prefix_hash(&self.text, end)
     }
@@ -870,7 +964,8 @@ impl LaidoutText {
     pub fn cursor_to_position(&self, cursor: Cursor) -> CursorPosition {
         let row_index = self.cursor_to_row_index(cursor);
         let row = &self.rows[row_index];
-        let x_in_lpxs = row.index_to_x_in_lpxs(cursor.index - row.text.start_in_parent());
+        let x_in_lpxs = row.origin_in_lpxs.x
+            + row.index_to_x_in_lpxs(cursor.index - row.text.start_in_parent());
         CursorPosition {
             row_index,
             x_in_lpxs,
@@ -898,7 +993,7 @@ impl LaidoutText {
 
     pub fn position_to_cursor(&self, position: CursorPosition) -> Cursor {
         let row = &self.rows[position.row_index];
-        let index = row.x_in_lpxs_to_index(position.x_in_lpxs);
+        let index = row.x_in_lpxs_to_index(position.x_in_lpxs - row.origin_in_lpxs.x);
         Cursor {
             index: row.text.start_in_parent() + index,
             prefer_next_row: if index == 0 { true } else { false },
@@ -921,12 +1016,12 @@ impl LaidoutText {
             let row = &self.rows[row_index];
             let left = if row_index == start_row {
                 row.index_to_x_in_lpxs(selection.start().index - row.text.start_in_parent())
-            } else if row_index == end_row { 0.0 } else { row.origin_in_lpxs.x };
+            } else { 0.0 };
             let right = if row_index == end_row {
                 row.index_to_x_in_lpxs(selection.end().index - row.text.start_in_parent())
-            } else if row_index == start_row { row.width_in_lpxs } else { row.origin_in_lpxs.x + row.width_in_lpxs };
+            } else { row.width_in_lpxs };
             rects.push(Rect::new(
-                Point::new(left, row.origin_in_lpxs.y - row.ascender_in_lpxs),
+                Point::new(row.origin_in_lpxs.x + left, row.origin_in_lpxs.y - row.ascender_in_lpxs),
                 Size::new(right - left, row.ascender_in_lpxs - row.descender_in_lpxs),
             ));
         }
@@ -1098,6 +1193,123 @@ mod psess_linebreak_tests {
                 previous = Some(result);
             }
         }
+    }
+
+    fn assert_fresh(layouter: &mut Layouter, style: Style, options: LayoutOptions, edited: &LaidoutText) {
+        let fresh = layouter.layout_shared(edited.text.clone(), &[Span { style, len: edited.text.len() }], options);
+        assert_eq!(edited.size_in_lpxs, fresh.size_in_lpxs);
+        assert_eq!(edited.rows.len(), fresh.rows.len());
+        for (a, b) in edited.rows.iter().zip(&fresh.rows) {
+            assert!(a.text.shallow_eq(&b.text), "{:?} != {:?}", a.text, b.text);
+            assert_eq!(a.newline, b.newline);
+            assert_eq!(a.origin_in_lpxs, b.origin_in_lpxs);
+            assert_eq!(a.width_in_lpxs, b.width_in_lpxs);
+            assert_eq!(a.line_spacing_above_in_lpxs, b.line_spacing_above_in_lpxs);
+            assert_eq!(a.line_spacing_below_in_lpxs, b.line_spacing_below_in_lpxs);
+            assert_eq!(a.glyphs.len(), b.glyphs.len());
+            for (a, b) in a.glyphs.iter().zip(&b.glyphs) {
+                assert_eq!((a.id, a.cluster, a.font.id()), (b.id, b.cluster, b.font.id()));
+                assert_eq!(a.origin_in_lpxs, b.origin_in_lpxs);
+                assert_eq!(a.advance_in_ems, b.advance_in_ems);
+                assert_eq!(a.offset_in_ems, b.offset_in_ems);
+                assert_eq!(a.paint_bounds_in_lpxs(), b.paint_bounds_in_lpxs());
+            }
+            for x in [0.0, a.width_in_lpxs * 0.51, a.width_in_lpxs] {
+                let point = Point::new(a.origin_in_lpxs.x + x, a.origin_in_lpxs.y);
+                assert_eq!(edited.point_in_lpxs_to_cursor(point).index, fresh.point_in_lpxs_to_cursor(point).index);
+            }
+        }
+        assert_eq!(edited.text_prefix_hash(edited.text.len()), fresh.text_prefix_hash(fresh.text.len()));
+    }
+
+    #[test]
+    fn soft_edits_move_real_glyphs_and_resume_inside_oversized_words() {
+        let (mut layouter, style) = layouter();
+        let options = LayoutOptions { wrap: true, max_width_in_lpxs: Some(91.0), ..Default::default() };
+        for mut text in ["abc def ".repeat(150), "m".repeat(2048)] {
+            let initial = layouter.layout_editor(&text, style, options, None);
+            let prefix = &initial.rows[initial.rows.len() / 3];
+            assert!(!prefix.glyphs.is_empty());
+            let glyphs = prefix.glyphs.as_ptr();
+            let index = prefix.glyph_index.clone();
+            let start = prefix.text.start_in_parent();
+            text.push('x');
+            let next = layouter.layout_editor(&text, style, options, Some(initial));
+            let reused = next.rows.iter().find(|row| row.text.start_in_parent() == start).unwrap();
+            assert_eq!(reused.glyphs.as_ptr(), glyphs);
+            assert!(Arc::ptr_eq(&reused.glyph_index, &index));
+            assert_fresh(&mut layouter, style, options, &next);
+            let tail = next.rows.last().unwrap().glyph_index.clone();
+            let middle = text.len() / 2;
+            text.replace_range(middle..middle + 1, "z");
+            let edited = layouter.layout_editor(&text, style, options, Some(next));
+            assert!(Arc::ptr_eq(&edited.rows.last().unwrap().glyph_index, &tail));
+            assert_fresh(&mut layouter, style, options, &edited);
+        }
+        assert_eq!(layouter.cache.bytes(), 0, "intermediate drafts must not be cached");
+    }
+
+    #[test]
+    fn soft_edits_match_fresh_after_unicode_whitespace_and_metric_changes() {
+        let (mut layouter, style) = layouter();
+        let sans = FontId::from("soft-edit-sans");
+        layouter.define_font(sans, FontDefinition {
+            data: Arc::new(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf").to_vec()),
+            index: 0, variations: Vec::new(), ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
+        });
+        let mut text = "office affix 가나 e\u{301}\tword   ".repeat(12);
+        let mut previous = None;
+        for width in [91.0, 0.0, 132.0] {
+            let options = LayoutOptions {
+                wrap: true, max_width_in_lpxs: Some(width), align: 0.5,
+                first_row_indent_in_lpxs: 7.0, first_row_min_line_spacing_below_in_lpxs: 32.0,
+                line_spacing_scale: 1.25,
+            };
+            for replacement in ["a", "  ", "\t", "\n\n", "", "🇰🇷🇺🇸", "👩\u{200d}💻", "ffice", "\u{301}", "\u{a0}"] {
+                let start = text.floor_char_boundary(text.len() / 2);
+                let end = text.ceil_char_boundary(start + 1);
+                text.replace_range(start..end, replacement);
+                let result = layouter.layout_editor(&text, style, options, previous.take());
+                assert_fresh(&mut layouter, style, options, &result);
+                previous = Some(result);
+            }
+            layouter.redefine_font_family(style.font_family_id, FontFamilyDefinition { font_ids: vec![sans] });
+            let result = layouter.layout_editor(&text, style, options, previous.take());
+            assert_fresh(&mut layouter, style, options, &result);
+            previous = Some(result);
+        }
+    }
+
+    #[test]
+    fn aligned_editor_hits_follow_painted_glyphs_at_scaled_viewport_width() {
+        let (mut layouter, style) = layouter();
+        let scale = 1.5;
+        let width = 180.0;
+        let options = LayoutOptions {
+            wrap: true, max_width_in_lpxs: Some(width / scale), align: 0.5, ..Default::default()
+        };
+        let result = layouter.layout_editor("ab\nc", style, options, None);
+        let row = &result.rows[0];
+        let start = Cursor { index: 0, prefer_next_row: true };
+        let end = Cursor { index: 1, prefer_next_row: true };
+        let left = (width - row.width_in_lpxs * scale) * 0.5;
+        assert!(near(result.cursor_to_position(start).x_in_lpxs * scale, left));
+        let x = left + row.glyphs[0].advance_in_lpxs() * scale * 0.75;
+        assert_eq!(result.point_in_lpxs_to_cursor(Point::new(x / scale, row.origin_in_lpxs.y)).index, 1);
+        let rect = result.selection_rects_in_lpxs(Selection { anchor: start, cursor: end })[0];
+        assert!(near(rect.origin.x * scale, left));
+        assert!(near(rect.size.width, row.glyphs[0].advance_in_lpxs()));
+    }
+
+    #[test]
+    fn nested_split_offsets_are_relative_and_keep_the_original_parent() {
+        let text = Substr::from("before café한글 after");
+        let slice = text.substr("before ".len().."before café한글".len());
+        let (a, b) = slice.split_at("café".len());
+        assert_eq!(a.as_str(), "café");
+        assert_eq!(b.as_str(), "한글");
+        assert_eq!(b.start_in_parent(), "before café".len());
+        assert!(Arc::ptr_eq(text.parent(), b.parent()));
     }
 
     #[test]

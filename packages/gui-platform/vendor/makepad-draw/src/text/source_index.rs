@@ -14,8 +14,11 @@ const HASH_STRIDE: usize = 4096;
 /// snapshots use caret and visibility indexes, but seldom need word lookup.
 #[derive(Debug)]
 pub(super) struct SourceIndex {
-    hashes: Vec<u64>,
-    words: OnceLock<Vec<Range<usize>>>,
+    hashes: OnceLock<Vec<u64>>,
+    words: OnceLock<Vec<usize>>,
+    // Row backing allocations, counted while building the visibility index.
+    // Retiring a snapshot must not walk all its rows on the UI thread.
+    pub(super) row_allocations: usize,
     row_bottoms: Vec<f32>,
     row_tops: Vec<f32>,
     cursor_boundaries: Vec<f32>,
@@ -23,16 +26,17 @@ pub(super) struct SourceIndex {
 
 impl SourceIndex {
     pub fn new(text: &Substr, rows: &[LaidoutRow]) -> Self {
-        let index = Self::editor(text, rows);
+        let index = Self::editor(rows);
+        index.hashes.get_or_init(|| Self::hashes(text));
         index.words.get_or_init(|| Self::words(text));
         index
     }
 
-    fn words(text: &str) -> Vec<Range<usize>> {
-        text.split_word_bound_indices().map(|(start, word)| start..start + word.len()).collect()
+    fn words(text: &str) -> Vec<usize> {
+        text.split_word_bound_indices().map(|(start, word)| start + word.len()).collect()
     }
 
-    pub(super) fn editor(text: &Substr, rows: &[LaidoutRow]) -> Self {
+    fn hashes(text: &str) -> Vec<u64> {
         let mut hashes = Vec::with_capacity(text.len() / HASH_STRIDE + 1);
         let mut hash = 0u64;
         hashes.push(hash);
@@ -40,12 +44,18 @@ impl SourceIndex {
             hash = hash.wrapping_mul(257).wrapping_add(byte as u64 + 1);
             if (index + 1) % HASH_STRIDE == 0 { hashes.push(hash); }
         }
+        hashes
+    }
+
+    pub(super) fn editor(rows: &[LaidoutRow]) -> Self {
+        let mut row_allocations = 0;
         let mut row_bottoms = Vec::with_capacity(rows.len());
         let mut row_tops = Vec::with_capacity(rows.len());
         let mut cursor_boundaries = Vec::with_capacity(rows.len());
         let mut bottom = f32::NEG_INFINITY;
         let mut cursor_boundary = f32::NEG_INFINITY;
         for (index, row) in rows.iter().enumerate() {
+            row_allocations += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
             let top = (row.origin_in_lpxs.y - row.ascender_in_lpxs)
                 .min(row.origin_in_lpxs.y + row.glyph_index.top);
             let row_bottom = (row.origin_in_lpxs.y - row.descender_in_lpxs)
@@ -60,18 +70,23 @@ impl SourceIndex {
         }
         let mut top = f32::INFINITY;
         for row_top in row_tops.iter_mut().rev() { top = top.min(*row_top); *row_top = top; }
-        Self { hashes, words: OnceLock::new(), row_bottoms, row_tops, cursor_boundaries }
+        Self {
+            hashes: OnceLock::new(), words: OnceLock::new(), row_allocations,
+            row_bottoms, row_tops, cursor_boundaries,
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.hashes) + self.words.get().map_or(0, vec_bytes)
+        RC_HEADER_BYTES + size_of::<Self>() + self.hashes.get().map_or(0, vec_bytes)
+            + self.words.get().map_or(0, vec_bytes)
             + vec_bytes(&self.row_bottoms) + vec_bytes(&self.row_tops) + vec_bytes(&self.cursor_boundaries)
     }
 
     pub fn prefix_hash(&self, text: &str, end: usize) -> u64 {
         let end = end.min(text.len());
         let sample = end / HASH_STRIDE;
-        text.as_bytes()[sample * HASH_STRIDE..end].iter().fold(self.hashes[sample], |hash, byte| {
+        let hashes = self.hashes.get_or_init(|| Self::hashes(text));
+        text.as_bytes()[sample * HASH_STRIDE..end].iter().fold(hashes[sample], |hash, byte| {
             hash.wrapping_mul(257).wrapping_add(*byte as u64 + 1)
         })
     }
@@ -79,9 +94,8 @@ impl SourceIndex {
     pub fn word_at(&self, byte: usize, text: &str) -> (usize, usize) {
         let words = self.words.get_or_init(|| Self::words(text));
         if words.is_empty() { return (0, 0); }
-        let index = words.partition_point(|word| word.end <= byte.min(text.len().saturating_sub(1)));
-        let word = &words[index.min(words.len() - 1)];
-        (word.start, word.end)
+        let index = words.partition_point(|&end| end <= byte.min(text.len() - 1));
+        (if index == 0 { 0 } else { words[index - 1] }, words[index])
     }
 
     pub fn visible_rows(&self, top: f32, bottom: f32) -> Range<usize> {
@@ -100,9 +114,8 @@ impl SourceIndex {
 pub(super) struct GlyphIndex {
     rights: Vec<f32>,
     lefts: Vec<f32>,
-    cursor_xs: Vec<(usize, f32)>,
-    hit_thresholds: Vec<f32>,
-    hit_indices: Vec<usize>,
+    // Source byte, caret x, monotone hit threshold.
+    stops: Vec<(usize, f32, f32)>,
     top: f32,
     bottom: f32,
 }
@@ -135,9 +148,7 @@ impl GlyphIndex {
         }
         let mut left = f32::INFINITY;
         for value in lefts.iter_mut().rev() { left = left.min(*value); *value = left; }
-        let mut cursor_xs = Vec::new();
-        let mut hit_thresholds = Vec::new();
-        let mut hit_indices = Vec::new();
+        let mut stops = Vec::new();
         let mut group = 0;
         let mut threshold = f32::NEG_INFINITY;
         while group < glyphs.len() {
@@ -149,10 +160,8 @@ impl GlyphIndex {
             let end_x = glyphs.get(next).map_or(width, |glyph| glyph.origin_in_lpxs.x);
             let cluster = &text[start..end];
             let mut record = |byte, x: f32, advance: f32| {
-                cursor_xs.push((byte, x));
                 threshold = threshold.max(x + 0.5 * advance);
-                hit_thresholds.push(threshold);
-                hit_indices.push(byte);
+                stops.push((byte, x, threshold));
             };
             if cluster.chars().nth(1).is_none() {
                 record(start, x, end_x - x);
@@ -165,12 +174,12 @@ impl GlyphIndex {
             }
             group = next;
         }
-        Self { rights, lefts, cursor_xs, hit_thresholds, hit_indices, top, bottom }
+        Self { rights, lefts, stops, top, bottom }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
         RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.rights) + vec_bytes(&self.lefts)
-            + vec_bytes(&self.cursor_xs) + vec_bytes(&self.hit_thresholds) + vec_bytes(&self.hit_indices)
+            + vec_bytes(&self.stops)
     }
 
     pub fn visible(&self, left: f32, right: f32) -> Range<usize> {
@@ -180,12 +189,12 @@ impl GlyphIndex {
     }
 
     pub fn index_to_x(&self, index: usize, width: f32) -> f32 {
-        self.cursor_xs.binary_search_by_key(&index, |entry| entry.0).ok()
-            .map_or(width, |at| self.cursor_xs[at].1)
+        self.stops.binary_search_by_key(&index, |entry| entry.0).ok()
+            .map_or(width, |at| self.stops[at].1)
     }
 
     pub fn x_to_index(&self, x: f32, len: usize) -> usize {
-        let index = self.hit_thresholds.partition_point(|threshold| *threshold <= x);
-        self.hit_indices.get(index).copied().unwrap_or(len)
+        let index = self.stops.partition_point(|&(_, _, threshold)| threshold <= x);
+        self.stops.get(index).map_or(len, |stop| stop.0)
     }
 }

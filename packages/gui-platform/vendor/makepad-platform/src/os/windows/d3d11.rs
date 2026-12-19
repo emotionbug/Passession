@@ -355,7 +355,7 @@ impl Cx {
             return
         }
         // set up the color texture array
-        let mut color_textures = Vec::<Option<ID3D11RenderTargetView>>::new();
+        let mut color_textures = smallvec::SmallVec::<[Option<ID3D11RenderTargetView>; 1]>::new();
         
         if let Some(render_target) = first_target {
             color_textures.push(Some(render_target.clone()));
@@ -377,8 +377,8 @@ impl Cx {
                 cxtexture.update_render_target(d3d11_cx, size.x as usize, size.y as usize);
                 cxtexture.mark_content_changed();
                 let is_initial = cxtexture.take_initial();
-                let render_target = cxtexture.os.render_target_view.clone();
-                color_textures.push(Some(render_target.clone().unwrap()));
+                let render_target = &cxtexture.os.render_target_view;
+                color_textures.push(render_target.clone());
                 // possibly clear it
                 match color_texture.clear_color {
                     PassClearColor::InitWith(color) => {
@@ -424,7 +424,7 @@ impl Cx {
             }
             unsafe {d3d11_cx.context.OMSetRenderTargets(
                 Some(&color_textures),
-                None, //cxtexture.os.depth_stencil_view.as_ref().unwrap()
+                cxtexture.os.depth_stencil_view.as_ref()
             )}
         }
         else {
@@ -769,8 +769,11 @@ impl D3d11Window {
     }
 
     fn present_result(&mut self, result: HRESULT) {
-        if result == crate::windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+        if result != crate::windows::Win32::Foundation::S_OK {
+            // Mode changes and occlusion do not establish a reusable frame.
             if let Some(damage) = &mut self.damage { damage.frame.invalidate(); }
+        }
+        if result == crate::windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
             self.occluded = true;
             self.drawable = false;
             self.next_visibility_probe = None;

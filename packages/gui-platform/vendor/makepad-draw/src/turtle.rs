@@ -734,18 +734,17 @@ impl<'a,'b> Cx2d<'a,'b> {
                     let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                    let inst_buf = buffer.as_mut().unwrap();
-                    for i in 0..inst.instance_count {
-                        if let Some(rect_pos) = sh.mapping.rect_pos {
-                            inst_buf[inst.instance_offset + rect_pos + 0 + i * sh.mapping.instances.total_slots] += dx as f32;
-                            inst_buf[inst.instance_offset + rect_pos + 1 + i * sh.mapping.instances.total_slots] += dy as f32;
-                            if shift_clip{
-                                if let Some(draw_clip) = sh.mapping.draw_clip {
-                                    inst_buf[inst.instance_offset + draw_clip + 0 + i * sh.mapping.instances.total_slots] += dx as f32;
-                                    inst_buf[inst.instance_offset + draw_clip + 1 + i * sh.mapping.instances.total_slots] += dy as f32;
-                                    inst_buf[inst.instance_offset + draw_clip + 2 + i * sh.mapping.instances.total_slots] += dx as f32;
-                                    inst_buf[inst.instance_offset + draw_clip + 3 + i * sh.mapping.instances.total_slots] += dy as f32;
-                                }
+                    if let Some(rect_pos) = sh.mapping.rect_pos {
+                        let instances = buffer.as_mut().unwrap().suffix_mut(inst.instance_offset);
+                        let clip = sh.mapping.draw_clip.filter(|_| shift_clip);
+                        for row in instances.chunks_exact_mut(sh.mapping.instances.total_slots).take(inst.instance_count) {
+                            row[rect_pos] += dx as f32;
+                            row[rect_pos + 1] += dy as f32;
+                            if let Some(draw_clip) = clip {
+                                row[draw_clip] += dx as f32;
+                                row[draw_clip + 1] += dy as f32;
+                                row[draw_clip + 2] += dx as f32;
+                                row[draw_clip + 3] += dy as f32;
                             }
                         }
                     }
@@ -835,13 +834,11 @@ impl<'a,'b> Cx2d<'a,'b> {
                     let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                    let inst_buf = buffer.as_mut().unwrap();
-                    for i in 0..inst.instance_count {
-                        if let Some(draw_clip) = sh.mapping.draw_clip {
-                            inst_buf[inst.instance_offset + draw_clip + 0 + i * sh.mapping.instances.total_slots] = clip0.x as f32;
-                            inst_buf[inst.instance_offset + draw_clip + 1 + i * sh.mapping.instances.total_slots] = clip0.y as f32;
-                            inst_buf[inst.instance_offset + draw_clip + 2 + i * sh.mapping.instances.total_slots] = clip1.x as f32;
-                            inst_buf[inst.instance_offset + draw_clip + 3 + i * sh.mapping.instances.total_slots] = clip1.y as f32;
+                    if let Some(draw_clip) = sh.mapping.draw_clip {
+                        let instances = buffer.as_mut().unwrap().suffix_mut(inst.instance_offset);
+                        let clip = [clip0.x as f32, clip0.y as f32, clip1.x as f32, clip1.y as f32];
+                        for row in instances.chunks_exact_mut(sh.mapping.instances.total_slots).take(inst.instance_count) {
+                            row[draw_clip..draw_clip + 4].copy_from_slice(&clip);
                         }
                     }
                 },
