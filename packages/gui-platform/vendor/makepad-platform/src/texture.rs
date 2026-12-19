@@ -1,5 +1,6 @@
 use {
     crate::{
+        damage::{next_resource_revision, Resource},
         id_pool::*,
         cx::Cx,
         makepad_math::*,
@@ -102,12 +103,11 @@ impl CxTexturePool {
         let shared = format.is_shared();
         let (id, _previous) = self.0.alloc_with_reuse_filter(
             |item| item.format.is_video() == video && item.format.is_shared() == shared,
-            CxTexture {
-                format,
-                visual_revision: crate::damage::next_resource_revision(),
-                ..Default::default()
-            },
+            CxTexture { format, ..Default::default() },
         );
+        let texture = &mut self.0.pool[id.id];
+        texture.pool_index = id.id;
+        texture.mark_content_changed();
         // External textures have a separate producer lifecycle. Only that
         // producer's setup path can reuse or replace its GL wrapper.
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -873,6 +873,7 @@ impl Texture {
 
 #[derive(Default)]
 pub struct CxTexture {
+    pool_index: usize,
     pub (crate) format: TextureFormat,
     pub (crate) alloc: Option<TextureAlloc>,
     pub (crate) animation: Option<TextureAnimation>,
@@ -902,7 +903,7 @@ impl CxTexture {
     fn record_atlas_patches(&mut self, patches: &[RectUsize]) {
         if patches.is_empty() { return; }
         let previous = self.visual_revision;
-        self.visual_revision = crate::damage::next_resource_revision();
+        self.visual_revision = next_resource_revision(Resource::Texture(self.pool_index));
         if patches.len() > AtlasPatches::LIMIT {
             self.atlas_patches = None;
             return;
@@ -925,7 +926,7 @@ impl CxTexture {
     }
 
     pub(crate) fn mark_content_changed(&mut self) {
-        self.visual_revision = crate::damage::next_resource_revision();
+        self.visual_revision = next_resource_revision(Resource::Texture(self.pool_index));
         self.atlas_patches = None;
     }
 }

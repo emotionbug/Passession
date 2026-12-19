@@ -4,6 +4,7 @@ use {
         hash::{Hash, Hasher},
     },
     crate::{
+        damage::{next_resource_revision, Resource},
         id_pool::*,
         makepad_live_compiler::{
             LiveType,
@@ -20,7 +21,7 @@ use {
 pub struct Geometry(PoolId);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct GeometryId(usize, u64);
+pub struct GeometryId(pub(crate) usize, u64);
 
 impl Geometry{
     pub fn geometry_id(&self)->GeometryId{GeometryId(self.0.id, self.0.generation)}
@@ -31,7 +32,9 @@ pub struct CxGeometryPool(pub (crate) IdPool<CxGeometry>);
 
 impl CxGeometryPool{
     pub fn alloc(&mut self)->Geometry{
-        Geometry(self.0.alloc())
+        let id = self.0.alloc();
+        self.0.pool[id.id].visual_revision = next_resource_revision(Resource::Geometry(id.id));
+        Geometry(id)
     }
 }
 
@@ -126,7 +129,7 @@ impl Geometry{
         let cxgeom = &mut cx.geometries[self.geometry_id()];
         cxgeom.indices = indices;
         cxgeom.vertices = vertices;
-        cxgeom.visual_revision = crate::damage::next_resource_revision();
+        cxgeom.visual_revision = next_resource_revision(Resource::Geometry(self.0.id));
         cxgeom.dirty = true;
     }
 }

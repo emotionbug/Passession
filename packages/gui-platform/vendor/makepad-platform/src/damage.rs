@@ -10,7 +10,7 @@ use crate::{
     texture::{Texture, TextureId},
     SmallVec,
 };
-use std::{cell::Cell, collections::{HashMap, HashSet}};
+use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque}};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn log_oracle(args: std::fmt::Arguments<'_>) {
@@ -29,17 +29,44 @@ pub(crate) fn force_full_redraw() -> bool {
     *FULL_REDRAW
 }
 
-thread_local! {
-    static RESOURCE_REVISION: Cell<u64> = const { Cell::new(0) };
+// A write invalidates readers of the pool slot, even across reuse. The batch
+// comparison still checks the full generation of every binding.
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) enum Resource {
+    Geometry(usize),
+    Texture(usize),
 }
 
-// Renderer resources belong to a Cx's UI thread. With an increasing shared stamp,
-// the newest revision of a set of resources changes whenever any member changes.
-pub(crate) fn next_resource_revision() -> u64 {
-    RESOURCE_REVISION.with(|revision| {
-        let next = revision.get().wrapping_add(1);
-        revision.set(next);
-        next
+impl Resource {
+    fn revision(self, cx: &Cx) -> Option<u64> {
+        match self {
+            Self::Geometry(slot) => Some(cx.geometries.0.pool.get(slot)?.visual_revision),
+            Self::Texture(slot) => Some(cx.textures.0.pool.get(slot)?.visual_revision),
+        }
+    }
+}
+
+const RESOURCE_HISTORY: usize = 1024;
+
+struct ResourceWrites {
+    revision: u64,
+    recent: VecDeque<Resource>,
+}
+
+thread_local! {
+    static RESOURCE_WRITES: RefCell<ResourceWrites> = const { RefCell::new(ResourceWrites {
+        revision: 0, recent: VecDeque::new(),
+    }) };
+}
+
+// Renderer resources belong to a Cx's UI thread. Each presenter consumes
+// its own interval; neither a GPU upload nor a dropped frame retires writes.
+pub(crate) fn next_resource_revision(resource: Resource) -> u64 {
+    RESOURCE_WRITES.with_borrow_mut(|writes| {
+        if writes.recent.len() == RESOURCE_HISTORY { writes.recent.pop_front(); }
+        writes.recent.push_back(resource);
+        writes.revision += 1;
+        writes.revision
     })
 }
 
@@ -486,6 +513,14 @@ mod batch_tests {
             *buffer = Some(batch);
         }
 
+        fn retained_leaves(&mut self) -> Vec<DrawList> {
+            (0..32).map(|_| {
+                let leaf = DrawList::new(&mut self.cx);
+                self.cx.draw_lists[self.root.id()].append_sub_list(1, leaf.id());
+                leaf
+            }).collect()
+        }
+
         fn collect(&mut self) -> DamageRegion {
             self.frame.collect(&self.cx, self.pass.pass_id(), self.root.id(), SIZE, [0; 5])
         }
@@ -834,6 +869,7 @@ mod batch_tests {
                 ]);
             }
         }
+        let _leaves = scene.retained_leaves();
         scene.collect();
         scene.frame.commit();
         let first = RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(4, 4));
@@ -844,6 +880,7 @@ mod batch_tests {
         assert!(repair.intersects(strip(20)));
         assert!(!repair.intersects(strip(510)) && !repair.intersects(strip(610)) && !repair.intersects(strip(960)));
         assert_eq!(scene.frame.projected, 1);
+        assert_eq!(scene.frame.visited_headers, 1);
 
         // Replace (don't commit) the candidate. Another pass consuming the
         // GPU upload cannot acknowledge the first patch for this presenter.
@@ -1028,15 +1065,132 @@ mod batch_tests {
     }
 
     #[test]
+    fn sparse_resource_writes_visit_only_current_readers() {
+        let mut scene = Scene::new();
+        let leaves = scene.retained_leaves();
+        let shared = scene.cx.textures.alloc(Default::default());
+        let other = scene.cx.textures.alloc(Default::default());
+        let shape = Geometry::new(&mut scene.cx);
+        let unused = Geometry::new(&mut scene.cx);
+        let update = |geometry: &Geometry, cx: &mut Cx| {
+            geometry.update(cx, vec![0, 1, 2], vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0]);
+        };
+        update(&shape, &mut scene.cx);
+        for (i, leaf) in leaves.iter().enumerate() {
+            let x = match i { 3 => 10.0, 17 => 500.0, 27 => 950.0, _ => 250.0 };
+            let call = scene.append(leaf.id(), &[x]).kind.draw_call_mut().unwrap();
+            match i {
+                3 | 27 => call.texture_slots[0] = Some(shared.clone()),
+                17 => call.geometry_id = Some(shape.geometry_id()),
+                _ => {}
+            }
+        }
+        scene.collect();
+        scene.frame.commit();
+        scene.cx.passes.clear_dirty(scene.pass.pass_id());
+        scene.cx.passes.mark_drawn(scene.pass.pass_id());
+        update(&unused, &mut scene.cx);
+        scene.cx.textures[other.texture_id()].mark_content_changed();
+        assert!(scene.compare_walk().bounds().is_empty());
+        assert_eq!((scene.frame.visited_headers, scene.frame.visited_calls), (0, 0));
+        scene.frame.commit();
+
+        for _ in 0..3 { scene.cx.textures[shared.texture_id()].mark_content_changed(); }
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(20)) && repair.intersects(strip(960)));
+        assert!(!repair.intersects(strip(510)));
+        assert_eq!((scene.frame.visited_headers, scene.frame.visited_calls), (2, 2));
+        scene.frame.commit();
+
+        update(&shape, &mut scene.cx);
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(510)) && !repair.intersects(strip(260)));
+        assert_eq!((scene.frame.visited_headers, scene.frame.visited_calls), (1, 1));
+        scene.frame.commit();
+
+        let bind = |scene: &mut Scene, i: usize, texture| {
+            let item = &mut scene.cx.draw_lists[leaves[i].id()].draw_items[0];
+            item.kind.draw_call_mut().unwrap().texture_slots[0] = texture;
+        };
+        bind(&mut scene, 3, Some(other.clone()));
+        assert!(scene.compare_walk().intersects(strip(20)));
+        scene.frame.commit();
+        scene.cx.textures[shared.texture_id()].mark_content_changed();
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(960)) && !repair.intersects(strip(20)));
+        assert_eq!((scene.frame.visited_headers, scene.frame.visited_calls), (1, 1));
+        scene.frame.commit();
+        scene.cx.textures[other.texture_id()].mark_content_changed();
+        assert!(scene.compare_walk().intersects(strip(20)));
+        scene.frame.commit();
+
+        let old = shared.texture_id();
+        bind(&mut scene, 27, None);
+        drop(shared);
+        let recycled = scene.cx.textures.alloc(Default::default());
+        assert_eq!(old.0, recycled.texture_id().0);
+        assert_ne!(old, recycled.texture_id());
+        bind(&mut scene, 27, Some(recycled.clone()));
+        assert!(scene.compare_walk().intersects(strip(960)));
+        scene.frame.commit();
+        scene.cx.textures[recycled.texture_id()].mark_content_changed();
+        assert!(scene.compare_walk().intersects(strip(960)));
+        assert_eq!(scene.frame.visited_calls, 1);
+    }
+
+    #[test]
+    fn resource_history_tracks_presented_bindings_across_rollback_and_overflow() {
+        let mut scene = Scene::new();
+        let leaves = scene.retained_leaves();
+        let a = scene.cx.textures.alloc(Default::default());
+        let b = scene.cx.textures.alloc(Default::default());
+        let leaf = leaves[12].id();
+        let item = scene.append(leaf, &[10.0]);
+        item.kind.draw_call_mut().unwrap().texture_slots[0] = Some(a.clone());
+        scene.append(leaves[31].id(), &[950.0]);
+        scene.collect();
+        scene.frame.commit();
+
+        let bind = |scene: &mut Scene, texture: &Texture| {
+            let item = &mut scene.cx.draw_lists[leaf].draw_items[0];
+            item.kind.draw_call_mut().unwrap().texture_slots[0] = Some(texture.clone());
+        };
+        bind(&mut scene, &b);
+        assert!(scene.compare_walk().intersects(strip(20)));
+        bind(&mut scene, &a);
+        scene.cx.textures[a.texture_id()].mark_content_changed();
+        assert!(scene.compare_walk().intersects(strip(20)));
+        // A write after collection is not acknowledged by this presentation.
+        scene.cx.textures[a.texture_id()].mark_content_changed();
+        scene.frame.commit();
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(20)) && !repair.intersects(strip(960)));
+        assert_eq!(scene.frame.visited_headers, 1);
+        scene.frame.commit();
+
+        scene.cx.textures[a.texture_id()].mark_content_changed();
+        for _ in 0..RESOURCE_HISTORY {
+            scene.cx.textures[b.texture_id()].mark_content_changed();
+        }
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(20)) && !repair.intersects(strip(960)));
+        scene.frame.commit();
+
+        // Both paint ordinals of a repeated list must be invalidated.
+        scene.cx.draw_lists[scene.root.id()].append_sub_list(2, leaf);
+        scene.compare_walk();
+        scene.frame.commit();
+        scene.cx.textures[a.texture_id()].mark_content_changed();
+        assert!(scene.compare_walk().intersects(strip(20)));
+        assert_eq!(scene.frame.visited_calls, 2);
+    }
+
+    #[test]
     fn sparse_preorder_falls_back_on_lost_history_and_recycled_descendants() {
         let mut scene = Scene::new();
-        let root = scene.root.id();
-        let mut leaves = Vec::new();
-        for i in 0..32 {
-            let list = DrawList::new(&mut scene.cx);
-            scene.cx.draw_lists[root].append_sub_list(1, list.id());
+        let mut leaves = scene.retained_leaves();
+        for (i, list) in leaves.iter().enumerate() {
             scene.append(list.id(), &[if i == 31 { 950.0 } else { 10.0 }]);
-            leaves.push(list);
         }
         scene.collect();
         scene.frame.commit();
@@ -1075,6 +1229,7 @@ mod batch_tests {
         let item = scene.append(first.id(), &[10.0]);
         item.kind.draw_call_mut().unwrap().draw_shader.draw_shader_id = 1;
         scene.append(later.id(), &[950.0]);
+        let _leaves = scene.retained_leaves();
         scene.collect();
         scene.frame.commit();
 
@@ -1335,12 +1490,6 @@ struct Item {
 }
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
-enum Resource {
-    Geometry(GeometryId),
-    Texture(TextureId),
-}
-
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct ShaderUse {
     id: usize,
     compiled: Option<usize>,
@@ -1380,6 +1529,8 @@ impl ShaderUse {
 struct SceneIndex {
     by_id: HashMap<DrawListId, usize>,
     shaders: HashSet<ShaderUse>,
+    readers: HashMap<Resource, SmallVec<[usize; 1]>>,
+    spare: Vec<HashSet<Resource>>,
     rebuild: bool,
     eligible: bool,
     pool: u64,
@@ -1388,7 +1539,7 @@ struct SceneIndex {
 }
 
 impl SceneIndex {
-    fn prepare(&mut self, cx: &Cx, trees: &[Subtree], retained: bool) -> bool {
+    fn prepare(&mut self, cx: &Cx, trees: &[Subtree], retained: bool, resources_since: &mut Option<u64>) -> bool {
         let pool = cx.draw_lists.pool_id();
         let epoch = cx.draw_lists.mutation_epoch();
         let same_pool = std::mem::replace(&mut self.pool, pool) == pool;
@@ -1400,6 +1551,7 @@ impl SceneIndex {
         if self.rebuild {
             self.by_id.clear();
             self.shaders.clear();
+            self.readers.clear();
             self.eligible = true;
             for (index, tree) in trees.iter().enumerate() {
                 if tree.dynamic || self.by_id.insert(tree.list, index).is_some() {
@@ -1407,6 +1559,9 @@ impl SceneIndex {
                     break;
                 }
                 self.shaders.extend(tree.shaders.iter().copied());
+                for &resource in &tree.resources {
+                    self.readers.entry(resource).or_default().push(index);
+                }
             }
             self.rebuild = false;
         }
@@ -1425,7 +1580,46 @@ impl SceneIndex {
         self.dirty.sort_unstable();
         self.dirty.dedup();
         self.dirty.retain(|&index| !trees[index].unchanged(cx, None));
+        if let Some(since) = *resources_since {
+            let before = self.dirty.len();
+            let complete = RESOURCE_WRITES.with_borrow(|writes| {
+                let count = usize::try_from(writes.revision.checked_sub(since)?).ok()?;
+                let start = writes.recent.len().checked_sub(count)?;
+                for (i, resource) in writes.recent.range(start..).enumerate() {
+                    let Some(readers) = self.readers.get(resource) else { continue };
+                    // Expand a shared atlas only once, at its latest local write.
+                    if resource.revision(cx)? == since + i as u64 + 1 {
+                        self.dirty.extend_from_slice(readers);
+                    }
+                }
+                Some(())
+            });
+            if complete.is_none() { return false; }
+            if self.dirty.len() == before {
+                *resources_since = None;
+            } else {
+                self.dirty.sort_unstable();
+                self.dirty.dedup();
+            }
+        }
         true
+    }
+
+    // Rebinding a texture in one list must not force a whole-scene rebuild.
+    // Compare unique dependencies once per rewritten list, not per draw call.
+    fn update_readers(&mut self, index: usize, mut old: HashSet<Resource>, current: &HashSet<Resource>) {
+        if !self.rebuild {
+            for resource in old.difference(current) {
+                let readers = self.readers.get_mut(resource).unwrap();
+                readers.retain(|reader| *reader != index);
+                if readers.is_empty() { self.readers.remove(resource); }
+            }
+            for &resource in current.difference(&old) {
+                self.readers.entry(resource).or_default().push(index);
+            }
+        }
+        old.clear();
+        self.spare.push(old);
     }
 
     fn clean(&self, start: usize, end: usize) -> bool {
@@ -1448,11 +1642,7 @@ impl Subtree {
         // texture update need not touch a single batch in this list.
         if let Some(since) = since {
             for resource in &self.resources {
-                let revision = match *resource {
-                    Resource::Geometry(id) => cx.geometries[id].visual_revision,
-                    Resource::Texture(id) => cx.textures[id].visual_revision,
-                };
-                if revision > since { return false; }
+                if resource.revision(cx).is_none_or(|revision| revision > since) { return false; }
             }
         }
         true
@@ -1478,6 +1668,7 @@ struct CollectedDamage {
     lists: usize,
     verified_to: usize,
     indexed: bool,
+    resources_since: Option<u64>,
     headers: usize,
     reused: usize,
 }
@@ -1547,6 +1738,8 @@ pub(crate) struct DamageFrame {
     index: SceneIndex,
     #[cfg(test)]
     visited_calls: usize,
+    #[cfg(test)]
+    visited_headers: usize,
     projected: usize,
     previous_resources: u64,
     pending_resources: u64,
@@ -1689,6 +1882,7 @@ impl DamageFrame {
             lists: 0,
             verified_to: 0,
             indexed: false,
+            resources_since: None,
             headers: 0,
             reused: 0,
             region: if has_baseline { DamageRegion::default() } else { DamageRegion::single(full) },
@@ -1710,13 +1904,16 @@ impl DamageFrame {
         self.projected = 0;
         #[cfg(test)]
         { self.visited_calls = 0; }
-        self.pending_resources = RESOURCE_REVISION.with(Cell::get);
+        self.pending_resources = RESOURCE_WRITES.with_borrow(|writes| writes.revision);
+        damage.resources_since = (self.previous_resources != self.pending_resources).then_some(self.previous_resources);
         damage.indexed = self.index.prepare(cx, &self.subtrees,
-            has_baseline && self.pending_state.is_none() && self.previous_resources == self.pending_resources);
+            has_baseline && self.pending_state.is_none(), &mut damage.resources_since);
         if damage.indexed { damage.headers = self.index.dirty.len(); }
         if !draw_pass.dont_clear {
             self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
         }
+        #[cfg(test)]
+        { self.visited_headers = damage.headers; }
         if self.subtrees.len() != damage.lists { self.index.rebuild = true; }
         self.subtrees.truncate(damage.lists);
         self.updates.truncate(damage.input_updates);
@@ -1754,7 +1951,6 @@ impl DamageFrame {
             if let Some(tree) = self.subtrees.get(index).filter(|tree| {
                 tree.list == id && tree.start == start && tree.zbias == zbias.to_bits()
             }) {
-                let since = (self.previous_resources != self.pending_resources).then_some(self.previous_resources);
                 // If a descendant invalidates this range, earlier siblings are
                 // already proven. Never rescan the prefix at every nesting level.
                 let clean = if damage.indexed {
@@ -1763,7 +1959,7 @@ impl DamageFrame {
                     damage.verified_to = damage.verified_to.max(index);
                     while damage.verified_to < tree.next_list {
                         damage.headers += 1;
-                        if !self.subtrees[damage.verified_to].unchanged(cx, since) { break; }
+                        if !self.subtrees[damage.verified_to].unchanged(cx, damage.resources_since) { break; }
                         damage.verified_to += 1;
                     }
                     damage.verified_to >= tree.next_list
@@ -1791,6 +1987,8 @@ impl DamageFrame {
             zbias: zbias.to_bits(), next_zbias: *zbias, bounds: coverage, dynamic: false,
             shaders: SmallVec::new(), resources: HashSet::new(),
         };
+        let mut collect_resources = true;
+        let mut previous = None;
         if index == self.subtrees.len() {
             self.index.rebuild = true;
             self.subtrees.push(tree);
@@ -1798,9 +1996,17 @@ impl DamageFrame {
             let old = &mut self.subtrees[index];
             if old.list != id || old.dynamic { self.index.rebuild = true; }
             std::mem::swap(&mut tree.shaders, &mut old.shaders);
-            std::mem::swap(&mut tree.resources, &mut old.resources);
             tree.shaders.clear();
-            tree.resources.clear();
+            tree.resources = std::mem::take(&mut old.resources);
+            if self.index.rebuild || !self.index.eligible {
+                tree.resources.clear();
+            } else if old.revision == revision {
+                // A resource write, new depth bias or view doesn't rebind a draw.
+                collect_resources = false;
+            } else {
+                let spare = self.index.spare.pop().unwrap_or_default();
+                previous = Some(std::mem::replace(&mut tree.resources, spare));
+            }
             *old = tree;
         }
         damage.lists += 1;
@@ -1834,14 +2040,15 @@ impl DamageFrame {
                     self.index.rebuild = true;
                 }
             }
-            if let Some(id) = call.geometry_id { tree.resources.insert(Resource::Geometry(id)); }
-            for texture in textures.iter().flatten() {
-                tree.resources.insert(Resource::Texture(texture.texture_id()));
+            if collect_resources {
+                if let Some(id) = call.geometry_id { tree.resources.insert(Resource::Geometry(id.0)); }
+                for texture in textures.iter().flatten() {
+                    tree.resources.insert(Resource::Texture(texture.texture_id().0));
+                }
             }
             let same_bindings = old.is_some() && bindings.clone().eq(self.inputs[ordinal].textures.iter().copied());
             let retained = old.filter(|old| {
-                self.previous_resources == self.pending_resources
-                    && same_bindings && old.state.batch.geometry == call.geometry_id
+                damage.resources_since.is_none() && same_bindings && old.state.batch.geometry == call.geometry_id
             });
             let resources = retained.map_or_else(
                 || Resources::collect(cx, call.geometry_id, textures),
@@ -1987,6 +2194,9 @@ impl DamageFrame {
             damage.full::<EXPLAIN>(full, FullDamageReason::UnknownBounds);
         }
         let tree = &mut self.subtrees[index];
+        if let Some(previous) = previous {
+            self.index.update_readers(index, previous, &tree.resources);
+        }
         tree.end = self.pending_len;
         tree.next_list = damage.lists;
         tree.next_zbias = *zbias;
