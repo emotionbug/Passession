@@ -1,5 +1,6 @@
-//! URL parsing for daemon endpoints, web links and local files. Hostnames
-//! must already be ASCII; no Unicode-to-ASCII domain mapping is performed.
+//! URL parsing for daemon endpoints, web links and local files. Special
+//! schemes serialize internationalized domains as lowercase ASCII using
+//! NFC and Punycode. This is not full UTS #46 mapping or validation.
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};

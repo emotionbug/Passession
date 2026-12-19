@@ -54,6 +54,9 @@ libc = "0.2"
 keyring-core = "1.0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Share rustls's AWS-LC; Secret Service also needs the low-level DH bindings.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-sys = "0.48"
 # Share the loader used by Wayland and xkbcommon via dlib (<0.9).
 libloading = "0.8.9"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }

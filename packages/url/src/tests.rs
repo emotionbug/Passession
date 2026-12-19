@@ -55,6 +55,52 @@ fn special_authorities_normalize_addresses_and_default_ports() {
     );
 }
 
+// Canonical serializations and rejections generated with url 2.5.9.
+#[test]
+fn special_domains_normalize_and_encode_each_unicode_label() {
+    for (input, expected) in [
+        ("https://münich.example/", "https://xn--mnich-kva.example/"),
+        ("https://MÜNICH.example/", "https://xn--mnich-kva.example/"),
+        (
+            "https://mu\u{0308}nich.example/",
+            "https://xn--mnich-kva.example/",
+        ),
+        (
+            "http://m%C3%BCnich.example",
+            "http://xn--mnich-kva.example/",
+        ),
+        ("https://한국.kr", "https://xn--3e0b707e.kr/"),
+        ("https://straße.de/", "https://xn--strae-oqa.de/"),
+        ("https://βόλος.gr/", "https://xn--nxasmm1c.gr/"),
+        ("https://ΒΌΛΟΣ.gr/", "https://xn--nxasmq6b.gr/"),
+        ("https://aéßéä.test/", "https://xn--a-qfapsb.test/"),
+        ("https://İ.example/", "https://xn--i-9bb.example/"),
+        ("https://K.example/", "https://k.example/"),
+        ("https://münich。example/", "https://xn--mnich-kva.example/"),
+        (
+            "file://münich.example/path",
+            "file://xn--mnich-kva.example/path",
+        ),
+        (
+            "https://WWW.例え.テスト.Example./",
+            "https://www.xn--r8jz45g.xn--zckzah.example./",
+        ),
+        (
+            "https://münich.example:8443/straße?q=β",
+            "https://xn--mnich-kva.example:8443/stra%C3%9Fe?q=%CE%B2",
+        ),
+    ] {
+        let url = Url::parse(input).unwrap();
+        assert_eq!(url.as_str(), expected, "{input}");
+        assert_eq!(url, Url::parse(expected).unwrap(), "{input}");
+    }
+    let long = format!("https://{}.net/", "ö".repeat(64));
+    assert_eq!(
+        Url::parse(&long).unwrap().as_str(),
+        format!("https://xn--nd{}.net/", "a".repeat(64))
+    );
+}
+
 #[test]
 fn malformed_authorities_are_not_domains_or_loopback_aliases() {
     for input in [
@@ -72,8 +118,11 @@ fn malformed_authorities_are_not_domains_or_loopback_aliases() {
         "https://bad%zz/",
         "https://x%00y/",
         "https://a b/",
-        "http://münich.example",
-        "http://m%C3%BCnich.example",
+        "https://é%2Fhost.example",
+        "https://é%00.test/",
+        "https://é%FF/",
+        "https://xn--0.한국/",
+        "https://é.1/",
         "tcp://münich.example",
         "http://127.0.0.256",
         "http://1.2.65536",

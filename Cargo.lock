@@ -3392,6 +3392,8 @@ version = "0.13.81"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
+ "aws-lc-rs",
+ "aws-lc-sys",
  "base64",
  "block2",
  "chrono",
@@ -3521,6 +3523,9 @@ dependencies = [
 [[package]]
 name = "psess-url"
 version = "0.13.81"
+dependencies = [
+ "unicode-normalization",
+]
 
 [[package]]
 name = "psess-workspace-inspector"
