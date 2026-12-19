@@ -221,13 +221,13 @@ fn directory(dir: &Path, create: bool) -> Result<()> {
                 if !create {
                     return Ok(());
                 }
-                let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
+                    fs::DirBuilder::new().mode(0o700).create(&path)?;
                 }
-                builder.create(&path)?;
+                #[cfg(not(unix))]
+                fs::create_dir(&path)?;
                 fs::symlink_metadata(&path)?
             }
             Err(e) => return Err(e.into()),
@@ -248,7 +248,7 @@ fn directory(dir: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
-fn open(path: &Path, backup: bool) -> Result<Option<(fs::File, u64)>> {
+fn open(path: &Path, _backup: bool) -> Result<Option<(fs::File, u64)>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -274,7 +274,7 @@ fn open(path: &Path, backup: bool) -> Result<Option<(fs::File, u64)>> {
         ensure!(
             meta.nlink() == 1
                 && meta.uid() == nix::unistd::geteuid().as_raw()
-                && (!backup || meta.mode() & 0o077 == 0),
+                && (!_backup || meta.mode() & 0o077 == 0),
             "Expected an owner-controlled OMP file without extra links"
         );
     }

@@ -2510,12 +2510,12 @@ impl Controller {
         result: Result<psess_gui_platform::PlatformValue, psess_gui_platform::PlatformError>,
     ) -> Outputs {
         use psess_gui_platform::PlatformValue;
-        let mut out = Outputs {
-            redraw: true,
-            ..Default::default()
-        };
         let Some(tag) = self.platform_requests.remove(&request) else {
             return Outputs::default();
+        };
+        let out = Outputs {
+            redraw: true,
+            ..Default::default()
         };
         match (tag, result) {
             (PlatformTag::Paste { silent }, Ok(PlatformValue::ClipboardImages(images))) => {
@@ -2541,10 +2541,12 @@ impl Controller {
                         files.iter().map(|file| file.path.as_path()),
                     )
                 {
-                    out.insert = Some(EditorInsert::FilePaths(paths));
-                } else {
-                    self.picked_files(ui, files, images);
+                    return Outputs {
+                        insert: Some(EditorInsert::FilePaths(paths)),
+                        ..out
+                    };
                 }
+                self.picked_files(ui, files, images);
             }
             #[cfg(target_arch = "wasm32")]
             (PlatformTag::Pick { images }, Ok(PlatformValue::FileBytes(files))) => {

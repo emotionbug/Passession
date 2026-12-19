@@ -10,7 +10,7 @@
   "modified": true,
   "files": {
     "java/dev/makepad/android/ByteArrayMediaDataSource.java": "b807383f5a981d13b1da28445f2ae7c7b6f3bf02ace53f0cd65b25ddcd75e674",
-    "java/dev/makepad/android/MakepadAccessibility.java": "7ea1f46331e176a0eb58cb265eaa4dde0de053e527c9752d9bb7cbc46c6f39b3",
+    "java/dev/makepad/android/MakepadAccessibility.java": "850e07873a402be0ec2f19fd74f7712a4c3708ce5bd8c05f533ac79629d1d40e",
     "java/dev/makepad/android/MakepadActivity.java": "bd39758beb8bfb85d288ee5bbadae6dd334d03c0a42f9ce4c27f17c26ade9c70",
     "java/dev/makepad/android/MakepadNative.java": "e06a5c1c557ba32a6f1063701e142f037e5ca30aab326a4ec7505766f3aef074",
     "java/dev/makepad/android/MakepadInputConnection.java": "197069081c774f620d13b907fcb69339ba160d456005aea48e6d51e3ac86a441",
