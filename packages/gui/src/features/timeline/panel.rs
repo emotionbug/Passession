@@ -781,6 +781,10 @@ impl LightboxSource {
 
     fn original(&self, cwd: Option<&str>) -> Option<Original<'_>> {
         match self {
+            Self::Assistant { url, .. } if url.read_id().is_some() => Some(Original::File {
+                cwd: images::file_cwd(url, cwd)?,
+                path: url.to_string(),
+            }),
             Self::Assistant { url, .. } => Original::assistant(url, cwd),
             Self::User { entry, index } => Original::user(Self::user_image(entry, *index)?),
         }
@@ -3321,7 +3325,7 @@ impl ChatPanel {
                 data["lineEnd"] = json!(end);
             }
         }
-        let title = file.rsplit('/').next().unwrap_or(file).to_owned();
+        let title = crate::features::files::path::remote_basename(file, Some(chat.cwd()));
         let target = PanelTarget::new("file", &chat.host_id, &chat.workspace_id, chat.cwd())
             .with_id(file)
             .with_title(title)
@@ -4518,6 +4522,17 @@ impl ChatPanel {
                             boundary,
                         },
                     );
+                }
+                HitTarget::OpenPlan { key, path } => {
+                    let Some(snap) = &self.snap else { return };
+                    // A queued tap must not open a withdrawn or replaced plan. This
+                    // is a literal host path, not a Markdown link or a local reveal.
+                    if snap.permissions.iter().any(|(k, request)| {
+                        *k == key && permission::plan_file_path(request) == Some(path.as_str())
+                    }) {
+                        self.finish_open(ui, Some(&path), "", None, None, FileLinkIntent::Internal);
+                    }
+                    return;
                 }
                 HitTarget::PermissionAction { key, action } => {
                     let Some(snap) = &self.snap else { return };
@@ -6184,6 +6199,7 @@ impl Widget for ChatPanel {
                     portal.set_first_id_and_scroll(self.items.len().saturating_sub(1), 0.0);
                     portal.set_tail_range(true);
                 }
+                let mut peek = None;
                 while list_ref.draw_walk(cx, scope, walk).is_step() {
                     let Some(mut list) = portal.borrow_mut() else {
                         break;
@@ -6240,9 +6256,16 @@ impl Widget for ChatPanel {
                     }
                     while let Some((index, walk, viewport)) = list.next_final_item(cx) {
                         if let Some((_, widget)) = list.get_item(index) {
-                            widget.as_chat_row().paint_final(cx, scope, walk, viewport);
+                            let row = widget.as_chat_row();
+                            row.paint_final(cx, scope, walk, viewport);
+                            if peek.is_none() && !look.mobile {
+                                peek = row.read_peek();
+                            }
                         }
                     }
+                }
+                if let (Some(peek), Some(ctx)) = (peek, &self.ctx) {
+                    peek.draw(cx, &mut self.kit, ctx, stream_rect);
                 }
                 self.presentations.finish_frame();
                 if self.reader_scrolled {
@@ -7990,6 +8013,11 @@ impl ChatPanel {
                         rows::sheet_body(cx, d, &ctx, &item, kind_ref, x, y, w, fill)
                     },
                 );
+                if let Some(peek) =
+                    super::details::ReadPeek::hovered(d.canvas, d.state.hover_hit.as_deref())
+                {
+                    peek.draw(cx, d.kit, &ctx, rect);
+                }
             }
             Modal::Usage => {
                 let agent = self
@@ -10211,6 +10239,68 @@ mod reading_hold_tests {
                     start.elapsed()
                 );
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn omp_plan_approval_opens_only_the_pending_file_on_its_host() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let cwd = r"D:\project";
+            let path = r"C:\OMP\계획 #L4 %20.md";
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "remote".into(),
+                    agent_id: "review".into(),
+                    workspace_id: "project".into(),
+                    cwd: Some(cwd.into()),
+                    ..Default::default()
+                },
+            );
+            panel.set_visible(&mut cx, true);
+            panel.host.preferences = json!({"openInSidePane":{"chatFiles":true}});
+            let mut snap = snapshot();
+            snap.permissions = Rc::new(vec![(
+                "review".into(),
+                json!({"id":"review","kind":"question","metadata":{"ompExtensionUi":true,
+                    "extensionUiMethod":"select","approval":true,"planFilePath":path}}),
+            )]);
+            panel.snap = Some(Rc::new(snap));
+            let open = |panel: &mut ChatPanel, cx: &mut Cx, ui: &mut UiContext| {
+                panel.on_row_event(
+                    cx,
+                    ui,
+                    ChatRowEvent {
+                        panel: panel.uid,
+                        row: "perm:review".into(),
+                        kind: RowEventKind::Tap {
+                            target: HitTarget::OpenPlan {
+                                key: "review".into(),
+                                path: path.into(),
+                            },
+                            rect: Rect::default(),
+                            intent: FileLinkIntent::Reveal,
+                        },
+                    },
+                );
+            };
+            for (width, expected) in [(420.0, TabPlacement::Main), (900.0, TabPlacement::Beside)] {
+                panel.content_rect.size.x = width;
+                open(&mut panel, &mut cx, &mut ui);
+                assert!(matches!(
+                    ui.effects.as_slice(),
+                    [UiEffect::OpenFileLink { target, placement, intent: FileLinkIntent::Internal }]
+                    if *placement == expected && target.server_id == "remote"
+                        && target.workspace_id == "project" && target.cwd == cwd
+                        && target.title.as_deref() == Some("계획 #L4 %20.md")
+                        && target.data == json!({"path":path})
+                ));
+                ui.effects.clear();
+            }
+            panel.snap = Some(Rc::new(snapshot()));
+            open(&mut panel, &mut cx, &mut ui);
+            assert!(ui.effects.is_empty());
         });
     }
 

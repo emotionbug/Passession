@@ -243,7 +243,7 @@ pub fn hover_key(target: &HitTarget) -> String {
         HitTarget::RewindMenu => "rewind".into(),
         HitTarget::Chrome(id) => id.clone(),
         // Inline captures can be megabytes; a hover state is not an image cache.
-        HitTarget::Image { .. } => "image".into(),
+        HitTarget::Image { key } => key.read_id().unwrap_or("image").to_owned(),
         HitTarget::ScrollBar { key, .. } => scrollbar::hover_key(key),
         other => permission::hit_key(other),
     }
@@ -1722,6 +1722,12 @@ impl ChatRowRef {
             row.canvas.viewport = Some(viewport);
             let _ = row.draw_walk(cx, scope, walk);
         }
+    }
+
+    pub(super) fn read_peek(&self) -> Option<super::details::ReadPeek> {
+        let row = self.borrow()?;
+        let state = row.model.as_ref()?.state.borrow();
+        super::details::ReadPeek::hovered(&row.canvas, state.hover_hit.as_deref())
     }
 
     pub fn scroll_inner(&self, cx: &mut Cx, abs: DVec2, delta: DVec2) -> bool {

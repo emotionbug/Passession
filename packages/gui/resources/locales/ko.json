@@ -782,6 +782,7 @@
       "question": "어떻게 진행할까요?",
       "mcpDecline": "거절",
       "mcpOpen": "브라우저에서 열기",
+      "openFullPlan": "전체 계획 열기",
       "proposedPlan": "제안된 계획"
     },
     "approvalPending": "승인 대기 ↓",

@@ -201,7 +201,55 @@ fn decode_svg(bytes: &[u8], scale: impl Fn(f32, f32) -> f32) -> Result<Decoded, 
         bytes
     };
     let xml = std::str::from_utf8(xml).map_err(|error| error.to_string())?;
-    let options = usvg::Options::default();
+    // A drawing from another host must never resolve <image> against the
+    // client's filesystem, including through an embedded sub-document.
+    let mut options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    if xml.contains("<text") {
+        // usvg starts without fonts. Reuse the platform's outline fonts for
+        // labels, resolved once on a worker, not when painting a thumbnail.
+        static FONTS: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
+            std::sync::LazyLock::new(|| {
+                use psess_gui_platform::appearance::{FontRequest, system_fonts};
+                let fonts = system_fonts(&FontRequest::default());
+                let mut db = usvg::fontdb::Database::new();
+                for face in [
+                    fonts.ui.regular,
+                    fonts.ui.semibold,
+                    fonts.ui.italic,
+                    fonts.ui.bold_italic,
+                    fonts.hangul.regular,
+                    fonts.mono,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    db.load_font_source(usvg::fontdb::Source::Binary(face.data));
+                }
+                if let Some(name) = fonts.ui_family_name {
+                    db.set_sans_serif_family(&name);
+                    db.set_serif_family(name);
+                }
+                if let Some(name) = fonts.mono_family_name {
+                    db.set_monospace_family(name);
+                }
+                Arc::new(db)
+            });
+        options.fontdb = FONTS.clone();
+        if let Some((family, _)) = options
+            .fontdb
+            .faces()
+            .next()
+            .and_then(|f| f.families.first())
+        {
+            options.font_family.clone_from(family);
+        }
+    }
     let tree = usvg::Tree::from_str(xml, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
@@ -740,6 +788,17 @@ mod tests {
                 Some(TOO_LARGE)
             );
         }
+    }
+
+    #[test]
+    fn read_svg_draws_vectors_without_loading_nested_documents() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 2 1">
+            <path fill="red" d="M0 0H1V1H0Z"/>
+            <image xlink:href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='1'%20height='1'%3E%3Crect%20width='1'%20height='1'/%3E%3C/svg%3E" x="1" width="1" height="1"/>
+        </svg>"#;
+        let (image, _) = decode_to_fit(svg, "image/svg+xml", 32, 16).unwrap();
+        assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.rgba[31 * 4..32 * 4], &[0, 0, 0, 0]);
     }
 
     #[test]

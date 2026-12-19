@@ -799,6 +799,10 @@ pub enum HitTarget {
         key: String,
         action: String,
     },
+    OpenPlan {
+        key: String,
+        path: String,
+    },
     QuestionTab {
         key: String,
         index: usize,

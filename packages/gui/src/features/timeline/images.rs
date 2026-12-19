@@ -24,8 +24,7 @@ use std::sync::{Arc, Mutex};
 
 /// acquisition-cache.ts: at most 500 acquisitions, least recently used first.
 const CAPACITY: usize = 500;
-/// Decoded pixels kept across acquisitions (Flutter's image cache default), least
-/// recently used evicted first; the image just settled stays even when larger.
+/// Decoded pixels and original Read files share one least-recently-used budget.
 const MAX_DECODED_BYTES: usize = 100 << 20;
 /// Acquisitions fetching or decoding at once; later ones wait in first-sight order.
 const MAX_ACTIVE: usize = 4;
@@ -97,7 +96,7 @@ pub fn resolve_image_source<'a>(
         return Some(ImageSource::Direct(trimmed));
     }
     let path_source = trimmed.split(['?', '#']).next().unwrap_or("");
-    let mut path = if let Some(rest) = path_source.strip_prefix("file://") {
+    let path = if let Some(rest) = path_source.strip_prefix("file://") {
         let path = match rest.find('/') {
             Some(slash) => &rest[slash..],
             None => "",
@@ -117,34 +116,27 @@ pub fn resolve_image_source<'a>(
     } else {
         super::links::percent_decode(path_source).unwrap_or_else(|| path_source.to_owned())
     };
-    path = path.trim().to_owned();
+    let path = path.trim().to_owned();
+    let cwd = file_cwd(&path, workspace_root)?;
+    Some(ImageSource::File { cwd, path })
+}
+
+pub(super) fn file_cwd(path: &str, workspace_root: Option<&str>) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    if is_home_relative(&path) {
-        return Some(ImageSource::File {
-            cwd: "~".into(),
-            path,
-        });
+    if is_home_relative(path) {
+        return Some("~".into());
     }
     let root = workspace_root.unwrap_or("").trim();
-    if !is_absolute_file_path(&path) {
-        if root.is_empty() || !is_absolute_file_path(root) {
-            return None;
-        }
-        return Some(ImageSource::File {
-            cwd: root.to_owned(),
-            path,
-        });
+    if !is_absolute_file_path(path) {
+        return is_absolute_file_path(root).then(|| root.to_owned());
     }
-    if !root.is_empty() && is_absolute_file_path(root) && is_within(&path, root) {
-        return Some(ImageSource::File {
-            cwd: root.to_owned(),
-            path,
-        });
+    if is_absolute_file_path(root) && is_within(path, root) {
+        return Some(root.to_owned());
     }
     let bytes = path.as_bytes();
-    let fs_root = if path.starts_with('/') {
+    if path.starts_with('/') {
         Some("/".to_owned())
     } else if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -162,8 +154,7 @@ pub fn resolve_image_source<'a>(
         }
     } else {
         None
-    };
-    fs_root.map(|cwd| ImageSource::File { cwd, path })
+    }
 }
 
 fn is_svg(source: &str) -> bool {
@@ -238,13 +229,23 @@ struct Decoded {
 struct FileRead {
     key: String,
     id: u64,
+    capture: bool,
     work: Work,
     result: Arc<Mutex<Option<Input>>>,
 }
 
+#[derive(Clone)]
+struct Original {
+    bytes: Arc<Vec<u8>>,
+    mime: String,
+}
+
 struct Entry {
     state: ImageState,
-    /// Texture bytes of a ready image.
+    /// Re-render this call's preview from the same bytes even if the host
+    /// file changes between painting the row and tapping it.
+    original: Option<Original>,
+    /// Texture and retained source bytes of a ready image.
     bytes: usize,
     last_used: u64,
     /// The box a ready image was decoded for while a larger box would sharpen it;
@@ -255,6 +256,7 @@ struct Entry {
 /// Where an acquisition's bytes come from.
 enum Source {
     Data(ImageUri),
+    Original(Original),
     Http {
         core: CoreHandle,
         host: String,
@@ -265,6 +267,7 @@ enum Source {
         host: String,
         cwd: String,
         path: String,
+        capture: bool,
     },
 }
 
@@ -296,7 +299,7 @@ struct Images {
     resources: Resources,
     /// Use clock ordering entries for least-recently-used eviction.
     tick: u64,
-    /// Texture bytes of every ready entry.
+    /// Texture and retained source bytes of every ready entry.
     bytes: usize,
     /// Acquisitions waiting for an active slot, in first-sight order.
     queued: VecDeque<Queued>,
@@ -513,15 +516,21 @@ fn settle(
 ) {
     let last_used = touch(images);
     images.resources.settle(key, || state.metrics());
-    let entry = Entry {
-        state,
-        bytes,
-        last_used,
-        fit,
-    };
-    if let Some(previous) = images.entries.insert(key.to_owned(), entry) {
+    let original = images.entries.remove(key).and_then(|previous| {
         images.bytes -= previous.bytes;
-    }
+        previous.original.filter(|_| fit.is_some())
+    });
+    let bytes = bytes + original.as_ref().map_or(0, |file| file.bytes.len());
+    images.entries.insert(
+        key.to_owned(),
+        Entry {
+            state,
+            original,
+            bytes,
+            last_used,
+            fit,
+        },
+    );
     images.bytes += bytes;
     images.version = images.version.wrapping_add(1);
     evict(images, key);
@@ -537,6 +546,10 @@ fn settle_failure(cx: &mut Cx, images: &mut Images, key: &str, state: ImageState
         && matches!(entry.state, ImageState::Ready { .. })
     {
         entry.fit = None;
+        if let Some(original) = entry.original.take() {
+            entry.bytes -= original.bytes.len();
+            images.bytes -= original.bytes.len();
+        }
         images.waiting.remove(key);
         return;
     }
@@ -588,6 +601,7 @@ fn acquisition(
                 host: host_id.to_owned(),
                 cwd,
                 path,
+                capture: source.read_id().is_some(),
             })
         }
     }
@@ -603,6 +617,7 @@ fn reserve(
 ) -> Option<Work> {
     let bytes = match source {
         Source::Data(uri) => uri.len(),
+        Source::Original(file) => file.bytes.len(),
         Source::Http { .. } => MAX_BASE64_BYTES,
         Source::File { .. } => IMAGE_MAX_BYTES,
     };
@@ -634,6 +649,14 @@ fn pump(images: &mut Images) {
             Source::Data(uri) => {
                 submit_decode(&images.finished, &key, id, fit, Input::Inline(uri), work)
             }
+            Source::Original(file) => submit_decode(
+                &images.finished,
+                &key,
+                id,
+                fit,
+                Input::Bytes(file.bytes, file.mime),
+                work,
+            ),
             Source::Http { core, host, uri } => {
                 let request_id = core.host_http_get(&host, &uri, IMAGE_MAX_BYTES);
                 images.http.insert(
@@ -652,6 +675,7 @@ fn pump(images: &mut Images) {
                 host,
                 cwd,
                 path,
+                capture,
             } => {
                 let result = Arc::new(Mutex::new(None));
                 let output = result.clone();
@@ -665,14 +689,19 @@ fn pump(images: &mut Images) {
                         )
                         .await?;
                     // The mime travels with the bytes so an SVG decodes as one.
-                    let mime = file
-                        .metadata
-                        .mime
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
+                    let mime = if path.rsplit_once('.').is_some_and(|(_, ext)| {
+                        ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz")
+                    }) {
+                        "image/svg+xml".to_owned()
+                    } else {
+                        file.metadata
+                            .mime
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned()
+                    };
                     *output.lock().unwrap() = Some(Input::Bytes(Arc::new(file.bytes.into()), mime));
                     Ok(serde_json::Value::Null)
                 });
@@ -681,6 +710,7 @@ fn pump(images: &mut Images) {
                     FileRead {
                         key: key.clone(),
                         id,
+                        capture,
                         work,
                         result,
                     },
@@ -840,6 +870,17 @@ fn resolve<'a>(
     if source.len() > decoder::MAX_URI_BYTES {
         return Err(ImageState::Error(decoder::too_large()));
     }
+    if let Some(call) = source.read_id() {
+        let cwd = file_cwd(source, workspace_root).ok_or(ImageState::Failed)?;
+        return Ok(Resolved {
+            key: Cow::Owned(format!("read:{host_id}\0{call}\0{cwd}\0{}", &**source)),
+            source,
+            resolved: ImageSource::File {
+                cwd,
+                path: source.to_string(),
+            },
+        });
+    }
     let svg = is_svg(source);
     if svg && super::paint::MOBILE {
         return Err(ImageState::Failed);
@@ -869,6 +910,24 @@ fn resolve<'a>(
         key,
         source,
         resolved,
+    })
+}
+
+/// Measurement and clipped gallery tiles must not fetch or keep files hot.
+pub(super) fn cached_read(
+    host_id: &str,
+    workspace_root: Option<&str>,
+    source: &ImageUri,
+) -> ImageState {
+    let resolved = match resolve(host_id, workspace_root, source, "") {
+        Ok(resolved) => resolved,
+        Err(state) => return state,
+    };
+    IMAGES.with(|cell| {
+        cell.borrow()
+            .entries
+            .get(resolved.key.as_ref())
+            .map_or(ImageState::Loading, |entry| entry.state.clone())
     })
 }
 
@@ -965,14 +1024,17 @@ fn request(
             };
             if matches!(state, ImageState::Loading) {
                 wait(owner, images, &key);
+                return state;
             }
             if let Some(sharper) = sharper {
                 if images.active.contains_key(key.as_ref())
                     || images.queued.iter().any(|queued| queued.key == key)
                 {
                     wait(owner, images, &key);
-                } else if let Ok(source) = acquisition(resolved, source, core, host_id)
-                    && let Some(work) = reserve(images, owner, &source, sharper)
+                } else if let Ok(source) = entry.original.as_ref().map_or_else(
+                    || acquisition(resolved, source, core, host_id),
+                    |file| Ok(Source::Original(file.clone())),
+                ) && let Some(work) = reserve(images, owner, &source, sharper)
                 {
                     wait(owner, images, &key);
                     images.queued.push_back(Queued {
@@ -999,6 +1061,7 @@ fn request(
             key.clone(),
             Entry {
                 state: ImageState::Loading,
+                original: None,
                 bytes: 0,
                 last_used,
                 fit: None,
@@ -1068,7 +1131,20 @@ pub(crate) fn handle_event(cx: &mut Cx, event: &Event, events: &[CoreEvent]) {
                 .ok()
                 .and_then(|_| read.result.lock().unwrap().take());
             match input {
-                Some(input) => start_decode(images, &read.key, read.id, input, read.work),
+                Some(input) => {
+                    if read.capture
+                        && current(images, &read.key, read.id)
+                        && let Input::Bytes(bytes, mime) = &input
+                        && let Some(entry) = images.entries.get_mut(&read.key)
+                    {
+                        // Work accounts for the input until the decode settles.
+                        entry.original = Some(Original {
+                            bytes: bytes.clone(),
+                            mime: mime.clone(),
+                        });
+                    }
+                    start_decode(images, &read.key, read.id, input, read.work);
+                }
                 None => fetch_failed(cx, images, &read.key, read.id, ImageState::Failed),
             }
         }
@@ -1154,6 +1230,105 @@ mod http_tests {
         );
     }
 
+    #[test]
+    fn read_media_is_literal_and_scoped_to_host_workspace_and_call_not_group() {
+        let file = "assets/100%20#chart.svg";
+        let source = ImageUri::read(file, "read:agent:call".into());
+        let key = |host: &str, cwd: &str, source: &ImageUri, row: &str| {
+            let Ok(resolved) = resolve(host, Some(cwd), source, row) else {
+                panic!("expected a host file")
+            };
+            assert_eq!(
+                resolved.resolved,
+                ImageSource::File {
+                    cwd: cwd.into(),
+                    path: file.into()
+                }
+            );
+            resolved.key.into_owned()
+        };
+        let first = key("a", "/repo", &source, "group");
+        assert_eq!(first, key("a", "/repo", &source, "sheet"));
+        assert_ne!(first, key("b", "/repo", &source, "group"));
+        assert_ne!(first, key("a", "/other", &source, "group"));
+        let later = ImageUri::read(file, "read:agent:later".into());
+        assert_ne!(first, key("a", "/repo", &later, "group"));
+        assert!(resolve("a", None, &source, "group").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_zoom_renders_the_captured_drawing_without_a_second_file_read() {
+        use super::super::markdown::view::font_epoch_tests::with_native_draw;
+        with_native_draw(|cx, _, _| {
+            let source = ImageUri::read("/host/chart.svg", "read:zoom".into());
+            let Ok(resolved) = resolve("host", None, &source, "group") else {
+                panic!("expected a host image")
+            };
+            let key = resolved.key.into_owned();
+            let bytes = Arc::new(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 1">
+                    <path d="M0 0H32V1H0Z" fill="red"/>
+                </svg>"#
+                    .to_vec(),
+            );
+            let mime = "image/svg+xml";
+            let fit = Fit {
+                width: 64,
+                height: 64,
+            };
+            let (thumb, _) = decode(&bytes, mime, fit).unwrap();
+            assert_eq!((thumb.width, thumb.height), (64, 2));
+            IMAGES.with(|cell| {
+                let mut images = cell.borrow_mut();
+                images.entries.insert(
+                    key.clone(),
+                    Entry {
+                        state: ImageState::Loading,
+                        original: Some(Original {
+                            bytes: bytes.clone(),
+                            mime: mime.into(),
+                        }),
+                        bytes: 0,
+                        last_used: 0,
+                        fit: None,
+                    },
+                );
+                let state = ImageState::Ready {
+                    texture: thumb.into_new_texture(cx),
+                    width: 64,
+                    height: 2,
+                };
+                settle(cx, &mut images, &key, state, 64 * 2 * 4, Some(fit));
+                assert_eq!(images.entries[&key].bytes, bytes.len() + 64 * 2 * 4);
+            });
+            // No core: zoom can only succeed from the captured SVG, not a
+            // second request for today's file or an upscaled thumbnail.
+            let state = original_image(cx, None, "host", None, &source, "sheet", None);
+            assert!(matches!(state, ImageState::Ready { width: 64, .. }));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while IMAGES.with(|cell| cell.borrow().active.contains_key(&key)) {
+                assert!(std::time::Instant::now() < deadline, "SVG did not decode");
+                handle_event(cx, &Event::Signal, &[]);
+                std::thread::yield_now();
+            }
+            let state = cached_read("host", None, &source);
+            assert!(matches!(
+                state,
+                ImageState::Ready {
+                    width: 4096,
+                    height: 128,
+                    ..
+                }
+            ));
+            IMAGES.with(|cell| {
+                let mut images = cell.borrow_mut();
+                assert_eq!(images.entries[&key].bytes, 4096 * 128 * 4);
+                forget(&mut images, &key);
+            });
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn markdown_measures_without_touching_pixels_and_only_hits_visible_textures() {
@@ -1233,6 +1408,7 @@ mod http_tests {
                 key.to_owned(),
                 Entry {
                     state,
+                    original: None,
                     bytes,
                     last_used,
                     fit: None,

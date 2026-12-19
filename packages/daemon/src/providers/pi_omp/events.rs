@@ -1410,11 +1410,11 @@ impl Mapper {
                     .tools
                     .remove(id)
                     .unwrap_or_else(|| (string(&message["toolName"]).into(), Value::Null));
-                // Eval projects image blocks directly from the journal. Don't
-                // clone potentially large inline payloads into a second envelope.
+                // Project image blocks directly from the journal rather than
+                // cloning potentially large payloads into a second envelope.
                 let mut envelope;
                 let result = if self.family == "omp"
-                    && name == "eval"
+                    && matches!(name.as_str(), "eval" | "read")
                     && !self.bridged.contains_key(&name)
                 {
                     message
@@ -1993,6 +1993,69 @@ mod tests {
             item["detail"]["unifiedDiff"],
             "@@ a @@\nNot applied: no match\n@@ b @@\n-old\n+new"
         );
+    }
+
+    #[test]
+    fn omp_read_projects_the_host_original_and_only_verified_fallback_pixels() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.eval_images = Some(super::super::eval_images::Images {
+            blobs: temp.path().join("blobs"),
+            cache: temp.path().join("cache"),
+        });
+        let args = json!({"path":"local://chart.svg:img?q=what"});
+        let mut result = json!({
+            "details":{"mediaPath":"/work/chart.svg"},
+            "content":[
+                {"type":"text","text":"chart"},
+                {"type":"image","data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="},
+                {"type":"image","url":"file:///not-a-capture.png"},
+                {"type":"image","url":"https://example.org/not-a-capture.png"}
+            ]
+        });
+        let project = |args: &Value, result: &Value| {
+            tool_item(
+                &mapper,
+                "r",
+                "read",
+                args,
+                "completed",
+                result,
+                &Value::Null,
+            )
+        };
+        let item = project(&args, &result);
+        assert_eq!(item["detail"]["filePath"], args["path"]);
+        assert_eq!(item["detail"]["content"], "chart");
+        assert_eq!(item["metadata"]["ompReadMediaPath"], "/work/chart.svg");
+        let images = array(&item["metadata"]["ompReadImages"]);
+        assert_eq!(images[0]["mimeType"], "image/gif");
+        let path = url::Url::parse(images[0]["url"].as_str().unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        assert!(path.starts_with(temp.path().join("cache")));
+        assert_eq!(
+            images[1..],
+            [json!({"type":"image"}), json!({"type":"image"})]
+        );
+        result["content"] = json!([]);
+        let resumed = project(&Value::Null, &result);
+        assert_eq!(resumed["detail"]["filePath"], "/work/chart.svg");
+        assert_eq!(resumed["metadata"]["ompReadMediaPath"], "/work/chart.svg");
+        assert!(resumed["metadata"]["ompReadImages"].is_null());
+        let orphan = project(
+            &Value::Null,
+            &json!({"content":[
+                {"type":"image","data":"blob:sha256:missing"}
+            ]}),
+        );
+        assert_eq!(orphan["detail"]["type"], "plain_text");
+        assert_eq!(
+            orphan["metadata"]["ompReadImages"],
+            json!([{"type":"image"}])
+        );
+        assert!(!orphan.to_string().contains("blob:sha256:"));
     }
 
     #[test]
@@ -2808,6 +2871,77 @@ mod tests {
             json!({"type":"extension_ui_response","id":"approve-1","value":"Approve"})
         );
         assert!(mapper.pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn omp_plan_approval_requires_an_explicit_choice_and_preserves_the_preview() {
+        let mut mapper = Mapper::new("omp", "work-omp");
+        let path = if cfg!(windows) {
+            r"C:\OMP\Review #L2 %20.md"
+        } else {
+            "/home/agent/OMP/Review #L2 %20.md"
+        };
+        let ask = json!({
+            "type":"extension_ui_request","method":"select","id":"review","approval":true,
+            "title":"Approve plan \"Release\" and start implementation?\n\n# Release\n\nCheck logs\n…",
+            "options":["Approve and execute","Refine plan"],"initialIndex":0,"planFilePath":path
+        });
+        let events = mapper.map(&ask);
+        let request = &events[0]["request"];
+        assert_eq!(request["metadata"]["planFilePath"], ask["planFilePath"]);
+        assert_eq!(request["input"]["questions"][0]["question"], ask["title"]);
+        assert!(mapper.drain_responses().is_empty());
+        for invalid in [
+            json!({"behavior":"allow"}),
+            json!({"behavior":"allow","selectedActionId":"approve"}),
+            json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Approve"}}}),
+            json!({"behavior":"allow","updatedInput":{"selections":{
+                "Response":{"options":["Approve and execute","Refine plan"]}
+            }}}),
+        ] {
+            assert!(mapper.permission_response("review", &invalid).is_err());
+            assert_eq!(mapper.pending_permissions(), std::slice::from_ref(request));
+        }
+        for label in ["Refine plan", "Approve and execute"] {
+            let answer = json!({"behavior":"allow","updatedInput":{
+                "selections":{"Response":{"options":[label]}}
+            }});
+            assert_eq!(
+                mapper.permission_response("review", &answer).unwrap(),
+                json!({"type":"extension_ui_response","id":"review","value":label})
+            );
+            assert!(mapper.pending_permissions().is_empty());
+            mapper.map(&ask);
+        }
+        assert_eq!(
+            mapper
+                .permission_response("review", &json!({"behavior":"deny"}))
+                .unwrap(),
+            json!({"type":"extension_ui_response","id":"review","cancelled":true})
+        );
+    }
+
+    #[test]
+    fn omp_plan_approval_only_exposes_an_absolute_path_on_a_marked_select() {
+        let mut ask = json!({"type":"extension_ui_request","method":"select","id":"review",
+            "title":"Proceed?","options":["Approve and execute","Refine plan"],
+            "planFilePath":std::env::temp_dir().join("PLAN.md")});
+        let no_file = |family, event: &Value| {
+            let mut mapper = Mapper::new(family, family);
+            let events = mapper.map(event);
+            assert!(
+                events[0]["request"]["metadata"]
+                    .get("planFilePath")
+                    .is_none()
+            );
+        };
+        no_file("omp", &ask);
+        ask["approval"] = json!(true);
+        no_file("pi", &ask);
+        for path in ["local://PLAN.md", "../PLAN.md", "https://example.org/plan"] {
+            ask["planFilePath"] = json!(path);
+            no_file("omp", &ask);
+        }
     }
 
     #[test]

@@ -413,6 +413,15 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
         let metadata = &mut request["metadata"];
         metadata["ompExtensionUi"] = json!(true);
         if method == "select" {
+            // OMP's plan review is still a single-choice dialog. Keep its preview
+            // and exact answers; only an explicit user action should read the file.
+            if event["approval"] == true
+                && let Some(path) = event["planFilePath"].as_str()
+                && std::path::Path::new(path).is_absolute()
+                && !path.contains(char::is_control)
+            {
+                metadata["planFilePath"] = json!(path);
+            }
             // These describe the cursor and markers, not answers. Even a checkbox
             // select returns one exact label; OMP sends a fresh dialog after each toggle.
             for field in [

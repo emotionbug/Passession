@@ -64,6 +64,18 @@ pub fn elicitation_url(request: &Value) -> Option<String> {
 
 pub(crate) const OPEN_ELICITATION_URL: &str = "mcp_open_url";
 
+/// The file lives on the agent host, which may use a different path style.
+pub(super) fn plan_file_path(request: &Value) -> Option<&str> {
+    let metadata = &request["metadata"];
+    let path = metadata["planFilePath"].as_str()?;
+    let approval = request["kind"] == "question"
+        && metadata["ompExtensionUi"] == true
+        && metadata["extensionUiMethod"] == "select"
+        && metadata["approval"] == true;
+    (approval && super::links::is_absolute_file_path(path) && !path.contains(char::is_control))
+        .then_some(path)
+}
+
 /// The HTML of an OMP `ask` form, which the card shows as is where web views exist.
 pub fn form_html(request: &Value) -> Option<&str> {
     (get(get(request, "metadata"), "ompAskForm") == true)
@@ -764,7 +776,7 @@ fn permission_card(
             ) + 8.0;
         }
         if let Some(url) = elicitation_url(r) {
-            cy += elicitation_text(cx, d, &url, x + 12.0, cy, inner);
+            cy += permission_text(cx, d, &url, x + 12.0, cy, inner);
         } else if get(r, "kind") != "plan" && !is_elicitation(r) {
             let detail = if get(r, "detail").is_object() {
                 get(r, "detail").clone()
@@ -796,7 +808,7 @@ fn permission_card(
     paint(cx, d, opts)
 }
 
-fn elicitation_text(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, width: f64) -> f64 {
+fn permission_text(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, width: f64) -> f64 {
     let base = d.look.ui(14.0);
     let laid = d.kit.layout(
         cx,
@@ -931,7 +943,8 @@ fn question_form(
         } else {
             !state.is_answered(q, index)
         };
-    let dismiss_label = if elicitation {
+    let plan_path = plan_file_path(request);
+    let dismiss_label = if elicitation || plan_path.is_some() {
         t("common.actions.cancel")
     } else {
         qs.iter()
@@ -947,9 +960,9 @@ fn question_form(
         let inner = w - 24.0;
         let mut cy = y + 12.0;
         if elicitation {
-            cy += elicitation_text(cx, d, &title(request), x + 12.0, cy, inner);
+            cy += permission_text(cx, d, &title(request), x + 12.0, cy, inner);
             if let Some(description) = non_empty_str(get(request, "description")) {
-                cy += elicitation_text(cx, d, description, x + 12.0, cy, inner);
+                cy += permission_text(cx, d, description, x + 12.0, cy, inner);
             }
         }
         if qs.len() > 1 {
@@ -1025,6 +1038,29 @@ fn question_form(
         d.canvas
             .add_run(laid.clone(), dvec2(x + 24.0, cy), Some('\n'));
         cy += laidout_size(&laid).y + 4.0 + 12.0;
+        if let Some(path) = plan_path {
+            cy += permission_text(cx, d, path, x + 24.0, cy, inner - 24.0);
+            let open = card_button(
+                cx,
+                d,
+                x + 12.0,
+                cy,
+                d.look.compact.then_some(inner),
+                inner,
+                &t("agentStream.permission.openFullPlan"),
+                "file-text",
+                p.foreground,
+                None,
+                p.border_accent,
+                false,
+                state.pending,
+                HitTarget::OpenPlan {
+                    key: key.to_owned(),
+                    path: path.to_owned(),
+                },
+            );
+            cy += open.y + 12.0;
+        }
         let mut text_field =
             |cx: &mut Cx2d, d: &mut Draw, y: f64, text: String, placeholder: String| {
                 let fh = base * 1.4 + 26.0;
@@ -1540,7 +1576,7 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
     }
     // The daemon validates against its pending options. Never echo a potentially
     // large result set (or the local filter) alongside the selected label.
-    let mut input = if state.is_select() {
+    let mut input = if state.is_select() || plan_file_path(r).is_some() {
         JsonMap::new()
     } else {
         let mut input = map(get(r, "input")).clone();
@@ -1690,6 +1726,36 @@ mod tests {
         assert!(!CardState::for_request(&request).is_select());
         request["metadata"] = json!({"extensionUiMethod":"select"});
         assert!(!CardState::for_request(&request).is_select());
+    }
+
+    #[test]
+    fn omp_plan_approval_never_selects_the_initial_option_or_submits_the_preview() {
+        let mut request = omp_select(json!([
+            {"label":"Approve and execute"}, {"label":"Refine plan"}
+        ]));
+        let path = "/home/remote/.omp/plans/Release #L2.md";
+        request["metadata"]["approval"] = json!(true);
+        request["metadata"]["initialIndex"] = json!(0);
+        request["metadata"]["planFilePath"] = json!(path);
+        assert_eq!(plan_file_path(&request), Some(path));
+        let qs = questions(&request).unwrap();
+        let mut state = CardState::for_request(&request);
+        assert!(!state.is_select());
+        assert!(!state.is_answered(&qs[0], 0));
+        state.toggle(&qs[0], 0, 1, 1);
+        assert_eq!(
+            question_response(&request, &qs, &state, false),
+            json!({"behavior":"allow","updatedInput":{
+                "answers":{"Response":"Refine plan"},
+                "selections":{"Response":{"options":["Refine plan"]}}
+            }})
+        );
+        assert_eq!(
+            question_response(&request, &qs, &state, true)["behavior"],
+            "deny"
+        );
+        request["metadata"]["approval"] = json!(false);
+        assert!(plan_file_path(&request).is_none());
     }
 
     #[test]

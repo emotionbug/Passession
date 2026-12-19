@@ -319,6 +319,23 @@ fn detail(
         return d;
     }
     let output = text(result);
+    if omp && name == "read" && !failed {
+        // Keep the resolved filename separate from the spelling of the call
+        // (selectors, local://, vision questions). A journal may have no pixels.
+        put(
+            metadata,
+            "ompReadMediaPath",
+            first(&[&details["mediaPath"]]),
+        );
+        let images: Vec<_> = array(&result["content"])
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .map(|part| super::super::eval_images::image(part, mapper.eval_images.as_ref()))
+            .collect();
+        if !images.is_empty() {
+            metadata["ompReadImages"] = Value::Array(images);
+        }
+    }
     if omp {
         if name == "write"
             && string(&args["path"]).starts_with("xd://")
@@ -519,8 +536,15 @@ fn detail(
             }
             d
         }
-        "read" if args["path"].is_string() => {
-            let path = string(&args["path"]);
+        // A resumed history page can begin with the result, without its
+        // invocation. Never display the raw journal or its inline bytes.
+        "read" if omp && !args["path"].is_string() && !metadata["ompReadMediaPath"].is_string() => {
+            plain(display_name, output.as_deref())
+        }
+        "read" if args["path"].is_string() || metadata["ompReadMediaPath"].is_string() => {
+            let path = args["path"]
+                .as_str()
+                .unwrap_or_else(|| string(&details["mediaPath"]));
             if omp && path.starts_with("xd://") {
                 return plain(display_name, output.as_deref());
             }

@@ -988,7 +988,10 @@ fn extract_tool_call_file_path(detail: &Value, metadata: &Value) -> Option<Strin
             None
         }
         "shell" if !list(&metadata["ompFileChanges"]).is_empty() => None,
-        "read" | "edit" | "write" => read_string(get(detail, "filePath")),
+        "read" => read_image_path(detail, metadata)
+            .map(str::to_owned)
+            .or_else(|| read_string(get(detail, "filePath"))),
+        "edit" | "write" => read_string(get(detail, "filePath")),
         "shell" => path_from_shell_command(str_of(get(detail, "command"))),
         _ => None,
     }
@@ -1085,22 +1088,68 @@ pub struct ToolCallPresentation<'a> {
     pub plan_outcome: Option<&'static str>,
 }
 
-impl ToolCallPresentation<'_> {
-    /// A preview reads from the working tree, never from a historical revision.
-    pub fn read_image_path(&self) -> Option<&str> {
-        if get(&self.detail, "type") != "read" || self.status != "completed" {
+/// OMP's resolved path is literal. Only the call argument can carry selectors.
+/// This is a host file read, never a Markdown URL, network share or PDF frame.
+fn read_image_path<'a>(detail: &'a Value, metadata: &'a Value) -> Option<&'a str> {
+    if detail["type"] != "read" || non_empty_str(&metadata["readRevision"]).is_some() {
+        return None;
+    }
+    let path = if let Some(path) = non_empty_str(&metadata["ompReadMediaPath"]) {
+        path
+    } else {
+        let arg = detail["filePath"].as_str()?.trim();
+        let path = arg.split(['?', '#']).next()?;
+        path.strip_suffix(":img")
+            .or_else(|| path.strip_suffix(":raw"))
+            .unwrap_or(path)
+    };
+    let bytes = path.as_bytes();
+    let drive = matches!(bytes, [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    let rest = if drive { &path[2..] } else { path };
+    if path.len() > 32_768
+        || rest.starts_with(['/', '\\']) && rest[1..].starts_with(['/', '\\'])
+        || rest.contains([':', '\0', '\n', '\r'])
+        || rest.split(['/', '\\']).any(|part| part == "..")
+    {
+        return None;
+    }
+    let (_, ext) = rest.rsplit(['/', '\\']).next()?.rsplit_once('.')?;
+    [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "svg", "svgz",
+    ]
+    .iter()
+    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    .then_some(path)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReadMedia<'a> {
+    pub path: Option<&'a str>,
+    pub images: &'a [Value],
+}
+
+impl<'a> ReadMedia<'a> {
+    pub(super) fn from_item(item: &'a Value) -> Option<Self> {
+        Self::new(
+            &item["detail"],
+            &item["metadata"],
+            str_or(&item["status"], "completed"),
+        )
+    }
+
+    fn new(detail: &'a Value, metadata: &'a Value, status: &str) -> Option<Self> {
+        if status != "completed" {
             return None;
         }
-        let path = self.open_file_path.as_deref()?;
-        // OMP may suffix an image path with a vision question.
-        let file = path.split(['?', '#']).next()?;
-        let name = file.rsplit(['/', '\\']).next()?;
-        let (_, extension) = name.rsplit_once('.')?;
-        matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
-        )
-        .then_some(path)
+        let path = read_image_path(detail, metadata);
+        let images = list(&metadata["ompReadImages"]);
+        (path.is_some() || !images.is_empty()).then_some(Self { path, images })
+    }
+}
+
+impl ToolCallPresentation<'_> {
+    pub(super) fn read_media(&self) -> Option<ReadMedia<'_>> {
+        ReadMedia::new(&self.detail, self.metadata, &self.status)
     }
     pub fn is_plan(&self) -> bool {
         get(&self.detail, "type") == "plan"
@@ -1115,6 +1164,9 @@ impl ToolCallPresentation<'_> {
     /// Only expanded rows and detail sheets materialize source and diff text.
     pub fn blocks(&self) -> Vec<DetailBlock<'_>> {
         let mut blocks = detail_blocks(&self.detail, Some(&self.tool_name), None, &t);
+        if let Some(media) = self.read_media() {
+            blocks.insert(0, DetailBlock::ReadMedia(media));
+        }
         if self.detail["type"] == "edit"
             && (self.metadata["ompSourcePath"].is_string()
                 || matches!(
@@ -1270,8 +1322,10 @@ pub fn build_tool_call_presentation<'a>(
     }
     let changes = file_summary(metadata, cwd);
     let loading_details = changes.is_none() && is_pending_tool_call_detail(&detail, &status, error);
-    let has_details =
-        changes.is_some() || non_empty_error(error) || has_meaningful_tool_call_detail(&detail);
+    let has_details = changes.is_some()
+        || non_empty_error(error)
+        || has_meaningful_tool_call_detail(&detail)
+        || !list(&metadata["ompReadImages"]).is_empty();
     if let Some(changes) = changes {
         summary = Some(match summary {
             Some(title) => format!("{changes} · {title}"),
@@ -1799,6 +1853,7 @@ pub enum DetailBlock<'a> {
     GroupHeader(String),
     JsonBox(String),
     Image(&'a Value),
+    ReadMedia(ReadMedia<'a>),
     Psess(PsessDetailSection),
     Error(String),
 }
@@ -2045,7 +2100,9 @@ pub fn detail_copy_text(blocks: &[DetailBlock<'_>]) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("\n"),
             DetailBlock::Source { content, .. } => content.clone(),
-            DetailBlock::Image(_) => format!("[{}]", t("toolCallDetails.image")),
+            DetailBlock::Image(_) | DetailBlock::ReadMedia(_) => {
+                format!("[{}]", t("toolCallDetails.image"))
+            }
             DetailBlock::Code(text)
             | DetailBlock::BareCode(text)
             | DetailBlock::PlainText(text)
@@ -2510,8 +2567,8 @@ mod read_image_tests {
         let item = |kind: &str, file: &str, status: &str, metadata: Value| json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata});
         let path = |file: &str, status: &str| {
             build_tool_call_presentation(&item("read", file, status, Value::Null), None, None)
-                .read_image_path()
-                .map(str::to_owned)
+                .read_media()
+                .and_then(|media| media.path.map(str::to_owned))
         };
         assert_eq!(
             path("/tmp/a.PNG", "completed").as_deref(),
@@ -2519,16 +2576,17 @@ mod read_image_tests {
         );
         assert_eq!(
             path("shots/a.png?q=what is shown", "completed").as_deref(),
-            Some("shots/a.png?q=what is shown")
+            Some("shots/a.png")
         );
         assert_eq!(path("/tmp/a.png", "running"), None);
         assert_eq!(path("/tmp/a.png", "failed"), None);
         assert_eq!(path("/tmp/png", "completed"), None);
         assert_eq!(path("/tmp/a.png.txt", "completed"), None);
         let write = item("write", "a.png", "completed", Value::Null);
-        assert_eq!(
-            build_tool_call_presentation(&write, None, None).read_image_path(),
-            None
+        assert!(
+            build_tool_call_presentation(&write, None, None)
+                .read_media()
+                .is_none()
         );
         let read = item(
             "read",
@@ -2539,7 +2597,63 @@ mod read_image_tests {
         let historical = build_tool_call_presentation(&read, None, None);
         assert_eq!(historical.summary.as_deref(), Some("a.png @ HEAD~1"));
         assert_eq!(historical.open_file_path, None);
-        assert_eq!(historical.read_image_path(), None);
+        assert!(historical.read_media().is_none());
+    }
+
+    #[test]
+    fn read_original_is_literal_and_separate_from_model_pixels_and_source() {
+        let item = json!({
+            "name":"read","status":"completed",
+            "detail":{"type":"read","filePath":"local://art.svg:img?q=what","content":"description"},
+            "metadata":{"ompReadMediaPath":"/host/a%20#v1.svg",
+                "ompReadImages":[{"type":"image","url":"file:///host/model.png"}]}
+        });
+        let view = build_tool_call_presentation(&item, None, None);
+        assert_eq!(view.open_file_path.as_deref(), Some("/host/a%20#v1.svg"));
+        let blocks = view.blocks();
+        let [
+            DetailBlock::ReadMedia(media),
+            DetailBlock::Source { content, .. },
+        ] = &blocks[..]
+        else {
+            panic!("the expanded read must show the picture and its text")
+        };
+        assert_eq!(media.path, Some("/host/a%20#v1.svg"));
+        assert_eq!(media.images[0]["url"], "file:///host/model.png");
+        assert_eq!(content, "description");
+        let copy = detail_copy_text(&blocks).unwrap();
+        assert!(copy.contains("description") && !copy.contains("model.png"));
+        let mut historical = item.clone();
+        historical["metadata"]["readRevision"] = json!("HEAD");
+        let media = ReadMedia::from_item(&historical).unwrap();
+        assert!(media.path.is_none());
+        assert_eq!(media.images[0]["url"], "file:///host/model.png");
+    }
+
+    #[test]
+    fn read_image_selectors_do_not_authorize_urls_or_non_files() {
+        let image = |path: &str| {
+            let detail = json!({"type":"read","filePath":path});
+            read_image_path(&detail, &Value::Null).map(str::to_owned)
+        };
+        assert_eq!(image("plot.svg:img?q=axes").as_deref(), Some("plot.svg"));
+        assert_eq!(image("a.SVGZ:raw").as_deref(), Some("a.SVGZ"));
+        assert_eq!(image(r"C:\a.png").as_deref(), Some(r"C:\a.png"));
+        for path in [
+            "http://example.org/x.png",
+            "HTTPS://example.org/a.svg",
+            "data:image/x.png",
+            "file:///etc/x.png",
+            "local://1.png",
+            "git://show/HEAD:x.png",
+            "a.pdf:page1.png",
+            "a.svg:3-4",
+            "../secret.png",
+            "//host/share/x.jpg",
+            r"\\host\share\a.svg",
+        ] {
+            assert_eq!(image(path), None, "{path}");
+        }
     }
 }
 

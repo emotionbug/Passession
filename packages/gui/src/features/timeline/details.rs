@@ -13,7 +13,7 @@ use super::markdown::view::code_spans;
 use super::paint::Draw;
 use super::rows::RowContext;
 use super::scrollbar;
-use super::tools::{DetailBlock, DiffKind, EvalImageError, eval_image};
+use super::tools::{DetailBlock, DiffKind, EvalImageError, ReadMedia, eval_image};
 use makepad_widgets::*;
 use serde_json::Value;
 use std::rc::Rc;
@@ -141,6 +141,46 @@ pub struct ImageContext<'a> {
 }
 
 impl ImageContext<'_> {
+    pub(super) fn read(
+        self,
+        cx: &mut Cx2d,
+        d: &mut Draw,
+        media: ReadMedia<'_>,
+        bounds: Rect,
+        expanded: bool,
+    ) -> f64 {
+        if let Some(path) = media.path {
+            let call = self.entry["item"]["callId"].as_str().unwrap_or(self.row);
+            let source = ImageUri::read(
+                path,
+                format!("read:{}\0{:?}\0{call}", self.ctx.agent_id, self.ctx.epoch),
+            );
+            let height = self.preview(cx, d, Ok(source), bounds, true);
+            if height > 0.0 {
+                return height;
+            }
+        }
+        // A missing file can still have captured pixels. Never materialize
+        // them (or their inline data URI) when the original is available.
+        if media.images.is_empty() {
+            return if expanded {
+                unavailable(cx, d, bounds)
+            } else {
+                0.0
+            };
+        }
+        let mut height = 0.0;
+        for part in media.images {
+            if height > 0.0 {
+                height += 8.0;
+            }
+            let mut rect = bounds;
+            rect.pos.y += height;
+            height += self.preview(cx, d, eval_image(self.entry, part), rect, false);
+        }
+        height
+    }
+
     pub(super) fn preview(
         self,
         cx: &mut Cx2d,
@@ -156,16 +196,31 @@ impl ImageContext<'_> {
                 return image_error(cx, d, bounds, &crate::features::files::images::too_large());
             }
         };
-        let state = images::fitted_image(
-            cx,
-            Some(&self.ctx.core),
-            &self.ctx.host_id,
-            self.ctx.cwd.as_deref(),
-            &source,
-            self.row,
-            d.owner,
-            bounds.size.x,
-        );
+        let clipped = || {
+            let outside = |clip: Rect| {
+                let visible = bounds.clip((clip.pos, clip.pos + clip.size));
+                visible.size.x <= 0.0 || visible.size.y <= 0.0
+            };
+            d.canvas.viewport.is_some_and(outside)
+                || d.canvas
+                    .clip_stack
+                    .last()
+                    .is_some_and(|clip| outside(clip.translate(d.canvas.origin)))
+        };
+        let state = if read_file && (d.dry() || clipped()) {
+            images::cached_read(&self.ctx.host_id, self.ctx.cwd.as_deref(), &source)
+        } else {
+            images::fitted_image(
+                cx,
+                Some(&self.ctx.core),
+                &self.ctx.host_id,
+                self.ctx.cwd.as_deref(),
+                &source,
+                self.row,
+                d.owner,
+                bounds.size.x,
+            )
+        };
         let p = d.look.palette;
         match state {
             ImageState::Ready {
@@ -190,6 +245,103 @@ impl ImageContext<'_> {
             ImageState::Error(error) => image_error(cx, d, bounds, &error),
             ImageState::Failed => unavailable(cx, d, bounds),
         }
+    }
+}
+
+/// Paint over the current stream or sheet, without enlarging the tile's
+/// hit area or moving the row under a still pointer.
+pub(super) struct ReadPeek {
+    source: ImageUri,
+    anchor: Rect,
+}
+
+impl ReadPeek {
+    pub(super) fn hovered(canvas: &Canvas, hover: Option<&str>) -> Option<Self> {
+        let id = hover.filter(|id| id.starts_with("read:"))?;
+        canvas.hits.iter().find_map(|(rect, target)| {
+            let HitTarget::Image { key } = target else {
+                return None;
+            };
+            (key.read_id() == Some(id)).then(|| Self {
+                source: key.clone(),
+                anchor: rect.translate(canvas.origin),
+            })
+        })
+    }
+
+    pub(super) fn draw(self, cx: &mut Cx2d, kit: &mut ChatKit, ctx: &RowContext, view: Rect) {
+        let anchor = self.anchor.clip((view.pos, view.pos + view.size));
+        if anchor.size.x <= 0.0 || anchor.size.y <= 0.0 {
+            return;
+        }
+        let above = anchor.pos.y - view.pos.y;
+        let below = view.pos.y + view.size.y - anchor.pos.y - anchor.size.y;
+        let width = (view.size.x - 32.0).min(480.0);
+        let height = (above.max(below) - 52.0).min(320.0);
+        if width < 64.0 || height < 64.0 {
+            return;
+        }
+        let ImageState::Ready {
+            texture,
+            width: w,
+            height: h,
+        } = images::fitted_image(
+            cx,
+            Some(&ctx.core),
+            &ctx.host_id,
+            ctx.cwd.as_deref(),
+            &self.source,
+            "",
+            None,
+            width,
+        )
+        else {
+            return;
+        };
+        let ratio = (width / w as f64).min(height / h as f64);
+        let size = dvec2(w as f64 * ratio, h as f64 * ratio);
+        let card = dvec2((size.x + 16.0).max(160.0).min(width + 16.0), size.y + 40.0);
+        let x =
+            (anchor.center().x - card.x * 0.5).clamp(view.pos.x, view.pos.x + view.size.x - card.x);
+        let y = if above >= below {
+            anchor.pos.y - card.y - 8.0
+        } else {
+            anchor.pos.y + anchor.size.y + 8.0
+        };
+        let p = ctx.look.palette;
+        kit.begin_layer(cx);
+        kit.rect_full(
+            cx,
+            Rect {
+                pos: dvec2(x, y),
+                size: card,
+            },
+            p.surface2,
+            vec4(8.0, 8.0, 8.0, 8.0),
+            p.border,
+            1.0,
+        );
+        let image = Rect {
+            pos: dvec2(x + (card.x - size.x) * 0.5, y + 8.0),
+            size,
+        };
+        kit.texture(cx, image, &texture, 4.0);
+        let label = kit.layout_clamped(
+            cx,
+            Font::Regular,
+            ctx.look.ui(12.0),
+            1.3,
+            &self.source,
+            card.x - 16.0,
+            1,
+        );
+        kit.draw_laidout(
+            cx,
+            Font::Regular,
+            p.foreground,
+            dvec2(x + 8.0, y + size.y + 12.0),
+            &label,
+        );
     }
 }
 
@@ -282,6 +434,13 @@ fn draw_block(
     let p = d.look.palette;
     let base = d.look.ui(14.0);
     match block {
+        DetailBlock::ReadMedia(media) => {
+            let rect = rect_xywh(x + 12.0, y, (w - 24.0).max(1.0), 320.0);
+            match images {
+                Some(images) => images.read(cx, d, *media, rect, true),
+                None => unavailable(cx, d, rect),
+            }
+        }
         DetailBlock::Image(part) => {
             let rect = rect_xywh(x + 12.0, y, (w - 24.0).max(1.0), 320.0);
             match images {

@@ -27,15 +27,37 @@ impl WeakImageUri {
 #[derive(Debug)]
 struct Uri {
     text: String,
-    inline_key: Option<String>,
+    identity: Option<Identity>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Identity {
+    Inline(String),
+    Read(String),
 }
 
 impl ImageUri {
     /// Eval already has an immutable source identity. Do not hash its
     /// legacy payload on the paint thread to recover a content key.
     pub(crate) fn eval(text: String, identity: u64) -> Self {
-        let inline_key = Self::is_data(&text).then(|| format!("eval:{identity}"));
-        Self(Arc::new(Uri { text, inline_key }))
+        let identity = Self::is_data(&text).then(|| Identity::Inline(format!("eval:{identity}")));
+        Self(Arc::new(Uri { text, identity }))
+    }
+
+    /// A host filename is literal, not an escaped Markdown URL. The call
+    /// identity travels with the hit even when the row is in an overview.
+    pub(crate) fn read(path: &str, call: String) -> Self {
+        Self(Arc::new(Uri {
+            text: path.to_owned(),
+            identity: Some(Identity::Read(call)),
+        }))
+    }
+
+    pub(crate) fn read_id(&self) -> Option<&str> {
+        match &self.0.identity {
+            Some(Identity::Read(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub(crate) fn downgrade(&self) -> WeakImageUri {
@@ -43,7 +65,10 @@ impl ImageUri {
     }
 
     pub(crate) fn inline_key(&self) -> Option<&str> {
-        self.0.inline_key.as_deref()
+        match &self.0.identity {
+            Some(Identity::Inline(key)) => Some(key),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_data(text: &str) -> bool {
@@ -86,13 +111,13 @@ impl ImageUri {
 
 impl From<String> for ImageUri {
     fn from(text: String) -> Self {
-        let inline_key = (Self::is_data(&text) && text.len() <= MAX_URI_BYTES).then(|| {
-            format!(
+        let identity = (Self::is_data(&text) && text.len() <= MAX_URI_BYTES).then(|| {
+            Identity::Inline(format!(
                 "direct:{}",
                 hex::encode(Sha256::digest(text.trim().as_bytes()))
-            )
+            ))
         });
-        Self(Arc::new(Uri { text, inline_key }))
+        Self(Arc::new(Uri { text, identity }))
     }
 }
 
@@ -117,7 +142,7 @@ impl PartialEq for ImageUri {
                 (Some(a), Some(b)) if a.starts_with("direct:") && b.starts_with("direct:") => {
                     a == b
                 }
-                _ => self.0.text == other.0.text,
+                _ => self.read_id() == other.read_id() && self.0.text == other.0.text,
             }
     }
 }

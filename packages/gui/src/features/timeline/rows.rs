@@ -1521,18 +1521,28 @@ fn badge_images(
     expanded: bool,
     bounds: Rect,
 ) -> f64 {
-    if let Some(path) = tool.read_image_path() {
-        let h = images.preview(cx, d, Ok(path.into()), bounds, true);
-        return if h == 0.0 { 0.0 } else { h + 8.0 };
-    }
     if expanded {
         return 0.0;
+    }
+    if let Some(media) = tool.read_media() {
+        let h = images.read(cx, d, media, bounds, false);
+        return if h == 0.0 { 0.0 } else { h + 8.0 };
     }
     let Some(output) = tools::EvalOutput::from_detail(&tool.tool_name, &tool.detail) else {
         return 0.0;
     };
     let parts = output.images();
-    let count = parts.clone().count();
+    image_grid(bounds, parts, |image, rect| {
+        images.preview(cx, d, tools::eval_image(images.entry, image), rect, false)
+    })
+}
+
+fn image_grid<T>(
+    bounds: Rect,
+    tiles: impl Iterator<Item = T> + Clone,
+    mut draw: impl FnMut(T, Rect) -> f64,
+) -> f64 {
+    let count = tiles.clone().count();
     if count == 0 {
         return 0.0;
     }
@@ -1544,16 +1554,32 @@ fn badge_images(
     let height = if count == 1 { bounds.size.y } else { 144.0 };
     let mut y = bounds.pos.y;
     let mut line: f64 = 0.0;
-    for (index, image) in parts.enumerate() {
+    for (index, tile) in tiles.enumerate() {
         let col = index % columns;
-        if col == 0 && index > 0 {
+        if col == 0 && line > 0.0 {
             y += line + GAP;
             line = 0.0;
         }
         let rect = rect_xywh(bounds.pos.x + col as f64 * (width + GAP), y, width, height);
-        line = line.max(images.preview(cx, d, tools::eval_image(images.entry, image), rect, false));
+        line = line.max(draw(tile, rect));
     }
-    y - bounds.pos.y + line + 8.0
+    y - bounds.pos.y + if line > 0.0 { line + GAP } else { 0.0 }
+}
+
+/// A folded group has no individual badges to carry the previews. Keep
+/// each file once, but use the originating call for acquisition and zoom.
+fn read_gallery(calls: &[Rc<Value>]) -> Vec<(&Rc<Value>, tools::ReadMedia<'_>)> {
+    let mut seen = std::collections::HashSet::new();
+    calls
+        .iter()
+        .filter_map(|entry| {
+            let media = tools::ReadMedia::from_item(&entry["item"])?;
+            if media.path.is_some_and(|path| !seen.insert(path)) {
+                return None;
+            }
+            Some((entry, media))
+        })
+        .collect()
 }
 
 /// message.tsx ExpandableBadge: muted single-line row (22px rail, 12px glyph,
@@ -1911,7 +1937,7 @@ fn overview_group(
         tap: None,
         note: summary.canceled.then(|| t("toolCallDetails.canceled")),
     };
-    draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
+    let height = draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
         // 400px scroll pinned to the latest call, 4 top.
         let key = format!("{id}:group:y");
         let content = d.measure(|d| embedded_calls(cx, d, ctx, id, row, x, y + 4.0, w));
@@ -1965,7 +1991,40 @@ fn overview_group(
             }),
         );
         h
-    })
+    });
+    if !ctx.look.compact && d.state.is_expanded(&badge.key, false) {
+        return height;
+    }
+    let gallery = read_gallery(calls);
+    let bounds = rect_xywh(x + 34.0, y + height + 2.0, (w - 42.0).max(1.0), 200.0);
+    height
+        + image_grid(bounds, gallery.iter(), |(entry, media), rect| {
+            let images = ImageContext {
+                ctx,
+                row: id,
+                entry,
+            };
+            let mut h = images.read(cx, d, *media, rect, false);
+            if h > 0.0
+                && let Some(path) = media.path
+            {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let label = d.kit.layout_clamped(
+                    cx,
+                    Font::Regular,
+                    d.look.ui(12.0),
+                    1.3,
+                    name,
+                    rect.size.x,
+                    1,
+                );
+                let pos = dvec2(rect.pos.x, rect.pos.y + h + 4.0);
+                d.kit
+                    .draw_laidout(cx, Font::Regular, d.look.palette.muted, pos, &label);
+                h += laidout_size(&label).y + 4.0;
+            }
+            h
+        })
 }
 
 /// Calls inside an overview group (or its sheet): no stream wrapper, 4px
@@ -2596,6 +2655,29 @@ pub fn sheet_body(
 mod cache_input_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn folded_reads_show_each_original_once_without_losing_captures() {
+        let read = |id, path| {
+            Rc::new(json!({"item":{
+                "callId":id, "detail":{"type":"read","filePath":path},
+                "metadata":{"ompReadImages":[{"type":"image"}]}
+            }}))
+        };
+        let calls = [
+            read("a", "plot.svg:img"),
+            read("b", "plot.svg?q=labels"),
+            read("c", "plot.png"),
+            read("d", "slides.pdf:page1.png"),
+        ];
+        let gallery = read_gallery(&calls);
+        let calls = gallery
+            .iter()
+            .map(|(entry, _)| str_of(&entry["item"]["callId"]));
+        assert!(calls.eq(["a", "c", "d"]));
+        assert_eq!(gallery[0].1.path, Some("plot.svg"));
+        assert!(gallery[2].1.path.is_none());
+    }
 
     #[test]
     fn omp_queue_withdrawal_preserves_multiline_input_and_reattachment_notice() {

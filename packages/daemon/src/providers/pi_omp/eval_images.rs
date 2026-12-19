@@ -86,7 +86,7 @@ fn project(part: &Value, images: Option<&Images>) -> Option<Value> {
     Some(json!({"type":"image","url":url,"mimeType":mime}))
 }
 
-fn image(part: &Value, images: Option<&Images>) -> Value {
+pub(super) fn image(part: &Value, images: Option<&Images>) -> Value {
     project(part, images).unwrap_or_else(|| json!({"type":"image"}))
 }
 

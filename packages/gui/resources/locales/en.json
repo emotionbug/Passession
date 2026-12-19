@@ -783,6 +783,7 @@
       "question": "How would you like to proceed?",
       "mcpDecline": "Decline",
       "mcpOpen": "Open in browser",
+      "openFullPlan": "Open full plan",
       "proposedPlan": "Proposed plan"
     },
     "approvalPending": "Approval pending ↓",
