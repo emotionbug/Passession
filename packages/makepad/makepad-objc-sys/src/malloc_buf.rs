@@ -1,10 +1,11 @@
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::slice;
 
-struct MallocPtr(*mut i8);
+struct MallocPtr(*mut c_void);
 extern "C" {
-    pub fn free(p: *mut i8);
+    fn free(p: *mut c_void);
 }
 
 impl Drop for MallocPtr {
@@ -29,14 +30,17 @@ impl<T: Copy> MallocBuffer<T> {
     ///
     /// When this `MallocBuffer` drops, the buffer will be `free`'d.
     ///
-    /// Unsafe because there must be `len` contiguous, valid instances of `T`
-    /// at `ptr`.
+    /// # Safety
+    ///
+    /// A non-null `ptr` must transfer ownership of a `free`-compatible allocation.
+    /// For nonzero `len`, it must also satisfy `slice::from_raw_parts` for `len`
+    /// initialized elements of `T` until this buffer is dropped.
     pub unsafe fn new(ptr: *mut T, len: usize) -> Option<MallocBuffer<T>> {
         if len > 0 && ptr.is_null() {
             None
         } else {
             Some(MallocBuffer {
-                ptr: MallocPtr(ptr as *mut i8),
+                ptr: MallocPtr(ptr.cast()),
                 len,
                 items: PhantomData,
             })
@@ -48,48 +52,39 @@ impl<T> Deref for MallocBuffer<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        let ptr = if self.len == 0 && self.ptr.0.is_null() {
-            // Even a 0-size slice cannot be null, so just use another pointer
-            0x1 as *const T
-        } else {
-            self.ptr.0 as *const T
-        };
-        unsafe {
-            slice::from_raw_parts(ptr, self.len)
+        if self.len == 0 {
+            return &[];
         }
+        // A non-empty buffer was checked for null in new; its caller supplies valid Ts.
+        unsafe { slice::from_raw_parts(self.ptr.0.cast(), self.len) }
     }
 }
-/*
+
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-    use libc;
-
     use super::MallocBuffer;
+    use std::{ffi::c_void, ptr};
+
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+    }
 
     #[test]
     fn test_null_buf() {
-        let buf = unsafe {
-            MallocBuffer::<u32>::new(ptr::null_mut(), 0).unwrap()
-        };
-        assert!(&*buf == []);
-        assert!(Some(&*buf) == Some(&[]));
-
-        let buf = unsafe {
-            MallocBuffer::<u32>::new(ptr::null_mut(), 7)
-        };
-        assert!(buf.is_none());
+        let buf = unsafe { MallocBuffer::<u32>::new(ptr::null_mut(), 0).unwrap() };
+        assert!(buf.is_empty());
+        assert!(buf.as_ptr().is_aligned());
+        assert!(unsafe { MallocBuffer::<u32>::new(ptr::null_mut(), 7) }.is_none());
     }
 
     #[test]
     fn test_buf() {
         let buf = unsafe {
-            let ptr = libc::malloc(12) as *mut u32;
-            *ptr = 1;
-            *ptr.offset(1) = 2;
-            *ptr.offset(2) = 3;
+            let ptr = malloc(std::mem::size_of::<[u32; 3]>()).cast::<u32>();
+            assert!(!ptr.is_null());
+            ptr.copy_from_nonoverlapping([1, 2, 3].as_ptr(), 3);
             MallocBuffer::new(ptr, 3).unwrap()
         };
-        assert!(&*buf == [1, 2, 3]);
+        assert_eq!(&*buf, &[1, 2, 3]);
     }
-}*/
+}
