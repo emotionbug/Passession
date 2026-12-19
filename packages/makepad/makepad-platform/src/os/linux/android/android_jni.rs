@@ -1030,14 +1030,13 @@ pub unsafe fn to_java_copy_to_clipboard(content: String) {
 
 pub unsafe fn to_java_http_request(request_id: LiveId, request: HttpRequest) {
     let env = attach_jni_env();
-    let url = CString::new(request.url.clone()).unwrap();
+    let headers = CString::new(request.get_headers_string()).unwrap();
+    let url = CString::new(request.url).unwrap();
     let url = ((**env).NewStringUTF.unwrap())(env, url.as_ptr());
 
     let method = CString::new(request.method.to_string()).unwrap();
     let method = ((**env).NewStringUTF.unwrap())(env, method.as_ptr());
 
-    let headers_string = request.get_headers_string();
-    let headers = CString::new(headers_string.clone()).unwrap();
     let headers = ((**env).NewStringUTF.unwrap())(env, headers.as_ptr());
 
     let java_body = match &request.body {

@@ -531,99 +531,84 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     parse_and_set_headers(request, headers_string) {
-        let lines = headers_string.split("\r\n");
-        for (let line of lines) {
-            let parts = line.split(": ");
-            if (parts.length == 2) {
-                request.setRequestHeader(parts[0], parts[1]);
+        for (const line of headers_string.split("\r\n")) {
+            const separator = line.indexOf(":");
+            if (separator > 0) {
+                request.setRequestHeader(line.slice(0, separator), line.slice(separator + 1).trim());
             }
         }
     }
 
+    // Multiple requests can share a LiveId. Detach the group before aborting:
+    // abort handlers can synchronously start another request with the same ID.
+    http_requests = new Map();
+
+    FromWasmCancelHTTPRequest({request_id_hi, request_id_lo}) {
+        const key = `${request_id_hi}:${request_id_lo}`;
+        const group = this.http_requests.get(key);
+        if (!group) return;
+        this.http_requests.delete(key);
+        for (const request of group) request.abort();
+    }
+
     FromWasmHTTPRequest(args) {
+        const {request_id_lo, request_id_hi, metadata_id_lo, metadata_id_hi} = args;
+        const ids = {request_id_lo, request_id_hi, metadata_id_lo, metadata_id_hi};
+        const key = `${request_id_hi}:${request_id_lo}`;
         const req = new XMLHttpRequest();
-        req.open(args.method, args.url);
-        req.responseType = "arraybuffer";
-        this.parse_and_set_headers(req, args.headers);
+        const group = this.http_requests.get(key) ?? new Set();
+        const remove = () => {
+            group.delete(req);
+            if (!group.size && this.http_requests.get(key) === group) this.http_requests.delete(key);
+        };
+        const fail = error => {
+            remove();
+            this.to_wasm.ToWasmHttpRequestError({...ids, error});
+            this.do_wasm_pump();
+        };
 
-        // TODO decode in appropiate format
-        const decoder = new TextDecoder('UTF-8', { fatal: true });
-        let body = decoder.decode(this.clone_data_u8(args.body));
-
-        req.addEventListener("load", event => {
-            let responseEvent = event.target;
-
+        req.addEventListener("load", () => {
+            remove();
             this.to_wasm.ToWasmHTTPResponse({
-                request_id_lo: args.request_id_lo,
-                request_id_hi: args.request_id_hi,
-                metadata_id_lo: args.metadata_id_lo,
-                metadata_id_hi: args.metadata_id_hi,
-                status: responseEvent.status,
-                body: responseEvent.response,
-                headers: responseEvent.getAllResponseHeaders()
+                ...ids,
+                status: req.status,
+                body: req.response,
+                headers: req.getAllResponseHeaders()
             });
             this.do_wasm_pump();
         });
-
-        req.addEventListener("error", event => {
-            let errorMessage = "An error occurred with the HTTP request.";
-            if (!navigator.onLine) {
-                errorMessage = "The browser is offline.";
-            }
-
-            this.to_wasm.ToWasmHttpRequestError({
-                request_id_lo: args.request_id_lo,
-                request_id_hi: args.request_id_hi,
-                error: errorMessage,
-            });
-            this.do_wasm_pump();
-        });
-
-        req.addEventListener("timeout", event => {
-            this.to_wasm.ToWasmHttpRequestError({
-                request_id_lo: args.request_id_lo,
-                request_id_hi: args.request_id_hi,
-                error: "The HTTP request timed out.",
-            });
-            this.do_wasm_pump();
-        });
-
-        req.addEventListener("abort", event => {
-            this.to_wasm.ToWasmHttpRequestError({
-                request_id_lo: args.request_id_lo,
-                request_id_hi: args.request_id_hi,
-                error: "The HTTP request was aborted.",
-            });
-            this.do_wasm_pump();
-        });
-
+        req.addEventListener("error", () => fail(navigator.onLine
+            ? "An error occurred with the HTTP request." : "The browser is offline."));
+        req.addEventListener("timeout", () => fail("The HTTP request timed out."));
+        req.addEventListener("abort", () => fail("The HTTP request was aborted."));
         req.addEventListener("progress", event => {
-            console.log("progress", event);
             if (event.lengthComputable) {
-                this.to_wasm.ToWasmHttpResponseProgress({
-                    request_id_lo: args.request_id_lo,
-                    request_id_hi: args.request_id_hi,
-                    loaded: event.loaded,
-                    total: event.total,
-                });
+                this.to_wasm.ToWasmHttpResponseProgress({...ids, loaded: event.loaded, total: event.total});
+                this.do_wasm_pump();
+            }
+        });
+        req.upload.addEventListener("progress", event => {
+            if (event.lengthComputable) {
+                this.to_wasm.ToWasmHttpUploadProgress({request_id_lo, request_id_hi, loaded: event.loaded, total: event.total});
                 this.do_wasm_pump();
             }
         });
 
-        req.upload.addEventListener("progress", (event) => {
-            if (event.lengthComputable) {
-                this.to_wasm.ToWasmHttpUploadProgress({
-                    request_id_lo: args.request_id_lo,
-                    request_id_hi: args.request_id_hi,
-                    loaded: event.loaded,
-                    total: event.total,
-                });
-                this.do_wasm_pump();
-            }
-          });
-
-        req.send(body);
-        this.free_data_u8(args.body);
+        try {
+            req.open(args.method, args.url);
+            req.responseType = "arraybuffer";
+            this.parse_and_set_headers(req, args.headers);
+            group.add(req);
+            this.http_requests.set(key, group);
+            // XHR cannot send a SharedArrayBuffer; ordinary WASM memory can
+            // be passed directly since send() snapshots the bytes synchronously.
+            const body = this.view_data_u8(args.body);
+            req.send(body.buffer instanceof ArrayBuffer ? body : body.slice());
+        } catch (err) {
+            fail(err.message);
+        } finally {
+            this.free_data_u8(args.body);
+        }
     }
     
     // calling into wasm

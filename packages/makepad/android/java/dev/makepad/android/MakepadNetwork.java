@@ -1,20 +1,14 @@
 package dev.makepad.android;
 
-import android.os.AsyncTask;
-
-import java.io.IOException;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.Map;
 import java.util.List;
-import java.nio.charset.StandardCharsets;
-
-import android.util.Log;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 class HttpResponse {
     private int statusCode;
@@ -48,7 +42,6 @@ public class MakepadNetwork {
     public CompletableFuture<HttpResponse> performHttpRequest(String url, String method, String headers, byte[] body) {
         return CompletableFuture.supplyAsync(() -> {
             HttpURLConnection connection = null;
-            HttpResponse response = null;
 
             try {
                 URL urlObj = new URL(url);
@@ -58,10 +51,10 @@ public class MakepadNetwork {
                 String[] headerPairs = headers.split("\r\n");
 
                 for (String headerPair : headerPairs) {
-                    String[] parts = headerPair.split(":");
-                    if (parts.length == 2) {
-                        String key = parts[0].trim();
-                        String value = parts[1].trim();
+                    int separator = headerPair.indexOf(':');
+                    if (separator > 0) {
+                        String key = headerPair.substring(0, separator).trim();
+                        String value = headerPair.substring(separator + 1).trim();
                         connection.setRequestProperty(key, value);
                     }
                 }
@@ -75,25 +68,19 @@ public class MakepadNetwork {
 
                 int statusCode = connection.getResponseCode();
 
-                byte[] responseBody;
-                if (statusCode >= 400) {
-                    responseBody = readBytesFromStream(connection.getErrorStream());
-                } else {
-                    responseBody = readBytesFromStream(connection.getInputStream());
+                try (InputStream stream = statusCode >= 400
+                        ? connection.getErrorStream() : connection.getInputStream()) {
+                    byte[] responseBody = stream == null ? new byte[0] : readBytesFromStream(stream);
+                    String responseHeaders = getHeadersAsString(connection.getHeaderFields());
+                    return new HttpResponse(statusCode, responseHeaders, responseBody);
                 }
-
-                String responseHeaders = getHeadersAsString(connection.getHeaderFields());
-
-                response = new HttpResponse(statusCode, responseHeaders, responseBody);
             } catch (IOException e) {
-               throw(new RuntimeException(e));
+                throw new RuntimeException(e);
             } finally {
                 if (connection != null) {
                     connection.disconnect();
                 }
             }
-
-            return response;
         });
     }
 
@@ -111,6 +98,7 @@ public class MakepadNetwork {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
             String key = entry.getKey();
+            if (key == null) continue; // HttpURLConnection's status line
             List<String> values = entry.getValue();
             for (String value : values) {
                 sb.append(key).append(": ").append(value).append("\r\n");
