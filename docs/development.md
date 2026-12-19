@@ -171,6 +171,14 @@ rendering and presentation. Timer totals use the caller that started each timer.
 Layer entries are keyed by the `Layer::begin` call site and report repaint/replay
 counts. Redraw and next-frame entries report requests, which may coalesce into
 fewer actual draws or events. This is wall-clock timing, not a CPU profile.
+`max_draw_ms` and `max_render_ms` show the slowest draw and render in that
+interval. `draw_calls`, `instances`, and `new_glyphs` count submitted batches,
+instances and newly rasterized glyphs. `text_cache_peak_bytes` estimates the
+UI layout and shaping cache footprint; `texture_cpu_peak_bytes` samples CPU
+pixel buffers at the end of draw. Neither measures process memory or GPU
+allocations. `split_repairs` counts frames with two repair rectangles and
+`repair_pixels_saved` counts pixels excluded from their bounding box. With
+the pixel oracle on, submission totals include the reference render too.
 `core_queue_peak` and `core_queue_oldest_ms` are the highest pending event count
 and oldest-event age sampled before a core drain during the interval.
 Without the opt-in, no reporter starts and the hooks do not sample clocks or

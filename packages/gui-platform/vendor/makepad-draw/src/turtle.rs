@@ -124,6 +124,7 @@ pub struct TurtleWalk {
 pub struct Turtle {
     walk: Walk,
     layout: Layout,
+    clip_root: bool,
     wrap_spacing: f64,
     align_start: usize,
     turtle_walks_start: usize,
@@ -145,6 +146,34 @@ impl<'a,'b> Cx2d<'a,'b> {
     
     pub fn turtle_mut(&mut self) -> &mut Turtle {
         self.turtles.last_mut().unwrap()
+    }
+
+    /// Conservative clip for paint at a completed walk's position. A pending
+    /// alignment can move the walk relative to an outer clip, but moves inner
+    /// clips along with it. Fit and unclipped edges are NaN until resolved.
+    pub fn turtle_paint_clip(&self) -> Option<Rect> {
+        let mut min = dvec2(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut max = dvec2(f64::INFINITY, f64::INFINITY);
+        let mut can_wrap = false;
+        for turtle in self.turtles.iter().rev() {
+            let align = turtle.layout.align;
+            if align.x != 0.0 || align.y != 0.0 || turtle.defer_count != 0
+                || turtle.shift != DVec2::default()
+                || (can_wrap && turtle.layout.flow == Flow::RightWrap)
+            {
+                break;
+            }
+            // BeginTurtle records the stationary clip, not the scrolled origin.
+            let AlignEntry::BeginTurtle(lo, hi) = &self.align_list[turtle.align_start] else { break };
+            min = dvec2(min.x.max(lo.x), min.y.max(lo.y));
+            max = dvec2(max.x.min(hi.x), max.y.min(hi.y));
+            if turtle.clip_root { break; }
+            can_wrap = turtle.walk.abs_pos.is_none();
+        }
+        if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
+            return None;
+        }
+        Some(Rect { pos: min, size: dvec2((max.x - min.x).max(0.0), (max.y - min.y).max(0.0)) })
     }
     
     pub fn begin_turtle(&mut self, walk: Walk, layout: Layout) {
@@ -220,6 +249,7 @@ impl<'a,'b> Cx2d<'a,'b> {
         let turtle = Turtle {
             walk: Walk::fill(),
             layout,
+            clip_root: true,
             align_start: self.align_list.len() - 1,
             turtle_walks_start: self.turtle_walks.len(),
             defer_count: 0,
@@ -330,6 +360,7 @@ impl<'a,'b> Cx2d<'a,'b> {
         let turtle = Turtle {
             walk,
             layout,
+            clip_root: false,
             align_start: self.align_list.len()-1,
             turtle_walks_start: self.turtle_walks.len(),
             defer_count: 0,

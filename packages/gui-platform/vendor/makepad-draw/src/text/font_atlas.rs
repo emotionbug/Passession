@@ -13,7 +13,7 @@ pub struct FontAtlas<T> {
     size: Size<usize>,
     pages: Vec<Option<AtlasPage<T>>>,
     current_page: usize,
-    cached_glyph_image_rects: HashMap<GlyphImageKey, (usize, Rect<usize>)>,
+    cached_glyph_image_rects: HashMap<(FontId, GlyphId, u16, Size<usize>), (usize, Rect<usize>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,15 +100,26 @@ impl<T: Clone + Default> FontAtlas<T> {
     }
 
     pub fn get_or_allocate_glyph_image(&mut self, key: GlyphImageKey) -> Option<(usize, GlyphImage<'_, T>)> {
-        if let Some(&(page, rect)) = self.cached_glyph_image_rects.get(&key) {
-            return Some((page, GlyphImage::Cached(rect)));
-        }
+        self.get_or_allocate_strike(key, 0)
+    }
+
+    // Two bitmap strikes can have identical pixel dimensions but different art.
+    pub(super) fn get_or_allocate_strike(&mut self, key: GlyphImageKey, ppem: u16) -> Option<(usize, GlyphImage<'_, T>)> {
+        let size = key.size;
+        let key = (key.font_id, key.glyph_id, ppem, size);
+        let entry = match self.cached_glyph_image_rects.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let &(page, rect) = entry.get();
+                return Some((page, GlyphImage::Cached(rect)));
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
         // An oversized glyph cannot fit on any page; do not allocate pages forever.
-        if key.size.width > self.size.width || key.size.height > self.size.height {
+        if size.width > self.size.width || size.height > self.size.height {
             return None;
         }
         let mut page = self.current_page;
-        let rect = if let Some(rect) = self.pages[page].as_mut().unwrap().allocate(key.size) {
+        let rect = if let Some(rect) = self.pages[page].as_mut().unwrap().allocate(size) {
             rect
         } else {
             page = self.pages.iter().position(Option::is_none).unwrap_or(self.pages.len());
@@ -119,10 +130,14 @@ impl<T: Clone + Default> FontAtlas<T> {
                 self.pages[page] = fresh;
             }
             self.current_page = page;
-            self.pages[page].as_mut().unwrap().allocate(key.size).unwrap()
+            self.pages[page].as_mut().unwrap().allocate(size).unwrap()
         };
-        self.cached_glyph_image_rects.insert(key, (page, rect));
-        Some((page, GlyphImage::Allocated(self.pages[page].as_mut().unwrap().image.subimage_mut(rect))))
+        entry.insert((page, rect));
+        Some((page, GlyphImage::Allocated(self.allocated_image_mut(page, rect))))
+    }
+
+    pub(super) fn allocated_image_mut(&mut self, page: usize, rect: Rect<usize>) -> SubimageMut<'_, T> {
+        self.pages[page].as_mut().unwrap().image.subimage_mut(rect)
     }
 }
 

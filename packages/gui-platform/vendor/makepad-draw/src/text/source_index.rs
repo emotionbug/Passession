@@ -1,4 +1,12 @@
-use {super::{layouter::{LaidoutGlyph, LaidoutRow}, substr::Substr}, std::ops::Range, unicode_segmentation::UnicodeSegmentation};
+use {
+    super::{
+        cache::{vec_bytes, RC_HEADER_BYTES},
+        layouter::{LaidoutGlyph, LaidoutRow},
+        substr::Substr,
+    },
+    std::{mem::size_of, ops::Range},
+    unicode_segmentation::UnicodeSegmentation,
+};
 
 const HASH_STRIDE: usize = 4096;
 
@@ -43,6 +51,11 @@ impl SourceIndex {
         let mut top = f32::INFINITY;
         for row_top in row_tops.iter_mut().rev() { top = top.min(*row_top); *row_top = top; }
         Self { hashes, words, row_bottoms, row_tops, cursor_boundaries }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.hashes) + vec_bytes(&self.words)
+            + vec_bytes(&self.row_bottoms) + vec_bytes(&self.row_tops) + vec_bytes(&self.cursor_boundaries)
     }
 
     pub fn prefix_hash(&self, text: &str, end: usize) -> u64 {
@@ -135,6 +148,11 @@ impl GlyphIndex {
             group = next;
         }
         Self { rights, lefts, cursor_xs, hit_thresholds, hit_indices, top, bottom }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.rights) + vec_bytes(&self.lefts)
+            + vec_bytes(&self.cursor_xs) + vec_bytes(&self.hit_thresholds) + vec_bytes(&self.hit_indices)
     }
 
     pub fn visible(&self, left: f32, right: f32) -> Range<usize> {

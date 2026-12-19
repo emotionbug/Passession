@@ -31,9 +31,7 @@ impl DrawListExt for DrawList{
     fn set_view_transform(&self, cx: &mut Cx, mat: &Mat4) {
                 
         fn set_view_transform_recur(draw_list_id: DrawListId, cx: &mut Cx, mat: &Mat4) {
-            /*if cx.draw_lists[draw_list_id].locked_view_transform {
-                return
-            }*/
+            if cx.draw_lists.checked_index(draw_list_id).is_none() { return; }
             cx.draw_lists[draw_list_id].draw_list_uniforms.view_transform = *mat;
             if let Some(pass_id) = cx.draw_lists[draw_list_id].pass_id {
                 cx.passes[pass_id].paint_dirty = true;

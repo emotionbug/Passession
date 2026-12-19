@@ -7,7 +7,7 @@ use {
         makepad_live_compiler::{
             LiveId,
         },
-        draw_list::DrawListId,
+        draw_list::{CxDrawCall, CxDrawList, CxRectArea, DrawListId},
         pass::CxPassParent,
         cx::Cx
     }
@@ -64,6 +64,36 @@ pub struct DrawWriteRef<'a> {
 impl Into<Area> for InstanceArea {
     fn into(self) -> Area {
         Area::Instance(self)
+    }
+}
+
+impl InstanceArea {
+    // The backing slot can outlive both its paint and its draw-list owner.
+    fn resolve<'a>(&self, cx: &'a Cx) -> Option<(&'a CxDrawList, &'a CxDrawCall, &'a [f32])> {
+        let list = cx.draw_lists.checked_index(self.draw_list_id)?;
+        if self.instance_count == 0 || list.redraw_id != self.redraw_id || self.draw_item_id >= list.draw_items.len() {
+            return None;
+        }
+        let item = &list.draw_items[self.draw_item_id];
+        let call = item.draw_call()?;
+        let buf = item.instances.as_deref()?;
+        if call.draw_shader.draw_shader_generation != cx.draw_shaders.generation
+            || self.instance_count.checked_mul(call.total_instance_slots)? > buf.len().checked_sub(self.instance_offset)?
+        {
+            return None;
+        }
+        Some((list, call, buf))
+    }
+}
+
+impl RectArea {
+    fn owner<'a>(&self, cx: &'a Cx) -> Option<&'a CxDrawList> {
+        cx.draw_lists.checked_index(self.draw_list_id).filter(|list| list.redraw_id == self.redraw_id)
+    }
+
+    fn resolve<'a>(&self, cx: &'a Cx) -> Option<(&'a CxDrawList, &'a CxRectArea)> {
+        let list = self.owner(cx)?;
+        Some((list, list.rect_areas.get(self.rect_id)?))
     }
 }
 
@@ -128,29 +158,10 @@ impl Area {
     }
     
     pub fn is_valid(&self, cx: &Cx) -> bool {
-        return match self {
-            Area::Instance(inst) => {
-                if inst.instance_count == 0 {
-                    return false
-                }
-                if let Some(draw_list) = cx.draw_lists.checked_index(inst.draw_list_id){
-                    if draw_list.redraw_id != inst.redraw_id {
-                        return false
-                    }
-                    return true
-                }
-                return false
-            },
-            Area::Rect(list) => {
-                if let Some(draw_list) = cx.draw_lists.checked_index(list.draw_list_id){
-                    if draw_list.redraw_id != list.redraw_id {
-                        return false
-                    }
-                    return true
-                }
-                return false
-            },
-            _ => false,
+        match self {
+            Area::Instance(inst) => inst.resolve(cx).is_some(),
+            Area::Rect(ra) => ra.owner(cx).is_some(),
+            Area::Empty => false,
         }
     }
 
@@ -187,32 +198,12 @@ impl Area {
 
     // returns the final screen rect
     pub fn clipped_rect(&self, cx: &Cx) -> Rect {
-        
         return match self {
             Area::Instance(inst) => {
-                if inst.instance_count == 0 {
-                    //panic!();
-                    error!("get_rect called on instance_count ==0 area pointer, use mark/sweep correctly!");
-                    return Rect::default()
-                }
-                let draw_list = &cx.draw_lists[inst.draw_list_id];
-                if draw_list.redraw_id != inst.redraw_id {
+                let Some((draw_list, draw_call, buf)) = inst.resolve(cx) else {
                     return Rect::default();
-                }
-                let draw_item = &draw_list.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.draw_call().unwrap();
-                
-                if draw_item.instances.as_ref().unwrap().len() == 0 {
-                    error!("No instances but everything else valid?");
-                    return Rect::default()
-                }
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    error!("Generation invalid get_rect {} {:?} {} {}", draw_list.debug_id, inst, cx.draw_shaders.generation, draw_call.draw_shader.draw_shader_generation);
-                    return Rect::default()
-                }
+                };
                 let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                // ok now we have to patch x/y/w/h into it
-                let buf = draw_item.instances.as_ref().unwrap();
                 if let Some(rect_pos) = sh.mapping.rect_pos {
                     let pos = dvec2(
                         buf[inst.instance_offset + rect_pos + 0] as f64, 
@@ -253,9 +244,9 @@ impl Area {
                 Rect::default()
             },
             Area::Rect(ra) => {
-                // we need to clip this drawlist too
-                let draw_list = &cx.draw_lists[ra.draw_list_id];
-                let rect_area = &draw_list.rect_areas[ra.rect_id];
+                let Some((draw_list, rect_area)) = ra.resolve(cx) else {
+                    return Rect::default();
+                };
                 if draw_list.draw_list_has_clip{
                     let p3 = dvec2(
                         draw_list.draw_list_uniforms.view_clip.x as f64,
@@ -280,32 +271,12 @@ impl Area {
     }
     
     pub fn rect(&self, cx: &Cx) -> Rect {
-        
         return match self {
             Area::Instance(inst) => {
-                if inst.instance_count == 0 {
-                    //panic!();
-                    error!("get_rect called on instance_count ==0 area pointer, use mark/sweep correctly!");
-                    return Rect::default()
-                }
-                let draw_list = &cx.draw_lists[inst.draw_list_id];
-                if draw_list.redraw_id != inst.redraw_id {
+                let Some((_, draw_call, buf)) = inst.resolve(cx) else {
                     return Rect::default();
-                }
-                let draw_item = &draw_list.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.draw_call().unwrap();
-                
-                if draw_item.instances.as_ref().unwrap().len() == 0 {
-                    error!("No instances but everything else valid?");
-                    return Rect::default()
-                }
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    error!("Generation invalid get_rect {} {:?} {} {}", draw_list.debug_id, inst, cx.draw_shaders.generation, draw_call.draw_shader.draw_shader_generation);
-                    return Rect::default()
-                }
+                };
                 let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                // ok now we have to patch x/y/w/h into it
-                let buf = draw_item.instances.as_ref().unwrap();
                 if let Some(rect_pos) = sh.mapping.rect_pos {
                     let pos = dvec2(buf[inst.instance_offset + rect_pos + 0] as f64, buf[inst.instance_offset + rect_pos + 1] as f64);
                     if let Some(rect_size) = sh.mapping.rect_size {
@@ -315,14 +286,7 @@ impl Area {
                 }
                 Rect::default()
             },
-            Area::Rect(ra) => {
-                let draw_list = &cx.draw_lists[ra.draw_list_id];
-                if draw_list.redraw_id == ra.redraw_id{
-                    let rect_area = &draw_list.rect_areas[ra.rect_id];
-                    return rect_area.rect;                
-                }
-                Rect::default()
-            },
+            Area::Rect(ra) => ra.resolve(cx).map_or_else(Rect::default, |(_, area)| area.rect),
             _ => Rect::default(),
         }
     }
@@ -330,25 +294,9 @@ impl Area {
     pub fn abs_to_rel(&self, cx: &Cx, abs: DVec2) -> DVec2 {
         return match self {
             Area::Instance(inst) => {
-                if inst.instance_count == 0 {
-                    error!("abs_to_rel_scroll called on instance_count ==0 area pointer, use mark/sweep correctly!");
-                    return abs
-                }
-                let draw_list = &cx.draw_lists[inst.draw_list_id];
-                if draw_list.redraw_id != inst.redraw_id {
-                    return abs;
-                }
-                let draw_item = &draw_list.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.draw_call().unwrap();
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    error!("Generation invalid abs_to_rel {} {:?} {} {}", draw_list.debug_id, inst, cx.draw_shaders.generation, draw_call.draw_shader.draw_shader_generation);
-                    return abs;
-                }
-                
+                let Some((_, draw_call, buf)) = inst.resolve(cx) else { return abs; };
                 let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                // ok now we have to patch x/y/w/h into it
                 if let Some(rect_pos) = sh.mapping.rect_pos {
-                    let buf = draw_item.instances.as_ref().unwrap();
                     let x = buf[inst.instance_offset + rect_pos + 0] as f64; 
                     let y = buf[inst.instance_offset + rect_pos + 1] as f64;
                     return DVec2 {
@@ -358,14 +306,7 @@ impl Area {
                 }
                 abs
             },
-            Area::Rect(ra) => {
-                let draw_list = &cx.draw_lists[ra.draw_list_id];
-                let rect_area = &draw_list.rect_areas[ra.rect_id];
-                DVec2 {
-                    x: abs.x - rect_area.rect.pos.x,
-                    y: abs.y - rect_area.rect.pos.y
-                }
-            },
+            Area::Rect(ra) => ra.resolve(cx).map_or(abs, |(_, area)| abs - area.rect.pos),
             _ => abs,
         }
     }
@@ -373,18 +314,11 @@ impl Area {
     pub fn set_rect(&self, cx: &mut Cx, rect: &Rect) {
         match self {
             Area::Instance(inst) => {
+                if inst.resolve(cx).is_none() { return; }
                 let cxview = &mut cx.draw_lists[inst.draw_list_id];
-                if cxview.redraw_id != inst.redraw_id {
-                    //println!("set_rect called on invalid area pointer, use mark/sweep correctly!");
-                    return;
-                }
                 let draw_item = &mut cxview.draw_items[inst.draw_item_id];
-                //log!("{:?}", draw_item.kind.sub_list().is_some());
                 let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    return;
-                }
-                let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id]; // ok now we have to patch x/y/w/h into it
+                let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 let buf = draw_item.instances.as_mut().unwrap();
                 if let Some(rect_pos) = sh.mapping.rect_pos {
                     buf[inst.instance_offset + rect_pos + 0] = rect.pos.x as f32;
@@ -400,9 +334,8 @@ impl Area {
                 }
             },
             Area::Rect(ra) => {
-                let draw_list = &mut cx.draw_lists[ra.draw_list_id];
-                let rect_area = &mut draw_list.rect_areas[ra.rect_id];
-                rect_area.rect = *rect
+                if ra.resolve(cx).is_none() { return; }
+                cx.draw_lists[ra.draw_list_id].rect_areas[ra.rect_id].rect = *rect;
             },
             _ => ()
         }
@@ -411,16 +344,7 @@ impl Area {
     pub fn get_read_ref<'a>(&self, cx: &'a Cx, id: LiveId, ty: ShaderTy) -> Option<DrawReadRef<'a >> {
         match self {
             Area::Instance(inst) => {
-                let draw_list = &cx.draw_lists[inst.draw_list_id];
-                let draw_item = &draw_list.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.draw_call().unwrap();
-                if draw_list.redraw_id != inst.redraw_id {
-                    error!("get_instance_read_ref called on invalid area pointer, use mark/sweep correctly!");
-                    return None;
-                }
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    return None;
-                }
+                let (_, draw_call, buf) = inst.resolve(cx)?;
                 let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 if let Some(input) = sh.mapping.user_uniforms.inputs.iter().find( | input | input.id == id) {
                     if input.ty != ty {
@@ -438,14 +362,11 @@ impl Area {
                     if input.ty != ty {
                         panic!("get_read_ref wrong instance type, expected {:?} got: {:?}!", input.ty, ty);
                     }
-                    if inst.instance_count == 0 {
-                        return None
-                    }
                     return Some(
                         DrawReadRef {
                             repeat: inst.instance_count,
                             stride: sh.mapping.instances.total_slots,
-                            buffer: &draw_item.instances.as_ref().unwrap()[(inst.instance_offset + input.offset)..],
+                            buffer: &buf[(inst.instance_offset + input.offset)..],
                         }
                     )
                 }
@@ -459,15 +380,10 @@ impl Area {
     pub fn get_write_ref<'a>(&self, cx: &'a mut Cx, id: LiveId, ty: ShaderTy, name: &str) -> Option<DrawWriteRef<'a >> {
         match self {
             Area::Instance(inst) => {
+                inst.resolve(cx)?;
                 let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                if draw_list.redraw_id != inst.redraw_id {
-                    return None;
-                }
                 let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
                 let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                if cx.draw_shaders.generation != draw_call.draw_shader.draw_shader_generation {
-                    return None;
-                }
                 let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 
                 if let Some(input) = sh.mapping.user_uniforms.inputs.iter().find( | input | input.id == id) {
@@ -493,9 +409,6 @@ impl Area {
                     
                     cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
                     draw_call.mark_instances_changed();
-                    if inst.instance_count == 0 {
-                        return None
-                    }
                     return Some(
                         DrawWriteRef {
                             repeat: inst.instance_count,

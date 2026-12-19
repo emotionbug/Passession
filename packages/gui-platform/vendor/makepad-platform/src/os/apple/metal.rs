@@ -47,7 +47,7 @@ use crate::{
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::{
-    damage::{force_full_redraw, DamageFrame, DamageRect},
+    damage::{force_full_redraw, DamageFrame, DamageRect, DamageRegion},
     os::apple::surface_present::{SurfaceCompletion, SurfacePresenter},
 };
 
@@ -74,14 +74,19 @@ impl Cx {
         draw_list_id: DrawListId,
         draw: &mut MetalDraw<'_>,
     ) {
-        // tad ugly otherwise the borrow checker locks 'self' and we can't recur
-        let draw_items_len = self.draw_lists[draw_list_id].draw_items.len();
-        //self.views[view_id].set_clipping_uniforms();
-        //self.draw_lists[draw_list_id].uniform_view_transform(&Mat4::identity());
+        let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some((frame, rect, ordinal)) = &mut draw.damage {
+            if frame.skip_list(draw_list_id, *rect, ordinal, &mut draw.zbias) { return; }
+        }
+        let draw_items_len = list.draw_items.len();
+        // Byte bindings belong to this encoder and list, not to the retained draw call.
+        let mut bound_shader = None;
         
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].kind.sub_list() {
                 self.render_view(pass_id, sub_list_id, draw);
+                bound_shader = None;
             }
             else {
                 let draw_list = &mut self.draw_lists[draw_list_id];
@@ -174,38 +179,25 @@ impl Cx {
                 }
                 else {crate::error!("Drawing error: instance_buffer None")}
                 
-                let pass_uniforms = self.passes[pass_id].pass_uniforms.as_slice();
-                let draw_list_uniforms = draw_list.draw_list_uniforms.as_slice();
-                let draw_call_uniforms = draw_call.draw_call_uniforms.as_slice();
-                
-                unsafe {
-                    
-                    let () = msg_send![encoder, setVertexBytes: sh.mapping.live_uniforms_buf.as_ptr() as *const std::ffi::c_void length: (sh.mapping.live_uniforms_buf.len() * 4) as u64 atIndex: 2u64];
-                    
-                    let () = msg_send![encoder, setFragmentBytes: sh.mapping.live_uniforms_buf.as_ptr() as *const std::ffi::c_void length: (sh.mapping.live_uniforms_buf.len() * 4) as u64 atIndex: 2u64];
-                    
-                    if let Some(id) = shp.draw_call_uniform_buffer_id {
-                        let () = msg_send![encoder, setVertexBytes: draw_call_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_call_uniforms.len() * 4) as u64 atIndex: id];
-                        let () = msg_send![encoder, setFragmentBytes: draw_call_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_call_uniforms.len() * 4) as u64 atIndex: id];
-                    }
+                let shader_id = draw_call.draw_shader.draw_shader_id;
+                if bound_shader != Some(shader_id) {
+                    // Distinct mappings can share a pipeline, but not their live values.
+                    bound_shader = Some(shader_id);
+                    shp.bind_bytes(encoder, 2, &sh.mapping.live_uniforms_buf);
+                    shp.bind_bytes(encoder, 3, &sh.mapping.const_table.table);
                     if let Some(id) = shp.pass_uniform_buffer_id {
-                        let () = msg_send![encoder, setVertexBytes: pass_uniforms.as_ptr() as *const std::ffi::c_void length: (pass_uniforms.len() * 4) as u64 atIndex: id];
-                        let () = msg_send![encoder, setFragmentBytes: pass_uniforms.as_ptr() as *const std::ffi::c_void length: (pass_uniforms.len() * 4) as u64 atIndex: id];
+                        shp.bind_bytes(encoder, id, self.passes[pass_id].pass_uniforms.as_slice());
                     }
                     if let Some(id) = shp.draw_list_uniform_buffer_id {
-                        let () = msg_send![encoder, setVertexBytes: draw_list_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_list_uniforms.len() * 4) as u64 atIndex: id];
-                        let () = msg_send![encoder, setFragmentBytes: draw_list_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_list_uniforms.len() * 4) as u64 atIndex: id];
+                        shp.bind_bytes(encoder, id, draw_list.draw_list_uniforms.as_slice());
                     }
-                    if let Some(id) = shp.user_uniform_buffer_id {
-                        let () = msg_send![encoder, setVertexBytes: draw_call.user_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_call.user_uniforms.len() * 4) as u64 atIndex: id];
-                        let () = msg_send![encoder, setFragmentBytes: draw_call.user_uniforms.as_ptr() as *const std::ffi::c_void length: (draw_call.user_uniforms.len() * 4) as u64 atIndex: id];
-                    }
-                    
-                    let ct = &sh.mapping.const_table.table;
-                    if ct.len()>0 {
-                        let () = msg_send![encoder, setVertexBytes: ct.as_ptr() as *const std::ffi::c_void length: (ct.len() * 4) as u64 atIndex: 3u64];
-                        let () = msg_send![encoder, setFragmentBytes: ct.as_ptr() as *const std::ffi::c_void length: (ct.len() * 4) as u64 atIndex: 3u64];
-                    }
+                }
+                if let Some(id) = shp.draw_call_uniform_buffer_id {
+                    shp.bind_bytes(encoder, id, draw_call.draw_call_uniforms.as_slice());
+                }
+                if let Some(id) = shp.user_uniform_buffer_id {
+                    let slots = shp.uniforms.user_slots(id, sh.mapping.user_uniforms.total_slots);
+                    shp.bind_bytes(encoder, id, &draw_call.user_uniforms[..slots]);
                 }
                 // lets set our textures
                 for i in 0..sh.mapping.textures.len() {
@@ -252,9 +244,11 @@ impl Cx {
                     }
                     
                 }
-                self.os.draw_calls_done += 1;
                 if let Some(inner) = geometry.os.index_buffer.get().cpu_read().inner.as_ref() {
-                    
+                    self.os.draw_calls_done += 1;
+                    if let Some(trace) = &self.frame_trace {
+                        trace.draw_call(instances as usize);
+                    }
                     let () = unsafe {msg_send![
                         encoder,
                         drawIndexedPrimitives: MTLPrimitiveType::Triangle
@@ -523,7 +517,7 @@ impl Cx {
         pass.set_dpi_factor(dpi);
         let full = sync || force_full_redraw() || !presenter.partial_available() || init_depth;
         let logical = if full {
-            DamageRect::full(size)
+            DamageRegion::full(size)
         } else {
             presenter.scene_mut().collect(self, pass_id, root, size, [
                 color.x.to_bits(), color.y.to_bits(), color.z.to_bits(), color.w.to_bits(), depth.to_bits(),
@@ -560,17 +554,24 @@ impl Cx {
         // Color is retained per surface. Depth belongs to the window pass and is
         // current outside repair; inside it replay must start from clear depth,
         // not from this pass's previous writes (which could reject moved/removed geometry).
-        if let Some((_, rect, clear)) = paint.repair {
-            clear.encode(encoder, rect, size[1], color, depth);
-        }
-        let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
         self.os.draw_calls_done = 0;
         let mut draw = MetalDraw {
             encoder, metal_cx, zbias: 0.0, zbias_step: self.passes[pass_id].zbias_step,
             gpu_read_guards: &mut paint.guards,
-            damage: paint.repair.map(|(frame, rect, _)| (frame, rect, 0)),
+            damage: None,
         };
-        self.render_view(pass_id, root, &mut draw);
+        if let Some((frame, repair, clear)) = paint.repair {
+            for &rect in repair.rects() {
+                clear.encode(encoder, rect, size[1], color, depth);
+                let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
+                draw.damage = Some((frame, rect, 0));
+                draw.zbias = 0.0;
+                self.render_view(pass_id, root, &mut draw);
+            }
+        } else {
+            let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
+            self.render_view(pass_id, root, &mut draw);
+        }
         let () = unsafe { msg_send![encoder, endEncoding] };
         if let Some(oracle) = paint.oracle {
             // Replay exactly this scene, with the same uniforms and offscreen results,
@@ -909,6 +910,70 @@ impl MetalCx {
 
 /**************************************************************************************************/
 
+// The generated MSL declares every block in both entry points. Only the compiled
+// pipeline knows which stages actually read them and the ABI size of the user struct.
+#[derive(Default)]
+struct MetalUniforms {
+    vertex: u32,
+    fragment: u32,
+    user_bytes: usize,
+}
+
+impl MetalUniforms {
+    fn reflect(reflection: ObjcId, user_index: Option<u64>) -> Self {
+        let mut user_bytes = 0;
+        let vertex = Self::stage(unsafe { msg_send![reflection, vertexArguments] }, user_index, &mut user_bytes);
+        let fragment = Self::stage(unsafe { msg_send![reflection, fragmentArguments] }, user_index, &mut user_bytes);
+        Self { vertex, fragment, user_bytes }
+    }
+
+    fn stage(arguments: ObjcId, user_index: Option<u64>, user_bytes: &mut usize) -> u32 {
+        let mut buffers = 0;
+        let count: u64 = unsafe { msg_send![arguments, count] };
+        for i in 0..count {
+            let argument: ObjcId = unsafe { msg_send![arguments, objectAtIndex: i] };
+            let kind: u64 = unsafe { msg_send![argument, type] };
+            if kind != 0 { continue; } // MTLArgumentTypeBuffer
+            let active: BOOL = unsafe { msg_send![argument, isActive] };
+            if active == NO { continue; }
+            let index: u64 = unsafe { msg_send![argument, index] };
+            buffers |= 1 << index;
+            if Some(index) == user_index {
+                let bytes: u64 = unsafe { msg_send![argument, bufferDataSize] };
+                *user_bytes = (*user_bytes).max(bytes as usize);
+            }
+        }
+        buffers
+    }
+
+    fn user_slots(&self, index: u64, mapped_slots: usize) -> usize {
+        if (self.vertex | self.fragment) & (1 << index) == 0 {
+            return 0;
+        }
+        mapped_slots.max(self.user_bytes.div_ceil(16) * 4)
+    }
+}
+
+#[cfg(test)]
+mod native_uniform_tests {
+    use super::*;
+
+    #[test]
+    fn user_block_uses_mapped_layout_and_reflected_stage_padding() {
+        let mut uniforms = MetalUniforms {
+            vertex: 1 << 4,
+            fragment: 1 << 6,
+            user_bytes: 36,
+        };
+        assert_eq!(uniforms.user_slots(6, 8), 12);
+        assert_eq!(uniforms.user_slots(6, 16), 16);
+        uniforms.fragment = 0;
+        assert_eq!(uniforms.user_slots(6, 16), 0);
+        uniforms.vertex |= 1 << 6;
+        assert_eq!(uniforms.user_slots(6, 8), 12);
+    }
+}
+
 pub struct CxOsDrawShader {
     _library: RcObjcId,
     render_pipeline_state: RcObjcId,
@@ -916,10 +981,25 @@ pub struct CxOsDrawShader {
     pass_uniform_buffer_id: Option<u64>,
     draw_list_uniform_buffer_id: Option<u64>,
     user_uniform_buffer_id: Option<u64>,
+    uniforms: MetalUniforms,
     mtlsl: String,
 }
 
 impl CxOsDrawShader {
+    fn bind_bytes(&self, encoder: ObjcId, index: u64, data: &[f32]) {
+        if data.is_empty() { return; }
+        let bytes = data.as_ptr() as *const std::ffi::c_void;
+        let length = std::mem::size_of_val(data) as u64;
+        unsafe {
+            if self.uniforms.vertex & (1 << index) != 0 {
+                let () = msg_send![encoder, setVertexBytes: bytes length: length atIndex: index];
+            }
+            if self.uniforms.fragment & (1 << index) != 0 {
+                let () = msg_send![encoder, setFragmentBytes: bytes length: length atIndex: index];
+            }
+        }
+    }
+
     pub (crate) fn new(
         metal_cx: &MetalCx,
         shader: MetalGeneratedShader,
@@ -964,6 +1044,9 @@ impl CxOsDrawShader {
             msg_send![library.as_id(), newFunctionWithName: str_to_nsstring("fragment_main")]
         }).unwrap());
         
+        let mut reflection: ObjcId = nil;
+        // MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo
+        let reflection_options = 1u64 | 2u64;
         let render_pipeline_state = RcObjcId::from_owned(NonNull::new(unsafe {
             let _: () = msg_send![descriptor.as_id(), setVertexFunction: vertex_function];
             let _: () = msg_send![descriptor.as_id(), setFragmentFunction: fragment_function];
@@ -985,6 +1068,8 @@ impl CxOsDrawShader {
             msg_send![
                 metal_cx.device,
                 newRenderPipelineStateWithDescriptor: descriptor
+                options: reflection_options
+                reflection: &mut reflection
                 error: &mut error
             ]
         }).unwrap());
@@ -1009,6 +1094,7 @@ impl CxOsDrawShader {
         return Some(Self {
             _library: library,
             render_pipeline_state,
+            uniforms: MetalUniforms::reflect(reflection, user_uniform_buffer_id),
             draw_call_uniform_buffer_id,
             pass_uniform_buffer_id,
             draw_list_uniform_buffer_id,

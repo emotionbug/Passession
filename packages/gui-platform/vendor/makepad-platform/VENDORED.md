@@ -16,7 +16,7 @@ and excludes this directory from the workspace members.
 
 On Linux `libc_sys::read` returns the pointer-sized signed `ssize_t`. Audio
 and the macOS marked-text range use primitive limit constants. Browser builds
-omit native stdin and texture upload helpers, and the Wasm message view
+omit native stdin helpers, and the Wasm message view
 borrows its source explicitly.
 
 ## macOS native tools
@@ -871,6 +871,16 @@ dirty region. Both point to the first dirty pixel with the original source
 row pitch. Frame tracing reports submitted upload count and texel bytes on
 these three backends.
 
+WebGL initializes a texture once, then updates dirty rectangles with
+`texSubImage2D`. Strided uploads use WebGL 2 row lengths or reusable packed
+rows on WebGL 1. Upload and release messages share the renderer's slot IDs.
+Released draw lists and inactive batch slots relinquish texture references;
+the renderer reclaims unused vector textures with a current context.
+
+GL bindings are reused within a traversal, including nested lists. D3D11 and
+Metal use the mapped user uniform range rather than the entire backing array.
+Batch lookup preserves paint order and compares actual bindings before reuse.
+
 ## Retained window damage
 
 `damage.rs` compares the ordered render tree with the last successful present,
@@ -881,6 +891,14 @@ vertex paths opt in by source, and unsupported transforms, changed unknown
 lists, time-varying or external pixels, and unclassified repaint requests fall
 back to rendering the full window. An unchanged draw with unknown bounds is
 replayed inside the repair scissor.
+
+The history retains up to two disjoint rectangles per presentation. A second
+scissor requires a saving of at least 128×128 pixels and a quarter of the
+bounding area. Repairs include intervening presentations, and each replay
+skips disjoint retained lists without changing subsequent depth bias. Adding
+glyphs to unused space in a live atlas page schedules texture upload without
+invalidating unrelated text. Replacing a page or overwriting pixels still
+invalidates users.
 
 X11 and Android keep a bounded EGLSurface-owned damage history. The acquired
 buffer's age selects the repair region, which limits the color/depth clear
@@ -903,11 +921,8 @@ Windows uses flip-sequential `Present1` dirty rectangles with D3D11.1
 `ClearView` and a scissor. DXGI reconciles old backbuffer contents outside
 the rect; no additional window-sized copy is submitted. Without `ClearView`
 support (or if flip-sequential creation fails), the regular flip-discard
-path is retained. Metal still renders directly to a fresh drawable: a
-persistent BGRA8 target would allocate another 3.06 MB at 850×900 and a
-full drawable copy would read and write 6.12 MB per frame (367 MB/s at
-60 Hz), even if the only change is a small indicator. There is no Metal
-runtime measurement supporting that cost.
+path is retained. The retained Metal presenter described above applies the
+same repair regions to each acquired IOSurface.
 
 See the development guide for the Linux same-frame pixel oracle.
 

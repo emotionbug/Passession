@@ -32,6 +32,14 @@ impl Substr {
         &self.parent
     }
 
+    /// Shape clusters are relative to the slice. Detach disproportionate
+    /// backing storage only on admission, never for a lookup or a layout row.
+    pub(super) fn compact_for_shaping(&mut self) {
+        if self.parent.len() > 1024 && self.parent.len() / 2 > self.len() {
+            *self = self.as_str().into();
+        }
+    }
+
     pub fn start_in_parent(&self) -> usize {
         self.start
     }

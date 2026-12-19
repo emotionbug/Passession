@@ -225,22 +225,22 @@ impl Into<WColor> for Vec4{
     fn into(self)->WColor{WColor{r:self.x, g:self.y, b:self.z,a:self.w}}
 }
 
-#[allow(non_camel_case_types)]
 #[derive(FromWasm)]
-pub struct FromWasmAllocTextureImage2D_BGRAu8_32 {
+pub struct FromWasmUploadTextureImage2D {
     pub texture_id: usize,
+    pub allocate: bool,
+    pub x: usize,
+    pub y: usize,
     pub width: usize,
     pub height: usize,
-    pub data: WasmPtrU32
+    pub bytes_per_pixel: usize,
+    pub row_stride: usize,
+    pub data: WasmPtrU8
 }
 
-#[allow(non_camel_case_types)]
 #[derive(FromWasm)]
-pub struct FromWasmAllocTextureImage2D_Ru8 {
-    pub texture_id: usize,
-    pub width: usize,
-    pub height: usize,
-    pub data: WasmPtrU8
+pub struct FromWasmReleaseTexture {
+    pub texture_id: usize
 }
 
 #[derive(FromWasm, Default)]
@@ -259,7 +259,6 @@ pub struct WDepthTarget {
 
 #[derive(FromWasm)]
 pub struct FromWasmBeginRenderTexture {
-    pub pass_id: usize,
     pub width: usize,
     pub height: usize,
     pub color_targets: [WColorTarget;1],

@@ -11,7 +11,6 @@ export class WasmWebGL extends WasmWebBrowser {
         this.index_buffers = [];
         this.vaos = [];
         this.textures = [];
-        this.framebuffers = [];
         this.xr = undefined;
         this.init_webgl_context();
         
@@ -240,18 +239,32 @@ export class WasmWebGL extends WasmWebBrowser {
             });
         }
         
+        // The linker can trim even a tightly packed GLSL table to its active prefix.
+        const fields = {
+            pass_table: "pass_uniforms",
+            draw_list_table: "draw_list_uniforms",
+            draw_call_table: "draw_call_uniforms",
+            user_table: "user_uniforms",
+            live_table: "live_uniforms",
+            const_table: "const_table"
+        };
+        const uniforms = [];
+        const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+        for (let i = 0; i < count; i++) {
+            const info = gl.getActiveUniform(program, i);
+            const field = fields[info.name.replace(/\[0\]$/, "")];
+            if (field) {
+                uniforms.push({field, size: info.size, loc: gl.getUniformLocation(program, info.name)});
+            }
+        }
+
         // fetch all attribs and uniforms
         this.draw_shaders[args.shader_id] = {
             vertex: args.vertex,
             pixel: args.pixel,
             geom_attribs: get_attrib_locations(gl, program, "packed_geometry_", args.geometry_slots),
             inst_attribs: get_attrib_locations(gl, program, "packed_instance_", args.instance_slots),
-            pass_uniform: gl.getUniformLocation(program, "pass_table"),
-            draw_list_uniform: gl.getUniformLocation(program, "draw_list_table"),
-            draw_call_uniform: gl.getUniformLocation(program, "draw_call_table"),
-            user_uniform: gl.getUniformLocation(program, "user_table"),
-            live_uniform: gl.getUniformLocation(program, "live_table"),
-            const_uniform: gl.getUniformLocation(program, "const_table"),
+            uniforms,
             texture_locs: texture_locs,
             geometry_slots: args.geometry_slots,
             instance_slots: args.instance_slots,
@@ -298,7 +311,7 @@ export class WasmWebGL extends WasmWebBrowser {
         let gl = this.gl;
         let old_vao = this.vaos[args.vao_id];
         if (old_vao) {
-            this.OES_vertex_array_object.deleteVertexArrayOES(old_vao.gl);
+            this.OES_vertex_array_object.deleteVertexArrayOES(old_vao.gl_vao);
         }
         let gl_vao = this.OES_vertex_array_object.createVertexArrayOES();
         let vao = this.vaos[args.vao_id] = {
@@ -353,14 +366,23 @@ export class WasmWebGL extends WasmWebBrowser {
         
         let index_buffer = this.index_buffers[vao.geom_ib_id];
         let instance_buffer = this.array_buffers[vao.inst_vb_id];
-        // if vr_presenting
-        // TODO CACHE buffers
-        gl.uniform1fv(shader.draw_list_uniform, new Float32Array(this.memory.buffer, args.draw_list_uniforms.ptr, args.draw_list_uniforms.len));
-        gl.uniform1fv(shader.draw_call_uniform, new Float32Array(this.memory.buffer, args.draw_call_uniforms.ptr, args.draw_call_uniforms.len));
-        
-        if (args.user_uniforms.ptr != 0) gl.uniform1fv(shader.user_uniform, new Float32Array(this.memory.buffer, args.user_uniforms.ptr, args.user_uniforms.len));
-        if (args.live_uniforms.ptr != 0) gl.uniform1fv(shader.live_uniform, new Float32Array(this.memory.buffer, args.live_uniforms.ptr, args.live_uniforms.len));
-        if (args.const_table.ptr != 0) gl.uniform1fv(shader.const_uniform, new Float32Array(this.memory.buffer, args.const_table.ptr, args.const_table.len));
+        const xr = this.xr;
+        const stereo = xr !== undefined && xr.in_xr_pass;
+        let pass_uniforms, pass_location;
+        for (let i = 0; i < shader.uniforms.length; i++) {
+            const uniform = shader.uniforms[i];
+            const src = args[uniform.field];
+            const len = Math.min(uniform.size, src.len);
+            if (!len) continue;
+            if (stereo && uniform.field === "pass_uniforms") {
+                pass_uniforms = new Float32Array(this.memory.buffer, src.ptr, len);
+                pass_location = uniform.loc;
+            } else if (this.webgl2) {
+                gl.uniform1fv(uniform.loc, this.f32, src.ptr >>> 2, len);
+            } else {
+                gl.uniform1fv(uniform.loc, new Float32Array(this.memory.buffer, src.ptr, len));
+            }
+        }
 
         let indices = index_buffer.length;
         let instances = instance_buffer.length / shader.instance_slots;
@@ -369,132 +391,129 @@ export class WasmWebGL extends WasmWebBrowser {
         
         for (let i = 0; i < texture_slots; i ++) {
             let tex_loc = shader.texture_locs[i];
-            let texture_id = args.textures[i]
-            if (texture_id !== undefined) {
-                let tex_obj = this.textures[texture_id];
-                gl.activeTexture(gl.TEXTURE0 + i);
-                gl.bindTexture(gl.TEXTURE_2D, tex_obj);
-                gl.uniform1i(tex_loc.loc, i);
+            if (tex_loc.loc === null) continue;
+            gl.activeTexture(gl.TEXTURE0 + i);
+            gl.bindTexture(gl.TEXTURE_2D, this.textures[args.textures[i]] || null);
+            gl.uniform1i(tex_loc.loc, i);
+        }
+        
+        for (let i = 0; i < (stereo ? 2 : 1); i++) {
+            if (stereo) {
+                const eye = i === 0 ? xr.left_eye : xr.right_eye;
+                const vp = eye.viewport;
+                gl.viewport(vp.x, vp.y, vp.width, vp.height);
+                if (pass_uniforms) {
+                    for (let j = 0; j < 16; j++) {
+                        pass_uniforms[j] = eye.projection_matrix[j];
+                        pass_uniforms[j + 16] = eye.transform_matrix[j];
+                        pass_uniforms[j + 32] = eye.invtransform_matrix[j];
+                    }
+                    gl.uniform1fv(pass_location, pass_uniforms);
+                }
             }
+            this.ANGLE_instanced_arrays.drawElementsInstancedANGLE(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0, instances);
         }
-        
-        let xr = this.xr;
-        if (xr !== undefined && xr.in_xr_pass) {
-            let pass_uniforms = new Float32Array(this.memory.buffer, args.pass_uniforms.ptr, args.pass_uniforms.len);
 
-            let left = xr.left_eye;
-            let lvp = left.viewport;
-            gl.viewport(lvp.x, lvp.y, lvp.width, lvp.height);
-            let mlp = left.projection_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i] = mlp[i];
-            let mlt = left.transform_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i + 16] = mlt[i];
-            let mli = left.invtransform_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i + 32] = mli[i];
-            gl.uniform1fv(shader.pass_uniform, pass_uniforms);
-            this.ANGLE_instanced_arrays.drawElementsInstancedANGLE(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0, instances);
-            
-            let right = xr.right_eye;
-            let rvp = right.viewport;
-            gl.viewport(rvp.x, rvp.y, rvp.width, rvp.height);
-            let mrp = right.projection_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i] = mrp[i];
-            let mrt = right.transform_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i + 16] = mrt[i];
-            let mri = right.invtransform_matrix;
-            for(let i = 0; i < 16; i++) pass_uniforms[i + 32] = mri[i];
-            gl.uniform1fv(shader.pass_uniform, pass_uniforms);
-            this.ANGLE_instanced_arrays.drawElementsInstancedANGLE(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0, instances);
-        }
-        else {
-            gl.uniform1fv(shader.pass_uniform, new Float32Array(this.memory.buffer, args.pass_uniforms.ptr, args.pass_uniforms.len));
-            this.ANGLE_instanced_arrays.drawElementsInstancedANGLE(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0, instances);
-        }
-        
         this.OES_vertex_array_object.bindVertexArrayOES(null);
     }
     
     
-    FromWasmAllocTextureImage2D_BGRAu8_32(args) {
-        var gl = this.gl;
-        var gl_tex = this.textures[args.texture_id] || gl.createTexture()
-        
-        gl.bindTexture(gl.TEXTURE_2D, gl_tex)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        //gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-        let data_array = new Uint8Array(this.memory.buffer, args.data.ptr, args.width * args.height * 4);
-        //agdconsole.log(args.width, args.height);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, args.width, args.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, data_array);
-        this.textures[args.texture_id] = gl_tex;
+    bind_texture(texture_id) {
+        const gl = this.gl;
+        let texture = this.textures[texture_id];
+        if (texture) {
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            return texture;
+        }
+        texture = this.textures[texture_id] = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return texture;
     }
-    
-    FromWasmAllocTextureImage2D_Ru8(args) {
-        var gl = this.gl;
-        var gl_tex = this.textures[args.texture_id] || gl.createTexture()
-        
-        gl.bindTexture(gl.TEXTURE_2D, gl_tex)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        //gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-        let data_array = new Uint8Array(this.memory.buffer, args.data.ptr, args.width * args.height);
-        //agdconsole.log(args.width, args.height);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, args.width, args.height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data_array);
-        this.textures[args.texture_id] = gl_tex;
+
+    FromWasmUploadTextureImage2D(args) {
+        const gl = this.gl;
+        const texture = this.bind_texture(args.texture_id);
+        if (texture._framebuffer) {
+            gl.deleteFramebuffer(texture._framebuffer);
+            texture._framebuffer = undefined;
+        }
+        const {x, y, width, height, bytes_per_pixel, row_stride} = args;
+        // sample2d swizzles BGRA in the shader; LUMINANCE replicates into RGB.
+        const format = bytes_per_pixel === 1 ? gl.LUMINANCE : gl.RGBA;
+        const row_bytes = width * bytes_per_pixel;
+        const default_stride = Math.ceil(row_bytes / 4) * 4;
+        const padded = height > 1 && row_stride !== row_bytes && row_stride !== default_stride;
+        const use_row_length = padded && this.webgl2;
+        const unaligned = height > 1 && (padded && !use_row_length ? row_bytes : row_stride) % 4 !== 0;
+        let data = new Uint8Array(this.memory.buffer, args.data.ptr, args.data.len);
+        if (padded && !use_row_length) {
+            // WebGL 1 has no UNPACK_ROW_LENGTH. Pack only the dirty rows, once per upload.
+            const size = row_bytes * height;
+            if (!this.upload_scratch || this.upload_scratch.length < size) {
+                this.upload_scratch = new Uint8Array(size);
+            }
+            for (let row = 0; row < height; row++) {
+                const start = row * row_stride;
+                this.upload_scratch.set(data.subarray(start, start + row_bytes), row * row_bytes);
+            }
+            data = this.upload_scratch.subarray(0, size);
+        }
+        if (unaligned) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        if (use_row_length) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, row_stride / bytes_per_pixel);
+        if (args.allocate) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, gl.UNSIGNED_BYTE, data);
+        } else {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, format, gl.UNSIGNED_BYTE, data);
+        }
+        if (use_row_length) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        if (unaligned) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    }
+
+    FromWasmReleaseTexture(args) {
+        const texture = this.textures[args.texture_id];
+        if (!texture) return;
+        if (texture._framebuffer) this.gl.deleteFramebuffer(texture._framebuffer);
+        this.gl.deleteTexture(texture);
+        this.textures[args.texture_id] = undefined;
     }
 
     FromWasmBeginRenderTexture(args) {
-        if(this.xr !== undefined){
+        if (this.xr !== undefined) {
             this.xr.in_xr_pass = false;
         }
 
-        let gl = this.gl
-        var gl_framebuffer = this.framebuffers[args.pass_id] || (this.framebuffers[args.pass_id] = gl.createFramebuffer());
-        gl.bindFramebuffer(gl.FRAMEBUFFER, gl_framebuffer);
-        
-        let clear_flags = 0;
-        let clear_depth = 0.0;
-        let clear_color;
-        
-        for (let i = 0; i < args.color_targets.length; i ++) {
-            let tgt = args.color_targets[i];
-            
-            var gl_tex = this.textures[tgt.texture_id] || (this.textures[tgt.texture_id] = gl.createTexture());
-            // resize or create texture
-            clear_color = tgt.clear_color;
-            if (gl_tex._width != args.width || gl_tex._height != args.height) {
-                gl.bindTexture(gl.TEXTURE_2D, gl_tex)
-                
-                clear_flags |= gl.COLOR_BUFFER_BIT;
-                
-                gl_tex._width = args.width
-                gl_tex._height = args.height
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl_tex._width, gl_tex._height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-            }
-            else if (!tgt.init_only) {
-                clear_flags |= gl.COLOR_BUFFER_BIT;
-            }
-            
-            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl_tex, 0)
+        const gl = this.gl;
+        // Each WebGL pass has one color attachment. Keep the FBO with its texture
+        // so an unbound framebuffer cannot retain the pixels after deleteTexture.
+        const target = args.color_targets[0];
+        let texture = this.textures[target.texture_id];
+        const allocate = !texture || !texture._framebuffer
+            || texture._width !== args.width || texture._height !== args.height;
+        if (allocate) {
+            texture = this.bind_texture(target.texture_id);
+            texture._width = args.width;
+            texture._height = args.height;
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, args.width, args.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         }
-        // TODO implement depth target
+        if (!texture._framebuffer) {
+            texture._framebuffer = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, texture._framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        } else {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, texture._framebuffer);
+        }
         gl.viewport(0, 0, args.width, args.height);
-        
-        if (clear_flags !== 0) {
-            gl.clearColor(clear_color.r, clear_color.g, clear_color.b, clear_color.a);
-            gl.clearDepth(clear_depth);
-            gl.clear(clear_flags);
+        if (allocate || !target.init_only) {
+            const color = target.clear_color;
+            gl.clearColor(color.r, color.g, color.b, color.a);
+            gl.clear(gl.COLOR_BUFFER_BIT);
         }
     }
-    
+
     FromWasmBeginRenderCanvas(args) {
         let gl = this.gl
         let xr = this.xr;
@@ -549,7 +568,9 @@ export class WasmWebGL extends WasmWebBrowser {
             //xrCompatible: true
         }
         
-        var gl = this.gl = canvas.getContext('webgl', options)
+        const webgl2 = canvas.getContext('webgl2', options);
+        this.webgl2 = !!webgl2;
+        var gl = this.gl = webgl2 || canvas.getContext('webgl', options)
             || canvas.getContext('webgl-experimental', options)
             || canvas.getContext('experimental-webgl', options)
         
@@ -561,10 +582,22 @@ export class WasmWebGL extends WasmWebBrowser {
             return
         }
         
-        this.OES_standard_derivatives = gl.getExtension('OES_standard_derivatives')
-        this.OES_vertex_array_object = gl.getExtension('OES_vertex_array_object')
-        this.OES_element_index_uint = gl.getExtension("OES_element_index_uint")
-        this.ANGLE_instanced_arrays = gl.getExtension('ANGLE_instanced_arrays')
+        if (webgl2) {
+            this.OES_vertex_array_object = {
+                createVertexArrayOES: gl.createVertexArray.bind(gl),
+                bindVertexArrayOES: gl.bindVertexArray.bind(gl),
+                deleteVertexArrayOES: gl.deleteVertexArray.bind(gl)
+            };
+            this.ANGLE_instanced_arrays = {
+                vertexAttribDivisorANGLE: gl.vertexAttribDivisor.bind(gl),
+                drawElementsInstancedANGLE: gl.drawElementsInstanced.bind(gl)
+            };
+        } else {
+            this.OES_standard_derivatives = gl.getExtension('OES_standard_derivatives')
+            this.OES_vertex_array_object = gl.getExtension('OES_vertex_array_object')
+            this.OES_element_index_uint = gl.getExtension("OES_element_index_uint")
+            this.ANGLE_instanced_arrays = gl.getExtension('ANGLE_instanced_arrays')
+        }
         
         // check uniform count
         var max_vertex_uniforms = gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS);

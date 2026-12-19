@@ -4,7 +4,7 @@ use {
         geom::{Point, Rect, Size},
         glyph_outline,
         glyph_outline::GlyphOutline,
-        glyph_raster_image::GlyphRasterImage,
+        glyph_raster_image::{GlyphRasterImage, RasterMetrics, COLOR_PADDING},
         intern::Intern,
         rasterizer::{RasterizedGlyph, Rasterizer},
     },
@@ -40,7 +40,10 @@ pub struct Font {
     ascender_fudge_in_ems: f32,
     descender_fudge_in_ems: f32,
     cached_glyph_outline_bounds_in_ems: RefCell<HashMap<GlyphId, Option<Rect<f32>>>>,
+    outline_paint_bounds: (Point<f32>, Point<f32>),
+    bitmap_strikes: Vec<u16>,
     cached_paint_bounds_in_ems: RefCell<HashMap<GlyphId, Rect<f32>>>,
+    cached_raster_metrics: RefCell<HashMap<(GlyphId, u16), Option<RasterMetrics>>>,
 }
 
 impl Font {
@@ -53,12 +56,25 @@ impl Font {
     ) -> Self {
         Self {
             id,
+            outline_paint_bounds: {
+                // The 64 dpx/em tier has the larger padding and pixel-rounding fringe.
+                let fringe = (rasterizer.borrow().sdfer().settings().padding as f32 + 1.0) / 64.0;
+                let face = face.as_ttf_parser_face();
+                let units = face.units_per_em() as f32;
+                let bbox = face.global_bounding_box();
+                (
+                    Point::new(bbox.x_min as f32 / units - fringe, -bbox.y_max as f32 / units - fringe),
+                    Point::new(bbox.x_max as f32 / units + fringe, -bbox.y_min as f32 / units + fringe),
+                )
+            },
+            bitmap_strikes: bitmap_strikes(face.as_ttf_parser_face()),
             rasterizer,
             face,
             ascender_fudge_in_ems,
             descender_fudge_in_ems,
             cached_glyph_outline_bounds_in_ems: RefCell::new(HashMap::new()),
             cached_paint_bounds_in_ems: RefCell::new(HashMap::new()),
+            cached_raster_metrics: RefCell::new(HashMap::new()),
         }
     }
 
@@ -94,19 +110,16 @@ impl Font {
     /// Conservative bounds for every raster size used by Rasterizer. Cached per
     /// glyph; background layout transfers the resulting rectangle, not this cache.
     pub(super) fn paint_bounds_in_ems(&self, glyph_id: GlyphId) -> Rect<f32> {
+        let (min, max) = self.outline_paint_bounds;
+        if self.bitmap_strikes.is_empty() {
+            return Rect::new(min, max - min);
+        }
         if let Some(bounds) = self.cached_paint_bounds_in_ems.borrow().get(&glyph_id) {
             return *bounds;
         }
         let face = self.ttf_parser_face();
-        let bbox = face.global_bounding_box();
-        // Outline rasterization selects 64 or 128 dpx/em. Include padding and
-        // the ceil-to-pixel extent, using the larger (64 dpx/em) fringe.
-        let fringe = (self.rasterizer.borrow().sdfer().settings().padding as f32 + 1.0) / 64.0;
-        let units = self.units_per_em();
-        let mut left = bbox.x_min as f32 / units - fringe;
-        let mut right = bbox.x_max as f32 / units + fringe;
-        let mut top = -bbox.y_max as f32 / units - fringe;
-        let mut bottom = -bbox.y_min as f32 / units + fringe;
+        let (mut left, mut top) = (min.x, min.y);
+        let (mut right, mut bottom) = (max.x, max.y);
         let mut include = |image: ttf_parser::RasterGlyphImage<'_>| {
             if image.pixels_per_em == 0 {
                 left = f32::NEG_INFINITY;
@@ -116,11 +129,18 @@ impl Font {
                 return;
             }
             let em = image.pixels_per_em as f32;
-            // Color rasterizer uses two pixels of atlas padding.
-            left = left.min((image.x as f32 - 2.0) / em);
-            right = right.max((image.x as f32 + image.width as f32 + 2.0) / em);
-            top = top.min((-image.y as f32 - image.height as f32 - 2.0) / em);
-            bottom = bottom.max((-image.y as f32 + 2.0) / em);
+            let pad = COLOR_PADDING as f32;
+            let mut width = image.width as f32;
+            let mut height = image.height as f32;
+            if let Some(png) = GlyphRasterImage::from_raster_glyph_image(image) {
+                let size = png.size_in_dpxs();
+                width = width.max(size.width);
+                height = height.max(size.height);
+            }
+            left = left.min((image.x as f32 - pad) / em);
+            right = right.max((image.x as f32 + width + pad) / em);
+            top = top.min((-image.y as f32 - height - pad) / em);
+            bottom = bottom.max((-image.y as f32 + pad) / em);
         };
         let id = ttf_parser::GlyphId(glyph_id);
         if let Some(table) = face.tables().sbix {
@@ -129,9 +149,7 @@ impl Font {
             }
         }
         if face.tables().cbdt.is_some() || face.tables().ebdt.is_some() || face.tables().bdat.is_some() {
-            // These tables encode ppem as u8. Enumerating the finite selection
-            // domain includes intermediate strikes, not just the two endpoints.
-            for ppem in 0..=255 {
+            for &ppem in &self.bitmap_strikes {
                 if let Some(image) = face.glyph_raster_image(id, ppem) { include(image); }
             }
         }
@@ -162,16 +180,10 @@ impl Font {
         {
             return *bounds_in_ems;
         }
-        if let Some(outline) = self.glyph_outline(glyph_id) {
-            let bounds_in_ems = outline.bounds_in_ems();
-            *out_outline = Some(outline);
-            self.cached_glyph_outline_bounds_in_ems
-                .borrow_mut()
-                .insert(glyph_id, Some(bounds_in_ems));
-            Some(bounds_in_ems)
-        } else {
-            None
-        }
+        *out_outline = self.glyph_outline(glyph_id);
+        let bounds = out_outline.as_ref().map(GlyphOutline::bounds_in_ems);
+        self.cached_glyph_outline_bounds_in_ems.borrow_mut().insert(glyph_id, bounds);
+        bounds
     }
 
     pub fn glyph_raster_image(
@@ -185,11 +197,70 @@ impl Font {
         GlyphRasterImage::from_raster_glyph_image(image)
     }
 
+    pub(super) fn raster_metrics<'a>(
+        &'a self,
+        glyph_id: GlyphId,
+        dpxs_per_em: f32,
+        image: &mut Option<GlyphRasterImage<'a>>,
+    ) -> Option<RasterMetrics> {
+        if self.bitmap_strikes.is_empty() {
+            return None;
+        }
+        // The parser selects the next larger strike, or the largest one.
+        // Cache by selection interval, not by every requested display scale.
+        let ppem = dpxs_per_em as u16;
+        let interval = self.bitmap_strikes.partition_point(|&size| size < ppem);
+        let key = (glyph_id, if ppem == 0 { 0 } else {
+            self.bitmap_strikes[interval.min(self.bitmap_strikes.len() - 1)]
+        });
+        if let Some(metrics) = self.cached_raster_metrics.borrow().get(&key) {
+            return *metrics;
+        }
+        *image = self.glyph_raster_image(glyph_id, dpxs_per_em);
+        let metrics = image.as_ref().map(GlyphRasterImage::metrics);
+        self.cached_raster_metrics.borrow_mut().insert(key, metrics);
+        metrics
+    }
+
+    pub(crate) fn rasterize_for_draw(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
+        self.rasterizer.borrow_mut().rasterize_for_draw(self, glyph_id, dpxs_per_em)
+    }
+
     pub fn rasterize_glyph(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
         self.rasterizer
             .borrow_mut()
             .rasterize_glyph(self, glyph_id, dpxs_per_em)
     }
+}
+
+// Collect actual sizes once per face. ttf-parser exposes sbix strikes but
+// not the BitmapSize records shared by bloc, EBLC and CBLC. Their 48-byte
+// records follow an 8-byte header; ppemX at offset 44 drives selection.
+fn bitmap_strikes(face: &ttf_parser::Face<'_>) -> Vec<u16> {
+    let tables = face.tables();
+    let mut sizes = Vec::new();
+    if let Some(table) = tables.sbix {
+        sizes.extend(table.strikes.into_iter().map(|strike| strike.pixels_per_em));
+    }
+    for (present, tag) in [
+        (tables.bdat.is_some(), b"bloc"),
+        (tables.ebdt.is_some(), b"EBLC"),
+        (tables.cbdt.is_some(), b"CBLC"),
+    ] {
+        if !present { continue; }
+        let Some(data) = face.raw_face().table(ttf_parser::Tag::from_bytes(tag)) else {
+            // An unsorted sfnt directory may parse but fail raw table lookup.
+            sizes.extend(1..=255);
+            continue;
+        };
+        if let Some(count) = data.get(4..8) {
+            let count = u32::from_be_bytes(count.try_into().unwrap()) as usize;
+            sizes.extend(data[8..].chunks(48).take(count).filter_map(|record| record.get(44).copied().map(u16::from)));
+        }
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
 }
 
 impl Eq for Font {}

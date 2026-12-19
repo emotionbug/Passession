@@ -154,6 +154,10 @@ impl Fonts {
 
     pub fn prepare_textures(&mut self, cx: &mut Cx) {
         assert!(!self.needs_prepare_atlases);
+        let mut rasterizer = self.layouter.rasterizer().borrow_mut();
+        rasterizer.finish_glyphs();
+        cx.frame_trace_text(|| (rasterizer.take_new_glyph_count(), self.layouter.cached_bytes()));
+        drop(rasterizer);
         let grayscale_pages = self.rasterizer().borrow().grayscale_atlas().page_count();
         for page in 0..grayscale_pages {
             if !self.rasterizer().borrow().grayscale_atlas().has_page(page) {
@@ -164,10 +168,10 @@ impl Fonts {
             let atlas = rasterizer.grayscale_atlas_mut();
             let dirty_rect = atlas.take_dirty_image(page).bounds();
             let pixels: Vec<u8> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.grayscale_textures[page].as_ref().unwrap().put_back_vec_u8(cx, pixels, Some(RectUsize::new(
+            self.grayscale_textures[page].as_ref().unwrap().append_atlas_u8(cx, pixels, RectUsize::new(
                 PointUsize::new(dirty_rect.origin.x, dirty_rect.origin.y),
                 SizeUsize::new(dirty_rect.size.width, dirty_rect.size.height),
-            )));
+            ));
         }
         let color_pages = self.rasterizer().borrow().color_atlas().page_count();
         for page in 0..color_pages {
@@ -179,10 +183,10 @@ impl Fonts {
             let atlas = rasterizer.color_atlas_mut();
             let dirty_rect = atlas.take_dirty_image(page).bounds();
             let pixels: Vec<u32> = unsafe { mem::transmute(atlas.replace_pixels(page, Vec::new())) };
-            self.color_textures[page].as_ref().unwrap().put_back_vec_u32(cx, pixels, Some(RectUsize::new(
+            self.color_textures[page].as_ref().unwrap().append_atlas_u32(cx, pixels, RectUsize::new(
                 PointUsize::new(dirty_rect.origin.x, dirty_rect.origin.y),
                 SizeUsize::new(dirty_rect.size.width, dirty_rect.size.height),
-            )));
+            ));
         }
         self.needs_prepare_atlases = true;
     }

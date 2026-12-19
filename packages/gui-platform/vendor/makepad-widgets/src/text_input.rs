@@ -820,7 +820,6 @@ pub struct TextInput {
     #[rust] password_text: String,
     #[rust] laidout_text: Option<Rc<LaidoutText>>,
     #[rust] layout_metrics: Option<TextInputLayoutMetrics>,
-    #[rust] text_area: Area,
     #[rust] selection: Selection,
     #[rust] history: History,
     #[rust] blink_timer: Timer,
@@ -1384,32 +1383,42 @@ impl TextInput {
         self.laidout_text = Some(self.layout_display_text(cx, text, max_width_in_lpxs, wrap));
     }
 
-    fn draw_text(&mut self, cx: &mut Cx2d) -> Rect {
+    fn draw_text(&mut self, cx: &mut Cx2d) -> Option<Rect> {
         let inner_walk = self.inner_walk();
-        let text_rect = if self.text.is_empty() {
+        let placeholder = self.text.is_empty().then(|| {
+            self.text_layout(cx, &self.empty_text, self.layout_metrics.as_ref().and_then(|metrics| metrics.max_width))
+        });
+        let size = placeholder.as_ref().or(self.laidout_text.as_ref()).unwrap().size_in_lpxs * self.draw_text.font_scale;
+        if placeholder.is_some() {
             self.text_scroll = DVec2::default();
             self.text_scroll_max = DVec2::default();
-            let placeholder = self.text_layout(cx, &self.empty_text, self.layout_metrics.as_ref().and_then(|metrics| metrics.max_width));
-            self.draw_text.draw_walk_laidout(cx, inner_walk, &placeholder)
         } else {
-            let size = self.laidout_text.as_ref().unwrap().size_in_lpxs * self.draw_text.font_scale;
+            // Fit editors are scrolled by their parent. Its clip limits paint,
+            // not the editor's own scroll extent or the walk's natural height.
             let viewport = cx.turtle().padded_rect();
             let width = if viewport.size.x.is_finite() { viewport.size.x.max(0.0) } else { size.width as f64 };
             let height = if viewport.size.y.is_finite() { viewport.size.y.max(0.0) } else { size.height as f64 };
             let reveal = cx.has_key_focus(self.draw_bg.area())
                 && !self.selection_handles.as_ref().is_some_and(|h| h.is_dragging());
             self.update_text_scroll(dvec2(width, height), dvec2(size.width as f64, size.height as f64), reveal);
-            let walk_rect = cx.walk_turtle(Walk {
-                width: Size::Fixed(cx.turtle().max_width(inner_walk).unwrap_or(size.width as f64)),
-                height: Size::Fixed(cx.turtle().max_height(inner_walk).unwrap_or(size.height as f64)),
-                ..inner_walk
-            });
-            let pos = walk_rect.pos - self.text_scroll;
-            self.draw_text.draw_abs_laidout(cx, pos, self.laidout_text.as_ref().unwrap());
-            Rect { pos, size: dvec2(size.width as f64, size.height as f64) }
-        };
-        cx.add_aligned_rect_area(&mut self.text_area, text_rect);
-        text_rect
+        }
+        let walk_rect = cx.walk_turtle(Walk {
+            width: Size::Fixed(cx.turtle().max_width(inner_walk).unwrap_or(size.width as f64)),
+            height: Size::Fixed(cx.turtle().max_height(inner_walk).unwrap_or(size.height as f64)),
+            ..inner_walk
+        });
+        let pos = walk_rect.pos - self.text_scroll;
+        let clip = cx.turtle_paint_clip();
+        self.draw_selection(cx, pos, clip);
+        let layout = placeholder.as_ref().or(self.laidout_text.as_ref()).unwrap();
+        // All paths retain the complete, aligned text area for hit testing.
+        match clip {
+            Some(view) if view.size.x <= 0.0 || view.size.y <= 0.0 =>
+                self.draw_text.draw_abs_laidout_rows(cx, pos, layout, 0..0),
+            Some(view) => self.draw_text.draw_abs_laidout_viewport(cx, pos, layout, view),
+            None => self.draw_text.draw_abs_laidout_rows(cx, pos, layout, 0..layout.rows.len()),
+        }
+        clip
     }
 
     /// A keyboard resize/reflow reveals the existing cursor without an edit or a
@@ -1467,25 +1476,42 @@ impl TextInput {
         caret
     }
 
-    fn draw_selection(&mut self, cx: &mut Cx2d, text_rect: Rect) {
-        let laidout_text = self
-            .laidout_text
-            .as_ref()
-            .expect("layout should not be `None` because we called `layout_text` in `draw_walk`");
-        
-        self.draw_selection.begin_many_instances(cx);
-        for rect_in_lpxs in laidout_text.selection_rects_in_lpxs(
-            self.selection_to_password_selection(self.selection)
-        ) {
-            let selected = rect(
-                text_rect.pos.x + (rect_in_lpxs.origin.x * self.draw_text.font_scale) as f64,
-                text_rect.pos.y + (rect_in_lpxs.origin.y * self.draw_text.font_scale) as f64,
-                (rect_in_lpxs.size.width * self.draw_text.font_scale) as f64,
-                (rect_in_lpxs.size.height * self.draw_text.font_scale) as f64,
-            );
-            self.draw_selection.draw_abs(cx, selected);
+    fn draw_selection(&mut self, cx: &mut Cx2d, origin: DVec2, clip: Option<Rect>) {
+        let mut drawing = false;
+        if self.selection.anchor.index != self.selection.cursor.index
+            && !clip.is_some_and(|view| view.size.x <= 0.0 || view.size.y <= 0.0)
+        {
+            let layout = self.laidout_text.as_ref().unwrap();
+            let scale = self.draw_text.font_scale;
+            let (top, bottom) = match clip {
+                Some(view) if scale > 0.0 => (
+                    ((view.pos.y - origin.y) / scale as f64) as f32,
+                    ((view.pos.y + view.size.y - origin.y) / scale as f64) as f32,
+                ),
+                _ => (f32::NEG_INFINITY, f32::INFINITY),
+            };
+            let selection = self.selection_to_password_selection(self.selection);
+            for r in layout.selection_rects_in_lpxs_clipped(selection, top, bottom) {
+                let selected = rect(
+                    origin.x + (r.origin.x * scale) as f64,
+                    origin.y + (r.origin.y * scale) as f64,
+                    (r.size.width * scale) as f64,
+                    (r.size.height * scale) as f64,
+                );
+                if clip.is_some_and(|view| !view.intersects(selected)) { continue; }
+                if !drawing {
+                    self.draw_selection.begin_many_instances(cx);
+                    drawing = true;
+                }
+                self.draw_selection.draw_abs(cx, selected);
+            }
         }
-        self.draw_selection.end_many_instances(cx);
+        if drawing {
+            self.draw_selection.end_many_instances(cx);
+        } else {
+            // A scrolled-away selection must not keep a stale text-action anchor.
+            self.draw_selection.draw_vars.area = cx.update_area_refs(self.draw_selection.area(), Area::Empty);
+        }
     }
 
     fn keyboard_target(&mut self, cx: &mut Cx, motion: TextInputMotion) -> Result<Cursor, ()> {
@@ -1848,7 +1874,7 @@ impl TextInput {
         if self.ensure_text_layout(cx).is_err() {
             return;
         }
-        let rel = abs - self.text_area.rect(cx).pos;
+        let rel = abs - self.draw_text.area().rect(cx).pos;
         let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) else {
             warning!("can't move cursor because layout was invalidated by earlier event");
             return;
@@ -1914,25 +1940,18 @@ impl Widget for TextInput {
         self.draw_text.draw_vars.set_draw_call_group(draw_call_group);
         self.draw_cursor.draw_vars.set_draw_call_group(draw_call_group);
         self.draw_bg.begin(cx, walk, self.layout);
-        self.draw_selection.append_to_draw_call(cx);
         self.layout_text(cx);
-        let mut handle_viewport = cx.turtle().padded_rect();
-        let text_rect = self.draw_text(cx);
+        let clip = self.draw_text(cx);
+        let text_rect = self.draw_text.area().rect(cx);
         let caret = self.draw_cursor(cx, text_rect);
-        self.draw_selection(cx, text_rect);
         self.draw_bg.end(cx);
-        if !handle_viewport.size.x.is_finite() { handle_viewport.size.x = text_rect.size.x.max(1.0); }
-        if !handle_viewport.size.y.is_finite() { handle_viewport.size.y = text_rect.size.y.max(1.0); }
         if cx.has_key_focus(self.draw_bg.area()) && !self.is_read_only {
             cx.update_text_input(self.draw_bg.area(), self.widget_uid().0, &self.text,
                 self.selection.anchor.index, self.selection.cursor.index,
                 self.is_password, self.is_numeric_only, !self.is_multiline);
-            // Desktop input methods draw the composition at the caret, at its height.
-            let bg = self.draw_bg.area().rect(cx);
-            cx.show_text_ime_caret(
-                self.draw_bg.area(),
-                Rect { pos: caret.pos - bg.pos, size: caret.size },
-            );
+            // The owner can be much taller than its clip. Anchor to the painted
+            // caret so final alignment and parent scrolling are applied once.
+            cx.show_text_ime_caret(self.draw_cursor.area(), Rect { pos: DVec2::default(), size: caret.size });
         }
         let area = self.draw_bg.area();
         if cx.has_key_focus(area)
@@ -1960,8 +1979,18 @@ impl Widget for TextInput {
             }
         }
         if self.touch_handles && cx.has_key_focus(area) {
-            let anchor = self.caret_rect(self.selection.anchor, self.text_area.rect(cx).pos);
-            let cursor = self.caret_rect(self.selection.cursor, self.text_area.rect(cx).pos);
+            // Ending the walk resolves Fit dimensions and may wrap the entire
+            // editor onto another line. Move its known clip by the same amount.
+            let origin = self.draw_text.area().rect(cx).pos;
+            let mut handle_viewport = area.rect(cx);
+            handle_viewport.pos += self.layout.padding.left_top();
+            handle_viewport.size -= self.layout.padding.size();
+            if let Some(clip) = clip {
+                let pos = clip.pos + (origin - text_rect.pos);
+                handle_viewport = handle_viewport.clip((pos, pos + clip.size));
+            }
+            let anchor = self.caret_rect(self.selection.anchor, origin);
+            let cursor = self.caret_rect(self.selection.cursor, origin);
             self.selection_handles.get_or_insert_with(|| crate::TextSelectionHandles::new(cx))
                 .draw(cx, area, handle_viewport, anchor, cursor,
                     self.selection.anchor.index == self.selection.cursor.index, !self.is_read_only);
@@ -2001,7 +2030,7 @@ impl Widget for TextInput {
                 let before = self.text_scroll;
                 self.text_scroll.x = (before.x + action.scroll.x).clamp(0.0, self.text_scroll_max.x);
                 self.text_scroll.y = (before.y + action.scroll.y).clamp(0.0, self.text_scroll_max.y);
-                let rel = action.abs - self.text_area.rect(cx).pos + self.text_scroll - before;
+                let rel = action.abs - self.draw_text.area().rect(cx).pos + self.text_scroll - before;
                 if let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) {
                     match action.endpoint {
                         TextHandleEndpoint::Caret => self.selection = Selection { anchor: cursor, cursor },
@@ -2672,10 +2701,8 @@ mod clipping_tests {
     };
     use std::{cell::RefCell, sync::Arc};
 
-    #[test]
-    fn wrapped_whitespace_does_not_scroll_line_starts_out_of_view() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut fonts = Fonts::new(&mut cx, Default::default());
+    fn install_font(cx: &mut Cx) {
+        let mut fonts = Fonts::new(cx, Default::default());
         let font = FontId::from("input-clipping-test");
         fonts.define_font(font, FontDefinition {
             data: Arc::new(include_bytes!("../resources/LiberationMono-Regular.ttf").to_vec()),
@@ -2683,6 +2710,109 @@ mod clipping_tests {
         });
         fonts.define_font_family(0.into(), FontFamilyDefinition { font_ids: vec![font] });
         cx.set_global(Rc::new(RefCell::new(fonts)));
+    }
+
+    fn instances(area: Area) -> usize {
+        match area {
+            Area::Instance(instance) => instance.instance_count,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn editor_viewport_preserves_source_caret_and_visible_paint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        install_font(&mut cx);
+        crate::live_design(&mut cx);
+        TextInput::register_main_module(&mut cx);
+        cx.live_expand();
+        let mut input = TextInput::new(&mut cx);
+        input.draw_bg = DrawColor::new_local(&mut cx);
+        input.draw_text = DrawText::new_local(&mut cx);
+        input.draw_selection = DrawQuad::new_local(&mut cx);
+        input.draw_cursor = DrawQuad::new_local(&mut cx);
+        input.draw_text.text_style.font_size = 12.0;
+        input.draw_text.font_scale = 1.5;
+        input.layout = Layout { flow: Flow::RightWrap, ..Layout::default() };
+        input.walk = Walk::fill_fit();
+        let viewport = rect(42.0, 110.0, 120.0, 58.0);
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(400.0, 500.0));
+        let mut list = DrawList2d::new(&mut cx);
+        let mut paint = |cx: &mut Cx, input: &mut TextInput, parent: Layout, walk: Walk| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            draw.begin_pass(&pass, Some(2.0));
+            list.begin_always(&mut draw);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass_sized_turtle(Layout::default());
+            cx.begin_turtle(Walk::abs_rect(viewport), parent);
+            let _ = input.draw_walk(&mut cx, &mut Scope::empty(), walk);
+            cx.end_turtle();
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        let glyphs = |input: &TextInput| input.draw_text.draw_areas().map(instances).sum::<usize>();
+        let cursor = |index| Cursor { index, prefer_next_row: false };
+        let text = "abcde\n".repeat(256);
+        input.set_text(&mut cx, &text);
+        input.set_cursor(&mut cx, cursor(text.len()), true);
+        let layout = input.retained_text_layout(&mut cx, Some(viewport.size.x as f32));
+        let row = &layout.rows[128];
+        let scale = input.text_scale();
+        let scroll = ((row.origin_in_lpxs.y - row.ascender_in_lpxs) * scale) as f64;
+        let parent = Layout::flow_down().with_scroll(dvec2(0.0, scroll)).with_padding_top(6.0);
+        paint(&mut cx, &mut input, parent, Walk::fill_fit());
+        assert!((5..40).contains(&glyphs(&input)));
+        assert!((1..6).contains(&instances(input.draw_selection.area())));
+        assert_eq!(input.selected_text(), text);
+        assert_eq!(input.text_scroll, DVec2::default());
+        let full = input.draw_text.area().rect(&cx);
+        assert_eq!(full.size.y, (layout.size_in_lpxs.height * scale) as f64);
+        assert!((full.pos.y - (viewport.pos.y + 6.0 - scroll)).abs() < 0.01);
+
+        // Dispatch pending focus, then repaint a selection ending on the visible line.
+        cx.set_key_focus(input.draw_bg.area());
+        cx.action(TextInputAction::KeyFocus);
+        cx.handle_actions();
+        input.set_cursor(&mut cx, cursor(128 * 6 + 3), true);
+        input.touch_handles = true;
+        paint(&mut cx, &mut input, parent, Walk::fill_fit());
+        let ime = cx.get_ime_area_rect();
+        assert_eq!(ime, input.draw_cursor.area().rect(&cx));
+        assert!((ime.pos.y - (viewport.pos.y + 6.0)).abs() <= 0.5);
+        assert!((ime.size.y - ((row.ascender_in_lpxs - row.descender_in_lpxs) * scale) as f64).abs() <= 0.5);
+        let center = ime.pos + ime.size * 0.5;
+        assert!(viewport.contains(center));
+        input.place_pointer_cursor(&mut cx, center, 1, false);
+        assert_eq!(input.cursor().index, 128 * 6 + 3);
+
+        input.set_selection(&mut cx, Selection { anchor: cursor(0), cursor: cursor(3) });
+        paint(&mut cx, &mut input, parent, Walk::fill_fit());
+        assert_eq!(input.draw_selection.area(), Area::Empty);
+        assert_eq!(input.selected_text(), "abc");
+
+        // A pending alignment makes the outer clip unsafe for this Fit child.
+        paint(&mut cx, &mut input, Layout::flow_down().with_align_y(1.0), Walk::fill_fit());
+        assert_eq!(glyphs(&input), 256 * 5);
+
+        input.layout = Layout::flow_right();
+        input.draw_text.font_scale = 0.75;
+        input.set_text(&mut cx, &"x".repeat(1024));
+        input.set_cursor(&mut cx, cursor(1024), false);
+        paint(&mut cx, &mut input, Layout::flow_down(), Walk::fixed(80.0, 32.0));
+        assert!((5..24).contains(&glyphs(&input)));
+        assert!(input.text_scroll.x > 0.0);
+        assert!((input.draw_text.area().rect(&cx).pos.x + input.text_scroll.x - viewport.pos.x).abs() < 0.01);
+        let caret = cx.get_ime_area_rect();
+        assert!((caret.pos.x + caret.size.x * 0.5 - (viewport.pos.x + 80.0)).abs() <= 0.5);
+    }
+
+    #[test]
+    fn wrapped_whitespace_does_not_scroll_line_starts_out_of_view() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        install_font(&mut cx);
         let mut input = TextInput::new(&mut cx);
         input.draw_text.text_style.font_size = 12.0;
         input.draw_text.font_scale = 1.0;

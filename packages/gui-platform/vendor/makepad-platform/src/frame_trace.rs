@@ -2,6 +2,7 @@
 //! even a completely idle event loop produces samples without being woken.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     fmt::Display,
     panic::Location,
@@ -43,6 +44,15 @@ struct Sample {
     render_passes: usize,
     render_frames: usize,
     render_time: Duration,
+    max_draw: Duration,
+    max_render: Duration,
+    draw_calls: usize,
+    instances: usize,
+    new_glyphs: usize,
+    text_cache_peak: usize,
+    texture_cpu_peak: usize,
+    split_repairs: usize,
+    repair_pixels_saved: u64,
     texture_uploads: usize,
     texture_upload_bytes: u64,
     core_queue_peak: usize,
@@ -55,6 +65,9 @@ struct Sample {
 }
 
 pub(crate) struct FrameTrace {
+    // Accumulate on the render thread; do not take a mutex for each batch.
+    draw_calls: Cell<usize>,
+    instances: Cell<usize>,
     sample: Arc<Mutex<Sample>>,
     timers: HashMap<u64, (Owner, bool)>,
 }
@@ -81,7 +94,9 @@ impl FrameTrace {
             eprintln!("PSESS_FRAME_TRACE: could not start reporter: {error}");
             return None;
         }
-        Some(Box::new(Self { sample, timers: HashMap::new() }))
+        Some(Box::new(Self {
+            sample, timers: HashMap::new(), draw_calls: Cell::new(0), instances: Cell::new(0),
+        }))
     }
 
     pub(crate) fn timer_owner(&mut self, event: &Event) -> Option<Owner> {
@@ -99,6 +114,7 @@ impl FrameTrace {
         match event {
             Event::Timer(_) => sample.timers.entry(owner).or_default().add(elapsed),
             Event::Actions(actions) => sample.actions += actions.len(),
+            Event::Draw(_) => sample.max_draw = sample.max_draw.max(elapsed),
             _ => (),
         }
     }
@@ -119,16 +135,32 @@ impl FrameTrace {
         *self.sample.lock().unwrap().next_frame_requests.entry(owner).or_default() += 1;
     }
 
-    /// Native render/present time reported by the X11 and Apple window loops.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+    pub(crate) fn draw_call(&self, instances: usize) {
+        self.draw_calls.set(self.draw_calls.get() + 1);
+        self.instances.set(self.instances.get() + instances);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "windows"))]
+    pub(crate) fn repair(&self, repair: crate::damage::DamageRegion) {
+        if repair.rects().len() > 1 {
+            let mut sample = self.sample.lock().unwrap();
+            sample.split_repairs += 1;
+            sample.repair_pixels_saved += repair.bounds().area() - repair.area();
+        }
+    }
+
+    /// Includes native presentation where synchronous. Not a GPU timestamp.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"))]
     pub(crate) fn render(&self, passes: usize, elapsed: Duration) {
         let mut sample = self.sample.lock().unwrap();
         sample.render_passes += passes;
         sample.render_frames += usize::from(passes != 0);
         sample.render_time += elapsed;
+        sample.max_render = sample.max_render.max(elapsed);
+        sample.draw_calls += self.draw_calls.take();
+        sample.instances += self.instances.take();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn texture_upload(&self, width: usize, height: usize, bytes_per_pixel: usize) {
         let mut sample = self.sample.lock().unwrap();
         sample.texture_uploads += 1;
@@ -144,17 +176,49 @@ impl FrameTrace {
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn surface_presented(
-        &self, [width, height]: [i32; 2], repair: crate::damage::DamageRect, elapsed: Duration,
+        &self, [width, height]: [i32; 2], repair: crate::damage::DamageRegion, elapsed: Duration,
     ) {
+        self.repair(repair);
         let mut sample = self.sample.lock().unwrap();
         sample.surface_presents += 1;
-        sample.surface_repair_pct_sum += 100.0 * f64::from(repair.x1 - repair.x0)
-            * f64::from(repair.y1 - repair.y0) / (f64::from(width) * f64::from(height));
+        sample.surface_repair_pct_sum += 100.0 * repair.area() as f64 / (f64::from(width) * f64::from(height));
         sample.surface_publish_time += elapsed;
     }
 }
 
 impl Cx {
+    #[doc(hidden)]
+    pub fn frame_trace_text(&self, stats: impl FnOnce() -> (usize, usize)) {
+        if let Some(trace) = &self.frame_trace {
+            let (new_glyphs, cache_bytes) = stats();
+            let mut sample = trace.sample.lock().unwrap();
+            sample.new_glyphs += new_glyphs;
+            sample.text_cache_peak = sample.text_cache_peak.max(cache_bytes);
+        }
+    }
+
+    pub(crate) fn frame_trace_texture_memory(&self) {
+        if let Some(trace) = &self.frame_trace {
+            use crate::texture::TextureFormat::*;
+            let bytes = self.textures.0.pool.iter().map(|texture| match &texture.format {
+                VecBGRAu8_32 { data, .. } | VecMipBGRAu8_32 { data, .. } =>
+                    data.as_ref().map_or(0, |pixels| pixels.capacity() * 4),
+                VecRf32 { data, .. } | VecRGBAf32 { data, .. } =>
+                    data.as_ref().map_or(0, |pixels| pixels.capacity() * 4),
+                VecRu8 { data, .. } | VecRGu8 { data, .. } =>
+                    data.as_ref().map_or(0, Vec::capacity),
+                _ => 0,
+            }).sum();
+            let mut sample = trace.sample.lock().unwrap();
+            sample.texture_cpu_peak = sample.texture_cpu_peak.max(bytes);
+            #[cfg(target_arch = "wasm32")]
+            {
+                sample.draw_calls += trace.draw_calls.take();
+                sample.instances += trace.instances.take();
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn frame_trace_layer(&self, kind: &'static Location<'static>, repaint: bool) {
         if let Some(trace) = &self.frame_trace {
@@ -201,10 +265,12 @@ impl Sample {
         let draw_time = self.events.get("Draw").map_or(Duration::ZERO, |cost| cost.time);
         let all_event_time: Duration = self.events.values().map(|cost| cost.time).sum();
         eprintln!(
-            "PSESS_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} event_ms={:.3} draw_ms={:.3} render_ms={:.3} texture_uploads={} texture_upload_bytes={} surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]",
+            "PSESS_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} event_ms={:.3} draw_ms={:.3} render_ms={:.3} max_draw_ms={:.3} max_render_ms={:.3} draw_calls={} instances={} new_glyphs={} text_cache_peak_bytes={} texture_cpu_peak_bytes={} split_repairs={} repair_pixels_saved={} texture_uploads={} texture_upload_bytes={} surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]",
             since_start.as_secs_f64(), interval.as_secs_f64(), event("Draw"), self.render_passes, self.render_frames,
             event("NextFrame"), event("Timer"), event("Signal"), event("Actions"), self.actions,
             ms(all_event_time - draw_time), ms(draw_time), ms(self.render_time),
+            ms(self.max_draw), ms(self.max_render), self.draw_calls, self.instances, self.new_glyphs,
+            self.text_cache_peak, self.texture_cpu_peak, self.split_repairs, self.repair_pixels_saved,
             self.texture_uploads, self.texture_upload_bytes,
             self.surface_presents, self.surface_repair_pct_sum / self.surface_presents.max(1) as f64,
             self.surface_reuse_waits, self.surface_deferred, ms(self.surface_publish_time),

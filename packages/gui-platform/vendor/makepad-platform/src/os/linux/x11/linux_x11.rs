@@ -119,7 +119,7 @@ impl Cx {
             let mut cx = cx.borrow_mut();
             let cx = &mut *cx;
             let gl = cx.os.opengl_cx.as_ref().unwrap();
-            gl.make_current();
+            if !gl.make_current() { return; }
             gl.record_renderer(&mut cx.gpu_info);
             cx.in_makepad_studio = true;
             return cx.stdin_event_loop();
@@ -217,8 +217,9 @@ impl Cx {
                 }
                 if self.need_redrawing() {
                     self.call_draw_event();
-                    self.os.opengl_cx.as_ref().unwrap().make_current();
-                    self.opengl_compile_shaders();
+                    if self.os.opengl_cx.as_ref().unwrap().make_current() {
+                        self.opengl_compile_shaders();
+                    }
                 }
                 if self.demo_time_repaint || self.any_passes_dirty() {
                     self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
@@ -370,7 +371,7 @@ impl Cx {
         mut draw_window: impl FnMut(&mut Self, crate::pass::PassId, crate::window::WindowId),
     ) {
         let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
-        self.os.opengl_cx.as_ref().unwrap().make_current();
+        if !self.os.opengl_cx.as_ref().unwrap().make_current() { return; }
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;

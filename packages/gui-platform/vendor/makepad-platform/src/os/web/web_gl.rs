@@ -7,13 +7,14 @@ use {
         makepad_math::*,
         os::{
             web::{
-                from_wasm::*
+                from_wasm::*,
+                CxOs,
             }
         },
         draw_vars::DRAW_CALL_TEXTURE_SLOTS,
         cx::Cx,
         draw_list::DrawListId,
-        texture::TextureFormat,
+        texture::{CxTexture, TextureFormat},
         pass::{PassId, PassClearColor, PassClearDepth},
     },
 };
@@ -28,7 +29,8 @@ impl Cx {
         zbias_step: f32
     ) {
         // tad ugly otherwise the borrow checker locks 'self' and we can't recur
-        let draw_items_len = self.draw_lists[draw_list_id].draw_items.len();
+        let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
+        let draw_items_len = list.draw_items.len();
         self.draw_lists[draw_list_id].draw_list_uniforms.view_transform = Mat4::identity();
 
         for draw_item_id in 0..draw_items_len {
@@ -75,41 +77,19 @@ impl Cx {
                 draw_call.draw_call_uniforms.set_zbias(*zbias);
                 *zbias += zbias_step;
                 
-                // update/alloc textures?
+                let mut textures = [None;DRAW_CALL_TEXTURE_SLOTS];
                 for i in 0..sh.mapping.textures.len() {
-                    let texture_id = if let Some(texture) = &draw_call.texture_slots[i] {
-                        texture.texture_id()
-                    }else {
-                        continue
-                    };
-                    
+                    let Some(texture) = &draw_call.texture_slots[i] else { continue };
+                    let texture_id = texture.texture_id();
                     let cxtexture = &mut self.textures[texture_id];
-                    if cxtexture.format.is_vec(){
-                        if cxtexture.alloc_vec(){}
-                        if !cxtexture.take_updated().is_empty() {
-                            match &cxtexture.format{
-                                TextureFormat::VecBGRAu8_32{width, height, data, .. }=>{
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU32::new((*data).as_ref().unwrap())
-                                    });
-                                }
-                                TextureFormat::VecRu8{width, height, data, ..}=>{
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_Ru8 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU8::new((*data).as_ref().unwrap())
-                                    });
-                                }
-                                x=>panic!("Texture format not implemented for webGL {:?}", x)
-                            }
-                        }
+                    if cxtexture.format.is_vec() {
+                        cxtexture.update_vec_texture(&mut self.os, texture_id.0, self.frame_trace.as_deref());
+                        // An empty atlas page may reuse a slot with another owner's pixels.
+                        if cxtexture.alloc.is_none() { continue }
                     }
+                    textures[i] = Some(texture_id.0);
                 }
-                
+
                 let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {geometry_id}
                 else {
                     continue;
@@ -156,9 +136,9 @@ impl Cx {
                 if vao.inst_vb_id != draw_item.os.inst_vb_id
                     || vao.geom_vb_id != geometry.os.vb_id
                     || vao.geom_ib_id != geometry.os.ib_id
-                    || vao.shader_id != Some(draw_call.draw_shader.draw_shader_id) {
-                    
-                    vao.shader_id = sh.os_shader_id.clone();
+                    || vao.shader_id != sh.os_shader_id {
+
+                    vao.shader_id = sh.os_shader_id;
                     vao.inst_vb_id = draw_item.os.inst_vb_id;
                     vao.geom_vb_id = geometry.os.vb_id;
                     vao.geom_ib_id = geometry.os.ib_id;
@@ -172,22 +152,20 @@ impl Cx {
                     });
                 }
                 
-                let pass_uniforms = &self.passes[pass_id].pass_uniforms;
-                
-                let mut textures = [None;DRAW_CALL_TEXTURE_SLOTS];
-                for (index, texture_slot) in draw_call.texture_slots.iter().enumerate(){
-                    if let Some(texture) = texture_slot{
-                        textures[index] = Some(texture.texture_id().0)
-                    }
+                let pass_uniforms = self.passes[pass_id].pass_uniforms.as_slice();
+                let draw_list_uniforms = draw_list.draw_list_uniforms.as_slice();
+                let draw_call_uniforms = draw_call.draw_call_uniforms.as_slice();
+                if let Some(trace) = &self.frame_trace {
+                    let instances = draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots;
+                    trace.draw_call(instances);
                 }
-                
                 self.os.from_wasm(FromWasmDrawCall {
                     shader_id: sh.os_shader_id.unwrap(),
-                    vao_id: draw_item.os.vao.as_ref().unwrap().vao_id,
-                    pass_uniforms: WasmPtrF32::new(pass_uniforms.as_slice()),
-                    draw_list_uniforms: WasmPtrF32::new(draw_list.draw_list_uniforms.as_slice()),
-                    draw_call_uniforms: WasmPtrF32::new(draw_call.draw_call_uniforms.as_slice()),
-                    user_uniforms: WasmPtrF32::new(draw_call.user_uniforms.as_slice()),
+                    vao_id: vao.vao_id,
+                    pass_uniforms: WasmPtrF32::new(&pass_uniforms[..sh.mapping.pass_uniforms.total_slots]),
+                    draw_list_uniforms: WasmPtrF32::new(&draw_list_uniforms[..sh.mapping.draw_list_uniforms.total_slots]),
+                    draw_call_uniforms: WasmPtrF32::new(&draw_call_uniforms[..sh.mapping.draw_call_uniforms.total_slots]),
+                    user_uniforms: WasmPtrF32::new(&draw_call.user_uniforms[..sh.mapping.user_uniforms.total_slots]),
                     live_uniforms: WasmPtrF32::new(&sh.mapping.live_uniforms_buf),
                     const_table: WasmPtrF32::new(&sh.mapping.const_table.table),
                     textures
@@ -269,12 +247,12 @@ impl Cx {
         
         for (index, color_texture) in self.passes[pass_id].color_textures.iter().enumerate() {
             let size = pass_size * dpi_factor;
-            self.textures[color_texture.texture.texture_id()].alloc_render(size.x as usize, size.y as usize);
+            let allocate = self.textures[color_texture.texture.texture_id()].alloc_render(size.x as usize, size.y as usize);
             match color_texture.clear_color {
                 PassClearColor::InitWith(clear_color) => {
                     color_targets[index] = WColorTarget{
                         texture_id: color_texture.texture.texture_id().0,
-                        init_only: true,
+                        init_only: !allocate,
                         clear_color: clear_color.into()
                     };
                 },
@@ -311,7 +289,6 @@ impl Cx {
         }
         
         self.os.from_wasm(FromWasmBeginRenderTexture {
-            pass_id: pass_id.0,
             width: (pass_size.x * dpi_factor) as usize,
             height: (pass_size.y * dpi_factor) as usize,
             color_targets,
@@ -384,6 +361,39 @@ impl Cx {
             }
         }
         self.draw_shaders.compile_set.clear();
+    }
+}
+
+impl CxTexture {
+    fn update_vec_texture(&mut self, os: &mut CxOs, texture_id: usize, trace: Option<&crate::frame_trace::FrameTrace>) {
+        let updated = self.updated();
+        if updated.is_empty() {
+            return;
+        }
+        match &self.format {
+            TextureFormat::VecBGRAu8_32 {..} | TextureFormat::VecRu8 {..} => (),
+            x => panic!("Texture format not implemented for webGL {:?}", x)
+        }
+        let alloc = self.format.as_vec_alloc().unwrap();
+        let allocate = self.alloc.as_ref() != Some(&alloc);
+        let Some(upload) = self.format.vec_upload(updated, allocate) else { return };
+        let rect = upload.rect;
+        os.from_wasm(FromWasmUploadTextureImage2D {
+            texture_id,
+            allocate,
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+            bytes_per_pixel: upload.bytes_per_pixel,
+            row_stride: upload.row_stride,
+            data: WasmPtrU8::new(upload.bytes)
+        });
+        if let Some(trace) = trace {
+            trace.texture_upload(rect.size.width, rect.size.height, upload.bytes_per_pixel);
+        }
+        self.alloc = Some(alloc);
+        self.take_updated();
     }
 }
 

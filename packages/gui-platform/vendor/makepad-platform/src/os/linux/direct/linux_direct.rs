@@ -210,13 +210,9 @@ impl Cx {
     ) {
         let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
         
+        direct_app.egl.make_current();
         self.setup_render_pass(pass_id);
-        
-        // keep repainting in a loop
-        //self.passes[pass_id].paint_dirty = false;
-        
         unsafe {
-            direct_app.egl.make_current();
             (gl.glViewport)(0, 0, direct_app.drm.width as i32, direct_app.drm.height as i32);
         }
         

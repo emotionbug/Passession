@@ -339,6 +339,8 @@ impl Cx {
     }
     
     fn handle_repaint(&mut self, d3d11_windows: &mut [D3d11Window], d3d11_cx: &mut D3d11Cx) -> bool {
+        let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
+        let mut rendered = 0;
         let mut presented = false;
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
@@ -355,15 +357,20 @@ impl Cx {
                         //let dpi_factor = window.window_geom.dpi_factor;                        
                         window.resize_buffers(&d3d11_cx);
                         self.draw_pass_to_window(*pass_id, true, window, d3d11_cx);
+                        rendered += 1;
                         presented |= window.drawable;
                     }
                 }
                 CxPassParent::Pass(_) | CxPassParent::None => {
                     if self.windows_pass_drawable(*pass_id, d3d11_windows) {
                         self.draw_pass_to_texture(*pass_id, d3d11_cx, None);
+                        rendered += 1;
                     }
                 }
             }
+        }
+        if let (Some(trace), Some(start)) = (&self.frame_trace, trace_start) {
+            trace.render(rendered, start.elapsed());
         }
         presented
     }

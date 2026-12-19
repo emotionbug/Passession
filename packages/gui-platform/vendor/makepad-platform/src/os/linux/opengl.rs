@@ -3,13 +3,14 @@ use {
     gl_sys::LibGl,
     crate::{
         cx::{Cx, OsType}, 
-        draw_list::DrawListId, 
-        draw_shader::{CxDrawShaderMapping, DrawShaderTextureInput}, 
+        draw_list::DrawListId,
+        draw_shader::{CxDrawShaderMapping, DrawShaderTextureInput},
+        draw_vars::DRAW_CALL_TEXTURE_SLOTS,
         event::{Event, TextureHandleReadyEvent}, 
         makepad_live_id::*, 
         damage::{DamageFrame, DamageRect},
         makepad_math::{DVec2, Vec4}, 
-        makepad_shader_compiler::generate_glsl, 
+        makepad_shader_compiler::{generate_glsl, ShaderTy},
         pass::{PassClearColor, PassClearDepth, PassId}, 
         texture::{CxTexture, Texture, TextureFormat, TexturePixel}
     }, 
@@ -17,6 +18,81 @@ use {
         ffi::{c_char, CStr}, fs::{remove_file, File}, io::prelude::*, mem, ptr
     }
 };
+
+// One traversal, including its sublists. None means unknown, not GL name zero.
+#[derive(Default)]
+struct GlDrawState {
+    program: Option<u32>,
+    vao: Option<u32>,
+    draw_list: Option<DrawListId>,
+    active_texture: Option<usize>,
+    textures: [Option<(gl_sys::GLenum, u32)>; DRAW_CALL_TEXTURE_SLOTS],
+    #[cfg(use_gles_3)]
+    pass_includes_time: Option<bool>,
+    #[cfg(use_gles_3)]
+    uniform_buffers: [Option<u32>; 5], // pass, list, draw, user, live; indexed by GL binding point
+}
+
+impl GlDrawState {
+    fn switch_program(&mut self, program: u32) -> bool {
+        if self.program == Some(program) {
+            return false;
+        }
+        self.program = Some(program);
+        #[cfg(not(use_gles_3))]
+        { self.draw_list = None; }
+        true
+    }
+
+    fn switch_list(&mut self, id: DrawListId) -> bool {
+        self.draw_list.replace(id) != Some(id)
+    }
+
+    fn bind_vao(&mut self, gl: &LibGl, vao: u32) {
+        if self.vao != Some(vao) {
+            unsafe { (gl.glBindVertexArray)(vao); }
+            self.vao = Some(vao);
+        }
+    }
+
+    fn invalidate_textures(&mut self) {
+        self.active_texture = None;
+        self.textures.fill(None);
+    }
+
+    fn switch_texture(&mut self, unit: usize, target: gl_sys::GLenum, name: u32) -> bool {
+        let binding = Some((target, name));
+        if self.textures[unit] == binding {
+            return false;
+        }
+        self.textures[unit] = binding;
+        true
+    }
+
+    #[cfg(use_gles_3)]
+    fn bind_uniform(&mut self, gl: &LibGl, binding: &OpenglUniformBlockBinding, buffer: &OpenglBuffer) {
+        if let (Some(index), Some(name)) = (binding.index, buffer.gl_buffer) {
+            // Block indices can denote different blocks in different programs.
+            if let Some(bound) = self.uniform_buffers.get_mut(index as usize) {
+                if *bound == Some(name) {
+                    return;
+                }
+                *bound = Some(name);
+            }
+            unsafe { (gl.glBindBufferBase)(gl_sys::UNIFORM_BUFFER, index, name); }
+        }
+    }
+
+    fn finish(&mut self, gl: &LibGl) {
+        if self.vao.is_some() {
+            self.bind_vao(gl, 0);
+        }
+        if self.program.is_some() {
+            unsafe { (gl.glUseProgram)(0); }
+        }
+        *self = Self::default();
+    }
+}
 
 impl Cx {
     /// Invalidate GL names without deleting them: the old context already owns
@@ -56,7 +132,9 @@ impl Cx {
         zbias: &mut f32,
         zbias_step: f32,
     ) {
-        self.render_view_inner(pass_id, draw_list_id, zbias, zbias_step, &mut None);
+        let mut state = GlDrawState::default();
+        self.render_view_inner(pass_id, draw_list_id, zbias, zbias_step, &mut None, &mut state);
+        state.finish(self.os.gl());
     }
 
     fn render_view_inner(
@@ -66,17 +144,16 @@ impl Cx {
         zbias: &mut f32,
         zbias_step: f32,
         damage: &mut Option<(&DamageFrame, DamageRect, usize)>,
+        state: &mut GlDrawState,
     ) {
-        let mut to_dispatch = Vec::new();
-        //self.draw_lists[draw_list_id].draw_list_uniforms.view_transform = Mat4::identity();
-        // tad ugly otherwise the borrow checker locks 'self' and we can't recur
-        let draw_items_len = self.draw_lists[draw_list_id].draw_items.len();
-        
-        #[cfg(use_gles_3)]
-        {
-            let draw_list = &mut self.draw_lists[draw_list_id];
-            draw_list.os.draw_list_uniforms.update_uniform_buffer(self.os.gl(), draw_list.draw_list_uniforms.as_slice());
+        if let Some((frame, rect, ordinal)) = damage {
+            if frame.skip_list(draw_list_id, *rect, ordinal, zbias) {
+                return;
+            }
         }
+        let Some(draw_list) = self.draw_lists.checked_index(draw_list_id) else { return };
+        let draw_items_len = draw_list.draw_items.len();
+        let mut to_dispatch = Vec::new();
         
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].kind.sub_list() {
@@ -86,6 +163,7 @@ impl Cx {
                     zbias,
                     zbias_step,
                     damage,
+                    state,
                 );
             }
             else {
@@ -119,6 +197,15 @@ impl Cx {
                     continue;
                 }
                 
+                draw_call.draw_call_uniforms.set_zbias(*zbias);
+                *zbias += zbias_step;
+                let instance_data = draw_item.instances.as_ref().unwrap();
+                let instances = (instance_data.len() / sh.mapping.instances.total_slots) as u64;
+                if instances == 0 {
+                    continue;
+                }
+                let Some(geometry_id) = draw_call.geometry_id else { continue };
+
                 let shader_variant = self.passes[pass_id].os.shader_variant;
                                  
                 if shp.gl_shader[shader_variant].is_none(){
@@ -129,70 +216,36 @@ impl Cx {
                         &sh.mapping,
                         &self.os_type,
                     ));
+                    // Linking initializes program-local uniforms and unbinds the program.
+                    state.program = None;
                 }
                 let shgl = shp.gl_shader[shader_variant].as_ref().unwrap();
                 
                 if draw_call.instance_dirty || draw_item.os.inst_vb.gl_buffer.is_none(){
                     draw_call.instance_dirty = false;
-                    draw_item.os.inst_vb.update_array_buffer(gl,draw_item.instances.as_ref().unwrap());
+                    draw_item.os.inst_vb.update_array_buffer(gl, instance_data);
                 }
-                
-                // update the zbias uniform if we have it.
-                draw_call.draw_call_uniforms.set_zbias(*zbias);
-                *zbias += zbias_step;
-                
-                #[cfg(use_gles_3)]
-                draw_item.os.draw_call_uniforms.update_uniform_buffer(gl, draw_call.draw_call_uniforms.as_slice());
-                
-                let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
-                
-                if instances == 0 {
-                    continue;
-                }
-                
-                let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {geometry_id}
-                else {
-                    continue;
-                };
                                 
                 let geometry = &mut self.geometries[geometry_id];
                 if geometry.dirty || geometry.os.vb.gl_buffer.is_none() || geometry.os.ib.gl_buffer.is_none() {
                     geometry.os.vb.update_array_buffer(gl,&geometry.vertices);
+                    // ELEMENT_ARRAY_BUFFER belongs to the current VAO, even during uploads.
+                    state.bind_vao(gl, 0);
                     geometry.os.ib.update_index_buffer(gl,&geometry.indices);
                     geometry.dirty = false;
                 }      
                 
                 let indices = geometry.indices.len();
                 
-                if draw_call.uniforms_dirty {
-                    draw_call.uniforms_dirty = false;
-                    #[cfg(use_gles_3)]
-                    if draw_call.user_uniforms.len() != 0 {
-                        draw_item.os.user_uniforms.update_uniform_buffer(gl, &mut draw_call.user_uniforms);
-                    }
-                }
-                          
-                // update geometry?
-                let geometry = &mut self.geometries[geometry_id];
-                
-                // lets check if our vao is still valid
-                if draw_item.os.vao.is_none() {
-                    draw_item.os.vao = Some(CxOsDrawCallVao {
-                        vao: None,
-                        shader_id: None,
-                        inst_vb: None,
-                        geom_vb: None,
-                        geom_ib: None,
-                    });
-                }
-                                
-                let vao = draw_item.os.vao.as_mut().unwrap();
+                let vao = draw_item.os.vao.get_or_insert_with(Default::default);
                 if vao.inst_vb != draw_item.os.inst_vb.gl_buffer
                     || vao.geom_vb != geometry.os.vb.gl_buffer
                     || vao.geom_ib != geometry.os.ib.gl_buffer
-                    || vao.shader_id != Some(draw_call.draw_shader.draw_shader_id) {
-                        
+                    || vao.program != Some(shgl.program) {
+
                     if let Some(vao) = vao.vao.take(){
+                        // Deleting the bound VAO unbinds it; GL can recycle its name immediately.
+                        state.vao = None;
                         unsafe{(gl.glDeleteVertexArrays)(1, &vao)};
                     }
                         
@@ -202,12 +255,12 @@ impl Cx {
                         vao
                     });    
                     
-                    vao.shader_id = Some(draw_call.draw_shader.draw_shader_id);
+                    vao.program = Some(shgl.program);
                     vao.inst_vb = draw_item.os.inst_vb.gl_buffer;
                     vao.geom_vb = geometry.os.vb.gl_buffer;
                     vao.geom_ib = geometry.os.ib.gl_buffer;
                     unsafe {
-                        (gl.glBindVertexArray)(vao.vao.unwrap());
+                        state.bind_vao(gl, vao.vao.unwrap());
                         // bind the vertex and indexbuffers
                         (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, vao.geom_vb.unwrap());
                         for attr in &shgl.geometries {
@@ -227,43 +280,73 @@ impl Cx {
                         
                         // bind the indexbuffer
                         (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, vao.geom_ib.unwrap());
-                        (gl.glBindVertexArray)(0);
                         (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
-                        (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
                     }
+                } else {
+                    state.bind_vao(gl, vao.vao.unwrap());
                 }
                 unsafe {
-                    (gl.glUseProgram)(shgl.program);
-                    (gl.glBindVertexArray)(draw_item.os.vao.as_ref().unwrap().vao.unwrap());
-                    let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
-                    // bind all uniform buffers
-                    #[cfg(use_gles_3)]{
-                        shgl.uniforms.pass_uniforms_binding.bind_buffer(gl, &self.passes[pass_id].os.pass_uniforms);
-                        shgl.uniforms.draw_list_uniforms_binding.bind_buffer(gl, &draw_list.os.draw_list_uniforms);
-                        shgl.uniforms.draw_call_uniforms_binding.bind_buffer(gl, &draw_item.os.draw_call_uniforms);
-                        if draw_call.user_uniforms.len() != 0 {
-                            shgl.uniforms.user_uniforms_binding.bind_buffer(gl, &draw_item.os.user_uniforms);
-                        }
-                        shgl.uniforms.live_uniforms_binding.bind_buffer(gl, &shgl.uniforms.live_uniforms);
+                    let program_changed = state.switch_program(shgl.program);
+                    if program_changed {
+                        (gl.glUseProgram)(shgl.program);
                     }
-                    #[cfg(not(use_gles_3))]{
-                        let pass_uniforms = self.passes[pass_id].pass_uniforms.as_slice();
-                        let draw_list_uniforms = draw_list.draw_list_uniforms.as_slice();
-                        let draw_call_uniforms = draw_call.draw_call_uniforms.as_slice();
-                        // GLES2 tables are tightly packed, unlike the padded
-                        // CPU/UBO structs. In particular draw_call_table has
-                        // only draw_zbias: uploading its padding makes some
-                        // drivers reject the update with GL_INVALID_OPERATION,
-                        // leaving all draw calls at the same depth.
-                        GlShader::set_uniform_array(gl, &shgl.uniforms.pass_uniforms, &pass_uniforms[..sh.mapping.pass_uniforms.total_slots]);
-                        GlShader::set_uniform_array(gl, &shgl.uniforms.draw_list_uniforms, &draw_list_uniforms[..sh.mapping.draw_list_uniforms.total_slots]);
-                        GlShader::set_uniform_array(gl, &shgl.uniforms.draw_call_uniforms, &draw_call_uniforms[..sh.mapping.draw_call_uniforms.total_slots]);
-                        GlShader::set_uniform_array(gl, &shgl.uniforms.user_uniforms, &draw_call.user_uniforms[..sh.mapping.user_uniforms.total_slots]);
+                    let uniforms = &shgl.uniforms;
+                    #[cfg(use_gles_3)] {
+                        if uniforms.pass_uniforms_binding.index.is_some() {
+                            let pass = &mut self.passes[pass_id];
+                            if state.pass_includes_time.is_none() || (sh.mapping.uses_time && state.pass_includes_time == Some(false)) {
+                                state.pass_includes_time = Some(pass.os.pass_uniforms.update_pass(gl, &pass.pass_uniforms, sh.mapping.uses_time));
+                            }
+                            state.bind_uniform(gl, &uniforms.pass_uniforms_binding, &pass.os.pass_uniforms.buffer);
+                        }
+                        if uniforms.draw_list_uniforms_binding.index.is_some() {
+                            if state.switch_list(draw_list_id) {
+                                draw_list.os.draw_list_uniforms.update_uniform_buffer(gl, draw_list.draw_list_uniforms.as_slice());
+                            }
+                            state.bind_uniform(gl, &uniforms.draw_list_uniforms_binding, &draw_list.os.draw_list_uniforms.buffer);
+                        }
+                        if uniforms.draw_call_uniforms_binding.index.is_some() {
+                            let bias = draw_call.draw_call_uniforms.draw_zbias.to_bits();
+                            if draw_item.os.uploaded_bias != Some(bias) {
+                                draw_item.os.draw_call_uniforms.update_uniform_buffer(gl, draw_call.draw_call_uniforms.as_slice());
+                                draw_item.os.uploaded_bias = Some(bias);
+                            }
+                            state.bind_uniform(gl, &uniforms.draw_call_uniforms_binding, &draw_item.os.draw_call_uniforms);
+                        }
+                        let slots = sh.mapping.user_uniforms.total_slots;
+                        if slots != 0 && uniforms.user_uniforms_binding.index.is_some() {
+                            let user = &mut draw_item.os.user_uniforms;
+                            if draw_call.uniforms_dirty || user.buffer.gl_buffer.is_none() {
+                                user.update_uniform_buffer(gl, &draw_call.user_uniforms[..slots]);
+                                draw_call.uniforms_dirty = false;
+                            }
+                            state.bind_uniform(gl, &uniforms.user_uniforms_binding, &user.buffer);
+                        }
+                        state.bind_uniform(gl, &uniforms.live_uniforms_binding, &uniforms.live_uniforms);
+                    }
+                    #[cfg(not(use_gles_3))] {
+                        // GLES2 tables are tightly packed: uploading the CPU padding
+                        // can reject the entire update (notably draw_zbias).
+                        if program_changed {
+                            let pass = self.passes[pass_id].pass_uniforms.as_slice();
+                            GlShader::set_uniform_array(gl, &uniforms.pass_uniforms, &pass[..sh.mapping.pass_uniforms.total_slots]);
+                        }
+                        if state.switch_list(draw_list_id) {
+                            let list = draw_list.draw_list_uniforms.as_slice();
+                            GlShader::set_uniform_array(gl, &uniforms.draw_list_uniforms, &list[..sh.mapping.draw_list_uniforms.total_slots]);
+                        }
+                        let call = draw_call.draw_call_uniforms.as_slice();
+                        GlShader::set_uniform_array(gl, &uniforms.draw_call_uniforms, &call[..sh.mapping.draw_call_uniforms.total_slots]);
+                        GlShader::set_uniform_array(gl, &uniforms.user_uniforms, &draw_call.user_uniforms[..sh.mapping.user_uniforms.total_slots]);
+                        draw_call.uniforms_dirty = false;
                     }
                     
                     // give openXR a chance to set its depth texture
                     #[cfg(target_os="android")]
-                    if self.os.in_xr_mode{self.os.openxr.depth_texture_hook(gl, shgl, &sh.mapping)};
+                    if self.os.in_xr_mode {
+                        self.os.openxr.depth_texture_hook(gl, shgl, &sh.mapping);
+                        state.invalidate_textures();
+                    }
                     
                     for i in 0..sh.mapping.textures.len() {
                         let texture_id = if let Some(texture) = &draw_call.texture_slots[i] {
@@ -274,10 +357,13 @@ impl Cx {
                         let cxtexture = &mut self.textures[texture_id];
 
                         if cxtexture.format.is_vec(){
-                            cxtexture.update_vec_texture(gl, self.frame_trace.as_deref());
+                            if cxtexture.update_vec_texture(gl, self.frame_trace.as_deref()) {
+                                state.invalidate_textures();
+                            }
                         } else if cxtexture.format.is_video() {
                             let is_initial_setup = cxtexture.setup_video_texture(gl);
                             if is_initial_setup {
+                                state.invalidate_textures();
                                 let e = Event::TextureHandleReady(
                                     TextureHandleReadyEvent {
                                         texture_id,
@@ -288,34 +374,29 @@ impl Cx {
                             }
                         }
                     }
-                    for i in 0..sh.mapping.textures.len() {
-                        let texture_id = if let Some(texture) = &draw_call.texture_slots[i] {
-                            texture.texture_id()
-                        }else {
+                    for (i, slot) in sh.mapping.textures.iter().enumerate() {
+                        if shgl.textures[i].loc.is_none() {
                             continue;
+                        }
+                        let target = match slot.ty {
+                            ShaderTy::TextureOES => gl_sys::TEXTURE_EXTERNAL_OES,
+                            _ => gl_sys::TEXTURE_2D,
                         };
-                        let cxtexture = &mut self.textures[texture_id];
-                        let gl = self.os.gl();
-                        // get the loc
-                        (gl.glActiveTexture)(gl_sys::TEXTURE0 + i as u32);
-                        if let Some(texture) = cxtexture.os.gl_texture {
-                            // Video playback with SurfaceTexture requires TEXTURE_EXTERNAL_OES, for any other format we assume regular 2D textures
-                            match cxtexture.format {
-                                TextureFormat::VideoRGB => (gl.glBindTexture)(gl_sys::TEXTURE_EXTERNAL_OES, texture),
-                                _ => (gl.glBindTexture)(gl_sys::TEXTURE_2D, texture)     
+                        let texture = draw_call.texture_slots[i].as_ref()
+                            .and_then(|texture| self.textures[texture.texture_id()].os.gl_texture)
+                            .unwrap_or(0);
+                        if state.switch_texture(i, target, texture) {
+                            if state.active_texture != Some(i) {
+                                (gl.glActiveTexture)(gl_sys::TEXTURE0 + i as u32);
+                                state.active_texture = Some(i);
                             }
-                        }
-                        else {
-                            match cxtexture.format {
-                                TextureFormat::VideoRGB => (gl.glBindTexture)(gl_sys::TEXTURE_EXTERNAL_OES, 0),
-                                _ => (gl.glBindTexture)(gl_sys::TEXTURE_2D, 0)     
-                            }
-                        }
-                        if let Some(loc) = shgl.textures[i].loc{
-                            (gl.glUniform1i)(loc, i as i32);
+                            (gl.glBindTexture)(target, texture);
                         }
                     }
-                    
+
+                    if let Some(trace) = &self.frame_trace {
+                        trace.draw_call(instances as usize);
+                    }
                     (gl.glDrawElementsInstanced)(
                         gl_sys::TRIANGLES,
                         indices as i32,
@@ -323,14 +404,15 @@ impl Cx {
                         ptr::null(),
                         instances as i32
                     );
-                    (gl.glBindVertexArray)(0);
-                    (gl.glUseProgram)(0);
                 }
                 
             }
         }
-        for event in to_dispatch.iter() {
-            self.call_event_handler(&event);
+        if !to_dispatch.is_empty() {
+            state.finish(self.os.gl());
+            for event in &to_dispatch {
+                self.call_event_handler(event);
+            }
         }
     }
     
@@ -345,7 +427,7 @@ impl Cx {
     }
     
     pub fn setup_render_pass(&mut self, pass_id: PassId,) -> Option<(DVec2,f64)> {
-        
+        self.release_idle_textures();
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
         let pass = &mut self.passes[pass_id];
@@ -357,9 +439,6 @@ impl Cx {
         
         pass.set_ortho_matrix(pass_rect.pos, pass_rect.size);
         pass.set_dpi_factor(dpi_factor);
-        
-        #[cfg(use_gles_3)]
-        pass.os.pass_uniforms.update_uniform_buffer(self.os.gl(), pass.pass_uniforms.as_slice());
         
         Some((pass_rect.size, dpi_factor))
     }
@@ -402,7 +481,9 @@ impl Cx {
             }
         }
         Self::set_default_depth_and_blend_mode(gl);
-        self.render_view_inner(pass_id, root, &mut 0.0, zbias_step, &mut repair.map(|(frame, rect)| (frame, rect, 0)));
+        let mut state = GlDrawState::default();
+        self.render_view_inner(pass_id, root, &mut 0.0, zbias_step, &mut repair.map(|(frame, rect)| (frame, rect, 0)), &mut state);
+        state.finish(self.os.gl());
         if repair.is_some() {
             unsafe { (self.os.gl().glDisable)(gl_sys::SCISSOR_TEST); }
         }
@@ -682,15 +763,18 @@ pub struct GlShaderUniforms{
 #[cfg(use_gles_3)]
 impl GlShaderUniforms{
     fn new(gl:&LibGl, program:u32, mapping:&CxDrawShaderMapping)->Self{
+        let live_uniforms_binding = GlShader::opengl_get_uniform_block_binding(gl, program, "liveUniforms");
         let mut live_uniforms = OpenglBuffer::default();
-        live_uniforms.update_uniform_buffer(gl, mapping.live_uniforms_buf.as_ref());
+        if live_uniforms_binding.index.is_some() && !mapping.live_uniforms_buf.is_empty() {
+            live_uniforms.update_uniform_buffer(gl, &mapping.live_uniforms_buf);
+        }
         
         Self{
             pass_uniforms_binding: GlShader::opengl_get_uniform_block_binding(gl, program, "passUniforms"),
             draw_list_uniforms_binding: GlShader::opengl_get_uniform_block_binding(gl, program, "draw_listUniforms"),
             draw_call_uniforms_binding: GlShader::opengl_get_uniform_block_binding(gl, program, "draw_callUniforms"),
             user_uniforms_binding: GlShader::opengl_get_uniform_block_binding(gl, program, "userUniforms"),
-            live_uniforms_binding: GlShader::opengl_get_uniform_block_binding(gl, program, "liveUniforms"),
+            live_uniforms_binding,
             const_table_uniform: GlShader::opengl_get_uniform(gl, program, "const_table"),
             live_uniforms,
         }
@@ -858,8 +942,13 @@ impl GlShader{
             
             let uniforms = GlShaderUniforms::new(gl, program, mapping);
             
-            #[cfg(use_gles_3)]
-            uniforms.live_uniforms_binding.bind_buffer(gl, &uniforms.live_uniforms);
+            // Sampler-to-unit assignments belong to the linked program, not the bound textures.
+            let textures = Self::opengl_get_texture_slots(gl, program, &mapping.textures);
+            for (unit, sampler) in textures.iter().enumerate() {
+                if let Some(loc) = sampler.loc {
+                    (gl.glUniform1i)(loc, unit as i32);
+                }
+            }
             
             #[cfg(not(use_gles_3))]
             GlShader::set_uniform_array(gl, &uniforms.live_uniforms, &mapping.live_uniforms_buf);
@@ -875,7 +964,7 @@ impl GlShader{
                 program,
                 geometries:Self::opengl_get_attributes(gl, program, "packed_geometry_", mapping.geometries.total_slots),
                 instances: Self::opengl_get_attributes(gl, program, "packed_instance_", mapping.instances.total_slots),
-                textures: Self::opengl_get_texture_slots(gl, program, &mapping.textures),
+                textures,
                 xr_depth_texture: Self::opengl_get_uniform(gl, program, "xr_depth_texture"),
                 uniforms
             };
@@ -1033,6 +1122,11 @@ impl GlShader{
     }
 
     pub fn free_resources(self, gl: &LibGl){
+        #[cfg(use_gles_3)]
+        {
+            let mut live = self.uniforms.live_uniforms;
+            live.free_resources(gl);
+        }
         unsafe{
             (gl.glDeleteProgram)(self.program);
         }
@@ -1274,14 +1368,49 @@ pub struct OpenglUniformBlockBinding {
     pub index: Option<u32>,
 }
 
-impl OpenglUniformBlockBinding{
-    #[allow(unused)]
-    fn bind_buffer(&self, gl: &LibGl, buf: &OpenglBuffer,){
-        if let Some(gl_buf) = buf.gl_buffer{
-            if let Some(index) = self.index{
-                unsafe{(gl.glBindBufferBase)(gl_sys::UNIFORM_BUFFER, index, gl_buf)};
+// The snapshot follows the buffer, not the draw call: a list slot may be
+// recycled, re-drawn with identical data, or replayed for another damage rect.
+#[cfg(use_gles_3)]
+#[derive(Clone, Default)]
+pub struct GlUniformBuffer {
+    buffer: OpenglBuffer,
+    uploaded: Vec<f32>,
+}
+
+#[cfg(use_gles_3)]
+impl GlUniformBuffer {
+    fn matches(&self, data: &[f32], slots: usize) -> bool {
+        self.buffer.gl_buffer.is_some() && self.uploaded.len() == data.len()
+            && self.uploaded[..slots].iter().zip(data).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    fn upload(&mut self, gl: &LibGl, data: &[f32]) {
+        self.buffer.update_uniform_buffer(gl, data);
+        self.uploaded.clear();
+        self.uploaded.extend_from_slice(data);
+    }
+
+    pub(crate) fn update_uniform_buffer(&mut self, gl: &LibGl, data: &[f32]) {
+        if !self.matches(data, data.len()) {
+            self.upload(gl, data);
+        }
+    }
+
+    fn update_pass(&mut self, gl: &LibGl, pass: &crate::pass::PassUniforms, uses_time: bool) -> bool {
+        const TIME: usize = mem::offset_of!(crate::pass::PassUniforms, time) / mem::size_of::<f32>();
+        let data = pass.as_slice();
+        // Time changes every frame. Defer a time-only update until the first
+        // shader that actually reads it; the last field after time is padding.
+        if self.matches(data, TIME) {
+            if self.uploaded[TIME].to_bits() == data[TIME].to_bits() {
+                return true;
+            }
+            if !uses_time {
+                return false;
             }
         }
+        self.upload(gl, data);
+        true
     }
 }
 
@@ -1308,14 +1437,14 @@ pub struct OpenglTextureSlot {
 */
 #[derive(Clone, Default)]
 pub struct CxOsDrawList {
-    #[allow(unused)]
-    draw_list_uniforms: OpenglBuffer,
+    #[cfg(use_gles_3)]
+    draw_list_uniforms: GlUniformBuffer,
 }
 
 #[derive(Default, Clone)]
 pub struct CxOsDrawCallVao {
     pub vao: Option<u32>,
-    pub shader_id: Option<usize>,
+    pub program: Option<u32>,
     pub inst_vb: Option<u32>,
     pub geom_vb: Option<u32>,
     pub geom_ib: Option<u32>,
@@ -1331,8 +1460,12 @@ impl CxOsDrawCallVao {
 
 #[derive(Default, Clone)]
 pub struct CxOsDrawCall {
+    #[cfg(use_gles_3)]
     pub draw_call_uniforms: OpenglBuffer,
-    pub user_uniforms: OpenglBuffer,
+    #[cfg(use_gles_3)]
+    uploaded_bias: Option<u32>,
+    #[cfg(use_gles_3)]
+    pub user_uniforms: GlUniformBuffer,
     pub inst_vb: OpenglBuffer,
     pub vao: Option<CxOsDrawCallVao>,
 }
@@ -1340,6 +1473,12 @@ pub struct CxOsDrawCall {
 impl CxOsDrawCall {
     pub fn free_resources(&mut self, gl:&LibGl){
         self.inst_vb.free_resources(gl);
+        #[cfg(use_gles_3)]
+        {
+            self.draw_call_uniforms.free_resources(gl);
+            self.uploaded_bias = None;
+            self.user_uniforms.buffer.free_resources(gl);
+        }
         if let Some(vao) = self.vao.take(){
             vao.free(gl);
         }
@@ -1353,12 +1492,24 @@ pub struct CxOsTexture {
     vec_mip_level: Option<Option<usize>>,
 }
 
+impl CxOsTexture {
+    pub(crate) fn release_idle(&mut self, gl: &LibGl) {
+        if let Some(texture) = self.gl_texture.take() {
+            unsafe { (gl.glDeleteTextures)(1, &texture); }
+        }
+        if let Some(renderbuffer) = self.gl_renderbuffer.take() {
+            unsafe { (gl.glDeleteRenderbuffers)(1, &renderbuffer); }
+        }
+        self.vec_mip_level = None;
+    }
+}
+
 impl CxTexture {
 
-    fn update_vec_texture(&mut self, gl: &LibGl, trace: Option<&crate::frame_trace::FrameTrace>) {
+    fn update_vec_texture(&mut self, gl: &LibGl, trace: Option<&crate::frame_trace::FrameTrace>) -> bool {
         let updated = self.updated();
         if updated.is_empty() {
-            return;
+            return false;
         }
 
         let alloc = self.format.as_vec_alloc().unwrap();
@@ -1369,7 +1520,7 @@ impl CxTexture {
         let reallocate = self.alloc.as_ref() != Some(&alloc)
             || self.os.gl_texture.is_none()
             || self.os.vec_mip_level.is_some() != mip_level.is_some();
-        let Some(upload) = self.format.vec_upload(updated, reallocate) else { return };
+        let Some(upload) = self.format.vec_upload(updated, reallocate) else { return false };
         let rect = upload.rect;
         let supports_row_length = *gl.version_supports_row_length.get_or_init(|| {
             let version = unsafe { (gl.glGetString)(gl_sys::VERSION) }.cast::<c_char>();
@@ -1485,6 +1636,7 @@ impl CxTexture {
         self.os.vec_mip_level = mip_level;
         self.alloc = Some(alloc);
         self.take_updated();
+        true
     }
     
     pub fn setup_video_texture(&mut self, gl: &LibGl) -> bool {
@@ -1529,6 +1681,7 @@ impl CxTexture {
     
     pub fn update_render_target(&mut self, gl: &LibGl, width: usize, height: usize) {
         if self.alloc_render(width, height){
+            self.free_previous_resources(gl);
             let alloc = self.alloc.as_ref().unwrap();
             if self.os.gl_texture.is_none() {
                 let mut gl_texture = std::mem::MaybeUninit::uninit();
@@ -1599,7 +1752,7 @@ impl CxTexture {
         height: usize
     ) {
         if self.alloc_depth(width, height){
-                   
+            self.free_previous_resources(gl);
             let alloc = self.alloc.as_ref().unwrap();
             match &alloc.pixel {
                 TexturePixel::D32 => unsafe{
@@ -1628,13 +1781,7 @@ impl CxTexture {
     
     pub fn free_previous_resources(&mut self, gl: &LibGl){
         if let Some(mut old_os) = self.previous_platform_resource.take(){
-            if let Some(gl_texture) = old_os.gl_texture.take(){
-                unsafe{(gl.glDeleteTextures)(1, &gl_texture)};
-                crate::log!("Deleted texture: {}", gl_texture);
-            }
-            if let Some(gl_renderbuffer) = old_os.gl_renderbuffer.take(){
-                unsafe{(gl.glDeleteRenderbuffers)(1, &gl_renderbuffer)};
-            }
+            old_os.release_idle(gl);
         }
     }
 }
@@ -1642,13 +1789,16 @@ impl CxTexture {
 #[derive(Default, Clone)]
 pub struct CxOsPass {
     pub shader_variant: usize,
-    pub pass_uniforms: OpenglBuffer,
+    #[cfg(use_gles_3)]
+    pub pass_uniforms: GlUniformBuffer,
     pub gl_framebuffer: Option<u32>,
 }
 
 impl CxOsPass{
     
     pub fn free_resources(&mut self, gl: &LibGl){
+        #[cfg(use_gles_3)]
+        self.pass_uniforms.buffer.free_resources(gl);
         if let Some(gl_framebuffer) = self.gl_framebuffer.take(){
             unsafe{(gl.glDeleteFramebuffers)(1, &gl_framebuffer)};
         }
@@ -1725,4 +1875,57 @@ impl OpenglBuffer {
         }
     }
 
+}
+
+#[cfg(test)]
+mod gl_draw_state_tests {
+    use super::*;
+
+    #[test]
+    fn upload_invalidates_all_texture_units_including_empty_bindings() {
+        let mut state = GlDrawState::default();
+        assert!(state.switch_texture(0, gl_sys::TEXTURE_2D, 7));
+        assert!(state.switch_texture(1, gl_sys::TEXTURE_2D, 7));
+        assert!(!state.switch_texture(0, gl_sys::TEXTURE_2D, 7));
+        assert!(state.switch_texture(1, gl_sys::TEXTURE_2D, 0));
+        assert!(state.switch_texture(1, gl_sys::TEXTURE_EXTERNAL_OES, 0));
+        state.active_texture = Some(1);
+        state.invalidate_textures();
+        assert_eq!(state.active_texture, None);
+        assert!(state.switch_texture(0, gl_sys::TEXTURE_2D, 7));
+        assert!(state.switch_texture(1, gl_sys::TEXTURE_EXTERNAL_OES, 0));
+    }
+
+    #[test]
+    fn parent_uniforms_restored_after_sublist_and_program_switch() {
+        let mut lists = crate::draw_list::CxDrawListPool::default();
+        let parent = lists.alloc();
+        let child = lists.alloc();
+        let mut state = GlDrawState::default();
+        assert!(state.switch_program(1));
+        assert!(state.switch_list(parent.id()));
+        assert!(!state.switch_program(1));
+        assert!(!state.switch_list(parent.id()));
+        assert!(state.switch_list(child.id()));
+        assert!(state.switch_list(parent.id()));
+        assert!(state.switch_program(2));
+        // A GLES3 list UBO survives a program switch; GLES2 tables do not.
+        assert_eq!(state.switch_list(parent.id()), !cfg!(use_gles_3));
+    }
+
+    #[cfg(use_gles_3)]
+    #[test]
+    fn uniform_reuse_requires_live_storage_and_identical_active_bits() {
+        let mut buffer = GlUniformBuffer {
+            buffer: OpenglBuffer { gl_buffer: Some(1) },
+            uploaded: vec![f32::NAN, 0.0, 1.0, 0.0],
+        };
+        let changed_time = [f32::NAN, 0.0, 2.0, 0.0];
+        assert!(buffer.matches(&changed_time, 2));
+        assert!(!buffer.matches(&changed_time, 3));
+        assert!(!buffer.matches(&[f32::NAN, -0.0, 1.0, 0.0], 2));
+        assert!(!buffer.matches(&changed_time[..2], 2));
+        buffer.buffer.gl_buffer = None;
+        assert!(!buffer.matches(&changed_time, 2));
+    }
 }

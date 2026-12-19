@@ -93,10 +93,7 @@ impl Cx{
     
     pub fn debug_draw_tree(&self, dump_instances: bool, draw_list_id: DrawListId) {
         fn debug_draw_tree_recur(cx: &Cx, dump_instances: bool, s: &mut String, draw_list_id: DrawListId, depth: usize) {
-            //if draw_list_id >= cx.draw_lists.len() {
-            //    writeln!(s, "---------- Drawlist still empty ---------").unwrap();
-            //    return
-            //}
+            if cx.draw_lists.checked_index(draw_list_id).is_none() { return; }
             let mut indent = String::new();
             for _i in 0..depth {
                 indent.push_str("|   ");
@@ -127,7 +124,7 @@ impl Cx{
                 else {
                     let cxview = &cx.draw_lists[draw_list_id];
                     let darw_item = &cxview.draw_items[draw_item_id];
-                    let draw_call = darw_item.draw_call().unwrap();
+                    let Some(draw_call) = darw_item.draw_call() else { continue };
                     let sh = &cx.draw_shaders.shaders[draw_call.draw_shader.draw_shader_id];
                     let slots = sh.mapping.instances.total_slots;
                     let instances = darw_item.instances.as_ref().unwrap().len() / slots;

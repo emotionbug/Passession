@@ -1,5 +1,5 @@
 use super::{egl_sys::{EGLBoolean, EGLDisplay, EGLSurface, LibEgl}, gl_sys::{self, LibGl}};
-use crate::{cx::Cx, damage::{force_full_redraw, log_oracle, DamageFrame, DamageHistory, DamageRect, FullDamageReason}, makepad_math::Vec4, pass::PassId};
+use crate::{cx::Cx, damage::{force_full_redraw, log_oracle, DamageFrame, DamageHistory, DamageRect, DamageRegion, FullDamageReason}, makepad_math::Vec4, pass::PassId};
 use std::{ffi::CStr, sync::LazyLock};
 
 const EGL_EXTENSIONS: i32 = 0x3055;
@@ -79,8 +79,8 @@ pub(crate) struct EglWindowDamage {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
-    logical: DamageRect,
-    repair: DamageRect,
+    logical: DamageRegion,
+    repair: DamageRegion,
     size: [i32; 2],
     age: i32,
     tracked: bool,
@@ -142,13 +142,13 @@ impl EglWindowDamage {
     }
 
     pub fn prepare(&mut self, surface: &Surface<'_>, cx: &Cx, pass: PassId, size: [i32; 2], (color, depth): (Vec4, f32)) -> Frame {
-        let full = DamageRect::full(size);
+        let full = DamageRegion::full(size);
         let mut frame = Frame {
             logical: full, repair: full, size, age: 0, tracked: false, partial: false,
             egl_fallback: "none", logical_full: None, oracle_result: OracleResult::Full,
         };
         let forced = force_full_redraw();
-        if forced || self.disabled || full.is_empty() {
+        if forced || self.disabled || full.bounds().is_empty() {
             frame.egl_fallback = if forced {
                 "forced"
             } else if self.disabled {
@@ -200,8 +200,10 @@ impl EglWindowDamage {
         }
         if frame.partial && !verify {
             if let Some(set_region) = caps.set_region {
-                let mut rect = frame.repair.egl();
-                let success = unsafe { set_region(surface.display, surface.surface, rect.as_mut_ptr(), 1) } != 0;
+                let mut rects = frame.repair.egl();
+                let success = unsafe {
+                    set_region(surface.display, surface.surface, rects.as_mut_ptr().cast(), frame.repair.rects().len() as i32)
+                } != 0;
                 if !success {
                     self.disabled = true;
                     self.invalidate();
@@ -217,7 +219,14 @@ impl EglWindowDamage {
 
     pub fn render(&mut self, cx: &mut Cx, pass: PassId, clear: (Vec4, f32), frame: &mut Frame) {
         if !*VERIFY_DAMAGE {
-            cx.render_gl_window(pass, frame.size, clear, frame.partial.then_some((&self.scene, frame.repair)));
+            if frame.partial {
+                if let Some(trace) = &cx.frame_trace { trace.repair(frame.repair); }
+                for &rect in frame.repair.rects() {
+                    cx.render_gl_window(pass, frame.size, clear, Some((&self.scene, rect)));
+                }
+            } else {
+                cx.render_gl_window(pass, frame.size, clear, None);
+            }
             return;
         }
         if !frame.tracked {
@@ -228,13 +237,16 @@ impl EglWindowDamage {
         // Reconstruct age one from our own previous presentation, even if EGL
         // has no buffer-age extension or the backbuffer contains older pixels.
         // The partial pass clears depth inside the repair; only color survives.
-        let restored = if frame.logical != DamageRect::full(frame.size) {
+        let restored = if frame.logical != DamageRegion::full(frame.size) {
             self.oracle.restore(cx.os.gl())
         } else {
             Ok(false)
         };
         let candidate_ok = matches!(restored, Ok(true)) && {
-            cx.render_gl_window(pass, frame.size, clear, Some((&self.scene, frame.logical)));
+            if let Some(trace) = &cx.frame_trace { trace.repair(frame.logical); }
+            for &rect in frame.logical.rects() {
+                cx.render_gl_window(pass, frame.size, clear, Some((&self.scene, rect)));
+            }
             read_pixels(cx.os.gl(), frame.size, &mut self.oracle.candidate)
         };
         // Same time, retained instances, and offscreen inputs as the candidate.
@@ -284,7 +296,9 @@ impl EglWindowDamage {
         log_oracle(format_args!("psess_damage mismatch_detail frame={} repair={:?} first_pixel={first:?} bbox={:?} pixels={pixels}",
             self.frame + 1, frame.logical.egl(), bounds.egl()));
         if let Some((x, y, ..)) = first {
-            self.scene.log_pixel(cx, self.frame + 1, (x, y), frame.logical);
+            for &rect in frame.logical.rects() {
+                self.scene.log_pixel(cx, self.frame + 1, (x, y), rect);
+            }
         }
         #[cfg(target_os = "linux")]
         if self.oracle.mismatch_count < 4 {
@@ -306,7 +320,7 @@ impl EglWindowDamage {
             if let Some(swap) = damage_swap {
                 // The compositor is interested in the delta from the last *presentation*,
                 // not the larger repair of a backbuffer last used several swaps ago.
-                swap(surface.display, surface.surface, frame.logical.egl().as_ptr(), 1)
+                swap(surface.display, surface.surface, frame.logical.egl().as_ptr().cast(), frame.logical.rects().len() as i32)
             } else {
                 (surface.egl.eglSwapBuffers.unwrap())(surface.display, surface.surface)
             }

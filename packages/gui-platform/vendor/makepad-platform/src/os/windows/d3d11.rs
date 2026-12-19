@@ -9,7 +9,7 @@ use crate::{
     draw_list::DrawListId,
     event::WindowGeom,
     cx::Cx,
-    damage::{DamageFrame, DamageRect},
+    damage::{DamageFrame, DamageRect, DamageRegion},
     draw_shader::CxDrawShaderMapping,
     pass::{PassClearColor, PassClearDepth, PassId},
     window::WindowId,
@@ -161,13 +161,12 @@ impl Cx {
         d3d11_cx: &D3d11Cx,
         damage: &mut Option<(&DamageFrame, DamageRect, usize)>,
     ) {
-        // tad ugly otherwise the borrow checker locks 'self' and we can't recur
-        let draw_items_len = self.draw_lists[draw_list_id].draw_items.len();
-        
-        {
-            let draw_list = &mut self.draw_lists[draw_list_id];
-            draw_list.os.draw_list_uniforms.update_with_f32_constant_data(d3d11_cx, draw_list.draw_list_uniforms.as_slice());
+        let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
+        if let Some((frame, rect, ordinal)) = damage {
+            if frame.skip_list(draw_list_id, *rect, ordinal, zbias) { return; }
         }
+        let draw_items_len = list.draw_items.len();
+        let mut first_draw = true;
         
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].kind.sub_list() {
@@ -202,10 +201,22 @@ impl Cx {
                 }
                 let bias = *zbias;
                 *zbias += zbias_step;
-                if cull || draw_item.instances.as_ref().unwrap().is_empty() {
-                    continue;
-                }
+                if cull || draw_item.instances.as_ref().unwrap().is_empty() { continue; }
+                let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
+                if instances == 0 { continue; }
+                let Some(geometry_id) = draw_call.geometry_id else { continue };
                 let shp = &self.draw_shaders.os_shaders[sh.os_shader_id.unwrap()];
+
+                // Lists have no dirty bit: a retained list can scroll without rebuilding its calls.
+                if first_draw {
+                    first_draw = false;
+                    let os = &mut draw_list.os;
+                    let data = draw_list.draw_list_uniforms.as_slice();
+                    if os.draw_list_uniforms.buffer.is_none() || !same_uniforms(os.uploaded.as_slice(), data) {
+                        os.draw_list_uniforms.update_with_f32_constant_data(d3d11_cx, data);
+                        os.uploaded.clone_from(&draw_list.draw_list_uniforms);
+                    }
+                }
 
                 if draw_call.instance_dirty {
                     draw_call.instance_dirty = false;
@@ -217,24 +228,15 @@ impl Cx {
                 draw_call.draw_call_uniforms.set_zbias(bias);
                 
                 if draw_call.uniforms_dirty || bias_changed {
-                    draw_call.uniforms_dirty = false;
                     draw_item.os.draw_call_uniforms.update_with_f32_constant_data(d3d11_cx, draw_call.draw_call_uniforms.as_slice());
-                    
                 }
-                if draw_call.user_uniforms.len() != 0 {
-                    draw_item.os.user_uniforms.update_with_f32_constant_data(d3d11_cx, &mut draw_call.user_uniforms);
+                // The HLSL mapping includes register padding. Reused items may change shaders
+                // or be rebuilt dirty with exactly the same bytes as the preceding frame.
+                let user = &draw_call.user_uniforms[..sh.mapping.user_uniforms.total_slots];
+                if draw_item.os.user_cache.update(draw_call.uniforms_dirty, user) {
+                    draw_item.os.user_uniforms.update_with_f32_constant_data(d3d11_cx, user);
                 }
-                
-                let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
-                
-                if instances == 0 {
-                    continue;
-                }
-                
-                let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {geometry_id}
-                else {
-                    continue;
-                };
+                draw_call.uniforms_dirty = false;
                 
                 let geometry = &mut self.geometries[geometry_id];
                 
@@ -262,15 +264,9 @@ impl Cx {
                     
                     fn buffer_slot(d3d11_cx: &D3d11Cx, index: u32, buffer: &Option<ID3D11Buffer>) {
                         unsafe {
-                            if let Some(buffer) = buffer.clone() {
-                                let buffers = [Some(buffer)];
-                                d3d11_cx.context.VSSetConstantBuffers(index, Some(&buffers));
-                                d3d11_cx.context.PSSetConstantBuffers(index, Some(&buffers));
-                            }
-                            else {
-                                d3d11_cx.context.VSSetConstantBuffers(index, None);
-                                d3d11_cx.context.PSSetConstantBuffers(index, None);
-                            }
+                            let buffers = std::slice::from_ref(buffer);
+                            d3d11_cx.context.VSSetConstantBuffers(index, Some(buffers));
+                            d3d11_cx.context.PSSetConstantBuffers(index, Some(buffers));
                         }
                     }
                     buffer_slot(d3d11_cx, 0, &shp.live_uniforms.buffer);
@@ -278,7 +274,9 @@ impl Cx {
                     buffer_slot(d3d11_cx, 2, &draw_item.os.draw_call_uniforms.buffer);
                     buffer_slot(d3d11_cx, 3, &self.passes[pass_id].os.pass_uniforms.buffer);
                     buffer_slot(d3d11_cx, 4, &draw_list.os.draw_list_uniforms.buffer);
-                    buffer_slot(d3d11_cx, 5, &draw_item.os.user_uniforms.buffer);
+                    if !user.is_empty() {
+                        buffer_slot(d3d11_cx, 5, &draw_item.os.user_uniforms.buffer);
+                    }
                 }
                 
                 for i in 0..sh.mapping.textures.len() {
@@ -313,6 +311,9 @@ impl Cx {
                 //if self.passes[pass_id].debug{
                 // println!("DRAWING {} {}", geometry.indices.len(), instances);
                 //}
+                if let Some(trace) = &self.frame_trace {
+                    trace.draw_call(instances as usize);
+                }
                 unsafe {
                     d3d11_cx.context.DrawIndexedInstanced(
                         geometry.indices.len() as u32,
@@ -458,38 +459,36 @@ impl Cx {
         let color = self.passes[pass_id].clear_color;
         let pixels = view.0.size * view.1;
         let size = [pixels.x.round() as i32, pixels.y.round() as i32];
-        let full = DamageRect::full(size);
+        let full = DamageRegion::full(size);
         let eligible = d3d11_window.alloc_size == Some((size[0] as u32, size[1] as u32))
-            && !full.is_empty()
+            && !full.bounds().is_empty()
             && !d3d11_window.is_in_resize
             && self.passes[pass_id].depth_texture.is_none();
         let mut logical = full;
-        let mut scissor_rect = None;
         if let Some(damage) = &mut d3d11_window.damage {
             if eligible {
                 logical = damage.frame.collect(self, pass_id, root, size, [color.x.to_bits(), color.y.to_bits(), color.z.to_bits(), color.w.to_bits(), 0]);
-                if logical != full {
-                    scissor_rect = Some(RECT {
-                        left: logical.x0, top: size[1] - logical.y1,
-                        right: logical.x1, bottom: size[1] - logical.y0,
-                    });
-                }
             } else {
                 damage.frame.invalidate();
             }
         }
-        let damage = d3d11_window.damage.as_ref();
-        let scissor = scissor_rect.zip(damage).map(|(rect, damage)| (&damage.context, rect));
         let target = d3d11_window.render_target_view.as_ref();
         let step = self.passes[pass_id].zbias_step;
-        self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, scissor);
-        let mut replay = scissor_rect.zip(damage).map(|(_, damage)| (&damage.frame, logical, 0));
-        self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut replay);
-        if let Some(mut rect) = scissor_rect {
-            // DXGI reconciles differences outside the declared region with the
-            // previous flip-sequential presentation. Only these pixels are written.
+        if let Some(damage) = d3d11_window.damage.as_ref().filter(|_| logical != full) {
+            if let Some(trace) = &self.frame_trace { trace.repair(logical); }
+            let mut rects = [RECT::default(); 2];
+            for (out, &rect) in rects.iter_mut().zip(logical.rects()) {
+                *out = RECT {
+                    left: rect.x0, top: size[1] - rect.y1,
+                    right: rect.x1, bottom: size[1] - rect.y0,
+                };
+                self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, Some((&damage.context, *out)));
+                let mut replay = Some((&damage.frame, rect, 0));
+                self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut replay);
+            }
+            // DXGI retains the previous presentation outside the declared rectangles.
             let parameters = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: 1, pDirtyRects: &mut rect, ..Default::default()
+                DirtyRectsCount: logical.rects().len() as u32, pDirtyRects: rects.as_mut_ptr(), ..Default::default()
             };
             let result = unsafe { d3d11_window.swap_chain.Present1(u32::from(vsync), DXGI_PRESENT(0), &parameters) };
             if result.is_err() {
@@ -503,6 +502,8 @@ impl Cx {
                 d3d11_window.present_result(result);
             }
         } else {
+            self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, None);
+            self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut None);
             d3d11_window.present(vsync);
         }
         if let Some(damage) = &mut d3d11_window.damage {
@@ -902,13 +903,53 @@ impl D3d11Cx {
 
 #[derive(Clone, Default)]
 pub struct CxOsDrawList {
-    pub draw_list_uniforms: D3d11Buffer
+    pub draw_list_uniforms: D3d11Buffer,
+    uploaded: crate::draw_list::CxDrawListUniforms,
+}
+
+fn same_uniforms(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+#[derive(Default, Clone)]
+struct UserUniformCache(Vec<f32>);
+
+impl UserUniformCache {
+    fn update(&mut self, dirty: bool, data: &[f32]) -> bool {
+        if data.is_empty() || (self.0.len() == data.len() && (!dirty || same_uniforms(&self.0, data))) {
+            return false;
+        }
+        self.0.clear();
+        self.0.extend_from_slice(data);
+        true
+    }
+}
+
+#[cfg(test)]
+mod native_uniform_tests {
+    use super::*;
+
+    #[test]
+    fn retained_calls_reuse_only_matching_register_contents() {
+        let mut cache = UserUniformCache::default();
+        let mut data = [0.0; 8];
+        data[0] = f32::from_bits(0x7fc00001);
+        assert!(cache.update(true, &data[..4]));
+        assert!(!cache.update(false, &data[..4]));
+        assert!(!cache.update(true, &data[..4]));
+        data[3] = -0.0;
+        assert!(cache.update(true, &data[..4]));
+        assert!(!cache.update(true, &[]));
+        assert!(cache.update(true, &data));
+        assert!(cache.update(true, &data[..4]));
+    }
 }
 
 #[derive(Default, Clone)]
 pub struct CxOsDrawCall {
     pub draw_call_uniforms: D3d11Buffer,
     pub user_uniforms: D3d11Buffer,
+    user_cache: UserUniformCache,
     pub inst_vbuf: D3d11Buffer
 }
 
@@ -931,8 +972,10 @@ impl D3d11Buffer {
                 d3d11_cx.context.Unmap(self.buffer.as_ref().unwrap(), 0);
             }
         } else {
+            let mut buffer = None;
+            unsafe { d3d11_cx.device.CreateBuffer(buffer_desc, Some(sub_data), Some(&mut buffer)).unwrap() }
+            self.buffer = buffer;
             self.last_size = len_slots;
-            unsafe { d3d11_cx.device.CreateBuffer(buffer_desc, Some(sub_data), Some(&mut self.buffer)).unwrap() }
         }
     }
 
@@ -1050,8 +1093,7 @@ impl CxTexture {
                     texture.as_ref().unwrap(), None, Some(&mut shader_resource_view),
                 ).unwrap();
             }
-            self.os.texture = texture;
-            self.os.shader_resource_view = shader_resource_view;
+            self.os = CxOsTexture { texture, shader_resource_view, ..Default::default() };
             self.alloc = Some(alloc);
         } else {
             let end = upload.rect.max();

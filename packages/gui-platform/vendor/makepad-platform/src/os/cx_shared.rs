@@ -426,6 +426,11 @@ impl Cx {
 
         self.call_event_handler(&Event::Draw(draw_event));
         self.in_draw_event = false;
+        self.draw_lists.release_unused();
+        // GL releases are deferred until setup_render_pass has a current context.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        self.release_idle_textures();
+        self.frame_trace_texture_memory();
         // PSESS: what the frame moved under a still pointer is hovered (`crate::pointer`).
         self.rehover_after_draw(started);
     }

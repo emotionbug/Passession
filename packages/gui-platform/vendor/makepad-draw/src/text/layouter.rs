@@ -1,5 +1,6 @@
 use {
     super::{
+        cache::{vec_bytes, TextCache, RC_HEADER_BYTES},
         color::Color,
         font::{Font, FontId, GlyphId},
         font_family::{FontFamily, FontFamilyId},
@@ -15,8 +16,9 @@ use {
     std::{
         borrow::Borrow,
         cell::RefCell,
-        collections::{HashMap, VecDeque},
+        collections::VecDeque,
         hash::{Hash, Hasher},
+        mem::size_of_val,
         rc::Rc,
         sync::Arc,
     },
@@ -25,23 +27,24 @@ use {
 
 const LPXS_PER_INCH: f32 = 96.0;
 const PTS_PER_INCH: f32 = 72.0;
+const LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Layouter {
     loader: Loader,
-    cache_size: usize,
-    cached_params: VecDeque<OwnedLayoutParams>,
-    cached_results: HashMap<OwnedLayoutParams, Rc<LaidoutText>>,
+    cache: TextCache<OwnedLayoutParams, LaidoutText>,
 }
 
 impl Layouter {
     pub fn new(settings: Settings) -> Self {
         Self {
             loader: Loader::new(settings.loader),
-            cache_size: settings.cache_size,
-            cached_params: VecDeque::with_capacity(settings.cache_size),
-            cached_results: HashMap::with_capacity(settings.cache_size),
+            cache: TextCache::new(settings.cache_size, LAYOUT_CACHE_BYTES),
         }
+    }
+
+    pub(crate) fn cached_bytes(&self) -> usize {
+        self.cache.bytes() + self.loader.cached_shape_bytes()
     }
 
     pub fn rasterizer(&self) -> &Rc<RefCell<Rasterizer>> {
@@ -72,8 +75,7 @@ impl Layouter {
     /// of them may have shaped text with the previous list.
     pub fn redefine_font_family(&mut self, id: FontFamilyId, definition: FontFamilyDefinition) {
         self.loader.redefine_font_family(id, definition);
-        self.cached_params.clear();
-        self.cached_results.clear();
+        self.cache.clear();
     }
 
     /// Loads a font that a layout worker already placed glyphs from. The worker
@@ -101,22 +103,30 @@ impl Layouter {
     }
 
     pub fn get_or_layout(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
-        if let Some(result) = self.cached_results.get(&params as &dyn LayoutParams) {
-            return result.clone();
+        let key_bytes = 2 * RC_HEADER_BYTES + size_of_val(params.spans());
+        // Keys compare by content, but row and cursor offsets belong to the
+        // actual parent. Never substitute a layout from another source slice.
+        let source = params.shared_text();
+        if source.is_some_and(|text| text.len() != text.parent().len())
+            || !self.cache.accepts(key_bytes + params.text().len())
+        {
+            let text = source.cloned().unwrap_or_else(|| params.text().into());
+            return Rc::new(self.layout_shared(text, params.spans(), params.options()));
         }
-        if self.cached_params.len() == self.cache_size {
-            let params = self.cached_params.pop_front().unwrap();
-            self.cached_results.remove(&params);
+        if let Some(result) = self.cache.get(&params as &dyn LayoutParams) {
+            return result;
         }
         let params = params.to_owned();
-        let result = Rc::new(self.layout(params.clone()));
-        self.cached_params.push_back(params.clone());
-        self.cached_results.insert(params, result.clone());
+        let result = Rc::new(self.layout_shared(params.text.clone(), &params.spans, params.options));
+        // The keys, result and all rows share one source allocation.
+        let mut bytes = key_bytes + params.text.parent().len()
+            + vec_bytes(&result.rows) + result.source_index.retained_bytes();
+        for row in &result.rows {
+            if !self.cache.accepts(bytes) { return result; }
+            bytes += vec_bytes(&row.glyphs) + row.glyph_index.retained_bytes();
+        }
+        self.cache.insert(params, &result, bytes);
         result
-    }
-
-    fn layout(&mut self, params: OwnedLayoutParams) -> LaidoutText {
-        LayoutContext::new(&mut self.loader, params.text, params.options).layout(&params.spans)
     }
 }
 
@@ -551,6 +561,8 @@ enum SegmentKind {
 pub trait LayoutParams {
     fn to_owned(self) -> OwnedLayoutParams;
     fn text(&self) -> &str;
+    /// The original source when `to_owned` retains a parent-backed slice.
+    fn shared_text(&self) -> Option<&Substr> { None }
     fn spans(&self) -> &[Span];
     fn options(&self) -> LayoutOptions;
 }
@@ -603,6 +615,10 @@ impl LayoutParams for OwnedLayoutParams {
 
     fn text(&self) -> &str {
         &self.text
+    }
+
+    fn shared_text(&self) -> Option<&Substr> {
+        Some(&self.text)
     }
 
     fn spans(&self) -> &[Span] {
@@ -958,7 +974,10 @@ mod psess_linebreak_tests {
     use super::*;
 
     fn layouter() -> (Layouter, Style) {
-        let mut layouter = Layouter::new(Settings::default());
+        let mut settings = Settings::default();
+        settings.loader.rasterizer.grayscale_atlas_size = Size::new(1, 1);
+        settings.loader.rasterizer.color_atlas_size = Size::new(1, 1);
+        let mut layouter = Layouter::new(settings);
         let font_id = FontId::from("psess-wrap-test");
         let family_id = FontFamilyId::from("psess-wrap-test");
         // Existing upstream fixture in the adjacent vendored widgets crate.
@@ -980,6 +999,101 @@ mod psess_linebreak_tests {
             spans: &[Span { style, len: text.len() }],
             options: LayoutOptions { wrap: width.is_some(), max_width_in_lpxs: width, ..LayoutOptions::default() },
         })
+    }
+
+    #[test]
+    fn text_cache_evicts_by_bytes_and_bypasses_large_results_before_eviction() {
+        let (mut layouter, style) = layouter();
+        let a = "a".repeat(128);
+        let b = "b".repeat(128);
+        let sample = layout(&mut layouter, style, &a, None);
+        let bytes = layouter.cache.bytes();
+        let row = &sample.rows[0];
+        assert!(bytes >= vec_bytes(&sample.rows) + vec_bytes(&row.glyphs)
+            + row.glyph_index.retained_bytes() + sample.source_index.retained_bytes() + a.len());
+        assert!(layouter.cached_bytes() > bytes);
+        layouter.cache = TextCache::new(32, bytes * 4);
+        let first = layout(&mut layouter, style, &a, None);
+        let second = layout(&mut layouter, style, &b, None);
+        for letter in ["c", "d", "e"] {
+            layout(&mut layouter, style, &letter.repeat(128), None);
+        }
+        assert_eq!(layouter.cache.bytes(), bytes * 4);
+        let big = "z".repeat(512);
+        let uncached = layout(&mut layouter, style, &big, None);
+        assert!(!Rc::ptr_eq(&uncached, &layout(&mut layouter, style, &big, None)));
+        assert!(Rc::ptr_eq(&second, &layout(&mut layouter, style, &b, None)));
+        assert!(!Rc::ptr_eq(&first, &layout(&mut layouter, style, &a, None)));
+        layouter.redefine_font_family(style.font_family_id, FontFamilyDefinition {
+            font_ids: vec![FontId::from("psess-wrap-test")],
+        });
+        assert_eq!(layouter.cache.bytes(), 0);
+        assert_eq!(layouter.cached_bytes(), layouter.loader.cached_shape_bytes());
+    }
+
+    #[test]
+    fn text_cache_preserves_slice_offsets_without_pinning_the_document() {
+        let (mut layouter, style) = layouter();
+        let text = "café\nline";
+        let start = 8192;
+        let parent: Arc<str> = format!("{}{text}", "x".repeat(start)).into();
+        let weak = Arc::downgrade(&parent);
+        let result = layouter.get_or_layout(OwnedLayoutParams {
+            text: Substr::from(parent.clone()).substr(start..),
+            spans: Rc::from([Span { style, len: text.len() }]),
+            options: LayoutOptions::default(),
+        });
+        assert!(Arc::ptr_eq(result.text.parent(), &parent));
+        let second = start + "café\n".len();
+        assert_eq!(result.rows[1].text.start_in_parent(), second);
+        let cursor = Cursor { index: second, prefer_next_row: true };
+        assert_eq!(result.position_to_cursor(result.cursor_to_position(cursor)).index, second);
+        let whole = layout(&mut layouter, style, text, None);
+        assert_eq!(whole.rows[1].text.start_in_parent(), second - start);
+        let slice = layouter.get_or_layout(OwnedLayoutParams {
+            text: Substr::from(parent).substr(start..),
+            spans: Rc::from([Span { style, len: text.len() }]),
+            options: LayoutOptions::default(),
+        });
+        assert_eq!(slice.rows[1].text.start_in_parent(), second);
+        drop((slice, result));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn text_cache_charges_shared_shape_storage_and_respects_count_limits() {
+        let (mut layouter, _) = layouter();
+        let font = layouter.try_load_font(FontId::from("psess-wrap-test")).unwrap();
+        let fonts: Rc<[_]> = Rc::from([font]);
+        let shape = |shaper: &mut shaper::Shaper, text| {
+            shaper.get_or_shape(shaper::ShapeParams { text, fonts: fonts.clone() })
+        };
+        let mut shaper = shaper::Shaper::new(shaper::Settings { cache_size: 1 });
+        let parent = Substr::from(format!("{}café", "x".repeat(512)));
+        let first = shape(&mut shaper, parent.substr(512..));
+        assert!(shaper.cached_bytes() >= parent.len() + vec_bytes(&first.glyphs));
+        assert!(Rc::ptr_eq(&first, &shape(&mut shaper, "café".into())));
+        shape(&mut shaper, "new".into());
+        assert!(!Rc::ptr_eq(&first, &shape(&mut shaper, "café".into())));
+        let mut disabled = shaper::Shaper::new(shaper::Settings { cache_size: 0 });
+        let before = shape(&mut disabled, "café".into());
+        assert!(!Rc::ptr_eq(&before, &shape(&mut disabled, "café".into())));
+        assert_eq!(disabled.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn text_cache_worker_only_retains_the_shaped_slice() {
+        let (mut layouter, style) = layouter();
+        let parent: Arc<str> = "café\n".repeat(512).into();
+        let weak = Arc::downgrade(&parent);
+        let spans = [Span { style, len: parent.len() }];
+        let result = layouter.layout_shared(parent.clone().into(), &spans, LayoutOptions::default());
+        assert!(Arc::ptr_eq(result.text.parent(), &parent));
+        assert_eq!(result.rows[511].text.end_in_parent(), parent.len() - 1);
+        assert_eq!(layouter.cache.bytes(), 0);
+        assert!(layouter.cached_bytes() > 0 && layouter.cached_bytes() < parent.len());
+        drop((result, parent));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

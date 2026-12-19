@@ -163,6 +163,12 @@ impl<'a, T> SubimageMut<'a, T> {
         self.bounds
     }
 
+    pub(super) fn row_mut(&mut self, y: usize) -> &mut [T] {
+        assert!(y < self.bounds.size.height);
+        let start = (self.bounds.origin.y + y) * self.image.size.width + self.bounds.origin.x;
+        &mut self.image.pixels[start..start + self.bounds.size.width]
+    }
+
     pub fn subimage_mut(self, rect: Rect<usize>) -> SubimageMut<'a, T> {
         assert!(
             Rect::from(self.size()).contains_rect(rect),

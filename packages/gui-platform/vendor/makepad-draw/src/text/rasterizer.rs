@@ -2,16 +2,22 @@ use super::{
     font::{Font, GlyphId},
     font_atlas::{ColorAtlas, GlyphImage, GlyphImageKey, GrayscaleAtlas},
     geom::{Point, Rect, Size},
-    image::Image,
+    glyph_outline::GlyphOutline,
+    glyph_raster_image::COLOR_PADDING,
     sdfer,
     sdfer::Sdfer,
 };
+use ::sdfer::{Image2d, Unorm8};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 #[derive(Debug)]
 pub struct Rasterizer {
     sdfer: Sdfer,
     grayscale_atlas: GrayscaleAtlas,
     color_atlas: ColorAtlas,
+    png_buffer: Vec<u8>,
+    workers: Option<Vec<SdfWorker>>,
+    new_glyph_count: usize,
 }
 
 impl Rasterizer {
@@ -20,6 +26,9 @@ impl Rasterizer {
             sdfer: Sdfer::new(settings.sdfer),
             grayscale_atlas: GrayscaleAtlas::new(settings.grayscale_atlas_size),
             color_atlas: ColorAtlas::new(settings.color_atlas_size),
+            png_buffer: Vec::new(),
+            workers: None,
+            new_glyph_count: 0,
         }
     }
 
@@ -36,11 +45,17 @@ impl Rasterizer {
     }
 
     pub fn grayscale_atlas_mut(&mut self) -> &mut GrayscaleAtlas {
+        // No outstanding reservations may survive a page release.
+        self.finish_glyphs();
         &mut self.grayscale_atlas
     }
 
     pub fn color_atlas_mut(&mut self) -> &mut ColorAtlas {
         &mut self.color_atlas
+    }
+
+    pub(crate) fn take_new_glyph_count(&mut self) -> usize {
+        std::mem::take(&mut self.new_glyph_count)
     }
 
     pub fn rasterize_glyph(
@@ -49,15 +64,31 @@ impl Rasterizer {
         glyph_id: GlyphId,
         dpxs_per_em: f32,
     ) -> Option<RasterizedGlyph> {
-        if let Some(rasterized_glyph) = self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em) {
-            return Some(rasterized_glyph);
-        };
-        if let Some(rasterized_glyph) =
-            self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em)
-        {
-            return Some(rasterized_glyph);
+        self.finish_glyphs();
+        self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em, false)
+            .or_else(|| self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em))
+    }
+
+    // Draw submission needs UVs now, but pixels only at texture preparation.
+    pub(super) fn rasterize_for_draw(
+        &mut self,
+        font: &Font,
+        glyph_id: GlyphId,
+        dpxs_per_em: f32,
+    ) -> Option<RasterizedGlyph> {
+        self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em, true)
+            .or_else(|| self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em))
+    }
+
+    pub(crate) fn finish_glyphs(&mut self) {
+        let Some(workers) = &mut self.workers else { return };
+        for worker in workers {
+            if let Some(job) = worker.pending.take() {
+                // Claim queued jobs inline; a worker already computing this
+                // glyph finishes it exactly once before we read its pixels.
+                job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+            }
         }
-        None
     }
 
     fn rasterize_glyph_outline(
@@ -65,9 +96,9 @@ impl Rasterizer {
         font: &Font,
         glyph_id: GlyphId,
         dpxs_per_em: f32,
+        defer: bool,
     ) -> Option<RasterizedGlyph> {
-        let dpxs_per_em = if dpxs_per_em < 32.0 { 32.0 } else { 64.0 };
-        let dpxs_per_em = dpxs_per_em * 2.0;
+        let dpxs_per_em = if dpxs_per_em < 32.0 { 64.0 } else { 128.0 };
         let mut outline = None;
         let bounds_in_ems = font.glyph_outline_bounds_in_ems(glyph_id, &mut outline)?;
         let atlas_image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
@@ -75,24 +106,27 @@ impl Rasterizer {
         let (atlas_page, image) = self.grayscale_atlas.get_or_allocate_glyph_image(GlyphImageKey {
             font_id: font.id(),
             glyph_id,
-            size: atlas_image_size + Size::from(self.sdfer.settings().padding) * 2,
+            size: atlas_image_size + Size::from(atlas_image_padding) * 2,
         })?;
         let atlas_image_bounds = match image {
             GlyphImage::Cached(rect) => rect,
-            GlyphImage::Allocated(mut sdf) => {
-                    let outline = outline.unwrap_or_else(|| font.glyph_outline(glyph_id).unwrap());
-                    let mut coverage = Image::new(atlas_image_size);
-                    outline.rasterize(
-                        dpxs_per_em,
-                        &mut coverage.subimage_mut(atlas_image_size.into()),
-                    );
-                    self.sdfer
-                        .coverage_to_sdf(&coverage.subimage(atlas_image_size.into()), &mut sdf);
-                    sdf.bounds()
-                }
-            };
+            GlyphImage::Allocated(sdf) => {
+                let bounds = sdf.bounds();
+                let job = SdfJob {
+                    outline: outline.unwrap_or_else(|| font.glyph_outline(glyph_id).unwrap()),
+                    dpxs_per_em,
+                    size: atlas_image_size,
+                    page: atlas_page,
+                    bounds,
+                    result: OnceLock::new(),
+                };
+                self.new_glyph_count += 1;
+                self.render_outline(job, defer);
+                bounds
+            }
+        };
 
-        return Some(RasterizedGlyph {
+        Some(RasterizedGlyph {
             atlas_kind: AtlasKind::Grayscale,
             atlas_page,
             atlas_size: self.grayscale_atlas().size(),
@@ -100,7 +134,33 @@ impl Rasterizer {
             atlas_image_padding,
             origin_in_dpxs: bounds_in_ems.origin * dpxs_per_em,
             dpxs_per_em,
-        });
+        })
+    }
+
+    fn render_outline(&mut self, job: SdfJob, defer: bool) {
+        // Keep atypically large glyphs out of per-worker high-water buffers.
+        if defer && !cfg!(target_arch = "wasm32")
+            && job.bounds.size.width <= 256 && job.bounds.size.height <= 256
+            && job.outline.command_count() <= 4096
+        {
+            let settings = self.sdfer.settings();
+            let workers = self.workers.get_or_insert_with(|| SdfWorker::start(settings));
+            for worker in workers {
+                if let Some(previous) = &worker.pending {
+                    if previous.result.get().is_none() { continue; }
+                    previous.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+                    worker.pending = None;
+                }
+                let job = Arc::new(job);
+                if worker.sender.try_send(Arc::downgrade(&job)).is_ok() {
+                    worker.pending = Some(job);
+                } else {
+                    job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+                }
+                return;
+            }
+        }
+        job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
     }
 
     fn rasterize_glyph_raster_image(
@@ -109,32 +169,89 @@ impl Rasterizer {
         glyph_id: GlyphId,
         dpxs_per_em: f32,
     ) -> Option<RasterizedGlyph> {
-        const PADDING: usize = 2;
-
-        let raster_image = font.glyph_raster_image(glyph_id, dpxs_per_em)?;
-        let (atlas_page, image) = self.color_atlas.get_or_allocate_glyph_image(GlyphImageKey {
+        let mut raster_image = None;
+        let metrics = font.raster_metrics(glyph_id, dpxs_per_em, &mut raster_image)?;
+        let key = GlyphImageKey {
             font_id: font.id(),
             glyph_id,
-            size: raster_image.decode_size() + Size::from(2 * PADDING),
-        })?;
+            size: metrics.size + Size::from(2 * COLOR_PADDING),
+        };
+        let (atlas_page, image) = self.color_atlas.get_or_allocate_strike(key, metrics.pixels_per_em)?;
         let atlas_image_bounds = match image {
             GlyphImage::Cached(rect) => rect,
-            GlyphImage::Allocated(mut image) => {
-                    let size = image.size();
-                    image = image.subimage_mut(Rect::from(size).unpad(PADDING));
-                    raster_image.decode(&mut image);
-                    image.bounds()
-                }
-            };
-        return Some(RasterizedGlyph {
+            GlyphImage::Allocated(image) => {
+                let bounds = image.bounds();
+                let inner = Rect::from(bounds.size).unpad(COLOR_PADDING);
+                let raster_image = raster_image.unwrap_or_else(|| font.glyph_raster_image(glyph_id, dpxs_per_em).unwrap());
+                raster_image.decode_with_buffer(&mut image.subimage_mut(inner), &mut self.png_buffer);
+                self.new_glyph_count += 1;
+                bounds
+            }
+        };
+        Some(RasterizedGlyph {
             atlas_kind: AtlasKind::Color,
             atlas_page,
             atlas_size: self.color_atlas.size(),
             atlas_image_bounds,
-            atlas_image_padding: PADDING,
-            origin_in_dpxs: raster_image.origin_in_dpxs(),
-            dpxs_per_em: raster_image.dpxs_per_em(),
-        });
+            atlas_image_padding: COLOR_PADDING,
+            origin_in_dpxs: metrics.origin_in_dpxs,
+            dpxs_per_em: metrics.pixels_per_em as f32,
+        })
+    }
+}
+
+// Only owned outline commands cross threads. Reservations are committed by
+// the drawing thread in the same frame, never by a callback after upload.
+struct SdfJob {
+    outline: GlyphOutline,
+    dpxs_per_em: f32,
+    size: Size<usize>,
+    page: usize,
+    bounds: Rect<usize>,
+    result: OnceLock<Image2d<Unorm8>>,
+}
+
+impl SdfJob {
+    fn compute(&self, sdfer: &mut Sdfer) -> Image2d<Unorm8> {
+        sdfer.outline_to_sdf(&self.outline, self.dpxs_per_em, self.size)
+    }
+
+    fn finish(&self, sdfer: &mut Sdfer, atlas: &mut GrayscaleAtlas) {
+        let mut output = atlas.allocated_image_mut(self.page, self.bounds);
+        let pixels = self.result.get_or_init(|| self.compute(sdfer));
+        Sdfer::write_sdf(pixels, &mut output);
+    }
+}
+
+struct SdfWorker {
+    sender: mpsc::SyncSender<Weak<SdfJob>>,
+    pending: Option<Arc<SdfJob>>,
+}
+
+impl SdfWorker {
+    fn start(settings: sdfer::Settings) -> Vec<Self> {
+        let count = std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3));
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (sender, receiver) = mpsc::sync_channel::<Weak<SdfJob>>(1);
+            let thread = std::thread::Builder::new().name("makepad-glyph".into()).spawn(move || {
+                let mut sdfer = Sdfer::new(settings);
+                while let Ok(job) = receiver.recv() {
+                    if let Some(job) = job.upgrade() {
+                        job.result.get_or_init(|| job.compute(&mut sdfer));
+                    }
+                }
+            });
+            if thread.is_err() { break; }
+            workers.push(Self { sender, pending: None });
+        }
+        workers
+    }
+}
+
+impl std::fmt::Debug for SdfWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdfWorker").field("pending", &self.pending.is_some()).finish()
     }
 }
 
@@ -168,6 +285,153 @@ fn glyph_outline_image_size(size_in_ems: Size<f32>, dpxs_per_em: f32) -> Size<us
         size_in_dpxs.width.ceil() as usize,
         size_in_dpxs.height.ceil() as usize,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::{
+        font::FontId,
+        font_face::FontFace,
+        image::{Bgra, Image},
+        num::Zero,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    fn fixture(data: Vec<u8>) -> (Font, Rc<RefCell<Rasterizer>>) {
+        let settings = Settings {
+            sdfer: sdfer::Settings { padding: 4, radius: 8.0, cutoff: 0.25 },
+            grayscale_atlas_size: Size::new(160, 160),
+            color_atlas_size: Size::new(6, 5),
+        };
+        let rasterizer = Rc::new(RefCell::new(Rasterizer::new(settings)));
+        let face = FontFace::from_data_and_index(Arc::new(data), 0).unwrap();
+        let font = Font::new(FontId::from(1), rasterizer.clone(), face, 0.0, 0.0);
+        (font, rasterizer)
+    }
+
+    #[test]
+    fn demanded_sdfs_match_fresh_coverage_across_sizes_hits_and_recycling() {
+        let (font, rasterizer) = fixture(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf").to_vec());
+        let mut drawn = Vec::new();
+        for (ch, size) in [('A', 12.0), ('j', 36.0), ('/', 14.0), ('O', 36.0), ('A', 32.0), ('i', 12.0)] {
+            let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
+            let glyph = font.rasterize_for_draw(id, size).unwrap();
+            let hit = font.rasterize_for_draw(id, size).unwrap();
+            assert_eq!(hit.atlas_page, glyph.atlas_page);
+            assert_eq!(hit.atlas_image_bounds, glyph.atlas_image_bounds);
+            drawn.push((id, size, glyph));
+        }
+        let mut rasterizer = rasterizer.borrow_mut();
+        rasterizer.finish_glyphs();
+        assert_eq!(rasterizer.take_new_glyph_count(), drawn.len());
+        assert_eq!(rasterizer.take_new_glyph_count(), 0);
+        for &(id, _, glyph) in &drawn {
+            let outline = font.glyph_outline(id).unwrap();
+            let size = glyph_outline_image_size(outline.size_in_ems(), glyph.dpxs_per_em);
+            let mut coverage = Image::new(size);
+            outline.rasterize(glyph.dpxs_per_em, &mut coverage.subimage_mut(size.into()));
+            let mut expected = Image::new(glyph.atlas_image_bounds.size);
+            Sdfer::new(rasterizer.sdfer.settings()).coverage_to_sdf(
+                &coverage.subimage(size.into()),
+                &mut expected.subimage_mut(glyph.atlas_image_bounds.size.into()),
+            );
+            let page = rasterizer.grayscale_atlas().image(glyph.atlas_page);
+            assert_eq!(page.subimage(glyph.atlas_image_bounds).to_image(), expected);
+        }
+        let &(id, size, old) = drawn.iter().find(|(_, _, glyph)| glyph.atlas_page != 0).unwrap();
+        let expected = rasterizer.grayscale_atlas().image(old.atlas_page).subimage(old.atlas_image_bounds).to_image();
+        rasterizer.grayscale_atlas_mut().release_page(old.atlas_page);
+        let new = rasterizer.rasterize_for_draw(&font, id, size).unwrap();
+        // Synchronous users must see complete pixels even before texture preparation.
+        let hit = rasterizer.rasterize_glyph(&font, id, size).unwrap();
+        assert_eq!(hit.atlas_page, new.atlas_page);
+        assert_eq!(hit.atlas_image_bounds, new.atlas_image_bounds);
+        assert_eq!(rasterizer.take_new_glyph_count(), 1);
+        assert_eq!(rasterizer.grayscale_atlas().image(hit.atlas_page).subimage(hit.atlas_image_bounds).to_image(), expected);
+    }
+
+    // One bitmap-only glyph with three equal-sized PNG strikes. The middle
+    // one extends furthest to the right. The font understates the PNG width.
+    fn bitmap_font() -> Vec<u8> {
+        let mut cbdt = vec![0, 3, 0, 0];
+        let mut cblc = vec![0; 8 + 3 * 48];
+        cblc[..8].copy_from_slice(&[0, 3, 0, 0, 0, 0, 0, 3]);
+        for (i, (ppem, x, index)) in [(16, 1, 0), (24, 9, 1), (32, 3, 0)].into_iter().enumerate() {
+            let mut png = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png, 2, 1);
+                encoder.set_color(png::ColorType::Indexed);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+                encoder.write_header().unwrap().write_image_data(&[index, 1 - index]).unwrap();
+            }
+            let offset = cblc.len() as u32;
+            let record = &mut cblc[8 + i * 48..][..48];
+            record[..4].copy_from_slice(&offset.to_be_bytes());
+            record[4..8].copy_from_slice(&24u32.to_be_bytes());
+            record[8..12].copy_from_slice(&1u32.to_be_bytes());
+            record[44..].copy_from_slice(&[ppem, ppem, 32, 1]);
+            // One index subtable, format 1, pointing at a format 17 image.
+            cblc.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 8, 0, 1, 0, 17]);
+            cblc.extend_from_slice(&(cbdt.len() as u32).to_be_bytes());
+            cblc.extend_from_slice(&0u32.to_be_bytes());
+            cblc.extend_from_slice(&(9 + png.len() as u32).to_be_bytes());
+            cbdt.extend_from_slice(&[1, 1, x, 0, 2]);
+            cbdt.extend_from_slice(&(png.len() as u32).to_be_bytes());
+            cbdt.extend_from_slice(&png);
+        }
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let tables = [
+            (b"CBDT", cbdt), (b"CBLC", cblc), (b"head", head),
+            (b"hhea", vec![0; 36]), (b"maxp", vec![0, 0, 0x50, 0, 0, 1]),
+        ];
+        let mut data = vec![0; 12 + tables.len() * 16];
+        data[..6].copy_from_slice(&[0, 1, 0, 0, 0, tables.len() as u8]);
+        for (i, (tag, bytes)) in tables.into_iter().enumerate() {
+            let offset = data.len() as u32;
+            let record = &mut data[12 + i * 16..][..16];
+            record[..4].copy_from_slice(tag);
+            record[8..12].copy_from_slice(&offset.to_be_bytes());
+            record[12..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+            data.extend_from_slice(&bytes);
+        }
+        data
+    }
+
+    #[test]
+    fn color_strikes_keep_padded_bounds_and_pixels_on_hit_and_reuse() {
+        let (font, rasterizer) = fixture(bitmap_font());
+        let paint = font.paint_bounds_in_ems(0);
+        assert!(paint.max().x >= 13.0 / 24.0 - f32::EPSILON);
+        let mut rasterizer = rasterizer.borrow_mut();
+        let first = rasterizer.rasterize_glyph(&font, 0, 12.0).unwrap();
+        let hit = rasterizer.rasterize_glyph(&font, 0, 16.0).unwrap();
+        assert_eq!(first.atlas_image_bounds, Rect::from(Size::new(6, 5)));
+        assert_eq!(first.atlas_image_bounds, hit.atlas_image_bounds);
+        assert_eq!(first.atlas_page, hit.atlas_page);
+        assert_eq!(first.origin_in_dpxs, Point::new(1.0, -1.0));
+        assert_eq!(first.origin_in_dpxs, hit.origin_in_dpxs);
+        assert_eq!(first.atlas_image_padding, 2);
+        assert_eq!(rasterizer.take_new_glyph_count(), 1);
+        let other = rasterizer.rasterize_glyph(&font, 0, 17.0).unwrap();
+        assert_eq!(other.origin_in_dpxs, Point::new(9.0, -1.0));
+        assert_eq!(other.dpxs_per_em, 24.0);
+        assert_ne!(first.atlas_page, other.atlas_page);
+        let pixel = Point::new(2, 2);
+        let red = Bgra::new(0, 0, 255, 255);
+        let green = Bgra::new(0, 255, 0, 255);
+        assert_eq!(rasterizer.color_atlas().image(first.atlas_page)[pixel], red);
+        assert_eq!(rasterizer.color_atlas().image(other.atlas_page)[pixel], green);
+        assert_eq!(rasterizer.color_atlas().image(other.atlas_page)[Point::ZERO], Bgra::default());
+        rasterizer.color_atlas_mut().release_page(other.atlas_page);
+        let recycled = rasterizer.rasterize_glyph(&font, 0, 24.0).unwrap();
+        assert_eq!(recycled.atlas_page, other.atlas_page);
+        assert_eq!(recycled.atlas_image_bounds, other.atlas_image_bounds);
+        assert_eq!(rasterizer.color_atlas().image(recycled.atlas_page)[pixel], green);
+        assert_eq!(rasterizer.take_new_glyph_count(), 2);
+    }
 }
 
 /*

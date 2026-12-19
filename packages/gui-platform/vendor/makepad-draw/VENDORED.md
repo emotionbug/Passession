@@ -222,6 +222,22 @@ glyph_outline,glyph_raster_image,shaper}.rs` and `psess_font_tests.rs` drop the
 now returns `Option`; a bitmap glyph whose decoded size does not fit `usize`
 panics with a message, as other glyph PNG decode failures already do.
 
+## Text working set
+
+Layout and shaping caches enforce both entry limits and estimated byte
+budgets (16 MiB and 8 MiB respectively). Oversized one-offs bypass admission.
+Short shape keys need not keep an entire document alive. Retained layouts
+and worker results keep their original source coordinates.
+Each shaper also reuses up to 16 OpenType plans across different line-break
+candidates, keyed by the exact face, direction, script and language. Plans
+are independent of text and do not keep a replaced font alive. Fallback runs
+share the shape budget and rebase byte offsets when used in another line.
+
+On native targets, demanded outline glyphs can produce distance fields on
+up to three workers. The drawing thread alone reserves positions and writes
+the atlas, completing outstanding work before handing pixels to the renderer.
+Bitmap glyphs cache strike metrics and preserve identical padded bounds on hits.
+
 ## Glyph-atlas dirty rectangles
 
 Each atlas page accumulates a bounding box beginning at the first glyph added

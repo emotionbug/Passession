@@ -1,5 +1,10 @@
 use {
+    std::{
+        collections::HashMap,
+        hash::{DefaultHasher, Hash, Hasher},
+    },
     crate::{
+        DrawShaderPtr, SmallVec,
         makepad_live_compiler::{
             LiveId,
         },
@@ -77,6 +82,7 @@ impl CxDrawListPool {
         if id.generation != 0 {
             // A new owner can reuse the backing buffers, not their paint or viewport.
             let list = &mut self.pool.pool[id.id];
+            list.released = false;
             list.clear_draw_items(0);
             list.draw_list_uniforms = CxDrawListUniforms::default();
             list.draw_list_has_clip = false;
@@ -88,6 +94,16 @@ impl CxDrawListPool {
             list.debug_id = LiveId::default();
         }
         DrawList(id)
+    }
+
+    pub(crate) fn release_unused(&mut self) {
+        self.pool.for_each_newly_freed(|list| {
+            // The pool generation doesn't advance until the next allocation.
+            list.released = true;
+            list.clear_draw_items(0);
+            list.pass_id = None;
+            list.codeflow_parent_id = None;
+        });
     }
 
     #[cfg(target_os = "android")]
@@ -105,11 +121,8 @@ impl CxDrawListPool {
     }
     
     pub fn checked_index(&self, index: DrawListId)->Option<&CxDrawList>{
-        let d = &self.pool.pool[index.0];
-        if d.generation != index.1 {
-            return None
-        }
-        return Some(&d.item)
+        let d = self.pool.pool.get(index.0)?;
+        (d.generation == index.1 && !d.released).then_some(&d.item)
     }
 
     /// Turns overlay submissions into paint order: ranks first, then a stable traversal
@@ -117,7 +130,8 @@ impl CxDrawListPool {
     /// with it. An overlay can raise its own rank but cannot paint below an ancestor.
     pub fn compose_overlays(&mut self, overlay: DrawListId, root: DrawListId) {
         self.overlay_order.clear();
-        let len = self[overlay].draw_items.len();
+        let Some(list) = self.checked_index(overlay) else { return; };
+        let len = list.draw_items.len();
         for i in 0..len {
             let item = &self[overlay].draw_items[i];
             let Some(id) = item.sub_list().filter(|&id| self.checked_index(id).is_some()) else {
@@ -152,9 +166,7 @@ impl CxDrawListPool {
         for first in ranks {
             self.write_overlay_branch(overlay, first, &mut written);
         }
-        let list = &mut self[overlay];
-        list.draw_items.used = written;
-        list.find_appendable_draw_shader_id.truncate(written);
+        self[overlay].draw_items.retain_sub_list_prefix(written);
     }
 
     fn overlay_position(
@@ -325,6 +337,66 @@ impl CxDrawKind{
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct DrawGroup {
+    shader_id: usize,
+    generation: u64,
+    ptr: DrawShaderPtr,
+    group: LiveId,
+    debug_id: Option<LiveId>,
+}
+
+impl DrawGroup {
+    fn new(shader: DrawShader, options: &CxDrawShaderOptions) -> Self {
+        Self {
+            shader_id: shader.draw_shader_id,
+            generation: shader.draw_shader_generation,
+            ptr: shader.draw_shader_ptr,
+            group: options.draw_call_group,
+            debug_id: options.debug_id,
+        }
+    }
+}
+
+struct Material<'a> {
+    geometry: Option<GeometryId>,
+    uniforms: &'a [f32],
+    textures: &'a [Option<Texture>],
+}
+
+impl Material<'_> {
+    fn matches(&self, call: &CxDrawCall) -> bool {
+        self.geometry == call.geometry_id
+            && self.uniforms == &call.user_uniforms[..self.uniforms.len()]
+            && self.textures.iter().zip(&call.texture_slots).all(|(a, b)| {
+                a.as_ref().map(Texture::texture_id) == b.as_ref().map(Texture::texture_id)
+            })
+    }
+
+    // A fingerprint selects candidates, never establishes equality. Follow
+    // f32 equality: both zeros batch together and a NaN never batches.
+    fn fingerprint(&self, group: &DrawGroup) -> Option<u64> {
+        let mut hash = DefaultHasher::new();
+        group.hash(&mut hash);
+        self.geometry.hash(&mut hash);
+        for &value in self.uniforms {
+            if value.is_nan() { return None; }
+            hash.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
+        }
+        for texture in self.textures {
+            texture.as_ref().map(Texture::texture_id).hash(&mut hash);
+        }
+        Some(hash.finish())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MaterialIndex {
+    Single,
+    Pending(Option<u64>),
+    Indexed(Option<u64>),
+}
+
 pub struct CxDrawCall {
     pub draw_shader: DrawShader, // if shader_id changed, delete gl vao
     pub options: CxDrawShaderOptions,
@@ -336,6 +408,9 @@ pub struct CxDrawCall {
     pub instance_dirty: bool,
     pub uniforms_dirty: bool,
     pub(crate) visual_revision: u64,
+    uniform_count: usize,
+    texture_count: usize,
+    material_index: MaterialIndex,
 }
 
 impl CxDrawCall {
@@ -351,6 +426,9 @@ impl CxDrawCall {
             instance_dirty: true,
             uniforms_dirty: true,
             visual_revision: 0,
+            uniform_count: mapping.user_uniforms.total_slots,
+            texture_count: mapping.textures.len(),
+            material_index: MaterialIndex::Single,
         }
     }
 }
@@ -399,7 +477,11 @@ impl CxDrawListUniforms {
 #[derive(Default)]
 pub struct CxDrawItems {
     pub(crate) buffer: Vec<CxDrawItem>,
-    used: usize
+    used: usize,
+    call_heads: HashMap<DrawGroup, usize>,
+    // Only groups with multiple calls need an index of their material variants.
+    materials: HashMap<u64, SmallVec<[usize; 1]>>,
+    pending_materials: Vec<usize>,
 }
 
 impl std::ops::Index<usize> for CxDrawItems {
@@ -411,15 +493,75 @@ impl std::ops::Index<usize> for CxDrawItems {
 
 impl std::ops::IndexMut<usize> for CxDrawItems {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.buffer[index]
+        let item = &mut self.buffer[index];
+        // Area writes can hand out mutable slices. Recheck after the borrow
+        // ends, once per touched call, only if another variant is requested.
+        if let Some(call) = item.kind.draw_call_mut() {
+            if let MaterialIndex::Indexed(key) = call.material_index {
+                call.material_index = MaterialIndex::Pending(key);
+                self.pending_materials.push(index);
+            }
+        }
+        item
     }
 }
 
 impl CxDrawItems{
     pub fn len(&self)->usize{self.used}
-    pub fn clear(&mut self){self.used = 0}
-    pub fn push_item(&mut self, redraw_id: u64, kind:CxDrawKind)->&mut CxDrawItem{
+    pub fn clear(&mut self){self.retain_sub_list_prefix(0)}
+
+    // Overlay composition rewrites the prefix with sublists only. Retire the
+    // remaining paint (including texture handles), but keep instance and OS buffers.
+    fn retain_sub_list_prefix(&mut self, len: usize) {
+        for item in &mut self.buffer[len..self.used] {
+            item.kind = CxDrawKind::Empty;
+        }
+        self.used = len;
+        self.call_heads.clear();
+        self.materials.clear();
+        self.pending_materials.clear();
+    }
+
+    fn refresh_materials(&mut self) {
+        for index in self.pending_materials.drain(..) {
+            let call = self.buffer[index].kind.draw_call_mut().unwrap();
+            let MaterialIndex::Pending(old) = call.material_index else { unreachable!() };
+            let material = Material {
+                geometry: call.geometry_id,
+                uniforms: &call.user_uniforms[..call.uniform_count],
+                textures: &call.texture_slots[..call.texture_count],
+            };
+            let key = material.fingerprint(&DrawGroup::new(call.draw_shader, &call.options));
+            call.material_index = MaterialIndex::Indexed(key);
+            if key == old { continue; }
+            if let Some(old) = old {
+                let slots = self.materials.get_mut(&old).unwrap();
+                slots.remove(slots.binary_search(&index).unwrap());
+                if slots.is_empty() { self.materials.remove(&old); }
+            }
+            if let Some(key) = key {
+                // A write to an older call must not promote it over a newer match.
+                let slots = self.materials.entry(key).or_default();
+                let pos = slots.partition_point(|&slot| slot < index);
+                slots.insert(pos, index);
+            }
+        }
+    }
+
+    pub fn push_item(&mut self, redraw_id: u64, mut kind:CxDrawKind)->&mut CxDrawItem{
         let draw_item_id = self.used;
+        if let Some(call) = kind.draw_call_mut() {
+            let group = DrawGroup::new(call.draw_shader, &call.options);
+            if let Some(previous) = self.call_heads.insert(group, draw_item_id) {
+                let prev = self.buffer[previous].kind.draw_call_mut().unwrap();
+                if let MaterialIndex::Single = prev.material_index {
+                    prev.material_index = MaterialIndex::Pending(None);
+                    self.pending_materials.push(previous);
+                }
+                call.material_index = MaterialIndex::Pending(None);
+                self.pending_materials.push(draw_item_id);
+            }
+        }
         if self.used >= self.buffer.len() {
             self.buffer.push(CxDrawItem {
                 draw_item_id,
@@ -461,7 +603,7 @@ pub struct CxDrawList {
     
     pub os: CxOsDrawList,
     pub rect_areas: Vec<CxRectArea>,
-    pub find_appendable_draw_shader_id: Vec<u64>
+    released: bool,
 }
 
 pub struct CxRectArea{
@@ -495,73 +637,34 @@ impl CxDrawList {
     }*/
     
     pub fn find_appendable_drawcall(&mut self, sh: &CxDrawShader, draw_vars: &DrawVars) -> Option<usize> {
-        // find our drawcall to append to the current layer
-        if draw_vars.draw_shader.is_none(){
-            return None
+        let shader = draw_vars.draw_shader?;
+        let group = DrawGroup::new(shader, &draw_vars.options);
+        let head = *self.draw_items.call_heads.get(&group)?;
+        if sh.mapping.flags.draw_call_nocompare {
+            return Some(head);
         }
-        let draw_shader_id = draw_vars.draw_shader.as_ref().unwrap().false_compare_id();
-        
-        //let mut found = 0;
-        for i in (0..self.draw_items.len()).rev() {
-            if self.find_appendable_draw_shader_id[i] == draw_shader_id{
-                let draw_item = &mut self.draw_items[i];
-                if let Some(draw_call) = &draw_item.draw_call() {
-                    // TODO! figure out why this can happen
-                    if draw_call.draw_shader != draw_vars.draw_shader.unwrap(){
-                        continue
-                    }
-                    // lets compare uniforms and textures..
-                    if !sh.mapping.flags.draw_call_nocompare {
-                        if draw_call.geometry_id != draw_vars.geometry_id {
-                            continue
-                        }
-                        let mut diff = false;
-                        for i in 0..sh.mapping.user_uniforms.total_slots {
-                            if draw_call.user_uniforms[i] != draw_vars.user_uniforms[i] {
-                                diff = true;
-                                break;
-                            }
-                        }
-                        if diff {continue}
-                                
-                        for i in 0..sh.mapping.textures.len() {
-                            fn neq(a:&Option<Texture>, b:&Option<Texture>)->bool{
-                                if let Some(a) = a{
-                                    if let Some(b) = b{
-                                        return a.texture_id() != b.texture_id()
-                                    }
-                                    return true
-                                }
-                                return false
-                            }
-                            if neq(&draw_call.texture_slots[i], &draw_vars.texture_slots[i]) {
-                                diff = true;
-                                break;
-                            }
-                        }
-                        if diff {continue}
-                    }
-                    if !draw_call.options._appendable_drawcall(&draw_vars.options) {
-                        continue
-                    }
-                    return Some(i)
-                }
-                else{
-                    break;
-                }
-            }
+        let material = Material {
+            geometry: draw_vars.geometry_id,
+            uniforms: &draw_vars.user_uniforms[..sh.mapping.user_uniforms.total_slots],
+            textures: &draw_vars.texture_slots[..sh.mapping.textures.len()],
+        };
+        let newest = self.draw_items[head].draw_call()?;
+        if material.matches(newest) {
+            return Some(head);
         }
-        None
+        if let MaterialIndex::Single = newest.material_index {
+            return None;
+        }
+        let key = material.fingerprint(&group)?;
+        self.draw_items.refresh_materials();
+        self.draw_items.materials.get(&key)?.iter().rev().copied().find(|&index| {
+            let call = self.draw_items[index].draw_call().unwrap();
+            call.draw_shader == shader && call.options._appendable_drawcall(&draw_vars.options)
+                && material.matches(call)
+        })
     }
-    
+
     pub fn append_draw_call(&mut self, redraw_id: u64, sh: &CxDrawShader, draw_vars: &DrawVars) -> &mut CxDrawItem {
-        
-        if let Some(ds) = &draw_vars.draw_shader{
-            self.find_appendable_draw_shader_id.push(ds.false_compare_id());
-        }
-        else{
-            self.find_appendable_draw_shader_id.push(0);
-        }
         self.draw_items.push_item(
             redraw_id,
             CxDrawKind::DrawCall(CxDrawCall::new(&sh.mapping, draw_vars))
@@ -572,13 +675,11 @@ impl CxDrawList {
         self.redraw_id = redraw_id;
         self.draw_items.clear();
         self.rect_areas.clear();
-        self.find_appendable_draw_shader_id.clear();
     }
     
     pub fn append_sub_list(&mut self, redraw_id: u64, sub_list_id: DrawListId) {
         // see if we need to add a new one
         self.draw_items.push_item(redraw_id, CxDrawKind::SubList(sub_list_id));
-        self.find_appendable_draw_shader_id.push(0);
     }
 
     /// Omit a retained child from composition without discarding its paint or ancestry.
@@ -662,11 +763,223 @@ impl CxDrawList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        area::{Area, InstanceArea, RectArea},
+        draw_shader::{DrawShaderTextureInput, DRAW_SHADER_INPUT_PACKING},
+        texture::CxTexturePool,
+        LiveFileId, LivePtr, ShaderTy,
+    };
+
+    fn draw_fixture() -> (CxDrawShader, DrawVars) {
+        let mut mapping = CxDrawShaderMapping::from_draw_shader_def(
+            &Default::default(), Default::default(), DRAW_SHADER_INPUT_PACKING,
+        );
+        mapping.instances.total_slots = 4;
+        mapping.rect_pos = Some(0);
+        mapping.rect_size = Some(2);
+        mapping.user_uniforms.total_slots = 1;
+        mapping.textures.push(DrawShaderTextureInput { id: LiveId(1), ty: ShaderTy::Texture2D });
+        let sh = CxDrawShader {
+            class_prop: LiveId(0), type_name: LiveId(0), os_shader_id: None, mapping,
+        };
+        let vars = DrawVars {
+            draw_shader: Some(DrawShader {
+                draw_shader_generation: 0,
+                draw_shader_id: 0,
+                draw_shader_ptr: DrawShaderPtr(LivePtr::from_index(LiveFileId(0), 0, Default::default())),
+            }),
+            ..Default::default()
+        };
+        (sh, vars)
+    }
+
+    #[test]
+    fn batching_uses_the_latest_live_match_within_the_shader_group() {
+        let (mut sh, mut vars) = draw_fixture();
+        let mut list = CxDrawList::default();
+        list.append_draw_call(1, &sh, &vars);
+        list.append_sub_list(1, DrawListId(0, 0));
+        vars.user_uniforms[0] = 1.0;
+        list.append_draw_call(1, &sh, &vars);
+        vars.user_uniforms[0] = 0.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        list.append_draw_call(1, &sh, &vars);
+        vars.set_draw_call_group(LiveId(9));
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        list.append_draw_call(1, &sh, &vars);
+        vars.set_draw_call_group(LiveId(0));
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(3));
+
+        let call = list.draw_items[3].kind.draw_call_mut().unwrap();
+        call.user_uniforms[0] = 1.0;
+        call.mark_uniforms_changed();
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        vars.user_uniforms[0] = 1.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(3));
+        vars.user_uniforms[0] = 2.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        sh.mapping.flags.draw_call_nocompare = true;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(3));
+        vars.options.debug_id = Some(LiveId(5));
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        vars.options.debug_id = None;
+        vars.draw_shader.as_mut().unwrap().draw_shader_generation += 1;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+    }
+
+    #[test]
+    fn batching_distinguishes_unbound_slots_and_rechecks_live_textures() {
+        let (sh, mut vars) = draw_fixture();
+        let mut textures = CxTexturePool::default();
+        let a = textures.alloc(Default::default());
+        let b = textures.alloc(Default::default());
+        let mut list = CxDrawList::default();
+        list.append_draw_call(1, &sh, &vars);
+        vars.texture_slots[0] = Some(a.clone());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        list.append_draw_call(1, &sh, &vars);
+        vars.texture_slots[0] = None;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        vars.texture_slots[0] = Some(b.clone());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        list.draw_items[1].kind.draw_call_mut().unwrap().texture_slots[0] = Some(b.clone());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(1));
+        assert!(a.is_unique());
+        vars.texture_slots[0] = None;
+        assert!(!b.is_unique());
+        list.draw_items.clear();
+        assert!(b.is_unique());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        list.append_draw_call(2, &sh, &vars);
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+    }
+
+    #[test]
+    fn batching_reindexes_materials_without_changing_submission_order() {
+        let (sh, mut vars) = draw_fixture();
+        let mut list = CxDrawList::default();
+        let mut textures = CxTexturePool::default();
+        let pages: [_; 8] = std::array::from_fn(|_| textures.alloc(Default::default()));
+        for i in 0..64 {
+            vars.texture_slots[0] = Some(pages[i % 8].clone());
+            vars.user_uniforms[0] = (i / 8) as f32;
+            assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+            list.append_draw_call(1, &sh, &vars);
+        }
+        for i in (0..64).rev() {
+            vars.texture_slots[0] = Some(pages[i % 8].clone());
+            vars.user_uniforms[0] = (i / 8) as f32;
+            assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(i));
+        }
+
+        vars.user_uniforms[0] = -0.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        for index in [16, 8] {
+            list.draw_items[index].kind.draw_call_mut().unwrap().user_uniforms[0] = 0.0;
+        }
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(16));
+        let geometry = crate::geometry::CxGeometryPool::default().alloc();
+        list.draw_items[16].kind.draw_call_mut().unwrap().geometry_id = Some(geometry.geometry_id());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(8));
+        vars.geometry_id = Some(geometry.geometry_id());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(16));
+
+        vars.user_uniforms[0] = f32::NAN;
+        list.draw_items[16].kind.draw_call_mut().unwrap().user_uniforms[0] = f32::NAN;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        vars.user_uniforms[0] = 0.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        list.draw_items[16].kind.draw_call_mut().unwrap().user_uniforms[0] = -0.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(16));
+        list.draw_items[16].kind.draw_call_mut().unwrap().texture_slots[0] = None;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+        vars.texture_slots[0] = None;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(16));
+    }
+
+    #[test]
+    fn release_and_reuse_drop_old_paint_without_retiring_a_new_owner() {
+        let (sh, mut vars) = draw_fixture();
+        let mut lists = CxDrawListPool::default();
+        let root = lists.alloc();
+        let overlay = lists.alloc();
+        let child = lists.alloc();
+        let stale = child.id();
+        let texture = CxTexturePool::default().alloc(Default::default());
+        vars.texture_slots[0] = Some(texture.clone());
+        lists[stale].codeflow_parent_id = Some(root.id());
+        lists[overlay.id()].append_sub_list(0, stale);
+        let item = lists[stale].append_draw_call(0, &sh, &vars);
+        item.instances.as_mut().unwrap().extend([1.0; 4]);
+        let storage = item.instances.as_ref().unwrap().as_ptr();
+        vars.texture_slots[0] = None;
+        drop(child);
+        lists.release_unused();
+        assert!(texture.is_unique());
+        assert!(lists.checked_index(stale).is_none());
+        lists.compose_overlays(overlay.id(), root.id());
+        assert_eq!(lists[overlay.id()].draw_items.len(), 0);
+
+        let replacement = lists.alloc();
+        assert_eq!(stale.index(), replacement.id().index());
+        assert_ne!(stale.generation(), replacement.id().generation());
+        assert!(lists.checked_index(stale).is_none());
+        let item = lists[replacement.id()].append_draw_call(1, &sh, &vars);
+        assert_eq!(item.instances.as_ref().unwrap().as_ptr(), storage);
+        assert!(item.instances.as_ref().unwrap().is_empty());
+        drop(replacement);
+        let fresh = lists.alloc();
+        vars.texture_slots[0] = Some(texture.clone());
+        lists[fresh.id()].append_draw_call(2, &sh, &vars);
+        vars.texture_slots[0] = None;
+        lists.release_unused();
+        assert!(!texture.is_unique());
+        assert_eq!(lists.checked_index(fresh.id()).unwrap().draw_items.len(), 1);
+    }
+
+    #[test]
+    fn stale_areas_cannot_read_or_rewrite_a_recycled_lists_paint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (sh, vars) = draw_fixture();
+        cx.draw_shaders.shaders.push(sh);
+        let old = cx.draw_lists.alloc();
+        let id = old.id();
+        let rect = Rect { pos: dvec2(3.0, 4.0), size: dvec2(10.0, 20.0) };
+        let paint = |cx: &mut Cx, id: DrawListId| {
+            let list = &mut cx.draw_lists[id];
+            list.clear_draw_items(7);
+            list.rect_areas.push(CxRectArea { rect, draw_clip: (rect.pos, rect.pos + rect.size) });
+            let item = list.append_draw_call(7, &cx.draw_shaders[0], &vars);
+            item.instances.as_mut().unwrap().extend([3.0, 4.0, 10.0, 20.0]);
+        };
+        let instance = InstanceArea {
+            draw_list_id: id, draw_item_id: 0, redraw_id: 7, instance_offset: 0, instance_count: 1,
+        };
+        let hit = RectArea { draw_list_id: id, rect_id: 0, redraw_id: 7 };
+        paint(&mut cx, id);
+        let old_call = Area::Instance(instance);
+        assert_eq!(old_call.rect(&cx), rect);
+        cx.draw_lists[id].clear_draw_items(8);
+        assert!(old_call.get_read_ref(&cx, LiveId(0), ShaderTy::Float).is_none());
+        assert_eq!(Area::Rect(hit).clipped_rect(&cx), Rect::default());
+        drop(old);
+        let replacement = cx.draw_lists.alloc();
+        let new_id = replacement.id();
+        paint(&mut cx, new_id);
+        for stale in [old_call, Area::Rect(hit)] {
+            assert!(!stale.is_valid(&cx));
+            assert_eq!(stale.rect(&cx), Rect::default());
+            assert_eq!(stale.abs_to_rel(&cx, rect.pos), rect.pos);
+            stale.set_rect(&mut cx, &Rect::default());
+        }
+        assert!(old_call.get_read_ref(&cx, LiveId(0), ShaderTy::Float).is_none());
+        assert!(old_call.get_write_ref(&mut cx, LiveId(0), ShaderTy::Float, "test").is_none());
+        assert_eq!(Area::Instance(InstanceArea { draw_list_id: new_id, ..instance }).rect(&cx), rect);
+        assert_eq!(Area::Rect(RectArea { draw_list_id: new_id, ..hit }).clipped_rect(&cx), rect);
+    }
 
     #[test]
     fn recycled_list_does_not_clip_the_next_owners_hit_area() {
-        use crate::area::{Area, RectArea};
-
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let shimmer = DrawList::new(&mut cx);
         let old = shimmer.id();

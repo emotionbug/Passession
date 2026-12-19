@@ -12,7 +12,7 @@ use {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture(Rc<PoolId>);
 
-#[derive(Clone, Debug, PartialEq, Copy)]
+#[derive(Clone, Debug, PartialEq, Copy, Hash)]
 pub struct TextureId(pub (crate) usize, u64);
 
 impl Texture {
@@ -38,8 +38,8 @@ impl CxTexturePool {
     /// A `Texture` instance representing the allocated or reused texture.
     ///
     /// # Note
-    /// When a texture slot is reused, the old platofrm-specific resources are stored in the `previous_platform_resource` field
-    /// of the new `CxTexture`. This allows for proper resource management and cleanup in the corresponding platform.
+    /// GL objects must survive until a context is current. Other native
+    /// backends have reference-counted handles and can drop them on reuse.
     pub fn alloc(&mut self, requested_format: TextureFormat) -> Texture {
         let is_video = requested_format.is_video();
         let cx_texture = CxTexture {
@@ -49,17 +49,39 @@ impl CxTexturePool {
             ..Default::default()
         };
 
-        let (new_id, previous_item) = self.0.alloc_with_reuse_filter(|item| {
+        let (new_id, _previous_item) = self.0.alloc_with_reuse_filter(|item| {
             // Check for compatibility, intentionally not using `is_compatible_with` to avoid passing the whole format and cloning vec contents    
             is_video == item.item.format.is_video()
         }, cx_texture);
 
-        if let Some(previous_item) = previous_item {
-            // We know this index is valid because it was just reused
-            self.0.pool[new_id.id].item.previous_platform_resource = Some(previous_item.os);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(old) = _previous_item {
+            // A slot may have changed hands repeatedly before its next upload.
+            self.0.pool[new_id.id].item.previous_platform_resource = old.previous_platform_resource.or(Some(old.os));
         }
 
         Texture(Rc::new(new_id))
+    }
+}
+
+impl Cx {
+    pub(crate) fn release_idle_textures(&mut self) {
+        // Keep the index/generation available for reuse, not its CPU image or
+        // driver allocation. A retained draw call still owns its Texture.
+        self.textures.0.for_each_newly_freed_slot(|_index, texture| {
+            if !texture.format.is_vec() { return; }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let gl = self.os.gl();
+                texture.os.release_idle(gl);
+                if let Some(previous) = &mut texture.previous_platform_resource {
+                    previous.release_idle(gl);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            self.os.release_web_texture(_index);
+            *texture = CxTexture::default();
+        });
     }
 }
 
@@ -209,7 +231,6 @@ impl TextureUpdated {
 
 /// A borrowed rectangle from a CPU-backed texture, with the original row pitch.
 /// `bytes` starts at the first dirty pixel and ends at the last one.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct VecTextureUpload<'a> {
     pub rect: RectUsize,
     pub bytes: &'a [u8],
@@ -219,7 +240,6 @@ pub(crate) struct VecTextureUpload<'a> {
     pub row_stride: usize,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl TextureFormat {
     pub(crate) fn vec_upload(&self, updated: TextureUpdated, reallocate: bool) -> Option<VecTextureUpload<'_>> {
         // Only called with slices of initialized primitive pixels (u8, u32 or f32).
@@ -345,17 +365,6 @@ impl CxTexture{
         initial
     }
         
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn alloc_vec(&mut self)->bool{
-        if let Some(alloc) = self.format.as_vec_alloc(){
-            if self.alloc.is_none() || self.alloc.as_ref().unwrap() != &alloc{
-                self.alloc = Some(alloc);
-                return true;
-            }
-        }
-        false
-    }
-    
     #[allow(unused)]
     pub(crate) fn alloc_shared(&mut self)->bool{
         if let Some(alloc) = self.format.as_shared_alloc(){
@@ -614,6 +623,30 @@ impl Texture {
         &cx.textures[self.texture_id()].format
     }
 
+    /// Only for a font page whose allocator never overwrites live UVs.
+    /// New draws referencing new glyphs carry their own paint revisions.
+    /// Recycling a page requires a new Texture, not this operation.
+    #[doc(hidden)]
+    pub fn append_atlas_u32(&self, cx: &mut Cx, pixels: Vec<u32>, dirty: RectUsize) {
+        let TextureFormat::VecBGRAu8_32 { data, updated, .. } = &mut cx.textures[self.texture_id()].format else {
+            panic!("expected BGRA atlas");
+        };
+        assert!(data.is_none());
+        *data = Some(pixels);
+        *updated = updated.update(Some(dirty));
+    }
+
+    /// Grayscale counterpart to `append_atlas_u32`.
+    #[doc(hidden)]
+    pub fn append_atlas_u8(&self, cx: &mut Cx, pixels: Vec<u8>, dirty: RectUsize) {
+        let TextureFormat::VecRu8 { data, updated, .. } = &mut cx.textures[self.texture_id()].format else {
+            panic!("expected grayscale atlas");
+        };
+        assert!(data.is_none());
+        *data = Some(pixels);
+        *updated = updated.update(Some(dirty));
+    }
+
     pub fn take_vec_u32(&self, cx: &mut Cx) -> Vec<u32> {
         let cx_texture = &mut cx.textures[self.texture_id()];
         let data = match &mut cx_texture.format {
@@ -744,6 +777,25 @@ mod upload_tests {
         let full = format.vec_upload(dirty, true).unwrap();
         assert_eq!(full.rect.size, SizeUsize::new(5, 3));
         assert_eq!(full.bytes, (0..34).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn atlas_appends_upload_without_invalidating_previous_uvs_but_overwrites_do() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let page = cx.textures.alloc(TextureFormat::VecRu8 {
+            width: 2, height: 1, data: None, unpack_row_length: None, updated: TextureUpdated::Empty,
+        });
+        let id = page.texture_id();
+        let original = cx.textures[id].visual_revision;
+        let dirty = RectUsize::new(PointUsize::new(1, 0), SizeUsize::new(1, 1));
+        page.append_atlas_u8(&mut cx, vec![2, 5], dirty);
+        assert_eq!(cx.textures[id].visual_revision, original);
+        let pending = cx.textures[id].take_updated();
+        assert_eq!(cx.textures[id].format.vec_upload(pending, false).unwrap().bytes, &[5]);
+        let mut data = page.take_vec_u8(&mut cx);
+        data[1] = 6;
+        page.put_back_vec_u8(&mut cx, data, Some(dirty));
+        assert_ne!(cx.textures[id].visual_revision, original);
     }
 
     #[test]

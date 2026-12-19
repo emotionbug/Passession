@@ -51,6 +51,10 @@ impl Loader {
         &self.rasterizer
     }
 
+    pub(super) fn cached_shape_bytes(&self) -> usize {
+        self.shaper.borrow().cached_bytes()
+    }
+
     pub fn set_fallback_requests(&mut self, requests: Option<Arc<super::fallback::FallbackRequests>>) {
         *self.fallback_requests.borrow_mut() = requests;
     }

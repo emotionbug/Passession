@@ -580,8 +580,8 @@ impl CxOsApi for Cx {
             FromWasmAllocArrayBuffer::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
-            FromWasmAllocTextureImage2D_BGRAu8_32::to_js_code(),
-            FromWasmAllocTextureImage2D_Ru8::to_js_code(),
+            FromWasmUploadTextureImage2D::to_js_code(),
+            FromWasmReleaseTexture::to_js_code(),
             FromWasmBeginRenderTexture::to_js_code(),
             FromWasmBeginRenderCanvas::to_js_code(),
             FromWasmSetDefaultDepthAndBlendMode::to_js_code(),
@@ -721,6 +721,10 @@ impl CxOs {
     
     pub fn from_wasm(&mut self, from_wasm: impl FromWasm) {
         self.from_wasm.as_mut().unwrap().from_wasm(from_wasm);
+    }
+
+    pub(crate) fn release_web_texture(&mut self, index: usize) {
+        self.from_wasm(FromWasmReleaseTexture { texture_id: index });
     }
 }
 

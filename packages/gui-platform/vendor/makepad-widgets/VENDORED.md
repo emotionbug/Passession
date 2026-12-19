@@ -14,6 +14,12 @@ packaging notice coverage when staging resources from this path dependency.
 Scrollbar opacity and toggle-panel sizes use explicit `f32` Live defaults;
 unsuffixed values can otherwise select `f64` during macro expansion.
 
+## Editor viewport
+
+`TextInput` restricts glyph and selection painting to the resolved ancestor
+clip. Layout, hit testing, IME, touch handles and copy still use the whole
+draft. Unresolved alignment keeps the conservative full paint path.
+
 ## Window input ownership
 
 `TextInput::insert_text` gives picker and drop results the same selection replacement

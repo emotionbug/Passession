@@ -4,7 +4,7 @@ use super::ios::ios_surface::post_surface_ready;
 #[cfg(target_os = "macos")]
 use super::macos::macos_app::post_surface_ready;
 use crate::{
-    damage::{DamageFrame, DamageHistory, DamageRect},
+    damage::{DamageFrame, DamageHistory, DamageRect, DamageRegion},
     frame_trace::FrameTrace,
     makepad_math::Vec4,
     os::apple::{
@@ -155,8 +155,8 @@ struct Ring {
 struct Pending {
     slot: usize,
     age: i32,
-    logical: DamageRect,
-    repair: DamageRect,
+    logical: DamageRegion,
+    repair: DamageRegion,
     oracle: bool,
     depth_baseline: Option<(TextureId, u64)>,
     started: Option<Instant>,
@@ -333,12 +333,12 @@ impl SurfacePresenter {
     }
 
     pub(crate) fn prepare(
-        &mut self, slot: usize, logical: DamageRect, depth_baseline: Option<(TextureId, u64)>,
+        &mut self, slot: usize, logical: DamageRegion, depth_baseline: Option<(TextureId, u64)>,
         full_repair: bool, trace: bool,
     ) -> SurfacePaint<'_> {
         let ring = self.ring.as_ref().unwrap();
         let key = ring.key;
-        let full = DamageRect::full(key.size);
+        let full = DamageRegion::full(key.size);
         let presented = ring.surfaces[slot].as_ref().unwrap().presented;
         let age = if presented == 0 { 0 } else { i32::try_from(ring.presented - presented + 1).unwrap_or(0) };
         let mut repair = if full_repair || !self.partial_available() {
@@ -516,7 +516,7 @@ pub(crate) struct SurfacePaint<'a> {
     pub(crate) texture: ObjcId,
     #[cfg(target_os = "macos")]
     pub(crate) storage: MTLStorageMode,
-    pub(crate) repair: Option<(&'a DamageFrame, DamageRect, &'a RepairClear)>,
+    pub(crate) repair: Option<(&'a DamageFrame, DamageRegion, &'a RepairClear)>,
     pub(crate) oracle: Option<&'a Oracle>,
     pub(crate) completion: Arc<SurfaceCompletion>,
     pub(crate) guards: Vec<MetalRwLockGpuReadGuard>,
@@ -651,7 +651,7 @@ impl Oracle {
         }
         let result = if mismatches == 0 { "equal" } else { "mismatch" };
         eprintln!("psess_metal_damage frame={frame} result={result} age={} size={size:?} logical={:?} repair={:?} mismatched_pixels={mismatches} first_top_left={first:?}",
-            pending.age, pending.logical.egl(), pending.repair.egl());
+            pending.age, pending.logical.rects(), pending.repair.rects());
         if mismatches == 0 { Ok(()) } else { Err("Metal damage oracle mismatch") }
     }
 }

@@ -593,7 +593,7 @@ impl DrawText {
     ) {
         use crate::text::geom::Point;
         let font_size_in_dpxs = glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32;
-        if let Some(rasterized_glyph) = glyph.rasterize(font_size_in_dpxs) {
+        if let Some(rasterized_glyph) = glyph.font.rasterize_for_draw(glyph.id, font_size_in_dpxs) {
             let slot = match rasterized_glyph.atlas_kind {
                 AtlasKind::Grayscale => 0,
                 AtlasKind::Color => 1,

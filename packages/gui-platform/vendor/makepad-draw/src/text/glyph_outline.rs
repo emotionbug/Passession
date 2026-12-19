@@ -28,14 +28,28 @@ impl GlyphOutline {
     }
 
     pub fn rasterize(&self, dpxs_per_em: f32, output: &mut SubimageMut<R>) {
-        use ab_glyph_rasterizer::Rasterizer;
+        let size = output.size();
+        let mut rasterizer = ab_glyph_rasterizer::Rasterizer::new(size.width, size.height);
+        self.rasterize_with(dpxs_per_em, &mut rasterizer, |x, y, value| {
+            output[Point::new(x, y)] = R::new(value);
+        });
+    }
 
+    pub(super) fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub(super) fn rasterize_with(
+        &self,
+        dpxs_per_em: f32,
+        rasterizer: &mut ab_glyph_rasterizer::Rasterizer,
+        mut emit: impl FnMut(usize, usize, u8),
+    ) {
         fn to_ab_glyph(p: Point<f32>) -> ab_glyph_rasterizer::Point {
             ab_glyph_rasterizer::point(p.x, p.y)
         }
 
-        let output_size = output.bounds().size;
-        let mut rasterizer = Rasterizer::new(output_size.width, output_size.height);
+        let (_, height) = rasterizer.dimensions();
         let origin = self.bounds.origin;
         let transform = Transform::from_translate(-origin.x, -origin.y)
             .scale_uniform(dpxs_per_em / self.units_per_em);
@@ -83,9 +97,7 @@ impl GlyphOutline {
             }
         }
         rasterizer.for_each_pixel_2d(|x, y, a| {
-            let point = Point::new(x as usize, output_size.height - 1 - y as usize);
-            let pixel = R::new((a * 255.0) as u8);
-            output[point] = pixel;
+            emit(x as usize, height - 1 - y as usize, (a * 255.0) as u8);
         });
     }
 }

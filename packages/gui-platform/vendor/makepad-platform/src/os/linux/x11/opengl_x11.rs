@@ -207,7 +207,10 @@ impl CxTexture {
 
         // HACK(eddyb) drain error queue, so that we can check erors below.
         while unsafe { (gl.glGetError)() } != 0 {}
-        opengl_cx.make_current();
+        if !opengl_cx.make_current() {
+            self.alloc = None;
+            return;
+        }
         while unsafe { (gl.glGetError)() } != 0 {}
 
         let dma_buf::Image { drm_format, planes: ref plane0 } = *dma_buf_image;
@@ -410,14 +413,14 @@ impl OpenglCx {
         super::super::opengl::record_gl_renderer(info, &self.libgl, &self.libegl, self.egl_display);
     }
 
-    pub fn make_current(&self) {
+    pub fn make_current(&self) -> bool {
         unsafe {
             (self.libegl.eglMakeCurrent.unwrap())(
                 self.egl_display,
                 egl_sys::EGL_NO_SURFACE,
                 egl_sys::EGL_NO_SURFACE,
                 self.egl_context,
-            );
+            ) != 0
         }
     }
 }

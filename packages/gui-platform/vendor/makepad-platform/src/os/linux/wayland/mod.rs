@@ -321,8 +321,9 @@ impl App<'_> {
         }
         if cx.need_redrawing() {
             cx.call_draw_event();
-            cx.os.opengl_cx.as_ref().unwrap().make_current();
-            cx.opengl_compile_shaders();
+            if cx.os.opengl_cx.as_ref().unwrap().make_current() {
+                cx.opengl_compile_shaders();
+            }
         }
         let mut drew = false;
         if cx.demo_time_repaint || cx.any_passes_dirty() {

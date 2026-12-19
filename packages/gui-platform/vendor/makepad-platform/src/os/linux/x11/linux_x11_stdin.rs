@@ -16,7 +16,7 @@ impl Cx {
         &mut self,
         windows: &mut Vec<StdinWindow>,
     ) {
-        self.os.opengl_cx.as_ref().unwrap().make_current();
+        if !self.os.opengl_cx.as_ref().unwrap().make_current() { return; }
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;

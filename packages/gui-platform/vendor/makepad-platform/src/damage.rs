@@ -70,6 +70,11 @@ impl DamageRect {
         }
     }
 
+    pub fn area(self) -> u64 {
+        if self.is_empty() { return 0; }
+        u64::from(self.x1.abs_diff(self.x0)) * u64::from(self.y1.abs_diff(self.y0))
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         self.x0.max(other.x0) < self.x1.min(other.x1)
             && self.y0.max(other.y0) < self.y1.min(other.y1)
@@ -82,20 +87,87 @@ impl DamageRect {
     }
 }
 
+/// Keep two distant clusters (e.g. header and composer) without an unbounded
+/// list of scissors or a replay per glyph. Never submit overlapping repairs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DamageRegion([DamageRect; 2]);
+
+impl DamageRegion {
+    pub fn single(rect: DamageRect) -> Self {
+        Self([rect, DamageRect::default()])
+    }
+
+    pub fn full(size: [i32; 2]) -> Self {
+        Self::single(DamageRect::full(size))
+    }
+
+    pub fn rects(&self) -> &[DamageRect] {
+        if self.0[1].is_empty() { &self.0[..1] } else { &self.0 }
+    }
+
+    pub fn bounds(self) -> DamageRect { self.0[0].union(self.0[1]) }
+
+    pub fn area(self) -> u64 { self.0[0].area() + self.0[1].area() }
+
+    fn add(&mut self, rect: DamageRect) {
+        if rect.is_empty() { return; }
+        let [a, b] = self.0;
+        if a.is_empty() {
+            self.0[0] = rect;
+        } else if b.is_empty() {
+            self.0[1] = rect;
+        } else {
+            let left = a.union(rect);
+            if left == a { return; }
+            let right = b.union(rect);
+            if right == b { return; }
+            let pair = a.union(b);
+            let (l, r, together) = (left.area() + b.area(), a.area() + right.area(), pair.area() + rect.area());
+            self.0 = if together < l.min(r) { [pair, rect] }
+                else if l <= r { [left, b] } else { [a, right] };
+        }
+        if self.0[0].intersects(self.0[1]) {
+            *self = Self::single(self.bounds());
+        }
+    }
+
+    fn compact(self) -> Self {
+        if self.0[1].is_empty() { return self; }
+        // A second traversal must save at least a 128x128 patch and a
+        // quarter of the bounding box. Small, nearby updates replay once.
+        let bounds = self.bounds();
+        let area = bounds.area();
+        if area - self.area() < (area / 4).max(128 * 128) {
+            Self::single(bounds)
+        } else {
+            self
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn egl(self) -> [[i32; 4]; 2] { self.0.map(DamageRect::egl) }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", test))]
+    fn union(mut self, other: Self) -> Self {
+        for &rect in other.rects() { self.add(rect); }
+        self.compact()
+    }
+}
+
 /// The changes between successfully presented frames, not the repairs used to
 /// bring individual buffers up to date. Age one means the immediately previous
 /// presentation. Zero/negative age or missing history requires a full repair.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", test))]
 #[derive(Clone, Default)]
 pub(crate) struct DamageHistory {
-    frames: [DamageRect; 4],
+    frames: [DamageRegion; 4],
     next: usize,
     len: usize,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", test))]
 impl DamageHistory {
-    pub fn repair(&self, age: i32, current: DamageRect) -> Option<DamageRect> {
+    pub fn repair(&self, age: i32, current: DamageRegion) -> Option<DamageRegion> {
         let count = usize::try_from(age.checked_sub(1)?).ok()?;
         if count > self.len {
             return None;
@@ -106,7 +178,7 @@ impl DamageHistory {
         }))
     }
 
-    pub fn push(&mut self, rect: DamageRect) {
+    pub fn push(&mut self, rect: DamageRegion) {
         self.frames[self.next] = rect;
         self.next = (self.next + 1) % self.frames.len();
         self.len = (self.len + 1).min(self.frames.len());
@@ -121,8 +193,30 @@ impl DamageHistory {
 mod history_tests {
     use super::*;
 
-    fn rect(x: i32) -> DamageRect {
-        DamageRect { x0: x, y0: 0, x1: x + 1, y1: 1 }
+    fn rect(x: i32) -> DamageRegion {
+        DamageRegion::single(DamageRect { x0: x, y0: 0, x1: x + 1, y1: 1 })
+    }
+
+    #[test]
+    fn distant_changes_do_not_repaint_the_middle_or_lose_previous_presentations() {
+        let corner = |x, y| DamageRect { x0: x, y0: y, x1: x + 16, y1: y + 16 };
+        let mut history = DamageHistory::default();
+        history.push(DamageRegion::single(corner(0, 0)));
+        let current = DamageRegion::single(corner(900, 900));
+        let mut repair = history.repair(2, current).unwrap();
+        assert_eq!(repair.area(), 2 * 16 * 16);
+        assert!(!repair.rects().iter().any(|r| r.intersects(corner(450, 450))));
+        repair.add(corner(4, 4));
+        assert_eq!(repair.area(), 20 * 20 + 16 * 16);
+        // A third island can merge either pair. Every input must remain
+        // covered exactly once, even when a subsequent rect bridges both.
+        repair.add(corner(80, 50));
+        for (x, y) in [(0, 0), (900, 900), (4, 4), (80, 50)] {
+            let patch = corner(x, y);
+            assert_eq!(repair.rects().iter().filter(|r| r.union(patch) == **r).count(), 1);
+        }
+        repair.add(DamageRect::full([1024, 1024]));
+        assert_eq!(repair, DamageRegion::full([1024, 1024]));
     }
 
     #[test]
@@ -171,7 +265,7 @@ mod history_tests {
 
         let (logical, reason) = scene.collect_inner::<true>(&cx, pass, list, size, clear);
         assert_eq!(logical, scene.collect(&cx, pass, list, size, clear));
-        assert_eq!(logical, DamageRect::full(size));
+        assert_eq!(logical, DamageRegion::full(size));
         assert!(matches!(reason, Some(FullDamageReason::NoBaseline)));
         scene.commit();
 
@@ -237,8 +331,17 @@ struct ItemState {
 #[derive(Clone, Copy)]
 struct Item {
     state: ItemState,
+    subtree: Option<std::num::NonZeroUsize>,
     // None means unknown fragment coverage, never empty and never cullable.
     bounds: Option<DamageRect>,
+}
+
+#[derive(Clone)]
+struct Subtree {
+    list: DrawListId,
+    bounds: DamageRect,
+    end: usize,
+    next_zbias: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -254,21 +357,21 @@ pub(crate) enum FullDamageReason {
 }
 
 struct CollectedDamage {
-    rect: DamageRect,
+    region: DamageRegion,
     reason: Option<FullDamageReason>,
 }
 
 impl CollectedDamage {
     fn full<const EXPLAIN: bool>(&mut self, full: DamageRect, reason: FullDamageReason) {
-        if EXPLAIN && self.rect != full {
+        if EXPLAIN && self.region != DamageRegion::single(full) {
             self.reason = Some(reason);
         }
-        self.rect = full;
+        self.region = DamageRegion::single(full);
     }
 
     fn add<const EXPLAIN: bool>(&mut self, bounds: Option<DamageRect>, full: DamageRect) {
         if let Some(bounds) = bounds {
-            self.rect = self.rect.union(bounds);
+            self.region.add(bounds);
         } else {
             self.full::<EXPLAIN>(full, FullDamageReason::UnknownBounds);
         }
@@ -281,6 +384,7 @@ pub(crate) struct DamageFrame {
     pending_state: Option<PaintState>,
     previous: Vec<Item>,
     pending: Vec<Item>,
+    subtrees: Vec<Subtree>,
 }
 
 impl DamageFrame {
@@ -291,6 +395,17 @@ impl DamageFrame {
     pub fn commit(&mut self) {
         std::mem::swap(&mut self.previous, &mut self.pending);
         self.previous_state = self.pending_state.take();
+    }
+
+    /// A retained list may contain many batches outside the scissor. Restore
+    /// the exact accumulated f32 bias, including non-compiled shader slots.
+    pub fn skip_list(&self, list: DrawListId, repair: DamageRect, ordinal: &mut usize, zbias: &mut f32) -> bool {
+        let Some(index) = self.pending.get(*ordinal).and_then(|item| item.subtree) else { return false };
+        let subtree = &self.subtrees[index.get() - 1];
+        if subtree.list != list || subtree.bounds.intersects(repair) { return false; }
+        *ordinal = subtree.end;
+        *zbias = subtree.next_zbias;
+        true
     }
 
     pub fn should_cull(&self, index: usize, repair: DamageRect) -> bool {
@@ -314,16 +429,16 @@ impl DamageFrame {
         }
     }
 
-    pub fn collect(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> DamageRect {
+    pub fn collect(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> DamageRegion {
         self.collect_inner::<false>(cx, pass, root, size, clear).0
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn collect_detailed(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> (DamageRect, Option<FullDamageReason>) {
+    pub fn collect_detailed(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> (DamageRegion, Option<FullDamageReason>) {
         self.collect_inner::<true>(cx, pass, root, size, clear)
     }
 
-    fn collect_inner<const EXPLAIN: bool>(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> (DamageRect, Option<FullDamageReason>) {
+    fn collect_inner<const EXPLAIN: bool>(&mut self, cx: &Cx, pass: PassId, root: DrawListId, size: [i32; 2], clear: [u32; 5]) -> (DamageRegion, Option<FullDamageReason>) {
         let draw_pass = &cx.passes[pass];
         let state = PaintState {
             size,
@@ -338,7 +453,7 @@ impl DamageFrame {
         let full = DamageRect::full(size);
         let has_baseline = self.previous_state.as_ref() == Some(&state);
         let mut damage = CollectedDamage {
-            rect: if has_baseline { DamageRect::default() } else { full },
+            region: if has_baseline { DamageRegion::default() } else { DamageRegion::single(full) },
             reason: (EXPLAIN && !has_baseline).then_some(if self.previous_state.is_some() {
                 FullDamageReason::PaintStateChanged
             } else {
@@ -346,6 +461,7 @@ impl DamageFrame {
             }),
         };
         self.pending.clear();
+        self.subtrees.clear();
         self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
         if has_baseline {
             // Order is significant even if only depth bias changed. Comparison at the
@@ -359,16 +475,19 @@ impl DamageFrame {
         // other untracked source. Do not assume it is a no-op.
         if draw_pass.dont_clear {
             damage.full::<EXPLAIN>(full, FullDamageReason::LoadExistingColor);
-        } else if damage.rect.is_empty() {
+        } else if damage.region.bounds().is_empty() {
             damage.full::<EXPLAIN>(full, FullDamageReason::EmptyDamage);
         }
-        let reason = (EXPLAIN && damage.rect == full)
+        let region = damage.region.compact();
+        let reason = (EXPLAIN && region == DamageRegion::single(full))
             .then_some(damage.reason.unwrap_or(FullDamageReason::SceneCoverage));
-        (damage.rect, reason)
+        (region, reason)
     }
 
-    fn collect_list<const EXPLAIN: bool>(&mut self, cx: &Cx, pass_id: PassId, id: DrawListId, full: DamageRect, has_baseline: bool, damage: &mut CollectedDamage, zbias: &mut f32) {
-        let list = &cx.draw_lists[id];
+    fn collect_list<const EXPLAIN: bool>(&mut self, cx: &Cx, pass_id: PassId, id: DrawListId, full: DamageRect, has_baseline: bool, damage: &mut CollectedDamage, zbias: &mut f32) -> DamageRect {
+        let Some(list) = cx.draw_lists.checked_index(id) else { return DamageRect::default() };
+        let start = self.pending.len();
+        let mut coverage = DamageRect::default();
         let view = View::from(&list.draw_list_uniforms);
         let pass = &cx.passes[pass_id];
         let uniforms = &pass.pass_uniforms;
@@ -377,7 +496,7 @@ impl DamageFrame {
         for slot in 0..list.draw_items.len() {
             let item = &list.draw_items[slot];
             if let Some(child) = item.sub_list() {
-                self.collect_list::<EXPLAIN>(cx, pass_id, child, full, has_baseline, damage, zbias);
+                coverage = coverage.union(self.collect_list::<EXPLAIN>(cx, pass_id, child, full, has_baseline, damage, zbias));
                 continue;
             }
             let Some(call) = item.draw_call() else { continue; };
@@ -420,11 +539,20 @@ impl DamageFrame {
             }
             unknown_in_list |= bounds.is_none();
             list_changed |= changed;
-            self.pending.push(Item { state, bounds });
+            coverage = coverage.union(bounds.unwrap_or(full));
+            self.pending.push(Item { state, bounds, subtree: None });
         }
         if unknown_in_list && list_changed {
             damage.full::<EXPLAIN>(full, FullDamageReason::UnknownBounds);
         }
+        // Multiple nested lists can start at the same ordinal. Keep the
+        // innermost range; it has the tightest bounds. Unknown bounds veto it.
+        let end = self.pending.len();
+        if has_baseline && end - start > 1 && coverage != full && self.pending[start].subtree.is_none() {
+            self.subtrees.push(Subtree { list: id, bounds: coverage, end, next_zbias: *zbias });
+            self.pending[start].subtree = std::num::NonZeroUsize::new(self.subtrees.len());
+        }
+        coverage
     }
 }
 

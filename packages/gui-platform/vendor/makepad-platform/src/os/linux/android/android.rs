@@ -971,7 +971,7 @@ impl Cx {
     }
 
     pub (crate) fn handle_repaint(&mut self) {
-        //opengl_cx.make_current();
+        let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;
@@ -1002,8 +1002,9 @@ impl Cx {
                 }
             }
         }
-
-
+        if let (Some(trace), Some(start)) = (&self.frame_trace, trace_start) {
+            trace.render(passes_todo.len(), start.elapsed());
+        }
     }
 
     fn handle_platform_ops(&mut self) -> EventFlow {

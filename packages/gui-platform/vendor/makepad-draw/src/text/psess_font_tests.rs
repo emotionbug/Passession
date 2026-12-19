@@ -173,6 +173,61 @@ fn rtl_glyphs_keep_their_source_clusters_instead_of_becoming_boxes() {
 }
 
 #[test]
+fn cached_fallback_clusters_follow_their_utf8_offset_in_each_line() {
+    let Some(cjk) = system_fixture(
+        "MAKEPAD_TEST_FONT_COLLECTION",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ) else {
+        return;
+    };
+    let mut layouter = Layouter::new(Settings::default());
+    let family = FontFamilyId::from(9800);
+    let primary = FontId::from(9801);
+    let fallback = FontId::from(9802);
+    layouter.define_font(primary, definition(MONO.to_vec(), 0, Vec::new()));
+    layouter.define_font(fallback, definition(cjk, 1, Vec::new()));
+    layouter.define_font_family(family, FontFamilyDefinition { font_ids: vec![primary, fallback] });
+    for text in ["a한글", "éé한글XYZ한글", "한글", "한글한글!"] {
+        let result = layout(&mut layouter, family, text);
+        let actual: Vec<_> = result.rows[0].glyphs.iter().map(|g| (g.cluster, g.font.id())).collect();
+        let expected: Vec<_> = text.char_indices().map(|(i, c)| {
+            (i, if matches!(c, '한' | '글') { fallback } else { primary })
+        }).collect();
+        assert_eq!(actual, expected, "{text}");
+    }
+}
+
+#[test]
+fn alternating_scripts_and_faces_match_independent_shaping() {
+    let mut layouter = Layouter::new(Settings::default());
+    let faces = [(SANS, 9700), (MONO, 9710)].map(|(bytes, id)| {
+        let face = FontId::from(id);
+        let family = FontFamilyId::from(id + 1);
+        let def = definition(bytes.to_vec(), 0, Vec::new());
+        let parsed = FontFace::from_data_and_index(def.data.clone(), 0).unwrap();
+        layouter.define_font(face, def);
+        layouter.define_font_family(family, FontFamilyDefinition { font_ids: vec![face] });
+        (family, parsed)
+    });
+    for text in ["123.", "office", "Привет", "AVATAR", "אבג", "246.", "WAffle"] {
+        for (family, parsed) in &faces {
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(text);
+            let reference = rustybuzz::shape(parsed.as_rustybuzz_face(), &[], buffer);
+            let mut expected: Vec<_> = reference.glyph_infos().iter().zip(reference.glyph_positions())
+                .map(|(g, p)| (g.cluster as usize, g.glyph_id as u16, p.x_advance))
+                .collect();
+            expected.sort_by_key(|g| g.0);
+            let actual = layout(&mut layouter, *family, text);
+            let glyphs: Vec<_> = actual.rows.iter().flat_map(|row| &row.glyphs)
+                .map(|g| (g.cluster, g.id, (g.advance_in_ems * g.font.units_per_em()).round() as i32))
+                .collect();
+            assert_eq!(glyphs, expected, "{family:?}: {text}");
+        }
+    }
+}
+
+#[test]
 fn arabic_fallback_retains_contextual_glyphs_and_cluster_ownership() {
     let Some(data) = system_fixture("MAKEPAD_TEST_ARABIC_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") else { return };
     let parsed = FontFace::from_data_and_index(Arc::new(data.clone()), 0).unwrap();
