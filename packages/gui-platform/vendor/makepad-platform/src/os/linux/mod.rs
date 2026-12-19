@@ -56,6 +56,8 @@ mod web_socket;
 
 #[cfg(any(target_os = "android", test))]
 mod android_frame;
+#[cfg(any(target_os = "android", test))]
+mod android_input;
 
 #[cfg(target_os="android")]
 pub mod android;

@@ -2,6 +2,7 @@ use makepad_jni_sys as jni_sys;
 #[cfg(not(no_android_choreographer))]
 use crate::module_loader::ModuleLoader;
 use std::time::Duration;
+use super::super::android_input::{Edit, Inserted, Update};
 
 use {
     std::sync::Mutex,
@@ -56,7 +57,8 @@ pub enum FromJavaMessage {
         time: f64,
     },
     Touch { touches: Vec<TouchPoint>, cancelled: bool },
-    TextEdit(crate::event::TextImeEvent),
+    TextEdit(Edit),
+    TextResync(u64),
     TextSubmit { session: u64, revision: u64 },
     TextAction { token: u64, action: u32, text: Option<String> },
     Character {
@@ -500,22 +502,36 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextEdit(
     _: jni_sys::jobject,
     session: jni_sys::jlong,
     revision: jni_sys::jlong,
+    corrected: jni_sys::jboolean,
+    from: jni_sys::jint,
+    to: jni_sys::jint,
     text: jni_sys::jstring,
     start: jni_sys::jint,
     end: jni_sys::jint,
     composing_start: jni_sys::jint,
     composing_end: jni_sys::jint,
 ) {
-    let Some(value) = editor_text_from_java(env, text) else { return; };
-    send_from_java_message(FromJavaMessage::TextEdit(crate::event::TextImeEvent {
+    let replacement = editor_text_from_java(env, text);
+    if !text.is_null() && replacement.is_none() { return; }
+    send_from_java_message(FromJavaMessage::TextEdit(Edit {
         session: session as u64,
         revision: revision as u64,
-        text: value,
-        selection_start: start.max(0) as usize,
-        selection_end: end.max(0) as usize,
+        corrected: corrected != 0,
+        range: (from as usize, to as usize),
+        replacement,
+        selection: (start.max(0) as usize, end.max(0) as usize),
         composing: (composing_start >= 0 && composing_end >= composing_start)
             .then_some((composing_start as usize, composing_end as usize)),
     }));
+}
+
+#[no_mangle]
+extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextResync(
+    _: *mut jni_sys::JNIEnv,
+    _: jni_sys::jobject,
+    session: jni_sys::jlong,
+) {
+    send_from_java_message(FromJavaMessage::TextResync(session as u64));
 }
 
 #[no_mangle]
@@ -531,7 +547,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextSubmit(
     });
 }
 
-unsafe fn editor_text_from_java(env: *mut jni_sys::JNIEnv, text: jni_sys::jstring) -> Option<String> {
+unsafe fn editor_text_from_java(env: *mut jni_sys::JNIEnv, text: jni_sys::jstring) -> Option<Inserted> {
     if text.is_null() { return None; }
     // JNI modified UTF-8 cannot preserve emoji or embedded NUL.
     let len = (**env).GetStringLength.unwrap()(env, text) as usize;
@@ -539,7 +555,7 @@ unsafe fn editor_text_from_java(env: *mut jni_sys::JNIEnv, text: jni_sys::jstrin
     if chars.is_null() { return None; }
     let value = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len));
     (**env).ReleaseStringChars.unwrap()(env, text, chars);
-    Some(value)
+    Some(Inserted { text: value, units: len })
 }
 
 #[no_mangle]
@@ -550,7 +566,7 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextAction(
     action: jni_sys::jint,
     text: jni_sys::jstring,
 ) {
-    let text = if action == 3 { editor_text_from_java(env, text) } else { None };
+    let text = if action == 3 { editor_text_from_java(env, text).map(|inserted| inserted.text) } else { None };
     send_from_java_message(FromJavaMessage::TextAction { token: token as u64, action: action as u32, text });
 }
 
@@ -630,19 +646,27 @@ pub unsafe fn to_java_accessibility_tree(tree: &crate::AccessibilityTree, dpi: f
     (**env).DeleteLocalRef.unwrap()(env, array);
 }
 
-pub unsafe fn to_java_text_input(session: u64, revision: u64, text: Option<&str>,
-    start: usize, end: usize, password: bool, numeric: bool, terminal: bool, single_line: bool, restart: bool) {
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct EditorTraits {
+    pub password: bool,
+    pub numeric: bool,
+    pub terminal: bool,
+    pub single_line: bool,
+}
+
+pub(super) unsafe fn to_java_text_input(update: Update, traits: EditorTraits) {
     let env = attach_jni_env();
-    let string = if let Some(text) = text {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
+    let string = if let Some(utf16) = update.replacement {
         (**env).NewString.unwrap()(env, utf16.as_ptr(), utf16.len() as i32)
     } else {
         std::ptr::null_mut()
     };
     ndk_utils::call_void_method!(env, get_activity(), "updateTextInput",
-        "(JJLjava/lang/String;IIZZZZZ)V", session as i64, revision as i64,
-        string, start as i32, end as i32, password as i32, numeric as i32, terminal as i32,
-        single_line as i32, restart as i32);
+        "(JJIILjava/lang/String;IIZZZZZ)V", update.session as i64, update.revision as i64,
+        update.range.0 as i32, update.range.1 as i32, string,
+        update.selection.0 as i32, update.selection.1 as i32,
+        traits.password as i32, traits.numeric as i32, traits.terminal as i32,
+        traits.single_line as i32, update.restart as i32);
     if !string.is_null() { (**env).DeleteLocalRef.unwrap()(env, string); }
 }
 

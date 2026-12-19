@@ -359,40 +359,88 @@ impl TextPasteShortcutEvent {
     }
 }
 
-/// Full-editor input-method snapshot. Offsets are UTF-16 code units.
-#[derive(Clone, Debug)]
-pub struct TextImeEvent {
+/// The focused editor and hits share one immutable snapshot during dispatch.
+#[derive(Clone, Debug, Default)]
+pub struct TextImeEvent(pub(crate) Rc<TextImeSnapshot>);
+
+#[derive(Clone, Debug, Default)]
+pub struct TextImeSnapshot {
     pub session: u64,
     pub revision: u64,
     pub text: String,
+    /// Android and Apple input methods use UTF-16 code units.
     pub selection_start: usize,
     pub selection_end: usize,
     pub composing: Option<(usize, usize)>,
+    pub(crate) selection_bytes: (usize, usize),
+}
+
+impl std::ops::Deref for TextImeEvent {
+    type Target = TextImeSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl TextImeEvent {
+    pub fn new(session: u64, revision: u64, text: String, selection: (usize, usize),
+        composing: Option<(usize, usize)>) -> Self {
+        let (selection_start, selection_end) = selection;
+        let selection_bytes = utf16_range_to_utf8(&text, selection);
+        Self(Rc::new(TextImeSnapshot {
+            session, revision, text, selection_start, selection_end, composing, selection_bytes,
+        }))
+    }
+
     pub fn selection_utf8(&self) -> (usize, usize) {
-        (utf16_to_utf8(&self.text, self.selection_start),
-            utf16_to_utf8(&self.text, self.selection_end))
+        self.selection_bytes
     }
 
     /// Smallest scalar-aligned replacement, keeping native history/selection.
     pub fn replacement<'a>(&'a self, previous: &str) -> (usize, usize, &'a str) {
-        let prefix = previous.chars().zip(self.text.chars())
-            .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
-        let suffix = previous[prefix..].chars().rev().zip(self.text[prefix..].chars().rev())
-            .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
-        (prefix, previous.len() - suffix, &self.text[prefix..self.text.len() - suffix])
+        ime_replacement(previous, &self.text)
     }
 }
 
-fn utf16_to_utf8(text: &str, offset: usize) -> usize {
+/// Translate either selection direction in one pass, flooring partial surrogate pairs.
+pub fn utf16_range_to_utf8(text: &str, (start, end): (usize, usize)) -> (usize, usize) {
+    let mut chars = text.chars().peekable();
+    let mut byte = 0;
     let mut units = 0;
-    for (index, ch) in text.char_indices() {
-        if units + ch.len_utf16() > offset { return index; }
-        units += ch.len_utf16();
+    let mut offset = |target| {
+        while units < target {
+            let Some(&ch) = chars.peek() else { break };
+            if units + ch.len_utf16() > target { break; }
+            units += ch.len_utf16();
+            byte += ch.len_utf8();
+            chars.next();
+        }
+        byte
+    };
+    if start <= end {
+        (offset(start), offset(end))
+    } else {
+        let end = offset(end);
+        (offset(start), end)
     }
-    text.len()
+}
+
+pub(crate) fn ime_replacement<'a>(previous: &str, next: &'a str) -> (usize, usize, &'a str) {
+    // Compare runs of unchanged bytes without decoding an entire document.
+    let (a, b) = (previous.as_bytes(), next.as_bytes());
+    let mut prefix = a.chunks_exact(64).zip(b.chunks_exact(64))
+        .take_while(|(x, y)| x == y).count() * 64;
+    prefix += a[prefix..].iter().zip(&b[prefix..]).take_while(|(x, y)| x == y).count();
+    while !previous.is_char_boundary(prefix) || !next.is_char_boundary(prefix) { prefix -= 1; }
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let mut suffix = a.rchunks_exact(64).zip(b.rchunks_exact(64))
+        .take_while(|(x, y)| x == y).count() * 64;
+    suffix += a[..a.len() - suffix].iter().rev().zip(b[..b.len() - suffix].iter().rev())
+        .take_while(|(x, y)| x == y).count();
+    while !previous.is_char_boundary(previous.len() - suffix)
+        || !next.is_char_boundary(next.len() - suffix) { suffix -= 1; }
+    (prefix, previous.len() - suffix, &next[prefix..next.len() - suffix])
 }
 
 #[cfg(test)]
@@ -400,8 +448,7 @@ mod android_ime_tests {
     use super::*;
 
     fn snapshot(text: &str, start: usize, end: usize) -> TextImeEvent {
-        TextImeEvent { session: 1, revision: 1, text: text.into(),
-            selection_start: start, selection_end: end, composing: None }
+        TextImeEvent::new(1, 1, text.into(), (start, end), None)
     }
 
     #[test]
@@ -423,6 +470,14 @@ mod android_ime_tests {
         assert_eq!(edit.replacement("A😀하Z"), (5, 8, "한"));
         assert_eq!(snapshot("😀", 1, 2).selection_utf8(), (0, 4));
         assert_eq!(snapshot("한", 99, 99).selection_utf8(), (3, 3));
+        assert_eq!(snapshot("A😀한Z", 4, 2).selection_utf8(), (8, 1));
+    }
+
+    #[test]
+    fn shared_utf8_leading_and_trailing_bytes_are_not_replacement_boundaries() {
+        let previous = format!("{}한가{}", "a".repeat(62), "b".repeat(63));
+        let next = format!("{}하\u{ac40}{}", "a".repeat(62), "b".repeat(63));
+        assert_eq!(ime_replacement(&previous, &next), (62, 68, "하\u{ac40}"));
     }
 }
 

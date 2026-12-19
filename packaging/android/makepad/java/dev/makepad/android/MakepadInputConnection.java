@@ -8,6 +8,9 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -29,9 +32,12 @@ final class MakepadInputConnection extends BaseInputConnection {
     private int batchDepth;
     private boolean closed;
     private boolean dirty;
-    private String sentText;
+    private boolean corrected;
+    private Runnable deferredCorrection;
+    private final Changes changes = new Changes();
     private int sentStart, sentEnd, sentComposeStart = -1, sentComposeEnd = -1;
     private ExtractedTextRequest extractedRequest;
+    private boolean extractedDuringEdit;
 
     MakepadInputConnection(MakepadSurface view, long session, String text, int start, int end,
                            boolean singleLine) {
@@ -41,9 +47,59 @@ final class MakepadInputConnection extends BaseInputConnection {
         this.singleLine = singleLine;
         editable = new SpannableStringBuilder(text);
         Selection.setSelection(editable, start, end);
-        sentText = text;
+        editable.setSpan(changes, 0, editable.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
         sentStart = start;
         sentEnd = end;
+    }
+
+    // A nested batch can rewrite the same composing syllable several times,
+    // or delete on both sides of a selection. Keep only the original contents
+    // of the affected interval; the ending offset tracks the current Editable.
+    private static final class Changes implements TextWatcher {
+        private final StringBuilder original = new StringBuilder();
+        private int from = -1, end;
+        private boolean applying;
+
+        @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            if (applying) return;
+            int left = start, right = start + count;
+            // A code-unit edit may split or rejoin a surrogate pair. Transfer
+            // both halves so decoding the patch agrees with decoding the whole.
+            if (left > 0 && Character.isHighSurrogate(text.charAt(left - 1))) left--;
+            if (right < text.length() && Character.isLowSurrogate(text.charAt(right))) right++;
+            if (from < 0) {
+                original.append(text, left, right);
+                from = left;
+                end = right;
+            } else {
+                if (left < from) {
+                    original.insert(0, text, left, from);
+                    from = left;
+                }
+                if (right > end) {
+                    original.append(text, end, right);
+                    end = right;
+                }
+            }
+            end += after - count;
+        }
+
+        @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
+        @Override public void afterTextChanged(Editable text) {}
+
+        boolean changed(CharSequence text) {
+            if (from < 0) return false;
+            if (end - from != original.length()) return true;
+            for (int i = 0; i < original.length(); i++) {
+                if (original.charAt(i) != text.charAt(from + i)) return true;
+            }
+            return false;
+        }
+
+        void reset() {
+            from = -1;
+            original.setLength(0);
+        }
     }
 
     MakepadInputConnection reconnect() {
@@ -52,6 +108,7 @@ final class MakepadInputConnection extends BaseInputConnection {
         MakepadInputConnection next = new MakepadInputConnection(view, session,
             editable.toString(), Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable), singleLine);
         next.revision = revision;
+        next.corrected = corrected;
         int start = getComposingSpanStart(editable), end = getComposingSpanEnd(editable);
         if (!closed && start >= 0 && end >= start) next.restoreComposition(start, end);
         invalidate();
@@ -150,88 +207,106 @@ final class MakepadInputConnection extends BaseInputConnection {
         return (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
     }
     private void publish() {
-        if (closed || !dirty) return;
+        if (closed || (!dirty && changes.from < 0)) return;
         dirty = false;
-        String text = editable.toString();
         int start = Selection.getSelectionStart(editable), end = Selection.getSelectionEnd(editable);
         int composeStart = getComposingSpanStart(editable), composeEnd = getComposingSpanEnd(editable);
-        if (text.equals(sentText) && start == sentStart && end == sentEnd
-                && composeStart == sentComposeStart && composeEnd == sentComposeEnd) return;
-        sentText = text;
+        boolean changed = changes.changed(editable);
+        int from = changed ? changes.from : 0;
+        int to = changed ? from + changes.original.length() : 0;
+        String replacement = changed ? TextUtils.substring(editable, from, changes.end) : null;
+        changes.reset();
+        Runnable deferred = deferredCorrection;
+        deferredCorrection = null;
+        if (!changed && start == sentStart && end == sentEnd
+                && composeStart == sentComposeStart && composeEnd == sentComposeEnd) {
+            if (deferred != null) deferred.run();
+            else if (extractedDuringEdit) updateExtractedText(0, 0, null);
+            return;
+        }
         sentStart = start;
         sentEnd = end;
         sentComposeStart = composeStart;
         sentComposeEnd = composeEnd;
-        MakepadNative.surfaceOnTextEdit(session, ++revision, text, start, end, composeStart, composeEnd);
+        MakepadNative.surfaceOnTextEdit(session, ++revision, corrected, from, to, replacement,
+            start, end, composeStart, composeEnd);
+        corrected = false;
         manager().updateSelection(view, start, end, composeStart, composeEnd);
-        if (extractedRequest != null) manager().updateExtractedText(view,
-            extractedRequest.token, extractedText());
+        updateExtractedText(from, to, replacement);
+    }
+
+    boolean hasBase(long baseRevision) {
+        return revision == baseRevision && deferredCorrection == null && !changes.changed(editable);
     }
 
     // Native cursor moves fence old callbacks without restarting the IME.
-    void synchronize(long session, String text, int start, int end) {
+    void synchronize(long session, int from, int to, String replacement, int start, int end) {
         this.session = session;
         revision = 0;
-        batchDepth = 0;
+        corrected = false;
+        applyNative(from, to, replacement, start, end);
+    }
+
+    void acknowledge(long acknowledgedRevision, int from, int to, String replacement, int start, int end) {
+        if (acknowledgedRevision != revision) return;
+        if (dirty || changes.from >= 0) {
+            // Do not clobber an unfinished batch. If it turns out to be a
+            // no-op, the correction is still valid at its outermost end.
+            deferredCorrection = () -> acknowledge(acknowledgedRevision, from, to, replacement, start, end);
+            return;
+        }
+        corrected = true;
+        applyNative(from, to, replacement, start, end);
+    }
+
+    private void applyNative(int from, int to, String replacement, int start, int end) {
         dirty = false;
+        changes.reset();
         removeComposingSpans(editable);
-        boolean textChanged = !text.contentEquals(editable);
-        if (textChanged) editable.replace(0, editable.length(), text);
+        if (replacement != null) {
+            changes.applying = true;
+            try { editable.replace(from, to, replacement); }
+            finally { changes.applying = false; }
+        }
         Selection.setSelection(editable, start, end);
-        sentText = text;
         sentStart = start;
         sentEnd = end;
         sentComposeStart = sentComposeEnd = -1;
-        notifyExternalChange(textChanged, start, end);
-    }
-
-    void acknowledge(long acknowledgedRevision, String text, int start, int end) {
-        // Never replace a newer local composition with a render-thread echo.
-        if (closed || acknowledgedRevision != revision) return;
-        // An open batch can already contain a newer edit without a new revision.
-        // A no-op batch still permits the native editor's correction.
-        if (dirty && (!sentText.contentEquals(editable)
-                || sentStart != Selection.getSelectionStart(editable)
-                || sentEnd != Selection.getSelectionEnd(editable)
-                || sentComposeStart != getComposingSpanStart(editable)
-                || sentComposeEnd != getComposingSpanEnd(editable))) return;
-        boolean textChanged = !text.contentEquals(editable);
-        if (textChanged || start != Selection.getSelectionStart(editable)
-                || end != Selection.getSelectionEnd(editable)) {
-            if (textChanged) editable.replace(0, editable.length(), text);
-            removeComposingSpans(editable);
-            Selection.setSelection(editable, start, end);
-            sentText = text;
-            sentStart = start;
-            sentEnd = end;
-            sentComposeStart = sentComposeEnd = -1;
-            notifyExternalChange(textChanged, start, end);
-        }
-    }
-
-    private void notifyExternalChange(boolean textChanged, int start, int end) {
         manager().updateSelection(view, start, end, -1, -1);
-        if (extractedRequest != null) manager().updateExtractedText(view,
-            extractedRequest.token, extractedText());
-        if (textChanged) {
+        updateExtractedText(from, to, replacement);
+        if (replacement != null) {
             if (android.os.Build.VERSION.SDK_INT >= 33) manager().invalidateInput(view);
             else manager().restartInput(view);
         }
     }
 
-    private ExtractedText extractedText() {
+    private void updateExtractedText(int from, int to, String replacement) {
+        if (extractedRequest == null) return;
+        // A monitor opened midway through a batch already saw some of its
+        // changes. Only that monitor needs a fresh base instead of the delta.
+        ExtractedText update = extractedDuringEdit ? extractedText(-1, -1, editable.toString())
+            : extractedText(from, to, replacement == null ? "" : replacement);
+        extractedDuringEdit = false;
+        manager().updateExtractedText(view, extractedRequest.token, update);
+    }
+
+    private ExtractedText extractedText(int from, int to, String text) {
         ExtractedText result = new ExtractedText();
-        result.text = editable.toString();
+        result.text = text;
         result.startOffset = 0;
-        result.partialStartOffset = result.partialEndOffset = -1;
+        result.partialStartOffset = from;
+        result.partialEndOffset = to;
         result.selectionStart = Selection.getSelectionStart(editable);
         result.selectionEnd = Selection.getSelectionEnd(editable);
         return result;
     }
     @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
         if (closed) return null;
-        if ((flags & GET_EXTRACTED_TEXT_MONITOR) != 0) extractedRequest = request;
-        return extractedText();
+        if ((flags & GET_EXTRACTED_TEXT_MONITOR) != 0) {
+            extractedRequest = request;
+            extractedDuringEdit = changes.from >= 0;
+        }
+        return extractedText(-1, -1, editable.toString());
     }
     @Override public boolean performContextMenuAction(int id) {
         if (closed) return false;

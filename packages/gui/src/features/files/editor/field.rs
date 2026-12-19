@@ -647,14 +647,7 @@ pub(super) mod touch_tests {
             let event = field.handle_hit(
                 &mut cx,
                 &mut kit,
-                &Hit::TextIme(TextImeEvent {
-                    session: 1,
-                    revision,
-                    text: text.into(),
-                    selection_start: 7,
-                    selection_end: 7,
-                    composing,
-                }),
+                &Hit::TextIme(TextImeEvent::new(1, revision, text.into(), (7, 7), composing)),
             );
             assert_ne!(event, FieldEvent::Submitted { shift: false });
         }
@@ -690,14 +683,7 @@ pub(super) mod touch_tests {
             field.handle_hit(
                 &mut cx,
                 &mut kit,
-                &Hit::TextIme(TextImeEvent {
-                    session: 1,
-                    revision: 4,
-                    text: "a\nb".into(),
-                    selection_start: 3,
-                    selection_end: 3,
-                    composing: None,
-                })
+                &Hit::TextIme(TextImeEvent::new(1, 4, "a\nb".into(), (3, 3), None))
             ),
             FieldEvent::Changed
         );

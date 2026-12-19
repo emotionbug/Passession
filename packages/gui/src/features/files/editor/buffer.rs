@@ -683,27 +683,13 @@ mod tests {
         let mut buffer = TextBuffer::new("A😀".into());
         buffer.set_selection(Selection::caret(buffer.len()));
         buffer.apply_ime(
-            &TextImeEvent {
-                session: 1,
-                revision: 1,
-                text: "A😀ㅎ".into(),
-                selection_start: 4,
-                selection_end: 4,
-                composing: Some((3, 4)),
-            },
+            &TextImeEvent::new(1, 1, "A😀ㅎ".into(), (4, 4), Some((3, 4))),
             false,
         );
         buffer.move_selection_handle(makepad_widgets::TextHandleEndpoint::Caret, 1);
         assert!(buffer.ime_composing);
         buffer.apply_ime(
-            &TextImeEvent {
-                session: 1,
-                revision: 2,
-                text: "A😀한".into(),
-                selection_start: 4,
-                selection_end: 4,
-                composing: None,
-            },
+            &TextImeEvent::new(1, 2, "A😀한".into(), (4, 4), None),
             false,
         );
         assert_eq!(buffer.text(), "A😀한");
@@ -726,14 +712,7 @@ mod tests {
             ("A😀한Z\nunchanged\n", false),
         ] {
             buffer.apply_ime(
-                &TextImeEvent {
-                    session: 1,
-                    revision: 1,
-                    text: text.into(),
-                    selection_start: 4,
-                    selection_end: 4,
-                    composing: composing.then_some((3, 4)),
-                },
+                &TextImeEvent::new(1, 1, text.into(), (4, 4), composing.then_some((3, 4))),
                 false,
             );
             assert_full_line_index(&buffer);
@@ -759,14 +738,7 @@ mod tests {
             ("ASCII paste 😀", 14, 14, false),
         ] {
             buffer.apply_ime(
-                &TextImeEvent {
-                    session: 1,
-                    revision: 1,
-                    text: text.into(),
-                    selection_start: start,
-                    selection_end: end,
-                    composing: composing.then_some((0, end)),
-                },
+                &TextImeEvent::new(1, 1, text.into(), (start, end), composing.then_some((0, end))),
                 false,
             );
             assert_eq!(buffer.text(), text);

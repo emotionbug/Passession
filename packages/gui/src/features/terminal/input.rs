@@ -15,9 +15,9 @@
 //! negotiated mouse wheel reports while it tracks the mouse, else arrow keys (alternate scroll).
 //!
 //! Android and iOS edit a hidden editor ([`ImeBridge`]); its composing region is shown
-//! at the cursor ([`composing_text`], [`preedit_cells`]) until the input method commits it.
+//! at the cursor ([`ImeEdit::preedit`], [`preedit_cells`]) until the input method commits it.
 
-use makepad_widgets::{KeyCode, KeyModifiers};
+use makepad_widgets::{KeyCode, KeyModifiers, event::utf16_range_to_utf8};
 use psess_terminal::{Key, Modes, Modifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -279,7 +279,9 @@ const IME_RESET_AFTER: usize = 1024;
 
 /// One input-method edit as terminal input.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ImeEdit {
+pub struct ImeEdit<'a> {
+    /// Still composing; drawn at the cursor, not sent to the PTY.
+    pub preedit: &'a str,
     /// Characters to rub out with DEL.
     pub removed: usize,
     pub inserted: String,
@@ -295,17 +297,6 @@ impl Default for ImeBridge {
     }
 }
 
-fn utf16_to_utf8(text: &str, offset: usize) -> usize {
-    let mut units = 0;
-    for (index, ch) in text.char_indices() {
-        if units + ch.len_utf16() > offset {
-            return index;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
 impl ImeBridge {
     /// The editor was republished as [`IME_SENTINEL`].
     pub fn reset(&mut self) {
@@ -314,42 +305,40 @@ impl ImeBridge {
     }
 
     /// Applies an editor snapshot; `composing` is the UTF-16 composing range.
-    pub fn apply(&mut self, text: &str, composing: Option<(usize, usize)>) -> ImeEdit {
+    pub fn apply<'a>(&mut self, text: &'a str, composing: Option<(usize, usize)>) -> ImeEdit<'a> {
         let composing = composing.filter(|(start, end)| start < end);
-        let committed = match composing {
-            Some((start, end)) => {
-                let (start, end) = (utf16_to_utf8(text, start), utf16_to_utf8(text, end));
-                format!("{}{}", &text[..start], &text[end..])
+        let (before, preedit, after) = match composing {
+            Some(range) => {
+                let (start, end) = utf16_range_to_utf8(text, range);
+                (&text[..start], &text[start..end], &text[end..])
             }
-            None => text.to_owned(),
+            None => (text, "", ""),
         };
-        let prefix = self
+        let prefix: usize = self
             .base
             .chars()
-            .zip(committed.chars())
+            .zip(before.chars().chain(after.chars()))
             .take_while(|(a, b)| a == b)
-            .count();
-        let removed = self.base.chars().count() - prefix;
-        let inserted: String = committed.chars().skip(prefix).collect();
+            .map(|(ch, _)| ch.len_utf8())
+            .sum();
+        let removed = self.base[prefix..].chars().count();
+        let mut inserted = String::with_capacity(before.len() + after.len() - prefix);
+        if prefix < before.len() {
+            inserted.push_str(&before[prefix..]);
+        }
+        inserted.push_str(&after[prefix.saturating_sub(before.len())..]);
+        self.base.truncate(prefix);
+        self.base.push_str(&inserted);
         let reset = composing.is_none()
             && (text.is_empty()
                 || inserted.contains('\n')
-                || committed.chars().count() > IME_RESET_AFTER);
-        self.base = committed;
+                || (self.base.len() > IME_RESET_AFTER && self.base.chars().count() > IME_RESET_AFTER));
         ImeEdit {
+            preedit,
             removed,
             inserted,
             reset,
         }
-    }
-}
-
-/// The composing region of an editor snapshot (`composing` in UTF-16 units): the text an
-/// input method is still composing, such as a Hangul syllable before the next key.
-pub fn composing_text(text: &str, composing: Option<(usize, usize)>) -> &str {
-    match composing.filter(|(start, end)| start < end) {
-        Some((start, end)) => &text[utf16_to_utf8(text, start)..utf16_to_utf8(text, end)],
-        None => "",
     }
 }
 
@@ -581,15 +570,16 @@ mod tests {
         let s = IME_SENTINEL;
         assert_eq!(
             ime.apply(&format!("{s}ㅎ"), Some((1, 2))),
-            ImeEdit::default()
+            ImeEdit { preedit: "ㅎ", ..Default::default() }
         );
         assert_eq!(
             ime.apply(&format!("{s}한"), Some((1, 2))),
-            ImeEdit::default()
+            ImeEdit { preedit: "한", ..Default::default() }
         );
         assert_eq!(
             ime.apply(&format!("{s}한ㄱ"), Some((2, 3))),
             ImeEdit {
+                preedit: "ㄱ",
                 removed: 0,
                 inserted: "한".into(),
                 reset: false
@@ -598,6 +588,7 @@ mod tests {
         assert_eq!(
             ime.apply(&format!("{s}한글 "), None),
             ImeEdit {
+                preedit: "",
                 removed: 0,
                 inserted: "글 ".into(),
                 reset: false
@@ -607,6 +598,7 @@ mod tests {
         assert_eq!(
             ime.apply(&format!("{s}한글 ab"), Some((5, 6))),
             ImeEdit {
+                preedit: "b",
                 removed: 0,
                 inserted: "a".into(),
                 reset: false
@@ -615,6 +607,7 @@ mod tests {
         assert_eq!(
             ime.apply(&format!("{s}한글 a"), None),
             ImeEdit {
+                preedit: "",
                 removed: 0,
                 inserted: String::new(),
                 reset: false
@@ -624,6 +617,7 @@ mod tests {
         assert_eq!(
             ime.apply("", None),
             ImeEdit {
+                preedit: "",
                 removed: 5,
                 inserted: String::new(),
                 reset: true
@@ -633,6 +627,7 @@ mod tests {
         assert_eq!(
             ime.apply(&format!("{s}ls\n"), None),
             ImeEdit {
+                preedit: "",
                 removed: 0,
                 inserted: "ls\n".into(),
                 reset: true
@@ -643,12 +638,28 @@ mod tests {
     #[test]
     fn android_composition_is_drawn_until_committed() {
         let s = IME_SENTINEL;
-        assert_eq!(composing_text(&format!("{s}한ㄱ"), Some((2, 3))), "ㄱ");
-        assert_eq!(composing_text(&format!("{s}😀한"), Some((3, 4))), "한");
-        assert_eq!(composing_text(&format!("{s}한"), None), "");
-        assert_eq!(composing_text(&format!("{s}한"), Some((2, 2))), "");
+        let mut ime = ImeBridge::default();
+        assert_eq!(ime.apply(&format!("{s}한ㄱ"), Some((2, 3))).preedit, "ㄱ");
+        assert_eq!(ime.apply(&format!("{s}😀한"), Some((3, 4))).preedit, "한");
+        assert_eq!(ime.apply(&format!("{s}한"), None).preedit, "");
+        assert_eq!(ime.apply(&format!("{s}한"), Some((2, 2))).preedit, "");
         assert_eq!(preedit_cells("한a"), vec![("한", 2), ("a", 1)]);
         assert_eq!(preedit_cells("ㄱ"), vec![("ㄱ", 2)]);
+    }
+
+    #[test]
+    fn android_middle_composition_does_not_repeat_a_committed_suffix() {
+        let mut ime = ImeBridge::default();
+        let s = IME_SENTINEL;
+        assert_eq!(ime.apply(&format!("{s}😀ab"), None).inserted, "😀ab");
+        assert_eq!(
+            ime.apply(&format!("{s}😀한ab"), Some((3, 4))),
+            ImeEdit { preedit: "한", ..Default::default() }
+        );
+        assert_eq!(
+            ime.apply(&format!("{s}😀하ac"), Some((3, 4))),
+            ImeEdit { preedit: "하", removed: 1, inserted: "c".into(), reset: false }
+        );
     }
 
     #[test]

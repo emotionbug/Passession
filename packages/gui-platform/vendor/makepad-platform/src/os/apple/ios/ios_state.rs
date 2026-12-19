@@ -81,14 +81,7 @@ impl TextSession {
 
     pub fn snapshot(&mut self) -> TextImeEvent {
         self.revision += 1;
-        TextImeEvent {
-            session: self.id,
-            revision: self.revision,
-            text: self.text.clone(),
-            selection_start: self.selection.0,
-            selection_end: self.selection.1,
-            composing: self.composing,
-        }
+        TextImeEvent::new(self.id, self.revision, self.text.clone(), self.selection, self.composing)
     }
 }
 

@@ -850,7 +850,10 @@ impl Widget for WaTerminalView {
                 }
                 // Acknowledge the snapshot unchanged so the platform's copy matches the editor;
                 // a reset is published on draw, outside this edit, as a new input session.
-                self.ime_text = edit.text.clone();
+                if self.ime_text != edit.text {
+                    let (start, end, replacement) = edit.replacement(&self.ime_text);
+                    self.ime_text.replace_range(start..end, replacement);
+                }
                 self.ime_selection = edit.selection_utf8();
                 cx.update_terminal_text_input(
                     area,
@@ -859,9 +862,8 @@ impl Widget for WaTerminalView {
                     self.ime_selection.0,
                     self.ime_selection.1,
                 );
-                let preedit = input::composing_text(&edit.text, edit.composing);
-                if preedit != self.preedit {
-                    self.preedit = preedit.to_owned();
+                if change.preedit != self.preedit {
+                    change.preedit.clone_into(&mut self.preedit);
                     self.redraw(cx);
                 }
                 if change.reset {

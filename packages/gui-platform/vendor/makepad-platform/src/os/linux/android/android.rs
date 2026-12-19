@@ -10,6 +10,7 @@ use {
     //std::os::raw::{c_void},
     std::time::{Duration, Instant},
     super::super::android_frame::{FrameClock, Wait},
+    super::super::android_input::{Admission, Mirror},
     std::sync::{mpsc},
     std::collections::HashMap,
     jni_sys::jobject,
@@ -188,6 +189,10 @@ impl Cx {
                 self.set_android_window(egl_sys::null_mut());
                 self.os.activity_thread_id = Some(activity_thread_id);
                 self.os.accessibility_sent = None;
+                let input = &mut self.os.text_input;
+                if input.area != crate::area::Area::Empty {
+                    unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
+                }
                 if self.os.in_xr_mode{
                     if let Err(e) = self.os.openxr.create_instance(activity_handle){
                         crate::error!("OpenXR init failed: {}", e);
@@ -293,22 +298,35 @@ impl Cx {
                 self.fingers.process_touch_update_end(&e.touches);
             }
             FromJavaMessage::TextEdit(edit) => {
-                if edit.session == self.os.text_input.session
-                    && edit.revision > self.os.text_input.revision
-                    && self.has_key_focus(self.os.text_input.area)
-                {
-                    self.os.text_input.revision = edit.revision;
-                    self.os.text_input.processing = true;
-                    self.call_event_handler(&Event::TextIme(edit));
-                    self.os.text_input.processing = false;
+                if self.has_key_focus(self.os.text_input.area) {
+                    match self.os.text_input.mirror.receive(edit) {
+                        Admission::Stale => {}
+                        Admission::Resync => {
+                            let input = &mut self.os.text_input;
+                            unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
+                        }
+                        Admission::Dispatch(edit) => {
+                            self.call_event_handler(&Event::TextIme(edit));
+                            let input = &mut self.os.text_input;
+                            if let Some(update) = input.mirror.finish() {
+                                unsafe { to_java_text_input(update, input.traits); }
+                            }
+                        }
+                    }
+                }
+            }
+            FromJavaMessage::TextResync(session) => {
+                let input = &mut self.os.text_input;
+                if session == input.mirror.session() && input.area != crate::area::Area::Empty {
+                    unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
                 }
             }
             FromJavaMessage::TextSubmit { session, revision } => {
                 // The UI thread queues the final composition snapshot first. A delayed
                 // action must not submit another editor or a newer native selection.
-                if self.os.text_input.single_line
-                    && session == self.os.text_input.session
-                    && revision == self.os.text_input.revision
+                if self.os.text_input.traits.single_line
+                    && session == self.os.text_input.mirror.session()
+                    && revision == self.os.text_input.mirror.revision()
                     && self.has_key_focus(self.os.text_input.area)
                 {
                     let event = Event::KeyDown(KeyEvent {
@@ -1171,23 +1189,15 @@ impl CxOsApi for Cx {
 pub(crate) struct AndroidTextInput {
     pub area: crate::area::Area,
     editor: u64,
-    session: u64,
-    revision: u64,
-    processing: bool,
-    text: String,
-    selection: (usize, usize),
-    password: bool,
-    numeric: bool,
-    /// Terminal editors ask for no auto-capitalization, suggestions or autocorrect.
-    terminal: bool,
-    single_line: bool,
+    mirror: Mirror,
+    traits: EditorTraits,
 }
 
 #[cfg(test)]
 mod android_ime_submit_tests {
     use super::*;
     use crate::area::{Area, RectArea};
-    use crate::event::TextImeEvent;
+    use super::super::super::android_input::{Edit, Inserted};
 
     #[test]
     fn submit_requires_current_single_line_editor_and_flushed_revision() {
@@ -1215,29 +1225,30 @@ mod android_ime_submit_tests {
         let area = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: 1 });
         cx.keyboard.set_key_focus(area);
         cx.keyboard.cycle_key_focus_changed();
-        cx.os.text_input = AndroidTextInput {
-            area, session: 7, single_line: true, ..Default::default()
-        };
+        cx.os.text_input.area = area;
+        cx.os.text_input.traits.single_line = true;
+        cx.os.text_input.mirror.publish("", (0, 0), true);
         let submit = |session, revision| FromJavaMessage::TextSubmit { session, revision };
         // Future/unflushed text cannot be submitted.
-        cx.handle_message(submit(7, 1));
+        cx.handle_message(submit(1, 1));
         assert!(received.borrow().is_empty());
-        cx.handle_message(FromJavaMessage::TextEdit(TextImeEvent {
-            session: 7, revision: 1, text: "/home/한".into(),
-            selection_start: 7, selection_end: 7, composing: None,
+        cx.handle_message(FromJavaMessage::TextEdit(Edit {
+            session: 1, revision: 1, corrected: false, range: (0, 0),
+            replacement: Some(Inserted { text: "/home/한".into(), units: 7 }),
+            selection: (7, 7), composing: None,
         }));
-        cx.handle_message(submit(6, 1));
-        cx.handle_message(submit(7, 0));
-        cx.os.text_input.single_line = false;
-        cx.handle_message(submit(7, 1));
-        cx.os.text_input.single_line = true;
+        cx.handle_message(submit(0, 1));
+        cx.handle_message(submit(1, 0));
+        cx.os.text_input.traits.single_line = false;
+        cx.handle_message(submit(1, 1));
+        cx.os.text_input.traits.single_line = true;
         cx.keyboard.set_key_focus(Area::Empty);
         cx.keyboard.cycle_key_focus_changed();
-        cx.handle_message(submit(7, 1));
+        cx.handle_message(submit(1, 1));
         assert_eq!(&*received.borrow(), &["/home/한"]);
         cx.keyboard.set_key_focus(area);
         cx.keyboard.cycle_key_focus_changed();
-        cx.handle_message(submit(7, 1));
+        cx.handle_message(submit(1, 1));
         assert_eq!(&*received.borrow(), &["/home/한", "submit"]);
     }
 }
@@ -1352,27 +1363,14 @@ impl Cx {
             self.keyboard.reset_text_ime_dismissed();
         }
         let state = &mut self.os.text_input;
-        if state.area == area && state.editor == editor && state.text == text && state.selection == (start, end)
-            && state.password == password && state.numeric == numeric && state.terminal == terminal
-            && state.single_line == single_line && !state.processing { return; }
-        let restart = editor_changed || state.password != password || state.numeric != numeric
-            || state.terminal != terminal || state.single_line != single_line;
-        if restart || !state.processing {
-            state.session += 1;
-            state.revision = 0;
-        }
+        let traits = EditorTraits { password, numeric, terminal, single_line };
+        let restart = editor_changed || state.traits != traits;
         state.area = area;
         state.editor = editor;
-        state.text.clear();
-        state.text.push_str(text);
-        state.selection = (start, end);
-        state.password = password;
-        state.numeric = numeric;
-        state.terminal = terminal;
-        state.single_line = single_line;
-        unsafe { android_jni::to_java_text_input(state.session, state.revision, Some(text),
-            text[..start].encode_utf16().count(), text[..end].encode_utf16().count(),
-            password, numeric, terminal, single_line, restart); }
+        state.traits = traits;
+        if let Some(update) = state.mirror.publish(text, (start, end), restart) {
+            unsafe { to_java_text_input(update, traits); }
+        }
     }
 
     pub(crate) fn android_clear_text_input(&mut self, area: crate::area::Area) {
@@ -1380,10 +1378,7 @@ impl Cx {
         if area == crate::area::Area::Empty || state.area != area { return; }
         self.os.ime_blur_pending = true;
         state.area = crate::area::Area::Empty;
-        state.session += 1;
-        state.revision = 0;
-        state.text.clear();
-        unsafe { android_jni::to_java_text_input(state.session, 0, None, 0, 0, false, false, false, false, true); }
+        unsafe { to_java_text_input(state.mirror.clear(), EditorTraits::default()); }
     }
 }
 

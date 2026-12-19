@@ -8,7 +8,7 @@
 //! composed appears in the editor at once instead of in the input method's own window.
 //! Cocoa uses the same mirror for marked-text replacements and unmark/commit.
 
-use crate::{area::Area, event::TextImeEvent};
+use crate::{area::Area, event::{TextImeEvent, TextImeSnapshot}};
 
 /// One composition message from IMM32, XIM or Wayland text-input.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -190,14 +190,15 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
         self.revision += 1;
         let text = &self.text;
         let units = |byte: usize| text[..byte].encode_utf16().count();
-        TextImeEvent {
+        TextImeEvent(TextImeSnapshot {
             session: 0,
             revision: self.revision,
             text: text.clone(),
             selection_start: units(self.selection.0),
             selection_end: units(self.selection.1),
             composing: self.composing.map(|(start, end)| (units(start), units(end))),
-        }
+            selection_bytes: self.selection,
+        }.into())
     }
 }
 
