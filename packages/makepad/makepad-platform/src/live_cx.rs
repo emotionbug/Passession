@@ -438,31 +438,27 @@ impl Cx {
     }
     
     pub fn live_scan_dependencies(&mut self) {
-        let live_registry = self.live_registry.borrow();
-        for file in &live_registry.live_files {
-            if file.module_id == live_registry.main_module.as_ref().unwrap().module_id{
-                for node in &file.expanded.nodes {
-                    match &node.value {
-                        LiveValue::Dependency(dep)=> {
-                            self.dependencies.insert(dep.as_str().to_string(), CxDependency {
-                                data: None
-                            });
-                        }, 
-                        LiveValue::Font(font)=>{
-                            for path in &*font.paths{
-                                self.dependencies.insert(path.as_str().to_string(), CxDependency {
-                                    data: None
-                                });
-                            }
-                        }
-                        _ => {
-                        }
+        let registry = self.live_registry.borrow();
+        let Some(main) = registry.main_file_id() else { return };
+        // Expanded styles can refer to the same font or icon hundreds of times.
+        let mut register = |path: &str| {
+            if !self.dependencies.contains_key(path) {
+                self.dependencies.insert(path.to_owned(), CxDependency { data: None });
+            }
+        };
+        for node in &registry.file_id_to_file(main).expanded.nodes {
+            match &node.value {
+                LiveValue::Dependency(path) => register(path),
+                LiveValue::Font(font) => {
+                    for path in font.paths.iter() {
+                        register(path);
                     }
                 }
+                _ => {}
             }
         }
     }
-    
+
     pub fn register_live_body(&mut self, live_body: LiveBody) {
         //println!("START");
         let result = self.live_registry.borrow_mut().register_live_file(

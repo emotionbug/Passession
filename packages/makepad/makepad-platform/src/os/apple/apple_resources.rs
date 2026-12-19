@@ -1,6 +1,6 @@
 use {
     std::{
-        rc::Rc,
+        sync::Arc,
         io::prelude::*,
         fs::File,
     },
@@ -29,7 +29,7 @@ impl Cx {
             if let Ok(mut file_handle) = File::open(format!("{}/{}",bundle_path,path)) {
                 let mut buffer = Vec::<u8>::new();
                 if file_handle.read_to_end(&mut buffer).is_ok() {
-                    dep.data = Some(Ok(Rc::new(buffer)));
+                    dep.data = Some(Ok(Arc::new(buffer)));
                 }
                 else{
                     dep.data = Some(Err("read_to_end failed".to_string()));

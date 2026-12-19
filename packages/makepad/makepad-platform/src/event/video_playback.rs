@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use makepad_shader_compiler::makepad_live_tokenizer::LiveId;
 use crate::TextureId;
@@ -18,7 +18,7 @@ pub struct VideoTextureUpdatedEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VideoSource {
-    InMemory(Rc<Vec<u8>>),
+    InMemory(Arc<Vec<u8>>),
     Network(String),
     Filesystem(String)
 }

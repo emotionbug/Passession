@@ -29,17 +29,17 @@ impl ImageCacheImpl for MultiImage {
         &self.textures[id]
     }
     
-    fn set_texture(&mut self, texture: Option<Texture>, id:usize) {
+    fn set_texture(&mut self, _cx: &mut Cx, texture: Option<Texture>, id: usize) {
         self.textures[id] = texture;
     }
 }
 
 impl LiveHook for MultiImage{
     fn after_apply(&mut self, cx: &mut Cx, _applyl: &mut Apply, _index: usize, _nodes: &[LiveNode]) {
-        self.lazy_create_image_cache(cx);
-        for (i,source) in [self.source1.clone(), self.source2.clone(), self.source2.clone(), self.source3.clone()].iter().enumerate(){
-            if source.as_str().len()>0 {
-                let _ = self.load_image_dep_by_path(cx, source.as_str(), i);
+        let sources = [&self.source1, &self.source2, &self.source3, &self.source4];
+        for (slot, source) in self.textures.iter_mut().zip(sources) {
+            if let Some(texture) = ImageCache::load_source(cx, source) {
+                *slot = Some(texture);
             }
         }
     }

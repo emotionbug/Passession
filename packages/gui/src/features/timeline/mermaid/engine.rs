@@ -3,9 +3,9 @@
 //! The same tree supplies preview/PNG pixels. Diagram-controlled resource loading
 //! is disabled even though usvg normally permits local image paths.
 
-use std::sync::{Arc, Mutex};
 #[cfg(target_arch = "wasm32")]
-use std::{cell::OnceCell, rc::Rc};
+use std::cell::OnceCell;
+use std::sync::{Arc, Mutex};
 
 use image::ImageEncoder;
 use mermaid_rs_renderer::{self as mermaid, DiagramKind, LayoutConfig, Theme};
@@ -366,7 +366,7 @@ fn font_options(missing: Arc<Mutex<Option<char>>>) -> Result<usvg::Options<'stat
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static BUNDLED_FILES: OnceCell<Result<Vec<Rc<Vec<u8>>>, Failure>> = const { OnceCell::new() };
+    static BUNDLED_FILES: OnceCell<Result<Vec<Arc<Vec<u8>>>, Failure>> = const { OnceCell::new() };
     static BUNDLED_FONTS: OnceCell<Result<(String, Arc<usvg::fontdb::Database>), Failure>> =
         const { OnceCell::new() };
 }
@@ -411,7 +411,7 @@ fn bundled_database() -> Result<(String, Arc<usvg::fontdb::Database>), Failure> 
             .map_err(Clone::clone)?;
         let mut db = usvg::fontdb::Database::new();
         for data in files {
-            db.load_font_data(data.as_ref().clone());
+            db.load_font_source(usvg::fontdb::Source::Binary(data.clone()));
         }
         let family = db
             .faces()
@@ -546,7 +546,7 @@ deactivate B";
             include_bytes!("../../../../../makepad/makepad-widgets/resources/IBMPlexSans-Text.ttf");
         let korean = include_bytes!("../../../../resources/fonts/NotoSansKR-Regular.otf");
         BUNDLED_FILES.with(|files| {
-            files.get_or_init(|| Ok(vec![Rc::new(plex.to_vec()), Rc::new(korean.to_vec())]));
+            files.get_or_init(|| Ok(vec![Arc::new(plex.to_vec()), Arc::new(korean.to_vec())]));
         });
     }
 

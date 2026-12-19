@@ -296,18 +296,15 @@ impl<'a> LiveExpander<'a> {
                 },
                 LiveValue::Font(font) => {
                     let file_id = in_node.origin.token_id().unwrap().file_id().unwrap();
-                    let mut paths = Vec::new();
-                    for path in &*font.paths{
-                        if let Some(final_path) = self.resolve_path(file_id, &path){
-                            paths.push(final_path);
-                        }
-                    }
-                    if paths.len()>0{
-                        out_doc.nodes[out_index].value = LiveValue::Font(LiveFont{
-                            paths: Arc::new(paths),
-                            ..*font
-                        });
-                    }
+                    // Keep unresolved parts: dropping one silently changes a split
+                    // font into a different face and can alias a valid fallback.
+                    let paths = font.paths.iter().map(|path| {
+                        self.resolve_path(file_id, path).unwrap_or_else(|| path.clone())
+                    }).collect();
+                    out_doc.nodes[out_index].value = LiveValue::Font(LiveFont {
+                        paths: Arc::new(paths),
+                        ..*font
+                    });
                 },
                 LiveValue::Clone{clone,..} | LiveValue::Deref{clone,..}=> {
                     if let Some(target) = self.live_registry.find_scope_target(*clone, &out_doc.nodes) {

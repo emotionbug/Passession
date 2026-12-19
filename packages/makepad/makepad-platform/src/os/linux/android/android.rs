@@ -11,7 +11,7 @@ use {
     std::time::{Duration, Instant},
     super::super::android_frame::{dispatch_batch, FrameClock, Wait},
     super::super::android_input::{Admission, Mirror},
-    std::sync::{mpsc},
+    std::sync::{mpsc, Arc},
     std::collections::HashMap,
     jni_sys::jobject,
     self::super::{
@@ -947,7 +947,7 @@ impl Cx {
     pub fn android_load_dependencies(&mut self) {
         for (path, dep) in &mut self.dependencies {
             if let Some(data) = unsafe {to_java_load_asset(path)} {
-                dep.data = Some(Ok(Rc::new(data)))
+                dep.data = Some(Ok(Arc::new(data)))
             }
             else {
                 let message = format!("cannot load dependency {}", path);

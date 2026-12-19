@@ -2,6 +2,7 @@
 use {
     std::panic,
     std::rc::Rc,
+    std::sync::Arc,
     std::cell::RefCell,
     self::super::{
         web_media::CxWebMedia,
@@ -66,10 +67,7 @@ impl Cx {
                     self.os_type = tw.browser_info.into();
                     self.xr_capabilities = tw.xr_capabilities.into();
                     
-                    let mut deps = Vec::<String>::new();
-                    for (path, _) in &self.dependencies {
-                        deps.push(path.to_string());
-                    }
+                    let deps = self.dependencies.keys().cloned().collect();
                     
                     self.os.from_wasm(
                         FromWasmLoadDeps {deps}
@@ -82,7 +80,7 @@ impl Cx {
                     for dep_in in tw.deps {
                         if let Some(dep) = self.dependencies.get_mut(&dep_in.path) {
                             
-                            dep.data = Some(Ok(Rc::new(dep_in.data.into_vec_u8())))
+                            dep.data = Some(Ok(Arc::new(dep_in.data.into_vec_u8())))
                         }
                     }
                     self.os.window_geom = tw.window_info.into();

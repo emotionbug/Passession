@@ -22,7 +22,7 @@ use {
         turtle::*,
         turtle::{Align, Walk},
     },
-    std::{cell::RefCell, rc::Rc},
+    std::{cell::RefCell, rc::Rc, sync::Arc},
 };
 
 live_design! {
@@ -776,6 +776,32 @@ impl FontFamily {
     }
 }
 
+// Keep single-file faces in the dependency allocation. For split fonts, resolve
+// every part before allocating: a truncated first part is not a usable fallback.
+fn font_data(
+    cx: &mut Cx,
+    paths: &[Arc<String>],
+    index: usize,
+    nodes: &[LiveNode],
+) -> Option<Arc<Vec<u8>>> {
+    let mut load = |path: &str| match cx.get_dependency(path) {
+        Ok(data) => Some(data),
+        Err(reason) => {
+            cx.apply_resource_not_loaded(live_error_origin!(), index, nodes, path, &reason);
+            None
+        }
+    };
+    if let [path] = paths {
+        return load(path);
+    }
+    let parts: SmallVec<[_; 2]> = paths.iter().map(|path| load(path)).collect::<Option<_>>()?;
+    let mut joined = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        joined.extend_from_slice(&part);
+    }
+    Some(Arc::new(joined))
+}
+
 impl LiveHook for FontFamily {
     fn skip_apply(
         &mut self,
@@ -803,21 +829,12 @@ impl LiveHook for FontFamily {
             let mut font_ids = Vec::new();
             let mut next_child_index = Some(index + 1);
             while let Some(child_index) = next_child_index {
+                next_child_index = nodes.next_child(child_index);
                 if let LiveValue::Font(font) = &nodes[child_index].value {
                     let font_id: FontId = (font.to_live_id().0).into();
                     if !fonts.is_font_known(font_id) {
-                        // alright so if we have a multipart font we have to combine it here
-                        let data = if font.paths.len()>1{
-                            // combine them. TODO do this better.
-                            let mut data = Vec::new();
-                            for path in &*font.paths{
-                                let dep = cx.get_dependency(path).unwrap();
-                                data.extend(&*dep);
-                            }
-                            std::sync::Arc::new(data)
-                        }
-                        else{
-                            std::sync::Arc::new((*cx.get_dependency(font.paths[0].as_str()).unwrap()).clone())
+                        let Some(data) = font_data(cx, &font.paths, child_index, nodes) else {
+                            continue;
                         };
                         fonts.define_font(
                             font_id,
@@ -832,7 +849,6 @@ impl LiveHook for FontFamily {
                     }
                     font_ids.push(font_id);
                 }
-                next_child_index = nodes.next_child(child_index);
             }
             fonts.define_font_family(font_family_id, FontFamilyDefinition { font_ids });
         }

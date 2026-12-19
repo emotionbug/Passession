@@ -9,7 +9,7 @@ use {
     },
     napi_derive_ohos::napi,
     napi_ohos::{sys::*, Env, JsObject, NapiRaw},
-    std::{ffi::CString, os::raw::c_void, ptr::null_mut, rc::Rc, sync::mpsc, time::Instant},
+    std::{ffi::CString, os::raw::c_void, ptr::null_mut, sync::{mpsc, Arc}, time::Instant},
 };
 
 #[napi(js_name = "onCreate")]
@@ -412,7 +412,7 @@ impl Cx {
                 .unwrap()
                 .read_to_end(path, &mut buffer)
             {
-                dep.data = Some(Ok(Rc::new(buffer)));
+                dep.data = Some(Ok(Arc::new(buffer)));
             } else {
                 dep.data = Some(Err("read_to_end failed".to_string()));
             }

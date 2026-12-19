@@ -124,7 +124,7 @@ impl ImageCacheImpl for RotatedImage {
         &self.texture
     }
 
-    fn set_texture(&mut self, texture: Option<Texture>, _id:usize) {
+    fn set_texture(&mut self, _cx: &mut Cx, texture: Option<Texture>, _id: usize) {
         self.texture = texture;
     }
 }
@@ -132,10 +132,8 @@ impl ImageCacheImpl for RotatedImage {
 impl LiveHook for RotatedImage {
 
     fn after_apply(&mut self, cx: &mut Cx, _applyl: &mut Apply, _index: usize, _nodes: &[LiveNode]) {
-        self.lazy_create_image_cache(cx);
-        let source = self.source.clone();
-        if source.as_str().len()>0{
-            let _ = self.load_image_dep_by_path(cx, source.as_str(), 0);
+        if let Some(texture) = ImageCache::load_source(cx, &self.source) {
+            self.texture = Some(texture);
         }
     }
 }

@@ -4,8 +4,9 @@ use crate::{
     makepad_draw::*,
     widget::*
 };
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::path::{Path, PathBuf};
 
 live_design!{
     link widgets;
@@ -101,8 +102,7 @@ pub struct Image {
     #[rust] next_frame: NextFrame,
     #[live] fit: ImageFit,
     #[live] source: LiveDependency,
-    #[rust] async_image_path: Option<PathBuf>,
-    #[rust] async_image_size: Option<(usize, usize)>,
+    #[rust] pending: Option<Rc<PendingImage>>,
     #[rust] texture: Option<Texture>,
 }
 
@@ -111,8 +111,8 @@ impl ImageCacheImpl for Image {
         &self.texture
     }
     
-    fn set_texture(&mut self, texture: Option<Texture>, _id:usize) {
-        self.texture = texture;
+    fn set_texture(&mut self, cx: &mut Cx, texture: Option<Texture>, _id: usize) {
+        self.replace_image(cx, texture.map(ImageCacheEntry::Loaded));
     }
 }
 
@@ -122,10 +122,8 @@ impl LiveHook for Image{
             ApplyFrom::NewFromDoc{..}|// newed from DSL,
             ApplyFrom:: UpdateFromDoc{..}|
             ApplyFrom::Over{..}=>{
-                self.lazy_create_image_cache(cx);
-                let source = self.source.clone();
-                if source.as_str().len()>0 {
-                    let _ = self.load_image_dep_by_path(cx, source.as_str(), 0);
+                if let Some(texture) = ImageCache::load_source(cx, &self.source) {
+                    self.set_texture(cx, Some(texture), 0);
                 }
             }
             _=>()
@@ -138,28 +136,17 @@ impl Widget for Image {
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.redraw(cx);
         }
-        // lets check if we have a post action
-        if let Event::Actions(actions) = &event{
-            for action in actions{
-                if let Some(AsyncImageLoad{image_path, result}) = &action.downcast_ref(){
-                    if let Some(result) = result.borrow_mut().take(){
-                        // we have a result for the image_cache to load up
-                        self.process_async_image_load(cx, image_path, result);
-                    }
-                    if self.async_image_size.is_some() && self.async_image_path.clone() == Some(image_path.to_path_buf()){ // see if we can load from cache
-                        self.load_image_from_cache(cx, image_path, 0);
-                        self.async_image_size = None;
-                        self.animator_play(cx, id!(async_load.off));
-                        self.redraw(cx);
-                    }
-                }
-            }
+        if matches!(event, Event::Signal) {
+            self.finish_loading(cx);
         }
-        if let Some(nf) = self.next_frame.is_event(event) {
+        if let Event::NextFrame(nf) = event {
+            if !nf.set.contains(&self.next_frame) {
+                return;
+            }
             // compute the next frame and patch things up
             if let Some(image_texture) = &self.texture {
                 let (texture_width, texture_height) = image_texture.get_format(cx).vec_width_height().unwrap_or((self.min_width as usize, self.min_height as usize));
-                if let Some(animation) = image_texture.animation(cx).clone(){
+                if let Some(&TextureAnimation { width, height, num_frames }) = image_texture.animation(cx).as_ref() {
                     let delta = if let Some(last_time) = &self.last_time{
                         nf.time - last_time
                     }
@@ -167,7 +154,7 @@ impl Widget for Image {
                         0.0
                     };
                     self.last_time = Some(nf.time);
-                    let num_frames = animation.num_frames as f64;
+                    let num_frames = num_frames as f64;
                     match self.animation{
                         ImageAnimation::Stop=>{
                             
@@ -235,9 +222,9 @@ impl Widget for Image {
                         self.animation_frame
                     } as usize;
                     
-                    let horizontal_frames = texture_width / animation.width;
-                    let xpos = ((frame % horizontal_frames) * animation.width) as f32 / texture_width as f32;
-                    let ypos = ((frame / horizontal_frames) * animation.height) as f32 / texture_height as f32;
+                    let horizontal_frames = texture_width / width;
+                    let xpos = ((frame % horizontal_frames) * width) as f32 / texture_width as f32;
+                    let ypos = ((frame / horizontal_frames) * height) as f32 / texture_height as f32;
                     self.draw_bg.image_pan = vec2(xpos, ypos);
                     if self.draw_bg.image_pan != last_pan{
                         // patch it into the area
@@ -271,15 +258,13 @@ impl Image {
         if !self.visible{
             return DrawStep::done()
         }
-        // alright we get a walk. depending on our aspect ratio
-        // we change either nothing, or width or height
+        // Hidden subtrees may have missed the worker's signal.
+        self.finish_loading(cx);
         let rect = cx.peek_walk_turtle(walk);
         let dpi = cx.current_dpi_factor();
-        
-        let (width, height) = if let Some((w,h)) = &self.async_image_size{
-            // still loading
-            
-            (*w as f64,*h as f64)
+
+        let (width, height) = if let Some((w, h)) = self.pending.as_ref().and_then(|p| p.size) {
+            (w as f64, h as f64)
         }else if let Some(image_texture) = &self.texture {
             self.draw_bg.draw_vars.set_texture(0, image_texture);
             let (width,height) = image_texture.get_format(cx).vec_width_height().unwrap_or((self.min_width as usize, self.min_height as usize));
@@ -303,6 +288,11 @@ impl Image {
             (self.min_width as f64 / dpi, self.min_height as f64 / dpi)
         };
         
+        // A file request has no intrinsic dimensions until the worker reads it.
+        if width <= 0.0 || height <= 0.0 {
+            self.draw_bg.draw_walk(cx, walk);
+            return DrawStep::done();
+        }
         let aspect = width / height;
         match self.fit {
             ImageFit::Size => {
@@ -343,46 +333,61 @@ impl Image {
         DrawStep::done()
     }
     
-    /// Loads the image at the given `image_path` on disk into this `ImageRef`.
-    pub fn load_image_file_by_path_async(&mut self, cx: &mut Cx,  image_path: &Path) -> Result<(), ImageError> {
-        if let Ok(result) = self.load_image_file_by_path_async_impl(cx, image_path, 0){
-            match result{
-                AsyncLoadResult::Loading(w,h)=>{
-                    self.async_image_size = Some((w,h));
-                    self.async_image_path = Some(image_path.into());
-                    self.animator_play(cx, id!(async_load.on));
-                    self.redraw(cx);
-                }
-                AsyncLoadResult::Loaded=>{
-                    self.redraw(cx);
-                }
-            }
-            // lets set the w-h
+    fn replace_image(&mut self, cx: &mut Cx, entry: Option<ImageCacheEntry>) {
+        let was_loading = self.pending.is_some();
+        let (pending, texture) = match entry {
+            Some(ImageCacheEntry::Loading(pending)) => (Some(pending), None),
+            Some(ImageCacheEntry::Loaded(texture)) => (None, Some(texture)),
+            None => (None, None),
+        };
+        self.pending = pending;
+        if self.texture.as_ref().map(Texture::texture_id) != texture.as_ref().map(Texture::texture_id) {
+            self.texture = texture;
+            self.next_frame = NextFrame::default();
+            self.last_time = None;
+            self.animation_frame = 0.0;
+            self.draw_bg.image_pan = vec2(0.0, 0.0);
+            self.draw_bg.draw_vars.empty_texture(0);
         }
-        Ok(())
-    }    
-    pub fn load_image_from_data_async(&mut self, cx: &mut Cx, image_path: &Path, data: Arc<Vec<u8>>) -> Result<(), ImageError> {
-        if let Ok(result) = self.load_image_from_data_async_impl(cx, image_path, data, 0){
-            match result{
-                AsyncLoadResult::Loading(w,h)=>{
-                    self.async_image_size = Some((w,h));
-                    self.async_image_path = Some(image_path.into());
-                    self.animator_play(cx, id!(async_load.on));
-                    self.redraw(cx);
-                }
-                AsyncLoadResult::Loaded=>{
-                    self.redraw(cx);
-                }
+        if was_loading != self.pending.is_some() {
+            if was_loading {
+                self.animator_play(cx, id!(async_load.off));
+            } else {
+                self.animator_play(cx, id!(async_load.on));
             }
-            // lets set the w-h
         }
-        Ok(())
+        if !cx.in_draw_event() {
+            self.redraw(cx);
+        }
     }
-}
 
-pub enum AsyncLoad{
-    Yes,
-    No
+    fn finish_loading(&mut self, cx: &mut Cx) {
+        if let Some(texture) = self.pending.as_ref().and_then(|p| p.result.get()) {
+            self.set_texture(cx, texture.clone(), 0);
+        }
+    }
+
+    fn request_image(&mut self, cx: &mut Cx, path: &Path, data: Option<Arc<Vec<u8>>>) -> Result<(), ImageError> {
+        match ImageCache::request(cx, path, data) {
+            Ok(entry) => {
+                self.replace_image(cx, Some(entry));
+                Ok(())
+            }
+            Err(error) => {
+                self.replace_image(cx, None);
+                Err(error)
+            }
+        }
+    }
+
+    /// File I/O runs on the worker. Read and decode failures post an [`ImageLoadError`].
+    pub fn load_image_file_by_path_async(&mut self, cx: &mut Cx, image_path: &Path) -> Result<(), ImageError> {
+        self.request_image(cx, image_path, None)
+    }
+
+    pub fn load_image_from_data_async(&mut self, cx: &mut Cx, image_path: &Path, data: Arc<Vec<u8>>) -> Result<(), ImageError> {
+        self.request_image(cx, image_path, Some(data))
+    }
 }
 
 impl ImageRef {
@@ -440,10 +445,7 @@ impl ImageRef {
     
     pub fn set_texture(&self, cx:&mut Cx, texture: Option<Texture>) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.texture = texture;
-            if cx.in_draw_event(){
-                inner.redraw(cx);
-            }
+            inner.set_texture(cx, texture, 0);
         }
     }
     

@@ -1,6 +1,6 @@
 use crate::{
     makepad_derive_widget::*, makepad_draw::*, makepad_platform::event::video_playback::*,
-    widget::*, image_cache::ImageCacheImpl,
+    widget::*, image_cache::{ImageCache, ImageCacheImpl},
 };
 
 live_design! {
@@ -355,7 +355,6 @@ impl LiveHook for Video {
     }
 
     fn after_apply(&mut self, cx: &mut Cx, _apply: &mut Apply, _index: usize, _nodes: &[LiveNode]) {
-        self.lazy_create_image_cache(cx);
         self.thumbnail_texture = Some(Texture::new(cx));
 
         let target_w = self.walk.width.fixed_or_zero();
@@ -446,7 +445,7 @@ impl ImageCacheImpl for Video {
         &self.thumbnail_texture
     }
 
-    fn set_texture(&mut self, texture: Option<Texture>, _id:usize) {
+    fn set_texture(&mut self, _cx: &mut Cx, texture: Option<Texture>, _id: usize) {
         self.thumbnail_texture = texture;
     }
 }
@@ -633,11 +632,9 @@ impl Video {
     }
 
     fn load_thumbnail_image(&mut self, cx: &mut Cx) {
-        if let Some(path) = self.thumbnail_source.clone() {
-            let path_str = path.as_str();
-
-            if path_str.len() > 0 {
-                let _ = self.load_image_dep_by_path(cx, path_str, 0);
+        if let Some(source) = &self.thumbnail_source {
+            if let Some(texture) = ImageCache::load_source(cx, source) {
+                self.thumbnail_texture = Some(texture);
             }
         }
     }

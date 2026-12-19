@@ -71,12 +71,11 @@ impl ImageCacheImpl for ImageBlend {
         }
     }
     
-    fn set_texture(&mut self, texture: Option<Texture>, id:usize) {
-        if id == 0{
-            self.image_a.set_texture(texture, 0)
-        }
-        else{
-            self.image_b.set_texture(texture, 0)
+    fn set_texture(&mut self, cx: &mut Cx, texture: Option<Texture>, id: usize) {
+        if id == 0 {
+            self.image_a.set_texture(cx, texture, 0)
+        } else {
+            self.image_b.set_texture(cx, texture, 0)
         }
     }
 }
@@ -128,7 +127,7 @@ impl ImageBlendRef {
         if let Some(mut inner) = self.borrow_mut() {
             
             let slot = inner.flip_animate(cx); 
-            inner.set_texture(texture, slot);
+            inner.set_texture(cx, texture, slot);
         }
     }
     /// Loads the image at the given `image_path` resource into this `ImageRef`.

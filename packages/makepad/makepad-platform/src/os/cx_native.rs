@@ -2,7 +2,7 @@ use {
     std::{
         io::prelude::*,
         fs::File,
-        rc::Rc,
+        sync::Arc,
         time::{SystemTime}
     },
     crate::{
@@ -27,7 +27,7 @@ impl Cx {
             if let Ok(mut file_handle) = File::open(path) {
                 let mut buffer = Vec::<u8>::new();
                 if file_handle.read_to_end(&mut buffer).is_ok() {
-                    dep.data = Some(Ok(Rc::new(buffer)));
+                    dep.data = Some(Ok(Arc::new(buffer)));
                 }
                 else{
                     dep.data = Some(Err("read_to_end failed".to_string()));

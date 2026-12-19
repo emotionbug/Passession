@@ -8,6 +8,7 @@ use {
         any::{Any, TypeId},
         rc::Rc,
         rc::Weak,
+        sync::Arc,
         cell::RefCell,
     },
     crate::{
@@ -159,7 +160,8 @@ pub struct Cx {
 pub struct CxRef(pub Rc<RefCell<Cx>>);
 
 pub struct CxDependency {
-    pub data: Option<Result<Rc<Vec<u8>>, String >>
+    // UI resources and worker-side font faces share the original allocation.
+    pub data: Option<Result<Arc<Vec<u8>>, String>>,
 }
 #[derive(Clone, Debug)]
 pub struct AndroidParams {
