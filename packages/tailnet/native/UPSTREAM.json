@@ -24,7 +24,8 @@
     "Local tsnet fork disables logging side files, backend varroot side files, implicit login and ambient auth/control settings.",
     "SOCKS authentication retained; UserDialPlan with SetUserDialResolver rejecting MagicDNS misses, peer name and route checks, netstack-only TCP cancelled on shutdown. No upstream LookupIP, host DNS fallback or configurable SystemDial.",
     "Retain getCert inline without linking the optional ACME feature; no log uploader or flusher.",
-    "Root Go graph includes local integration-test dependencies; upstream graph retained verbatim under upstream/.",
+    "Root Go graph tracks dependency updates and local integration-test dependencies; upstream graph retained verbatim under upstream/.",
+    "Pin gVisor from its generated go branch before gvisor/gvisor#15730. Tailscale's netstack still uses tcpip.Address.WithPrefix and the AddressWithPrefix struct fields replaced by netip types in that change.",
     "Android C ABI accepts java.net.NetworkInterface snapshots with explicit address lists and enumeration errors; RegisterInterfaceGetter avoids forbidden Go netlink without synthetic interfaces.",
     "Android ConnectivityManager default/all-network callbacks update default route metadata and inject netmon changes; callbacks use application context and unregister after node close. No VpnService, route mutation, DNS changes, root or socket protection is used.",
     "Android backend construction scopes upstream TS_LOGS_DIR to the validated app-owned state directory and restores the environment under a constructor lock: NewLocalBackend eagerly resolves a log directory even when socket statistics are unavailable. No HOME/TMPDIR override, log upload or plaintext side store is enabled; desktop/iOS directory policy is unchanged."
