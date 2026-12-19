@@ -439,15 +439,15 @@ fn apple(
     eprintln!(
         "Apple SDK use requires authorization under Apple's MACOS SDK AND XCODE AGREEMENT; provisioning is not a license grant (see docs/release.md)."
     );
-    let archive = download(
-        root,
-        SDK_ARCHIVE,
-        SDK_URL,
-        SDK_SHA256,
-        Some(&legacy()?.join(SDK_ARCHIVE)),
-    )?;
     let destination = root.join("sdk-16.4");
     if !prepared(&destination, SDK_SHA256)? {
+        let archive = download(
+            root,
+            SDK_ARCHIVE,
+            SDK_URL,
+            SDK_SHA256,
+            Some(&legacy()?.join(SDK_ARCHIVE)),
+        )?;
         remove_if_exists(&destination)?;
         extract_apple_sdk(&archive, &destination)?;
         remember(&destination, SDK_SHA256)?;

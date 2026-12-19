@@ -17,9 +17,9 @@ on:
         type: string
         default: ""
       platform:
-        description: Native platform, individual target, Linux/Windows x64 plus Android, or that set plus Apple Silicon macOS
+        description: "all = desktop + Android. Select ios for iOS only, or all-with-ios to include it."
         type: choice
-        options: [all, desktop, linux-windows-x64-android, linux-windows-x64-android-macos-arm64, macos, linux, windows, android, ios, macos-arm64, macos-x64, linux-arm64, linux-x64, windows-arm64, windows-x64, android-arm64]
+        options: [all, all-with-ios, desktop, linux-windows-x64-android, linux-windows-x64-android-macos-arm64, macos, linux, windows, android, ios, macos-arm64, macos-x64, linux-arm64, linux-x64, windows-arm64, windows-x64, android-arm64]
         default: all
       checkout_ref:
         description: Optional source ref override (must have the same package version as tag)
@@ -50,6 +50,7 @@ concurrency:
 
 env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  PSESS_XTASK_ROOT: ${{ github.workspace }}
   SOURCE_TAG: ${{ inputs.tag }}
   CHECKOUT_REF: ${{ inputs.checkout_ref || inputs.tag }}
   SHOULD_PUBLISH: ${{ inputs.publish != 'false' }}
@@ -71,6 +72,7 @@ jobs:
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       epoch: ${{ steps.source.outputs.epoch }}
+      xtask_sha256: ${{ steps.source.outputs.xtask_sha256 }}
       matrix: ${{ steps.plan.outputs.matrix }}
       finalize: ${{ steps.plan.outputs.finalize }}
       expected: ${{ steps.plan.outputs.expected }}
@@ -95,8 +97,7 @@ jobs:
           [[ "$NOTICE_SUPPLEMENT_SHA" =~ ^[0-9a-f]{40}$ ]]
           git fetch --no-tags --depth=1 origin "$NOTICE_SUPPLEMENT_SHA"
           git show "$NOTICE_SUPPLEMENT_SHA:packaging/cargo-notice-supplements.json" > packaging/cargo-notice-supplements.json
-      # source and publish only build xtask (dev profile) on the same runner
-      # image and environment, so they share one cache entry.
+      # Build the host tool once for all Linux x64 jobs, including publication.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-xtask
@@ -106,13 +107,25 @@ jobs:
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+          cargo build --locked -p psess-xtask
+          strip --strip-debug -o "$RUNNER_TEMP/psess-xtask" "$CARGO_TARGET_DIR/debug/psess-xtask"
+          echo "xtask_sha256=$(sha256sum < "$RUNNER_TEMP/psess-xtask" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - id: plan
         env:
           INPUT_PLATFORM: ${{ github.event.inputs.platform || 'all' }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: cargo xtask release plan >> "$GITHUB_OUTPUT"
+        run: |
+          "$RUNNER_TEMP/psess-xtask" release plan >> "$GITHUB_OUTPUT"
+          # The planner belongs to the source tag. Never let an older tag's
+          # definition of "all" silently start a macOS job or recover iOS.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( "$INPUT_PLATFORM" != ios && "$INPUT_PLATFORM" != all-with-ios ) ]]; then
+            jq -e 'all(.targets[]; .target != "ios-arm64")' artifacts/component-plan.json >/dev/null || {
+              echo "::error::The selected source still plans iOS. Use a current checkout_ref or explicitly request iOS."
+              exit 1
+            }
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: native-component-plan
@@ -124,7 +137,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RECOVERY_TARGETS: ${{ steps.plan.outputs.recovery }}
-        run: cargo xtask release recovery
+        run: '"$RUNNER_TEMP/psess-xtask" release recovery'
+      - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.noChanges != 'true' && (steps.plan.outputs.publish == 'true' || contains(steps.plan.outputs.matrix, '"ubuntu-24.04"'))
+        with:
+          name: release-xtask-linux-x64
+          path: ${{ runner.temp }}/psess-xtask
+          if-no-files-found: error
+          retention-days: 7
 
   native:
     needs: source
@@ -153,7 +173,7 @@ jobs:
         shell: bash
         run: git config --global core.autocrlf false
       # rust-cache prunes and restores target/; Go's read-only module tree there
-      # broke both restores. setup-go caches these paths and xtask builds with them.
+      # broke both restores. Cache these paths separately from Cargo.
       - name: Keep Go caches outside the Cargo target directory
         shell: bash
         run: |
@@ -192,19 +212,19 @@ jobs:
         with:
           go-version-file: packages/tailnet/native/go.mod
           cache: false
-      # setup-go keys its cache on the runner OS and go.sum alone, so Linux,
-      # Android and CI shared one entry holding only its first saver's build
-      # cache. This entry is per target and follows the Go sources, so an
-      # unchanged library is relinked from cached packages.
+      # Module sources are portable; compiled Go packages are target-specific.
+      - uses: actions/cache@v6
+        if: contains(matrix.components, 'tailnet')
+        with:
+          path: ${{ runner.temp }}/go-modules
+          key: go-modules-${{ runner.os }}-${{ hashFiles('packages/tailnet/native/go.mod', 'packages/tailnet/native/go.sum') }}
       - uses: actions/cache@v6
         if: contains(matrix.components, 'tailnet') || contains(matrix.components, 'update-helper')
         with:
-          path: |
-            ${{ runner.temp }}/go-modules
-            ${{ runner.temp }}/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-native-release-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-${{ hashFiles('packages/tailnet/native/**', 'packages/app-updater/**', 'xtask/src/tailnet.rs', 'xtask/src/app_updater.rs') }}
+          path: ${{ runner.temp }}/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ matrix.id }}-${{ hashFiles('packages/tailnet/native/**', 'packages/app-updater/**', 'xtask/src/tailnet.rs', 'xtask/src/app_updater.rs') }}
           restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-native-release-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ matrix.id }}-
       # libghostty-vt-sys builds Ghostty with Zig 0.15.2. This job builds older
       # tags too, so inline setup-zig and save-zig-cache instead of relying on
       # the checked-out source to have them. Keep the official archive digests
@@ -280,11 +300,41 @@ jobs:
           key: ghostty-src-${{ runner.os }}-${{ hashFiles('packages/terminal/vendor/libghostty-vt-sys/build.rs') }}
       - uses: Swatinem/rust-cache@v2
         with:
-          # v1 drops entries that captured the former in-target Go module tree.
+          # No Rust product build and a shared host tool: only Cargo's
+          # dependency metadata is needed for input verification.
+          cache-targets: ${{ runner.os != 'Linux' || runner.arch != 'X64' || contains(matrix.components, 'app') || contains(matrix.components, 'daemon') }}
           prefix-key: v1-rust
           shared-key: native-release-${{ matrix.platform }}-${{ matrix.arch }}
           cache-on-failure: true
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - &download-xtask
+        uses: actions/download-artifact@v8
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        with:
+          name: release-xtask-linux-x64
+          path: ${{ runner.temp }}/release-tools
+      - &install-xtask
+        name: Verify the planning job's release tool
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.source.outputs.xtask_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/release-tools"
+          printf '%s  psess-xtask\n' "$EXPECTED_SHA256" | sha256sum --check --strict
+          chmod +x psess-xtask
+          echo "$RUNNER_TEMP/release-tools" >> "$GITHUB_PATH"
+      - &build-host-xtask
+        name: Build the release tool for a different host
+        if: runner.os != 'Linux' || runner.arch != 'X64'
+        shell: bash
+        run: |
+          cargo build --locked -p psess-xtask
+          tool=psess-xtask
+          if [[ "$RUNNER_OS" == Windows ]]; then tool+=.exe; fi
+          mkdir -p "$RUNNER_TEMP/release-tools"
+          cp "$CARGO_TARGET_DIR/debug/$tool" "$RUNNER_TEMP/release-tools/"
+          echo "$RUNNER_TEMP/release-tools" >> "$GITHUB_PATH"
       - name: Install cross compiler prerequisites
         if: env.PSESS_CROSS_TOOLS == 'true'
         run: |
@@ -293,14 +343,17 @@ jobs:
       - uses: actions/cache@v6
         if: env.PSESS_CROSS_TOOLS == 'true'
         with:
-          path: ~/.cache/psess-cross/${{ matrix.id }}
-          key: cross-${{ matrix.id }}-${{ hashFiles('xtask/src/cross.rs', 'xtask/src/cross_tools.rs', 'xtask/src/cross_tools/**') }}
+          # The extracted macOS SDK is identical for both CPUs. Never share
+          # target-specific wrappers, manifests or Ghostty installs.
+          path: ${{ matrix.platform == 'macos' && '~/.cache/psess-cross/macos/sdk-*' || format('~/.cache/psess-cross/{0}', matrix.id) }}
+          key: cross-${{ matrix.platform == 'macos' && 'macos' || matrix.id }}-${{ hashFiles('xtask/src/cross.rs', 'xtask/src/cross_tools.rs', 'xtask/src/cross_tools/**') }}
       - name: Provision pinned cross toolchain
         if: env.PSESS_CROSS_TOOLS == 'true'
         shell: bash
         run: |
           root="$HOME/.cache/psess-cross/$TARGET_ID"
-          cargo xtask cross-tools "$TARGET_ID" --root "$root" --github-env "$GITHUB_ENV"
+          if [[ "$TARGET_ID" == macos-* ]]; then root="$HOME/.cache/psess-cross/macos"; fi
+          psess-xtask cross-tools "$TARGET_ID" --root "$root" --github-env "$GITHUB_ENV"
           # Let cross builds inherit the same GHOSTTY_CACHE_DIR that the
           # workflow restores and saves, not a path in the toolchain cache.
           jq 'del(.env.GHOSTTY_CACHE_DIR)' "$root/cross.json" > "$root/cross.json.tmp"
@@ -343,7 +396,7 @@ jobs:
           sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libglx-dev libgl-dev libegl-dev libasound2-dev libpulse-dev libwayland-dev libwayland-egl1 libxkbcommon0 libxss1 libsm6 libice6 dpkg-dev xdg-utils patchelf
       - name: Provision pinned AppImage tools
         if: matrix.package && matrix.platform == 'linux'
-        run: cargo xtask appimage-tools
+        run: psess-xtask appimage-tools
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Install NSIS
@@ -407,7 +460,7 @@ jobs:
       - name: Cross-compile planned components without signing credentials
         if: env.PSESS_CROSS_BUILD == 'true'
         shell: bash
-        run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage compile --handoff "artifacts/handoff-$TARGET_ID"
+        run: psess-xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage compile --handoff "artifacts/handoff-$TARGET_ID"
         env:
           GH_TOKEN: ${{ github.token }}
           PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
@@ -435,7 +488,7 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_NOTARY_API_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
           APPLE_NOTARY_REQUIRED: ${{ secrets.APPLE_ID != '' || secrets.APPLE_PASSWORD != '' || secrets.APPLE_TEAM_ID != '' }}
-        run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
+        run: psess-xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
       - uses: actions/upload-artifact@v7
         if: matrix.finalizer
         with:
@@ -446,12 +499,12 @@ jobs:
           path: artifacts/handoff-${{ env.TARGET_ID }}
       - name: Build only planned components and changed OS packages
         if: env.PSESS_CROSS_BUILD != 'true'
-        run: cargo xtask components build --plan artifacts/component-plan.json --target "${{ env.TARGET_ID }}"
+        run: psess-xtask components build --plan artifacts/component-plan.json --target "${{ env.TARGET_ID }}"
         env:
           GH_TOKEN: ${{ github.token }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ matrix.platform == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ matrix.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ matrix.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
           PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
           CSC_LINK: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
@@ -495,7 +548,7 @@ jobs:
           key: ${{ steps.ghostty-src.outputs.cache-primary-key }}
       - name: Record exact source, run and artifact hashes
         if: ${{ !matrix.finalizer }}
-        run: cargo xtask release record
+        run: psess-xtask release record
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v7
@@ -562,13 +615,14 @@ jobs:
         with:
           shared-key: release-finalize-xtask
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - *build-host-xtask
       - name: Install NSIS
         if: matrix.package && matrix.platform == 'windows'
         shell: pwsh
         run: choco install nsis --version=3.11 --no-progress -y
       - name: Finalize planned components and changed OS packages
         shell: bash
-        run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
+        run: psess-xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
         env:
           GH_TOKEN: ${{ github.token }}
           PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
@@ -580,7 +634,7 @@ jobs:
           WIN_CSC_LINK: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_LINK || '' }}
           WIN_CSC_KEY_PASSWORD: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
       - name: Record exact source, run and artifact hashes
-        run: cargo xtask release record
+        run: psess-xtask release record
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v7
@@ -617,11 +671,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-xtask
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - *download-xtask
+      - *install-xtask
       - uses: actions/download-artifact@v8
         env:
           # download-artifact v8 itself calls the deprecated Buffer().
@@ -642,11 +693,11 @@ jobs:
         if: env.RECOVERY_RUN_ID != '' && needs.source.outputs.recovery != '[]'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask release recovery --download
+        run: psess-xtask release recovery --download
       # publish checks source provenance and artifact hashes before the first write.
       - name: Publish native release assets and finalize complete desktop rollout
         env:
           GH_TOKEN: ${{ github.token }}
           CREATE_RELEASE: ${{ needs.source.outputs.create_release }}
           IS_PRERELEASE: ${{ needs.source.outputs.prerelease }}
-        run: cargo xtask release publish
+        run: psess-xtask release publish

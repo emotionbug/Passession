@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       # rust-cache prunes and restores target/; Go's read-only module tree there
-      # broke both restores. setup-go caches these paths and xtask builds with them.
+      # broke both restores. Cache these paths separately from Cargo.
       - name: Keep Go caches outside the Cargo target directory
         run: |
           echo "GOMODCACHE=$RUNNER_TEMP/go-modules" >> "$GITHUB_ENV"
@@ -55,7 +55,20 @@ jobs:
         if: contains(fromJSON(steps.plan.outputs.build), 'tailnet') || contains(fromJSON(steps.plan.outputs.build), 'update-helper')
         with:
           go-version-file: packages/tailnet/native/go.mod
-          cache-dependency-path: packages/tailnet/native/go.sum
+          cache: false
+      # Reuse the same module and native Linux build entries as Native Release.
+      - uses: actions/cache@v6
+        if: contains(fromJSON(steps.plan.outputs.build), 'tailnet')
+        with:
+          path: ${{ runner.temp }}/go-modules
+          key: go-modules-${{ runner.os }}-${{ hashFiles('packages/tailnet/native/go.mod', 'packages/tailnet/native/go.sum') }}
+      - uses: actions/cache@v6
+        if: contains(fromJSON(steps.plan.outputs.build), 'tailnet') || contains(fromJSON(steps.plan.outputs.build), 'update-helper')
+        with:
+          path: ${{ runner.temp }}/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-linux-x64-${{ hashFiles('packages/tailnet/native/**', 'packages/app-updater/**', 'xtask/src/tailnet.rs', 'xtask/src/app_updater.rs') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-linux-x64-
       - uses: ./.github/actions/setup-zig
         id: zig
         if: contains(fromJSON(steps.plan.outputs.build), 'app') || contains(fromJSON(steps.plan.outputs.build), 'daemon')

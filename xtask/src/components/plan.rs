@@ -221,34 +221,147 @@ fn bind_mac_cohort(target: &str, inputs: &mut BTreeMap<ComponentId, String>) {
     }
 }
 
-fn component_fingerprints(
-    root: &Path,
-    all: &[String],
-    target: &str,
-) -> Result<BTreeMap<ComponentId, String>> {
-    let graph = metadata(root, target)?;
-    let mut inputs = BTreeMap::new();
-    for id in supported(target) {
-        let resolved = compilation_features(root, &graph, id)?;
-        let (paths, context) = component_inputs(root, all, &graph, target, id, resolved.as_ref())?;
-        inputs.insert(id, fingerprint(root, &paths, &context)?);
-    }
-    bind_mac_cohort(target, &mut inputs);
-    Ok(inputs)
+// The lockfile and standalone `cargo tree --target all` queries are common
+// to the whole plan. Never share target-filtered metadata or resolved IDs.
+type FeatureTree = BTreeMap<(String, String), Value>;
+type Checksums<'a> = BTreeMap<(&'a str, &'a str, &'a str), Option<&'a str>>;
+
+fn lockfile(root: &Path) -> Result<toml::Value> {
+    Ok(toml::from_str(&fs::read_to_string(
+        root.join("Cargo.lock"),
+    )?)?)
 }
+
+fn checksums(lock: &toml::Value) -> Result<Checksums<'_>> {
+    let mut checksums = BTreeMap::new();
+    let packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .context("Missing lockfile packages")?;
+    for package in packages {
+        if let Some(source) = package.get("source").and_then(toml::Value::as_str) {
+            let name = package["name"]
+                .as_str()
+                .context("Missing locked package name")?;
+            let version = package["version"]
+                .as_str()
+                .context("Missing locked package version")?;
+            checksums.insert(
+                (name, version, source),
+                package.get("checksum").and_then(toml::Value::as_str),
+            );
+        }
+    }
+    Ok(checksums)
+}
+
+struct CargoQueries<'a> {
+    checksums: Checksums<'a>,
+    trees: BTreeMap<&'static str, FeatureTree>,
+}
+impl<'a> CargoQueries<'a> {
+    fn new(lock: &'a toml::Value) -> Result<Self> {
+        Ok(Self {
+            checksums: checksums(lock)?,
+            trees: BTreeMap::new(),
+        })
+    }
+
+    fn fingerprints(
+        &mut self,
+        root: &Path,
+        all: &[String],
+        target: &str,
+    ) -> Result<BTreeMap<ComponentId, String>> {
+        let data = metadata(root, target)?;
+        let graph = CargoGraph::new(&data, &self.checksums)?;
+        let mut inputs = BTreeMap::new();
+        for id in supported(target) {
+            let resolved = if let Some(name) = rust_package(id) {
+                let tree = match self.trees.entry(name) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(cargo_features(root, name)?)
+                    }
+                };
+                Some(graph.resolve_features(tree)?)
+            } else {
+                None
+            };
+            let (paths, context) =
+                component_inputs(root, all, &graph, target, id, resolved.as_ref())?;
+            inputs.insert(id, fingerprint(root, &paths, &context)?);
+        }
+        bind_mac_cohort(target, &mut inputs);
+        Ok(inputs)
+    }
+}
+
+struct CargoGraph<'a> {
+    packages: BTreeMap<&'a str, &'a Value>,
+    nodes: BTreeMap<&'a str, &'a Value>,
+    versions: BTreeMap<(&'a str, &'a str), Option<&'a str>>,
+    checksums: &'a Checksums<'a>,
+}
+impl<'a> CargoGraph<'a> {
+    fn new(metadata: &'a Value, checksums: &'a Checksums<'a>) -> Result<Self> {
+        let mut packages = BTreeMap::new();
+        let mut versions = BTreeMap::new();
+        for package in metadata["packages"]
+            .as_array()
+            .context("Missing Cargo packages")?
+        {
+            let id = package["id"].as_str().context("Missing Cargo ID")?;
+            packages.insert(id, package);
+            if let (Some(name), Some(version)) =
+                (package["name"].as_str(), package["version"].as_str())
+            {
+                versions
+                    .entry((name, version))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(id));
+            }
+        }
+        let mut nodes = BTreeMap::new();
+        for node in metadata["resolve"]["nodes"]
+            .as_array()
+            .context("Missing Cargo graph")?
+        {
+            nodes.insert(node["id"].as_str().context("Missing Cargo node ID")?, node);
+        }
+        Ok(Self {
+            packages,
+            nodes,
+            versions,
+            checksums,
+        })
+    }
+
+    fn resolve_features<'t>(&self, tree: &'t FeatureTree) -> Result<BTreeMap<&'a str, &'t Value>> {
+        let mut resolved = BTreeMap::new();
+        for ((name, version), features) in tree {
+            // Packages for other platforms are absent. Never guess a source
+            // when the same name and version occur twice on this target.
+            if let Some(id) = self.versions.get(&(name.as_str(), version.as_str())) {
+                let id = id.with_context(|| {
+                    format!("Ambiguous standalone Cargo package {name}@{version}")
+                })?;
+                resolved.insert(id, features);
+            }
+        }
+        ensure!(!resolved.is_empty(), "Empty standalone Cargo closure");
+        Ok(resolved)
+    }
+}
+
 fn closure<'a>(
-    metadata: &'a Value,
+    graph: &CargoGraph<'a>,
     name: &str,
     development: bool,
 ) -> Result<Vec<(&'a Value, &'a Value)>> {
-    let packages = metadata["packages"]
-        .as_array()
-        .context("Missing Cargo packages")?;
-    let nodes = metadata["resolve"]["nodes"]
-        .as_array()
-        .context("Missing Cargo graph")?;
-    let roots: Vec<_> = packages
-        .iter()
+    let roots: Vec<_> = graph
+        .packages
+        .values()
         .filter(|p| p["name"] == name && p["source"].is_null())
         .collect();
     ensure!(roots.len() == 1, "Ambiguous Cargo root {name}");
@@ -259,14 +372,8 @@ fn closure<'a>(
         if !seen.insert(id) {
             continue;
         }
-        let package = packages
-            .iter()
-            .find(|p| p["id"] == id)
-            .context("Missing resolved package")?;
-        let node = nodes
-            .iter()
-            .find(|n| n["id"] == id)
-            .context("Missing resolved node")?;
+        let package = *graph.packages.get(id).context("Missing resolved package")?;
+        let node = *graph.nodes.get(id).context("Missing resolved node")?;
         for dependency in node["deps"]
             .as_array()
             .context("Missing dependency edges")?
@@ -315,25 +422,21 @@ fn metadata(root: &Path, target: &str) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&out.stdout)?)
 }
+fn rust_package(id: ComponentId) -> Option<&'static str> {
+    match id {
+        ComponentId::App => Some("psess-gui"),
+        ComponentId::Daemon => Some("psess-daemon"),
+        _ => None,
+    }
+}
+
 /// Cargo metadata is workspace-wide; Cargo tree selects the actual standalone
 /// invocation, so app-only feature unification cannot invalidate the daemon.
 /// The tree spans every platform: with one `--target`, build dependencies follow
 /// the host's cfg (a Windows host adds `winreg` under `embed-resource`), so the
 /// Linux planner and the native builder would disagree. The target-filtered
 /// metadata graph still selects which packages count for this target.
-fn compilation_features(
-    root: &Path,
-    metadata: &Value,
-    id: ComponentId,
-) -> Result<Option<BTreeMap<String, Value>>> {
-    let package = match id {
-        ComponentId::App => "psess-gui",
-        ComponentId::Daemon => "psess-daemon",
-        _ => return Ok(None),
-    };
-    cargo_features(root, metadata, package).map(Some)
-}
-fn cargo_features(root: &Path, metadata: &Value, package: &str) -> Result<BTreeMap<String, Value>> {
+fn cargo_features(root: &Path, package: &str) -> Result<FeatureTree> {
     let output = common::host_cargo()?
         .args([
             "tree",
@@ -356,7 +459,7 @@ fn cargo_features(root: &Path, metadata: &Value, package: &str) -> Result<BTreeM
         "Standalone Cargo closure unavailable: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut resolved: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut resolved: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for line in std::str::from_utf8(&output.stdout)?
         .lines()
         .filter(|line| !line.is_empty())
@@ -376,29 +479,14 @@ fn cargo_features(root: &Path, metadata: &Value, package: &str) -> Result<BTreeM
             .split_whitespace()
             .next()
             .context("Cargo tree lacks package version")?;
-        let matches: Vec<_> = metadata["packages"]
-            .as_array()
-            .context("Missing Cargo packages")?
-            .iter()
-            .filter(|p| p["name"] == name && p["version"] == version)
-            .collect();
-        // Packages for other targets are absent from the filtered metadata.
-        let id = match matches.as_slice() {
-            [] => continue,
-            [package] => package["id"].as_str().context("Missing package ID")?,
-            _ => bail!("Ambiguous standalone Cargo package {name}@{version}"),
-        };
-        resolved.entry(id.into()).or_default().extend(
-            features
-                .split(',')
-                .filter(|feature| !feature.is_empty())
-                .map(str::to_owned),
-        );
+        resolved
+            .entry((name, version))
+            .or_default()
+            .extend(features.split(',').filter(|feature| !feature.is_empty()));
     }
-    ensure!(!resolved.is_empty(), "Empty standalone Cargo closure");
     Ok(resolved
         .into_iter()
-        .map(|(id, features)| (id, json!(features)))
+        .map(|((name, version), features)| ((name.into(), version.into()), json!(features)))
         .collect())
 }
 // Cargo filters target-specific dependencies, but these wasm-only modules live
@@ -415,24 +503,30 @@ fn browser_module(path: &str) -> bool {
     )
 }
 
+fn ios_only(path: &str) -> bool {
+    path.starts_with("packages/gui-platform/ios/")
+        || path.starts_with("packages/gui-platform/src/ios/")
+        || path.starts_with("packages/gui-platform/vendor/makepad-platform/src/os/apple/ios/")
+        || path.starts_with("packaging/ios/")
+}
+
 /// Source files and locked dependency identities of one Cargo root's closure.
 fn crate_inputs(
     root: &Path,
     all: &[String],
-    lock: &toml::Value,
-    metadata: &Value,
+    graph: &CargoGraph<'_>,
     root_name: &str,
-    resolved: Option<&BTreeMap<String, Value>>,
+    resolved: Option<&BTreeMap<&str, &Value>>,
     selected: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
     let mut dependencies = Vec::new();
-    for (package, node) in closure(metadata, root_name, false)? {
+    for (package, node) in closure(graph, root_name, false)? {
         let package_id = package["id"].as_str().context("Missing package ID")?;
         if resolved.is_some_and(|features| !features.contains_key(package_id)) {
             continue;
         }
         let features = resolved
-            .and_then(|features| features.get(package_id))
+            .and_then(|features| features.get(package_id).copied())
             .unwrap_or(&node["features"]);
         if package["source"].is_null() {
             // Windows canonical paths carry a verbatim prefix that Cargo
@@ -463,32 +557,22 @@ fn crate_inputs(
             );
             dependencies.push(json!({"path":relative,"name":package["name"],"features":features}));
         } else {
-            let entry = lock["package"]
-                .as_array()
-                .context("Missing lockfile packages")?
-                .iter()
-                .find(|p| {
-                    p.get("name").and_then(toml::Value::as_str) == package["name"].as_str()
-                        && p.get("version").and_then(toml::Value::as_str)
-                            == package["version"].as_str()
-                        && p.get("source").and_then(toml::Value::as_str)
-                            == package["source"].as_str()
-                })
-                .context("Resolved dependency missing from lockfile")?;
-            if package["source"]
+            let name = package["name"].as_str().context("Missing package name")?;
+            let version = package["version"]
                 .as_str()
-                .unwrap_or_default()
-                .starts_with("registry+")
-            {
-                ensure!(
-                    entry
-                        .get("checksum")
-                        .and_then(toml::Value::as_str)
-                        .is_some(),
-                    "Registry dependency has no checksum"
-                );
-            }
-            dependencies.push(json!({"name":package["name"],"version":package["version"],"source":package["source"],"checksum":entry.get("checksum"),"features":features}));
+                .context("Missing package version")?;
+            let source = package["source"]
+                .as_str()
+                .context("Missing package source")?;
+            let checksum = graph
+                .checksums
+                .get(&(name, version, source))
+                .context("Resolved dependency missing from lockfile")?;
+            ensure!(
+                !source.starts_with("registry+") || checksum.is_some(),
+                "Registry dependency has no checksum"
+            );
+            dependencies.push(json!({"name":name,"version":version,"source":source,"checksum":checksum,"features":features}));
         }
     }
     Ok(dependencies)
@@ -496,31 +580,18 @@ fn crate_inputs(
 fn component_inputs(
     root: &Path,
     all: &[String],
-    metadata: &Value,
+    graph: &CargoGraph<'_>,
     target: &str,
     id: ComponentId,
-    resolved: Option<&BTreeMap<String, Value>>,
+    resolved: Option<&BTreeMap<&str, &Value>>,
 ) -> Result<(BTreeSet<String>, Value)> {
     let mut selected = BTreeSet::new();
-    let mut dependencies = Vec::new();
-    let rust_component = matches!(id, ComponentId::App | ComponentId::Daemon);
-    if rust_component {
-        let root_name = if id == ComponentId::App {
-            "psess-gui"
-        } else {
-            "psess-daemon"
-        };
-        let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
-        dependencies = crate_inputs(
-            root,
-            all,
-            &lock,
-            metadata,
-            root_name,
-            resolved,
-            &mut selected,
-        )?;
-    }
+    let package = rust_package(id);
+    let rust_component = package.is_some();
+    let dependencies = match package {
+        Some(name) => crate_inputs(root, all, graph, name, resolved, &mut selected)?,
+        None => Vec::new(),
+    };
     for path in all {
         if documentation(path)
             || [
@@ -614,6 +685,9 @@ fn component_inputs(
         if global || specific || unknown {
             selected.insert(path.clone());
         }
+    }
+    if !target.starts_with("ios-") {
+        selected.retain(|path| !ios_only(path));
     }
     // Native toolchain selectors are pinned in the recipe/config files above. Runtime
     // source/version stamps are intentionally omitted: reuse retains the original stamps.
@@ -764,8 +838,10 @@ pub(crate) fn create(
         String::from_utf8(command(&root, &["rev-parse", "HEAD"])?)?.trim(),
     );
     let mut plans = Vec::new();
+    let lock = lockfile(&root)?;
+    let mut cargo = CargoQueries::new(&lock)?;
     for target in targets {
-        let inputs = component_fingerprints(&root, &all, target)?;
+        let inputs = cargo.fingerprints(&root, &all, target)?;
         plans.push(decide(
             target,
             inputs,
@@ -808,7 +884,8 @@ pub(crate) fn validate_inputs(plan: &Plan, target: &TargetPlan) -> Result<()> {
         "Plan checkout/collection mismatch"
     );
     let all = files(&root)?;
-    for (id, hash) in component_fingerprints(&root, &all, &target.target)? {
+    let lock = lockfile(&root)?;
+    for (id, hash) in CargoQueries::new(&lock)?.fingerprints(&root, &all, &target.target)? {
         ensure!(
             target.inputs.get(&id) == Some(&hash),
             "Component build inputs changed: {id}"
@@ -852,7 +929,12 @@ pub(crate) fn dispatch(command_name: &str, args: &[String]) -> Result<()> {
             let targets = options
                 .get("--targets")
                 .map(|s| s.split(',').map(str::to_owned).collect())
-                .unwrap_or_else(|| release::TARGETS.iter().map(|t| t.id()).collect::<Vec<_>>());
+                .unwrap_or_else(|| {
+                    release::DEFAULT_TARGETS
+                        .iter()
+                        .map(|t| t.id())
+                        .collect::<Vec<_>>()
+                });
             ensure!(
                 !(options.contains_key("--no-prior") && options.contains_key("--prior-tag")),
                 "--no-prior and --prior-tag are mutually exclusive"
@@ -914,7 +996,7 @@ fn ci_plan(options: &BTreeMap<String, String>) -> Result<()> {
 fn ci_decisions(root: &Path, changed: &BTreeSet<String>) -> Result<Value> {
     let effective: BTreeSet<_> = changed
         .iter()
-        .filter(|p| !documentation(p) && !browser_module(p))
+        .filter(|p| !documentation(p) && !browser_module(p) && !ios_only(p))
         .cloned()
         .collect();
     if effective.is_empty() {
@@ -949,6 +1031,9 @@ fn ci_decisions_for_inputs(
             || p.starts_with(".cargo/")
             || p.starts_with("rust-toolchain")
     });
+    let lock = lockfile(root)?;
+    let sums = checksums(&lock)?;
+    let index = CargoGraph::new(graph, &sums)?;
     let mut packages = BTreeSet::new();
     for package in graph["packages"]
         .as_array()
@@ -962,7 +1047,7 @@ fn ci_decisions_for_inputs(
     {
         let name = package["name"].as_str().context("Missing package name")?;
         let affected = global
-            || closure(graph, name, true)?.iter().any(|(p, _)| {
+            || closure(&index, name, true)?.iter().any(|(p, _)| {
                 if !p["source"].is_null() {
                     return false;
                 }
@@ -984,17 +1069,18 @@ fn ci_decisions_for_inputs(
         }
     }
     let affects = |id| -> Result<bool> {
-        let (paths, _) = component_inputs(root, all, graph, "linux-x64", id, None)?;
+        let (paths, _) = component_inputs(root, all, &index, "linux-x64", id, None)?;
         Ok(
             (global && matches!(id, ComponentId::App | ComponentId::Daemon))
                 || !paths.is_disjoint(effective),
         )
     };
     let ci_recipe = effective.contains(".github/workflows/ci.yml");
-    let tailnet = affects(ComponentId::Tailnet)?
-        || ci_recipe
-        || effective.iter().any(|p| p.starts_with("packages/tailnet/"));
-    let helper = affects(ComponentId::UpdateHelper)?
+    let tailnet_inputs = affects(ComponentId::Tailnet)?;
+    let helper_inputs = affects(ComponentId::UpdateHelper)?;
+    let tailnet =
+        tailnet_inputs || ci_recipe || effective.iter().any(|p| p.starts_with("packages/tailnet/"));
+    let helper = helper_inputs
         || ci_recipe
         || effective.iter().any(|p| {
             p.starts_with("packages/app-updater/")
@@ -1008,10 +1094,10 @@ fn ci_decisions_for_inputs(
     let gui = packages
         .iter()
         .any(|p| p.starts_with("psess-gui") && p != "psess-gui-web");
-    let native = affects(ComponentId::App)?
-        || affects(ComponentId::Daemon)?
-        || affects(ComponentId::Tailnet)?
-        || affects(ComponentId::UpdateHelper)?;
+    let native = tailnet_inputs
+        || helper_inputs
+        || affects(ComponentId::App)?
+        || affects(ComponentId::Daemon)?;
     Ok(
         json!({"packages":packages,"rust":!packages.is_empty(),"tailnet":tailnet,"helper":helper,"abi":abi,"gui":gui,"native":native}),
     )
@@ -1227,8 +1313,12 @@ mod tests {
         assert_eq!(plan["native"], false);
     }
     #[test]
-    fn wasm_only_modules_inside_native_crates_need_no_native_ci() {
+    fn excluded_platform_sources_inside_native_crates_need_no_native_ci() {
         let paths = BTreeSet::from([
+            "packages/gui-platform/ios/Share/Info.plist".into(),
+            "packages/gui-platform/src/ios/native.rs".into(),
+            "packages/gui-platform/vendor/makepad-platform/src/os/apple/ios/ios.rs".into(),
+            "packaging/ios/Assets.xcassets/Icon.png".into(),
             "packages/client/src/transport/browser.rs".into(),
             "packages/gui-platform/src/web.rs".into(),
             "packages/gui-platform/src/webview/web.rs".into(),
@@ -1239,6 +1329,43 @@ mod tests {
         assert_eq!(plan["native"], false);
         assert_eq!(plan["packages"], json!([]));
     }
+    #[test]
+    fn shared_feature_tree_resolves_only_unique_target_packages() {
+        let lock = Checksums::new();
+        let tree = FeatureTree::from([
+            (("shared".into(), "1".into()), json!(["tls"])),
+            (("windows".into(), "2".into()), json!(["api"])),
+        ]);
+        let mut data = json!({"packages":[{"name":"shared","version":"1","id":"local"}],"resolve":{"nodes":[]}});
+        {
+            let graph = CargoGraph::new(&data, &lock).unwrap();
+            let resolved = graph.resolve_features(&tree).unwrap();
+            assert_eq!(resolved["local"], &json!(["tls"]));
+            assert_eq!(resolved.len(), 1);
+        }
+        data["packages"][0]["id"] = json!("registry");
+        data["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"windows","version":"2","id":"win"}));
+        {
+            let graph = CargoGraph::new(&data, &lock).unwrap();
+            let resolved = graph.resolve_features(&tree).unwrap();
+            assert_eq!(resolved["registry"], &json!(["tls"]));
+            assert_eq!(resolved["win"], &json!(["api"]));
+        }
+        data["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"shared","version":"1","id":"other"}));
+        assert!(
+            CargoGraph::new(&data, &lock)
+                .unwrap()
+                .resolve_features(&tree)
+                .is_err()
+        );
+    }
+
     #[test]
     fn source_closure_fixtures_select_only_affected_artifacts() {
         let directory = tempfile::tempdir().unwrap();
@@ -1298,12 +1425,15 @@ mod tests {
             {"id":"web","features":[],"deps":[]},
             {"id":"browser","features":[],"deps":[]}
         ]}});
+        let lock = lockfile(root).unwrap();
+        let sums = checksums(&lock).unwrap();
+        let index = CargoGraph::new(&graph, &sums).unwrap();
         let hashes = |target: &str| {
             supported(target)
                 .into_iter()
                 .map(|id| {
                     let (paths, context) =
-                        component_inputs(root, &all, &graph, target, id, None).unwrap();
+                        component_inputs(root, &all, &index, target, id, None).unwrap();
                     (id, fingerprint(root, &paths, &context).unwrap())
                 })
                 .collect::<BTreeMap<_, _>>()
@@ -1373,8 +1503,10 @@ mod tests {
                     || (target.starts_with("android-") && path == "xtask/src/gui.rs");
                 let expected = if tailnet {
                     vec![ComponentId::App, ComponentId::Tailnet]
-                } else {
+                } else if path == "xtask/src/gui.rs" {
                     vec![ComponentId::App]
+                } else {
+                    vec![]
                 };
                 assert_eq!(changed, expected, "{target}: {path}");
                 fs::write(root.join(path), original).unwrap();

@@ -14,14 +14,19 @@ use std::{
 };
 
 pub fn root() -> Result<PathBuf> {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("xtask must be inside the workspace")?;
+    // A release tool built by the planning job can run in a different checkout.
+    let directory = match env::var_os("PSESS_XTASK_ROOT") {
+        Some(path) => PathBuf::from(path),
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("xtask must be inside the workspace")?
+            .to_owned(),
+    };
     ensure!(
-        directory.join("Cargo.toml").is_file(),
-        "Workspace Cargo.toml is missing"
+        directory.is_absolute() && directory.join("Cargo.toml").is_file(),
+        "Expected an absolute workspace directory containing Cargo.toml"
     );
-    Ok(directory.to_path_buf())
+    Ok(directory)
 }
 
 pub fn read_json(path: &Path) -> Result<Value> {

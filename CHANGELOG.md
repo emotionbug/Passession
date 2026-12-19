@@ -6,6 +6,7 @@
 
 - Desktop and standalone daemon releases no longer bundle the browser client. The Web UI switch is no longer in host settings. Existing daemon settings are preserved; for a local browser build see [Browser client](docs/architecture.md#browser-client).
 - Release version, notes, F-Droid metadata and ACP catalog commands now use `python3 xtask` instead of `cargo xtask`.
+- Native Release defaults to desktop and Android. Choose `ios` or `all-with-ios` to explicitly request an iOS release.
 
 ### Fixed
 

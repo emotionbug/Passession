@@ -28,7 +28,12 @@ impl Target {
     pub fn id(self) -> String {
         format!("{}-{}", self.platform, self.arch)
     }
-    fn matrix_entry(self) -> Result<Value> {
+    fn matrix_entry(mut self, compile: bool) -> Result<Value> {
+        // For a packaging-only plan the final host can consume the authenticated
+        // objects directly. No empty compiler job or handoff is needed.
+        if !compile && let Some(host) = self.finalizer.take() {
+            self.compile_runner = host;
+        }
         let mut entry = serde_json::to_value(self)?;
         let id = self.id();
         entry["triple"] = json!(common::BuildTarget::parse(&id)?.triple);
@@ -38,7 +43,9 @@ impl Target {
         Ok(entry)
     }
 }
-pub(super) const TARGETS: [Target; 8] = [
+/// Targets built by default. Explicitly requested and historical iOS artifacts
+/// still use the same identity, validation and publication paths.
+pub(super) const DEFAULT_TARGETS: [Target; 7] = [
     Target {
         compile_runner: "ubuntu-24.04",
         finalizer: None,
@@ -95,19 +102,20 @@ pub(super) const TARGETS: [Target; 8] = [
         desktop: false,
         format: "apk",
     },
-    Target {
-        compile_runner: "macos-15",
-        finalizer: None,
-        platform: "ios",
-        arch: "arm64",
-        desktop: false,
-        format: "",
-    },
 ];
+const IOS: Target = Target {
+    compile_runner: "macos-15",
+    finalizer: None,
+    platform: "ios",
+    arch: "arm64",
+    desktop: false,
+    format: "",
+};
+fn targets() -> impl Iterator<Item = Target> {
+    DEFAULT_TARGETS.into_iter().chain([IOS])
+}
 pub(super) fn target(id: &str) -> Result<Target> {
-    TARGETS
-        .iter()
-        .copied()
+    targets()
         .find(|t| t.id() == id)
         .context("Unknown release target")
 }
@@ -211,24 +219,27 @@ fn plan(
     ensure!(
         [
             "all",
+            "all-with-ios",
             "desktop",
-            "linux",
-            "macos",
-            "windows",
-            "android",
-            "ios",
             "linux-windows-x64-android",
             X64_ANDROID_MACOS_ARM64,
         ]
         .contains(&selection)
-            || TARGETS.iter().any(|t| t.id() == selection),
+            || targets().any(|t| t.platform == selection || t.id() == selection),
         "Unknown platform selection"
+    );
+    let include_ios = matches!(selection, "ios" | "ios-arm64" | "all-with-ios");
+    ensure!(
+        !include_ios || event == "workflow_dispatch",
+        "iOS requires an explicit manual release"
     );
     ensure!(
         mode != "publish-only"
-            || (["all", "linux-windows-x64-android", X64_ANDROID_MACOS_ARM64].contains(&selection)
-                && publish),
-        "publish-only requires platform=all, linux-windows-x64-android or {X64_ANDROID_MACOS_ARM64} and publish=true"
+            || (publish
+                && (include_ios
+                    || ["all", "linux-windows-x64-android", X64_ANDROID_MACOS_ARM64]
+                        .contains(&selection))),
+        "publish-only requires publish=true and a collection or iOS selection"
     );
     let selection = if event == "push" || (mode == "publish-only" && selection == "all") {
         if source.starts_with("desktop-macos-") {
@@ -247,10 +258,10 @@ fn plan(
     } else {
         selection
     };
-    let selected: Vec<_> = TARGETS
-        .iter()
+    let selected: Vec<_> = targets()
+        .filter(|t| include_ios || t.platform != IOS.platform)
         .filter(|t| {
-            selection == "all"
+            matches!(selection, "all" | "all-with-ios")
                 || selection == t.platform
                 || selection == t.id()
                 || (selection == "desktop" && t.desktop)
@@ -265,8 +276,7 @@ fn plan(
         recovery.extend(selected.iter().map(|t| t.id()));
     } else if publish && selected.len() == 1 && selected[0].desktop {
         recovery.extend(
-            TARGETS
-                .iter()
+            targets()
                 .filter(|t| t.platform == selected[0].platform && t.id() != selected[0].id())
                 .map(|t| t.id()),
         );
@@ -290,10 +300,10 @@ fn plan(
     };
     let entries = selected
         .iter()
-        .map(|target| target.matrix_entry())
+        .map(|target| target.matrix_entry(true))
         .collect::<Result<Vec<_>>>()?;
     Ok(
-        json!({"sourceTag":source,"releaseTag":format!("v{v}"),"version":v.to_string(),"channel":channel(&v),"prerelease":!v.pre.is_empty(),"publish":publish,"mode":mode,"finalize":finalize_matrix(&entries),"matrix":{"include":entries},"recovery":recovery,"expected":expected,"createRelease":(["all","desktop","android","linux-windows-x64-android",X64_ANDROID_MACOS_ARM64].contains(&selection))}),
+        json!({"sourceTag":source,"releaseTag":format!("v{v}"),"version":v.to_string(),"channel":channel(&v),"prerelease":!v.pre.is_empty(),"publish":publish,"mode":mode,"finalize":finalize_matrix(&entries),"matrix":{"include":entries},"recovery":recovery,"expected":expected,"createRelease":(include_ios || ["all","desktop","android","linux-windows-x64-android",X64_ANDROID_MACOS_ARM64].contains(&selection))}),
     )
 }
 
@@ -389,7 +399,7 @@ pub fn run(args: &[String]) -> Result<()> {
                         .targets
                         .iter()
                         .all(|target| targets.contains(&target.target)),
-                    "Recovered plan exceeds the selected publication scope"
+                    "Recovered plan exceeds the selected publication scope; use all-with-ios for a run that includes iOS"
                 );
                 recovered
             } else {
@@ -412,12 +422,12 @@ pub fn run(args: &[String]) -> Result<()> {
                 .iter()
                 .filter(|id| !recovered.contains(id))
                 .map(|id| {
-                    let mut value = target(id)?.matrix_entry()?;
                     let decision = component_plan
                         .targets
                         .iter()
                         .find(|t| t.target == *id)
                         .unwrap();
+                    let mut value = target(id)?.matrix_entry(!decision.build.is_empty())?;
                     value["components"] = serde_json::to_value(&decision.build)?;
                     value["package"] = json!(decision.package);
                     Ok(value)
@@ -478,12 +488,63 @@ mod tests {
     #[test]
     fn all_targets_and_recovery_are_exact() {
         let p = plan("v0.13.1", "all", "build", true, "", "push").unwrap();
-        assert_eq!(p["expected"].as_array().unwrap().len(), 8);
+        let expected = json!([
+            "linux-x64",
+            "linux-arm64",
+            "macos-arm64",
+            "macos-x64",
+            "windows-x64",
+            "windows-arm64",
+            "android-arm64"
+        ]);
+        assert_eq!(p["expected"], expected);
+        let recovery = plan(
+            "v0.13.1",
+            "all",
+            "publish-only",
+            true,
+            "123",
+            "workflow_dispatch",
+        )
+        .unwrap();
+        assert_eq!(recovery["recovery"], expected);
+        let manual = plan("v0.13.1", "all", "build", true, "", "workflow_dispatch").unwrap();
+        assert_eq!(manual["expected"], expected);
         for id in ["linux-x64", "windows-arm64", "macos-x64"] {
             let p = plan("v0.13.1", id, "build", true, "123", "workflow_dispatch").unwrap();
             assert_eq!(p["expected"].as_array().unwrap().len(), 2);
             assert_eq!(p["recovery"].as_array().unwrap().len(), 1);
             assert!(plan("v0.13.1", id, "build", true, "", "workflow_dispatch").is_err());
+        }
+    }
+    #[test]
+    fn ios_requires_explicit_dispatch_for_build_and_recovery() {
+        for scope in ["ios", "ios-arm64", "all-with-ios"] {
+            for event in ["push", "schedule", "pull_request"] {
+                assert!(plan("v0.13.1", scope, "build", false, "", event).is_err());
+            }
+            let build = plan("v0.13.1", scope, "build", true, "", "workflow_dispatch").unwrap();
+            let recovery = plan(
+                "v0.13.1",
+                scope,
+                "publish-only",
+                true,
+                "123",
+                "workflow_dispatch",
+            )
+            .unwrap();
+            assert_eq!(build["createRelease"], true);
+            assert_eq!(recovery["recovery"], build["expected"]);
+            let entries = build["matrix"]["include"].as_array().unwrap();
+            assert_eq!(entries.len(), if scope == "all-with-ios" { 8 } else { 1 });
+            let ios = entries
+                .iter()
+                .find(|entry| entry["id"] == "ios-arm64")
+                .unwrap();
+            assert_eq!(ios["runner"], "macos-15");
+            assert_eq!(ios["triple"], "aarch64-apple-ios");
+            assert_eq!(ios["cross"], false);
+            assert!(ios["finalizer"].is_null());
         }
     }
     #[test]
@@ -520,7 +581,13 @@ mod tests {
         let mac = plan("v0.13.4", "macos", "build", false, "", "workflow_dispatch").unwrap();
         assert_eq!(mac["finalize"], json!({"include":[]}));
         assert_eq!(mac["expected"], json!(["macos-arm64", "macos-x64"]));
-        let mut entry = target("windows-x64").unwrap().matrix_entry().unwrap();
+        let windows = target("windows-x64").unwrap();
+        let package = windows.matrix_entry(false).unwrap();
+        assert_eq!(package["runner"], "windows-latest");
+        assert_eq!(package["cross"], false);
+        assert!(package["finalizer"].is_null());
+        assert_eq!(finalize_matrix(&[package]), json!({"include":[]}));
+        let mut entry = windows.matrix_entry(true).unwrap();
         entry["components"] = json!(["app", "daemon"]);
         entry["package"] = json!(true);
         let finalize = finalize_matrix(&[entry]);
