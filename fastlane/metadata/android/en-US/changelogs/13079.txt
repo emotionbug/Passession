@@ -1,0 +1,5 @@
+Added
+- OMP Eval shows image previews alongside text results, including multiple screenshots in one call. Click or tap a preview to enlarge it.
+- On desktop, drag selected text to move it or hold Ctrl to copy it. Undo reverses the whole drag. Right-click an editable field to cut, copy, paste or select all.
+
+Full notes: https://github.com/emotionbug/Passession/releases

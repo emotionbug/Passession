@@ -1,16 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.13.79 - 2026-12-19
 
 ### Added
 
 - OMP Eval shows image previews alongside text results, including multiple screenshots in one call. Click or tap a preview to enlarge it.
+- On desktop, drag selected text to move it or hold Ctrl to copy it. Undo reverses the whole drag. Right-click an editable field to cut, copy, paste or select all.
 - Ask OMP a side question while the main agent keeps working. The speech bubble button in the composer opens **Side questions** beside the conversation, or as a sheet in a narrow pane and on phones. You can ask follow-ups, start a new topic, stop an answer, ask about selected text from the message menu, and quote an answer into the composer. `/btw`, `/btw-reply`, `/btw-history` and `/btw-stop` work too.
 - On OMP 19.8.2 and later, turn off text-based tool calls for one session without disabling structured calls or changing project settings.
 - OMP's model picker distinguishes models included in a plan from their published list rates and shows available context and remote compaction details.
 
 ### Fixed
 
+- Selecting text in a pull request no longer overwrites the clipboard. Dragging across chat, files, diffs, terminals and logs scrolls at the edge of the view.
+- Narrow desktop windows keep Enter to send and Shift+Enter for a new line. On phones, Enter still inserts a new line.
 - Long replies, code blocks and busy terminals reuse earlier content as history grows. Reconnecting a terminal or log can restore its screen without transferring individual cells.
 - Large file searches run in the background. Closing Schedules stops background refresh without losing the result of a pending action.
 - Editing long drafts and scrolling through long source lines, diffs and chat code blocks avoids redrawing text outside the viewport. File and issue suggestions no longer offer results from an earlier query or directory.
