@@ -6,7 +6,7 @@ use makepad_widgets::scroll_bars::{FlingSpec, TouchScroll, set_touch_scroll_defa
 use makepad_widgets::*;
 use serde_json::Value;
 
-use crate::common::paint::{Font, HitMap, Painter, TextSpec, rect};
+use crate::common::paint::{Font, HitMap, Painter, TextSpec, fit_line, rect};
 use crate::common::transition::{self, Fling, FlingStyle, Loop};
 use crate::common::{UiContext, UiEffect, accessibility, clock, i18n::with_translation};
 use crate::theme::{
@@ -802,7 +802,7 @@ impl PLabel {
 impl Widget for PLabel {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let (font, px, color) = self.spec();
-        let text = self.text.as_ref().to_string();
+        let text = self.text.as_ref();
         let drawer = match font {
             Font::Regular => &mut self.draw_regular,
             Font::Medium => &mut self.draw_medium,
@@ -811,20 +811,24 @@ impl Widget for PLabel {
         drawer.text_style.font_size = Typography::pt(px);
         drawer.color = color;
         let bounds = if self.ellipsis {
-            let laid = drawer.layout(cx, 0.0, 0.0, None, false, Align::default(), &text);
-            let height = laid.size_in_lpxs.height as f64;
+            let layout = |cx: &mut Cx, s: &str| {
+                drawer.layout(cx, 0.0, 0.0, None, false, Align::default(), s)
+            };
+            let laid = layout(cx, text);
             let rect = cx.walk_turtle(Walk {
-                height: Size::Fixed(height),
+                height: Size::Fixed(laid.size_in_lpxs.height as f64),
                 ..walk
             });
-            let shown = fit_text(drawer, cx, &text, rect.size.x);
-            drawer.draw_abs(cx, rect.pos, &shown);
+            let first = text.lines().next().unwrap_or("");
+            let line = if first.len() == text.len() { laid } else { layout(cx, first) };
+            let shown = fit_line(line, rect.size.x + 0.5, |s| layout(cx, s));
+            drawer.draw_abs_laidout(cx, rect.pos, &shown);
             rect
         } else if !self.wrap {
-            let laid = drawer.layout(cx, 0.0, 0.0, None, false, Align::default(), &text);
+            let laid = drawer.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
             drawer.draw_walk_laidout(cx, walk, &laid)
         } else {
-            drawer.draw_walk(cx, walk, self.align, &text)
+            drawer.draw_walk(cx, walk, self.align, text)
         };
         if cx.accessibility_enabled() && !text.is_empty() {
             let mut area = Area::Empty;
@@ -838,7 +842,7 @@ impl Widget for PLabel {
                 } else {
                     AccessibilityRole::Text
                 },
-                &text,
+                text,
                 AccessibilityState::default(),
                 AccessibilityActions::NONE,
             );
@@ -856,32 +860,6 @@ impl Widget for PLabel {
             self.redraw(cx);
         }
     }
-}
-
-/// Truncates `text` with "…" to `max_width` using `drawer`'s current style.
-fn fit_text(drawer: &DrawText, cx: &mut Cx, text: &str, max_width: f64) -> String {
-    let line = text.lines().next().unwrap_or("");
-    let width = |s: &str, cx: &mut Cx| {
-        drawer
-            .layout(cx, 0.0, 0.0, None, false, Align::default(), s)
-            .size_in_lpxs
-            .width as f64
-    };
-    if width(line, cx) <= max_width + 0.5 {
-        return line.to_string();
-    }
-    let mut end = line.len();
-    while end > 0 {
-        end -= 1;
-        while end > 0 && !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let candidate = format!("{}…", line[..end].trim_end());
-        if width(&candidate, cx) <= max_width + 0.5 {
-            return candidate;
-        }
-    }
-    "…".to_string()
 }
 
 impl PLabelRef {

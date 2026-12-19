@@ -124,6 +124,63 @@ pub fn single_line_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(line)
 }
 
+/// Fit a single line using its shaped caret stops. Only reshape the short
+/// candidate, not every successively shorter prefix of a long label.
+pub(crate) fn fit_line(
+    laid: Rc<LaidoutText>,
+    max_width: f64,
+    mut layout: impl FnMut(&str) -> Rc<LaidoutText>,
+) -> Rc<LaidoutText> {
+    if laid.size_in_lpxs.width as f64 <= max_width {
+        return laid;
+    }
+    let ellipsis = layout("…");
+    let budget = max_width - ellipsis.size_in_lpxs.width as f64;
+    if budget <= 0.0 {
+        return ellipsis;
+    }
+    let Some(row) = laid.rows.first() else {
+        return ellipsis;
+    };
+    let mut end = row.x_in_lpxs_to_index(budget as f32);
+    let mut candidate = String::with_capacity(end + '…'.len_utf8());
+    while end > 0 {
+        let prefix = row.text[..end].trim_end();
+        if prefix.is_empty() {
+            break;
+        }
+        candidate.clear();
+        candidate.push_str(prefix);
+        candidate.push('…');
+        let fitted = layout(&candidate);
+        if fitted.size_in_lpxs.width as f64 <= max_width {
+            return fitted;
+        }
+        // The nearest caret may round up; reshaping can also change kerning.
+        end = prefix.char_indices().next_back().unwrap().0;
+    }
+    ellipsis
+}
+
+/// Immediate-mode text still participates in the full absolute walk. Only
+/// glyph submission is limited to the stationary clip, not layout or hits.
+pub(crate) fn draw_fixed_layout(
+    cx: &mut Cx2d,
+    drawer: &mut DrawText,
+    pos: DVec2,
+    laid: &LaidoutText,
+) {
+    let size = laid.size_in_lpxs;
+    let walk = Walk::fixed(size.width.max(1.0) as f64, size.height.max(1.0) as f64)
+        .with_abs_pos(pos);
+    if let Some(viewport) = cx.turtle_paint_clip() {
+        let origin = cx.walk_turtle(walk).pos;
+        drawer.draw_abs_laidout_viewport(cx, origin, laid, viewport);
+    } else {
+        drawer.draw_walk_laidout(cx, walk, laid);
+    }
+}
+
 impl Painter {
     /// The area of the draw list this painter last drew into (`#[redraw]` target): every draw
     /// call of one painter lands in the same list, so any drawn component identifies it.
@@ -195,9 +252,29 @@ impl Painter {
 
     /// Draws single-line text at its top-left corner; returns its size.
     pub fn text(&mut self, cx: &mut Cx2d, pos: DVec2, spec: TextSpec, text: &str) -> DVec2 {
-        let size = self.measure(cx, spec, text);
-        self.prepare(spec).draw_abs(cx, pos, text);
-        size
+        let laid = self.layout(cx, spec, text, None);
+        self.draw_line(cx, spec, pos, &laid);
+        dvec2(
+            laid.size_in_lpxs.width as f64,
+            laid.size_in_lpxs.height as f64,
+        )
+    }
+
+    pub(crate) fn draw_line(
+        &mut self,
+        cx: &mut Cx2d,
+        spec: TextSpec,
+        pos: DVec2,
+        laid: &LaidoutText,
+    ) {
+        let drawer = self.prepare(spec);
+        if let Some(viewport) = cx.turtle_paint_clip()
+            && (laid.size_in_lpxs.width * drawer.font_scale) as f64 > viewport.size.x
+        {
+            drawer.draw_abs_laidout_viewport(cx, pos, laid, viewport);
+        } else {
+            drawer.draw_abs_laidout(cx, pos, laid);
+        }
     }
 
     /// Single line inside `rect`, vertically centred, horizontally aligned by `align_x`
@@ -217,23 +294,34 @@ impl Painter {
                 size: DVec2::default(),
             };
         }
-        let line = single_line_text(text);
-        let measured = self.measure(cx, spec, &line);
-        // Most labels fit: keep their borrowed text rather than allocating a
-        // String for every visible row on every scroll frame.
-        let (fitted, size) = if measured.x <= rect.size.x {
-            (line, measured)
-        } else {
-            let fitted = self.fit(cx, spec, &line, rect.size.x);
-            let size = self.measure(cx, spec, &fitted);
-            (Cow::Owned(fitted), size)
-        };
+        let laid = self.fitted_layout(cx, spec, text, rect.size.x);
+        let size = dvec2(
+            laid.size_in_lpxs.width as f64,
+            laid.size_in_lpxs.height as f64,
+        );
         let pos = dvec2(
             rect.pos.x + ((rect.size.x - size.x) * align_x).max(0.0),
             rect.pos.y + ((rect.size.y - size.y) * 0.5),
         );
-        self.prepare(spec).draw_abs(cx, pos, &fitted);
+        self.draw_line(cx, spec, pos, &laid);
         Rect { pos, size }
+    }
+
+    pub(crate) fn fitted_layout(
+        &mut self,
+        cx: &mut Cx,
+        spec: TextSpec,
+        text: &str,
+        max_width: f64,
+    ) -> Rc<LaidoutText> {
+        let line = single_line_text(text);
+        let laid = self.layout(cx, spec, &line, None);
+        let fitted = fit_line(laid, max_width, |s| self.layout(cx, spec, s, None));
+        if fitted.size_in_lpxs.width as f64 > max_width {
+            // The ellipsis itself doesn't fit.
+            return self.layout(cx, spec, "", None);
+        }
+        fitted
     }
 
     /// `text` shortened with "…" so it fits `max_width`.
@@ -241,37 +329,10 @@ impl Painter {
         if max_width <= 0.0 || text.is_empty() {
             return String::new();
         }
-        let line = single_line_text(text);
-        let laid = self.layout(cx, spec, &line, None);
-        if (laid.size_in_lpxs.width as f64) <= max_width {
-            return line.into_owned();
-        }
-        let ellipsis = self.measure(cx, spec, "…").x;
-        if ellipsis > max_width {
-            return String::new();
-        }
-        let Some(row) = laid.rows.first() else {
-            return String::new();
-        };
-        let budget = (max_width - ellipsis).max(0.0) as f32;
-        let mut index = row.x_in_lpxs_to_index(budget).min(line.len());
-        while index > 0 && !line.is_char_boundary(index) {
-            index -= 1;
-        }
-        // x_in_lpxs_to_index rounds to the nearest grapheme; step back until it fits.
-        let mut candidate = String::with_capacity(index + '…'.len_utf8());
-        loop {
-            candidate.clear();
-            candidate.push_str(line[..index].trim_end());
-            candidate.push('…');
-            if index == 0 || self.measure(cx, spec, &candidate).x <= max_width {
-                return candidate;
-            }
-            index -= 1;
-            while index > 0 && !line.is_char_boundary(index) {
-                index -= 1;
-            }
-        }
+        self.fitted_layout(cx, spec, text, max_width)
+            .text
+            .as_str()
+            .to_owned()
     }
 
     /// One run of an unwrapped line that starts at `line_x`: the run begins at `x`, is centred
@@ -305,7 +366,7 @@ impl Painter {
         );
         let pos = dvec2(x - indent, top + (height - size.y) * 0.5);
         if pos.x + size.x >= visible_from {
-            drawer.draw_abs_laidout(cx, pos, &laid);
+            self.draw_line(cx, spec, pos, &laid);
         }
         pos.x + size.x
     }
@@ -319,14 +380,38 @@ impl Painter {
         spec: TextSpec,
         text: &str,
     ) -> DVec2 {
+        let laid = self.draw_paragraph(cx, pos, max_width, spec, text);
+        dvec2(
+            laid.size_in_lpxs.width as f64,
+            laid.size_in_lpxs.height as f64,
+        )
+    }
+
+    pub(crate) fn draw_paragraph(
+        &mut self,
+        cx: &mut Cx2d,
+        pos: DVec2,
+        max_width: f64,
+        spec: TextSpec,
+        text: &str,
+    ) -> Rc<LaidoutText> {
         let laid = self.layout(cx, spec, text, Some(max_width));
         let size = dvec2(
             laid.size_in_lpxs.width as f64,
             laid.size_in_lpxs.height as f64,
         );
         let drawer = self.prepare(spec);
-        drawer.draw_walk_laidout(cx, Walk::abs_rect(Rect { pos, size }), &laid);
-        size
+        let walk = Walk::abs_rect(Rect { pos, size });
+        if let Some(viewport) = cx.turtle_paint_clip()
+            && (size.y * drawer.font_scale as f64 > viewport.size.y
+                || size.x * drawer.font_scale as f64 > viewport.size.x)
+        {
+            let origin = cx.walk_turtle(walk).pos;
+            drawer.draw_abs_laidout_viewport(cx, origin, &laid, viewport);
+        } else {
+            drawer.draw_walk_laidout(cx, walk, &laid);
+        }
+        laid
     }
 
     /// Height a wrapped paragraph needs.

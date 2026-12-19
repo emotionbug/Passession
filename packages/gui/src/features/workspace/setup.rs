@@ -25,6 +25,7 @@ live_design! {
     // Read-only, selectable mono text, also used by schedule output.
     pub WaCodeBlock = <WaBareInput> {
         mono: true
+        multiline: true
         input = {
             padding: 12.
             is_read_only: true

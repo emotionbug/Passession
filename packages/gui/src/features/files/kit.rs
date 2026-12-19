@@ -14,7 +14,7 @@ use makepad_widgets::makepad_draw::text::layouter::{
 };
 use makepad_widgets::*;
 
-use crate::common::paint::{Font, Painter, TextSpec};
+use crate::common::paint::{Font, Painter, TextSpec, draw_fixed_layout};
 use crate::theme::Typography;
 
 // Makepad resolves a `#[live]` field's DSL class in the module that defines its Rust type,
@@ -181,19 +181,9 @@ impl Kit {
 
     /// Draws a rich layout at `pos`; glyph colours come from its spans.
     pub fn draw_rich(&mut self, cx: &mut Cx2d, pos: DVec2, laidout: &LaidoutText) {
-        let size = laidout_size(laidout);
         let dt = &mut self.painter.text_regular;
         dt.color = vec4(1.0, 1.0, 1.0, 1.0);
-        dt.draw_walk_laidout(
-            cx,
-            Walk {
-                abs_pos: Some(pos),
-                margin: Margin::default(),
-                width: Size::Fixed(size.x.max(1.0)),
-                height: Size::Fixed(size.y.max(1.0)),
-            },
-            laidout,
-        );
+        draw_fixed_layout(cx, dt, pos, laidout);
     }
 
     /// A plain one-style layout (no wrap unless `max_width`).
@@ -214,7 +204,6 @@ impl Kit {
         pos: DVec2,
         laidout: &LaidoutText,
     ) {
-        let size = laidout_size(laidout);
         let dt = match spec.font {
             Font::Regular => &mut self.painter.text_regular,
             Font::Medium => &mut self.painter.text_medium,
@@ -222,16 +211,7 @@ impl Kit {
         };
         dt.text_style.font_size = Typography::pt(spec.size);
         dt.color = spec.color;
-        dt.draw_walk_laidout(
-            cx,
-            Walk {
-                abs_pos: Some(pos),
-                margin: Margin::default(),
-                width: Size::Fixed(size.x.max(1.0)),
-                height: Size::Fixed(size.y.max(1.0)),
-            },
-            laidout,
-        );
+        draw_fixed_layout(cx, dt, pos, laidout);
     }
 
     /// A texture in `rect` (new draw call: each texture needs its own).

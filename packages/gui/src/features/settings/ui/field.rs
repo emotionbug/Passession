@@ -81,6 +81,7 @@ impl FieldSpec {
         let mut spec = Self::new(id, text);
         spec.font_px = size;
         spec.enabled = false;
+        spec.multiline = true;
         spec.plain = Some(Plain { font, color });
         spec
     }
@@ -328,9 +329,9 @@ impl FieldHost {
             return;
         }
         if created {
-            entry.widget.set_text(cx, &initial);
             input.set_is_password(cx, spec.password);
             input.set_is_numeric_only(cx, spec.numeric);
+            entry.widget.set_text(cx, &initial);
         }
         if entry.placeholder != spec.placeholder {
             entry.placeholder = spec.placeholder.clone();
