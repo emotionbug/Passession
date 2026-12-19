@@ -73,7 +73,7 @@ pub enum RowEventKind {
     },
     /// The question card's primary button on its last question / dismiss.
     Answer { key: String, dismiss: bool },
-    /// Content-signed edge movement while a row-owned selection handle is captured.
+    /// Content-signed edge movement while this row owns selection.
     SelectionScroll { delta: f64 },
     /// A wheel turn over the row's web view, which the page does not use (content-signed).
     Wheel { delta: f64 },
@@ -134,7 +134,6 @@ impl RowCache {
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     None,
-    Select,
     /// Touch down over an inner scroll region; the axis is chosen once the
     /// finger has moved past the tap distance.
     Pending,
@@ -144,6 +143,12 @@ enum Drag {
     ScrollY,
     /// Mouse or touch drag of a scroll bar thumb (`bar_drag`).
     Bar,
+}
+
+struct SelectionRehit {
+    point: DVec2,
+    /// A PortalList request may be declined by the panel or clamped at layout.
+    timeline_y: Option<f64>,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -172,7 +177,9 @@ pub struct ChatRow {
     #[rust]
     form: Option<FormView>,
     #[rust]
-    pressed: Option<(HitTarget, Rect, Option<u64>)>,
+    pressed: Option<(HitTarget, Rect)>,
+    #[rust]
+    touch_uid: Option<u64>,
     #[rust(Drag::None)]
     drag: Drag,
     #[rust]
@@ -193,6 +200,11 @@ pub struct ChatRow {
     show_actions: bool,
     #[rust]
     selection_source: Option<u64>,
+    #[rust]
+    selection_drag: TextSelectionController<usize>,
+    /// Re-hit after the inner pane or PortalList paints its new position.
+    #[rust]
+    selection_rehit: Option<SelectionRehit>,
     #[rust(TextSelectionHandles::new(cx))]
     selection_handles: TextSelectionHandles,
     #[rust]
@@ -213,6 +225,15 @@ fn detach_group(state: &mut RowState, key: &str) {
     }
 }
 
+/// Selection cannot cross a virtual row. Stop requesting frames as soon as
+/// the corresponding edge of this row is visible, even in a longer stream.
+pub(crate) fn row_scroll_delta(row: Rect, visible: Rect, delta: f64) -> f64 {
+    let top = (row.pos.y - visible.pos.y).min(0.0);
+    let bottom = (row.pos.y + row.size.y - visible.pos.y - visible.size.y).max(0.0);
+    let delta = delta.clamp(top, bottom);
+    if delta.abs() < 0.01 { 0.0 } else { delta }
+}
+
 /// The key painters compare `RowState.hover_hit` against.
 pub fn hover_key(target: &HitTarget) -> String {
     match target {
@@ -220,6 +241,8 @@ pub fn hover_key(target: &HitTarget) -> String {
         HitTarget::Toggle(key) if key.starts_with("stamp:") => key.clone(),
         HitTarget::RewindMenu => "rewind".into(),
         HitTarget::Chrome(id) => id.clone(),
+        // Inline captures can be megabytes; a hover state is not an image cache.
+        HitTarget::Image { .. } => "image".into(),
         HitTarget::ScrollBar { key, .. } => scrollbar::hover_key(key),
         other => permission::hit_key(other),
     }
@@ -319,6 +342,15 @@ impl ChatRow {
                 .model
                 .as_ref()
                 .is_some_and(|old| old.item.same_content(&model.item));
+        // A pending link doesn't claim a range until the mouse has moved.
+        // Other drags can validate their source prefix after reflow.
+        if same_owner
+            && !same_item
+            && self.selection_drag.is_active()
+            && (self.pressed.is_some() || self.canvas.selection == Some((0, 0)))
+        {
+            self.clear_selection(cx);
+        }
         // A refreshed select can reuse its row key. Never apply old filtered
         // indices, a captured press or a text edit to a different option list.
         if same_owner && !same_item && matches!(&model.item.kind, RowKind::Permission { .. }) {
@@ -425,7 +457,12 @@ impl ChatRow {
     }
 
     fn rel(&self, cx: &Cx, abs: DVec2) -> DVec2 {
-        abs - self.area.rect(cx).pos
+        let (shift, _) = cx.text_selection_viewport(
+            self.area,
+            self.canvas.origin,
+            self.canvas.viewport.unwrap_or_default(),
+        );
+        abs - shift - self.canvas.origin
     }
 
     /// Places the form's web view over `field`, creating it for a new request. A web view
@@ -591,15 +628,18 @@ impl ChatRow {
     /// direction: scrolls the deepest such region and reports true (the
     /// panel then keeps the event from the list).
     pub fn scroll_inner(&mut self, cx: &mut Cx, abs: DVec2, delta: DVec2) -> bool {
+        if !self.area.clipped_rect(cx).contains(abs) {
+            return false;
+        }
+        let rel = self.rel(cx, abs);
+        self.scroll_region(cx, rel, delta)
+    }
+
+    fn scroll_region(&mut self, cx: &mut Cx, rel: DVec2, delta: DVec2) -> bool {
         let Some(model) = &self.model else {
             return false;
         };
-        let rect = self.area.rect(cx);
-        if !rect.contains(abs) {
-            return false;
-        }
         self.touch_scroll.reset();
-        let rel = abs - rect.pos;
         let mut state = model.state.borrow_mut();
         let state = &mut *state;
         let vertical = delta.x.abs() <= delta.y.abs();
@@ -614,7 +654,11 @@ impl ChatRow {
             let current = offsets.get(key).copied().unwrap_or(0.0).clamp(0.0, max);
             let next = (current + amount).clamp(0.0, max);
             if (next - current).abs() > 0.01 {
-                offsets.insert(key.to_owned(), next);
+                if let Some(offset) = offsets.get_mut(key) {
+                    *offset = next;
+                } else {
+                    offsets.insert(key.to_owned(), next);
+                }
                 if vertical {
                     detach_group(state, key);
                 }
@@ -848,6 +892,9 @@ impl ChatRow {
     }
 
     fn clear_selection(&mut self, cx: &mut Cx) {
+        self.selection_drag.finish(cx);
+        self.selection_rehit = None;
+        self.touch_uid = None;
         self.selection_handles.cancel(cx);
         self.touch_selection = false;
         self.handle_endpoint = None;
@@ -864,7 +911,7 @@ impl ChatRow {
         self.set_selection(cx, None);
     }
 
-    fn set_selection(&mut self, cx: &mut Cx, selection: Option<(usize, usize)>) {
+    fn record_selection(&mut self, selection: Option<(usize, usize)>) {
         self.canvas.selection = selection;
         let source = self.canvas.selection_source_hash();
         if let Some(model) = &self.model {
@@ -873,6 +920,10 @@ impl ChatRow {
             state.selection_source = source;
         }
         self.selection_source = source;
+    }
+
+    fn set_selection(&mut self, cx: &mut Cx, selection: Option<(usize, usize)>) {
+        self.record_selection(selection);
         if selection.is_some() {
             cx.claim_text_selection(self.area);
         } else {
@@ -881,18 +932,130 @@ impl ChatRow {
         self.area.redraw(cx);
     }
 
-    fn move_handle(&mut self, cx: &mut Cx, endpoint: TextHandleEndpoint, abs: DVec2) {
-        if let (Some(offset), Some((anchor, cursor))) = (
-            self.canvas.offset_at_handle(self.rel(cx, abs)),
-            self.canvas.selection,
-        ) {
-            self.set_selection(
-                cx,
-                Some(match endpoint {
-                    TextHandleEndpoint::Anchor => (offset, cursor),
-                    TextHandleEndpoint::Cursor | TextHandleEndpoint::Caret => (anchor, offset),
-                }),
+    fn begin_selection(
+        &mut self,
+        cx: &mut Cx,
+        abs: DVec2,
+        touch: bool,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) {
+        let Some(offset) = self.canvas.offset_at(self.rel(cx, abs)) else {
+            if self.pressed.is_none() {
+                self.clear_selection(cx);
+            }
+            return;
+        };
+        let mut range = self.canvas.selection_span(unit, offset);
+        if shift
+            && unit == TextSelectionUnit::Character
+            && let Some((anchor, _)) = self.canvas.selection
+        {
+            range.0 = anchor;
+        }
+        self.drag = Drag::None;
+        self.selection_drag.begin(abs, touch, unit, range);
+        // A simple link click still belongs to the link. Keep the source hit
+        // from mouse-down, but don't claim focus until it becomes a text drag.
+        if self.pressed.is_some() && unit == TextSelectionUnit::Character && !shift {
+            return;
+        }
+        self.pressed = None;
+        self.touch_selection = touch;
+        self.show_actions = touch && range.0 != range.1;
+        self.set_selection(cx, Some(range));
+    }
+
+    fn range_at(&self, rel: DVec2) -> Option<(usize, usize)> {
+        if let Some(endpoint) = self.handle_endpoint {
+            let hit = self.canvas.offset_at_handle(rel)?;
+            return Some(TextSelectionController::handle_range(
+                self.canvas.selection?,
+                endpoint,
+                hit,
+            ));
+        }
+        let hit = self.canvas.offset_at(rel)?;
+        self.selection_drag
+            .extend(hit, |unit| self.canvas.selection_span(unit, hit))
+    }
+
+    fn extend_selection(&mut self, cx: &mut Cx, point: DVec2) {
+        self.selection_rehit = None;
+        if let Some(range) = self.range_at(point - self.canvas.origin)
+            && self.canvas.selection != Some(range)
+        {
+            self.set_selection(cx, Some(range));
+        }
+    }
+
+    fn selection_geometry(&self, cx: &Cx) -> (DVec2, Rect) {
+        let viewport = self.canvas.selection_viewport(
+            self.canvas.viewport.unwrap_or_default(),
+            self.handle_endpoint,
+        );
+        cx.text_selection_viewport(self.area, self.canvas.origin, viewport)
+    }
+
+    fn scroll_selection(&mut self, cx: &mut Cx, point: DVec2, delta: DVec2) {
+        if delta == DVec2::default() {
+            return;
+        }
+        let rel = point - self.canvas.origin;
+        let horizontal = delta.x != 0.0 && self.canvas.scroll_region_at(rel, false).is_some();
+        let vertical = delta.y != 0.0 && self.canvas.scroll_region_at(rel, true).is_some();
+        // A capped detail owns its edge even at its limit. Don't also scroll
+        // the transcript on diagonal movement over a horizontal code pane.
+        let mut timeline_y = None;
+        let moved = if horizontal || vertical {
+            let x = horizontal && self.scroll_region(cx, rel, dvec2(delta.x, 0.0));
+            let y = vertical && self.scroll_region(cx, rel, dvec2(0.0, delta.y));
+            x || y
+        } else {
+            let (shift, owner) = cx.text_selection_viewport(
+                self.area,
+                self.canvas.origin,
+                self.canvas.viewport.unwrap_or_default(),
             );
+            let row = Rect {
+                pos: self.canvas.origin + shift,
+                size: self.area.rect(cx).size,
+            };
+            let delta = row_scroll_delta(row, owner, delta.y);
+            if delta != 0.0 {
+                timeline_y = Some(self.canvas.origin.y);
+                self.post(cx, RowEventKind::SelectionScroll { delta });
+            }
+            delta != 0.0
+        };
+        if moved {
+            self.selection_rehit = Some(SelectionRehit { point, timeline_y });
+        } else {
+            self.selection_drag.stop_scroll();
+        }
+    }
+
+    fn selection_frame(&mut self, cx: &mut Cx, event: &Event) {
+        if !self.selection_drag.is_active() || !matches!(event, Event::NextFrame(_)) {
+            return;
+        }
+        let (shift, viewport) = self.selection_geometry(cx);
+        if viewport.size.x <= 0.0
+            || viewport.size.y <= 0.0
+            || !cx.fingers.is_area_captured(self.area)
+            || !self.area.is_attached(cx)
+        {
+            self.clear_selection(cx);
+            return;
+        }
+        if let Some((point, delta)) = self.selection_drag.frame(cx, event, viewport) {
+            if self.selection_rehit.is_some() {
+                // No new geometry since the previous request.
+                self.selection_drag.stop_scroll();
+                return;
+            }
+            self.extend_selection(cx, point - shift);
+            self.scroll_selection(cx, point - shift, delta);
         }
     }
 
@@ -901,61 +1064,30 @@ impl ChatRow {
             return false;
         };
         self.touch_scroll.reset();
+        self.selection_drag.finish(cx);
+        self.selection_rehit = None;
         self.show_actions = false;
         self.drag = Drag::None;
         self.pressed = None;
+        self.touch_uid = None;
         self.handle_endpoint = Some(action.endpoint);
         if action.phase == TextHandlePhase::Start {
             self.post(cx, RowEventKind::SelectionScroll { delta: 0.0 });
         }
         if action.phase != TextHandlePhase::Cancel {
-            let owner = self.area.clipped_rect(cx);
-            let mut scroll_point = dvec2(
-                action.abs.x.clamp(
-                    owner.pos.x,
-                    (owner.pos.x + owner.size.x - 0.5).max(owner.pos.x),
-                ),
-                action.abs.y.clamp(
-                    owner.pos.y,
-                    (owner.pos.y + owner.size.y - 0.5).max(owner.pos.y),
-                ),
-            );
-            if let Some((anchor, cursor)) = self.canvas.selection {
-                let active = if action.endpoint == TextHandleEndpoint::Anchor {
-                    anchor
-                } else {
-                    cursor
-                };
-                if let Some(clip) = self
-                    .canvas
-                    .runs
-                    .iter()
-                    .find(|run| active >= run.offset && active <= run.offset + run.len)
-                    .and_then(|run| run.clip)
-                {
-                    let clip = clip.translate(self.area.rect(cx).pos);
-                    scroll_point.x = scroll_point
-                        .x
-                        .clamp(clip.pos.x, (clip.pos.x + clip.size.x - 0.5).max(clip.pos.x));
-                    scroll_point.y = scroll_point
-                        .y
-                        .clamp(clip.pos.y, (clip.pos.y + clip.size.y - 0.5).max(clip.pos.y));
-                }
-            }
-            self.move_handle(cx, action.endpoint, action.abs);
-            if action.scroll.x != 0.0 {
-                self.scroll_inner(cx, scroll_point, dvec2(action.scroll.x, 0.0));
-            }
-            if action.scroll.y != 0.0
-                && !self.scroll_inner(cx, scroll_point, dvec2(0.0, action.scroll.y))
-            {
-                self.post(
-                    cx,
-                    RowEventKind::SelectionScroll {
-                        delta: action.scroll.y,
-                    },
-                );
-            }
+            let (shift, viewport) = self.selection_geometry(cx);
+            let point = dvec2(
+                action
+                    .abs
+                    .x
+                    .clamp(viewport.pos.x, viewport.pos.x + viewport.size.x.max(0.0)),
+                action
+                    .abs
+                    .y
+                    .clamp(viewport.pos.y, viewport.pos.y + viewport.size.y.max(0.0)),
+            ) - shift;
+            self.extend_selection(cx, point);
+            self.scroll_selection(cx, point, action.scroll);
         }
         if matches!(action.phase, TextHandlePhase::End | TextHandlePhase::Cancel) {
             self.handle_endpoint = None;
@@ -997,13 +1129,19 @@ impl Widget for ChatRow {
         if !self.area.is_valid(cx)
             || matches!(
                 event,
-                Event::AppLostFocus | Event::Pause | Event::Background
+                Event::AppLostFocus | Event::Pause | Event::Background | Event::Shutdown
             )
             || matches!(event, Event::TouchUpdate(update) if update.cancelled)
         {
+            if self.selection_drag.is_active() || self.bar_drag.is_some() {
+                self.clear_selection(cx);
+            }
             self.pressed = None;
+            self.touch_uid = None;
+            self.drag = Drag::None;
             self.touch_scroll.reset();
         }
+        self.selection_frame(cx, event);
         if let Some(delta) = self.touch_scroll.frame(cx, event) {
             self.pan(cx, delta);
         }
@@ -1073,7 +1211,19 @@ impl Widget for ChatRow {
         }
         // Final-position rows retain their full area for selection geometry.
         // Only the visible stream may start a gesture, not fixed chrome above it.
-        let viewport = self.canvas.viewport;
+        let viewport = match event {
+            Event::MouseDown(_)
+            | Event::MouseMove(_)
+            | Event::MouseUp(_)
+            | Event::MouseLeave(_)
+            | Event::TouchUpdate(_)
+            | Event::LongPress(_)
+            | Event::Scroll(_) => self.canvas.viewport.map(|viewport| {
+                cx.text_selection_viewport(self.area, self.canvas.origin, viewport)
+                    .1
+            }),
+            _ => self.canvas.viewport,
+        };
         match event.hits_with_test(cx, self.area, |abs, rect, margin| {
             viewport.is_some_and(|viewport| viewport.contains(abs))
                 && Margin::rect_contains_with_margin(abs, rect, margin)
@@ -1084,6 +1234,10 @@ impl Widget for ChatRow {
             }
             Hit::FingerHoverOut(_) => self.set_hover(cx, None),
             Hit::FingerDown(e) => {
+                if self.touch_uid.is_some() || self.selection_drag.is_active() {
+                    return;
+                }
+                self.touch_uid = e.device.touch_uid();
                 self.touch_scroll.reset();
                 let rel = self.rel(cx, e.abs);
                 self.drag = Drag::None;
@@ -1117,12 +1271,8 @@ impl Widget for ChatRow {
                             return;
                         }
                     }
-                    self.pressed = Some((
-                        target.clone(),
-                        rect.translate(self.area.rect(cx).pos),
-                        e.device.touch_uid(),
-                    ));
-                    if !target.is_link() || !e.device.is_touch() {
+                    self.pressed = Some((target.clone(), rect.translate(e.abs - rel)));
+                    if !target.is_link() {
                         return;
                     }
                 }
@@ -1137,61 +1287,56 @@ impl Widget for ChatRow {
                     }
                     return;
                 }
-                cx.claim_text_selection(self.area);
-                self.touch_selection = false;
-                if let Some(offset) = self.canvas.offset_at(rel) {
-                    let selection = if e.tap_count >= 3 {
-                        Some((0, self.canvas.source_len()))
-                    } else if e.tap_count == 2 {
-                        Some(self.canvas.word_at(offset))
-                    } else {
-                        Some((offset, offset))
-                    };
-                    self.drag = Drag::Select;
-                    self.set_selection(cx, selection);
-                } else {
-                    self.set_selection(cx, None);
-                }
+                self.begin_selection(
+                    cx,
+                    e.abs,
+                    false,
+                    TextSelectionUnit::from_taps(e.tap_count),
+                    e.modifiers.shift,
+                );
             }
             Hit::FingerLongPress(e) => {
-                self.touch_scroll.reset();
-                let rel = self.rel(cx, e.abs);
-                // Makepad captures one touch per area. iOS's gesture recognizer
-                // doesn't report its touch ID; validate the captured link instead.
-                if let Some((target, _, Some(_))) = self.pressed.take()
-                    && target.is_link()
+                let Some(uid) = self.touch_uid else { return };
+                if e.device.touch_uid() != Some(uid)
+                    || self.selection_drag.is_active()
+                    || !matches!(self.drag, Drag::None | Drag::Pending)
+                    || !viewport.is_some_and(|r| r.contains(e.abs))
                 {
-                    if viewport.is_some_and(|r| r.contains(e.abs))
-                        && self.canvas.hit_at(rel) == Some(&target)
+                    return;
+                }
+                self.touch_scroll.reset();
+                if let Some((target, _)) = self.pressed.take() {
+                    if target.is_link() && self.canvas.hit_at(self.rel(cx, e.abs)) == Some(&target)
                     {
                         self.clear_selection(cx);
                         self.context_menu(cx, e.abs, Some(target));
                     }
                     return;
                 }
-                // Touch selection: the word under the finger, extended by moving.
-                if let Some(offset) = self.canvas.offset_at(rel) {
-                    self.touch_selection = true;
-                    self.drag = Drag::Select;
-                    let word = self.canvas.word_at(offset);
-                    self.set_selection(cx, Some(word));
+                self.begin_selection(cx, e.abs, true, TextSelectionUnit::Word, false);
+            }
+            Hit::FingerMove(e) if e.device.touch_uid() != self.touch_uid => {}
+            Hit::FingerMove(e) if self.selection_drag.is_active() => {
+                if let (Some(uid), Event::TouchUpdate(update)) = (self.touch_uid, event)
+                    && let Some(touch) = update.touches.iter().find(|touch| touch.uid == uid)
+                {
+                    // Consume even sub-slop moves: the held word owns the touch.
+                    touch.handled.set(self.area);
+                }
+                if self.pressed.is_some() {
+                    if e.move_distance() < TAP_COUNT_DISTANCE {
+                        return;
+                    }
+                    self.pressed = None;
+                    self.touch_selection = false;
+                }
+                let (shift, viewport) = self.selection_geometry(cx);
+                if let Some(point) = self.selection_drag.pointer(cx, e.abs, viewport) {
+                    self.show_actions = false;
+                    self.extend_selection(cx, point - shift);
                 }
             }
             Hit::FingerMove(e) => match self.drag {
-                Drag::Select => {
-                    if let (DigitDevice::Touch { uid }, Event::TouchUpdate(update)) =
-                        (e.device, event)
-                        && let Some(touch) = update.touches.iter().find(|touch| touch.uid == uid)
-                    {
-                        touch.handled.set(self.area);
-                    }
-                    let rel = self.rel(cx, e.abs);
-                    if let (Some(offset), Some((anchor, _))) =
-                        (self.canvas.offset_at(rel), self.canvas.selection)
-                    {
-                        self.set_selection(cx, Some((anchor, offset)));
-                    }
-                }
                 Drag::Pending => {
                     let (start, time) = self.drag_start;
                     let moved = e.abs - start;
@@ -1242,30 +1387,26 @@ impl Widget for ChatRow {
                     }
                 }
                 Drag::None => {
-                    if self.pressed.as_ref().is_some_and(|(t, _, _)| t.is_link())
+                    if self.pressed.as_ref().is_some_and(|(t, _)| t.is_link())
                         && e.move_distance() >= TAP_COUNT_DISTANCE
                     {
-                        // Starting a text drag on a URL must not open it on release.
                         self.pressed = None;
-                        if e.device.is_mouse()
-                            && let Some(start) = self.canvas.offset_at(self.rel(cx, e.abs_start))
-                            && let Some(end) = self.canvas.offset_at(self.rel(cx, e.abs))
-                        {
-                            self.touch_selection = false;
-                            self.drag = Drag::Select;
-                            self.set_selection(cx, Some((start, end)));
-                        }
                     }
                 }
             },
-            Hit::FingerUp(e) => {
+            Hit::FingerUp(e) if e.device.touch_uid() == self.touch_uid => {
+                let selected_touch = self.selection_drag.is_touch();
+                self.selection_drag.finish(cx);
+                self.selection_rehit = None;
+                self.touch_uid = None;
                 self.touch_scroll.release(e.time);
                 self.touch_scroll.schedule(cx);
-                if let Some((target, rect, uid)) = self.pressed.take() {
+                if let Some((target, rect)) = self.pressed.take() {
                     let rel = self.rel(cx, e.abs);
                     if e.is_over
                         && e.device.is_primary_hit()
-                        && e.device.touch_uid() == uid
+                        && (!target.is_link()
+                            || (e.abs - e.abs_start).length() < TAP_COUNT_DISTANCE)
                         && !e.has_long_press_occurred
                         && (!e.device.is_touch() || e.was_tap())
                         && self.canvas.hit_at(rel) == Some(&target)
@@ -1285,12 +1426,13 @@ impl Widget for ChatRow {
                         }
                     }
                     self.area.redraw(cx);
-                } else if self.drag == Drag::Select && e.device.is_touch() {
+                } else if selected_touch {
                     self.show_actions = self.canvas.selected_range().is_some();
                     self.area.redraw(cx);
                 } else if e.device.is_touch() && e.was_tap() {
                     // Long press and handle drags belong to native selection.
                     // A separate tap on the highlight opens the message actions.
+                    let point = self.canvas.origin + self.rel(cx, e.abs);
                     if e.is_over
                         && self.touch_selection
                         && self.model.as_ref().is_some_and(|m| {
@@ -1301,7 +1443,7 @@ impl Widget for ChatRow {
                             .canvas
                             .selection_rects()
                             .iter()
-                            .any(|r| r.contains(e.abs))
+                            .any(|r| r.contains(point))
                     {
                         self.context_menu(cx, e.abs, None);
                     }
@@ -1322,7 +1464,7 @@ impl Widget for ChatRow {
                 }
             }
             Hit::KeyDown(ke)
-                if ke.key_code == KeyCode::KeyA && (ke.modifiers.control || ke.modifiers.logo) =>
+                if ke.key_code == KeyCode::KeyA && TextInteraction::shortcut(ke.modifiers) =>
             {
                 self.set_selection(cx, Some((0, self.canvas.source_len())));
             }
@@ -1346,6 +1488,7 @@ impl Widget for ChatRow {
         let repaint = dirty
             || self.cache.paint_dirty
             || self.cache.viewport != self.canvas.viewport
+            || self.selection_drag.is_active()
             || self.touch_selection
             || self.answer_field.is_some()
             || self.form.is_some()
@@ -1412,9 +1555,20 @@ impl Widget for ChatRow {
             (h, field, animating)
         };
         if !model.state.borrow().presentation_restoring
-            && self.selection_source != self.canvas.selection_source_hash()
+            && (self.selection_source != self.canvas.selection_source_hash()
+                || (self.selection_drag.is_active() && self.canvas.runs.is_empty()))
         {
             self.clear_selection(cx);
+        }
+        if let Some(rehit) = self.selection_rehit.take() {
+            if rehit.timeline_y == Some(origin.y) {
+                self.selection_drag.stop_scroll();
+            }
+            if let Some(range) = self.range_at(rehit.point - origin)
+                && self.canvas.selection != Some(range)
+            {
+                self.record_selection(Some(range));
+            }
         }
         // Selection from this frame's runs. Appended after the text, it still
         // joins this row's box batch, which `begin_layer` opened before any
@@ -1481,22 +1635,13 @@ impl Widget for ChatRow {
                 .canvas
                 .caret_rect(cursor, cursor < anchor)
                 .unwrap_or_default();
-            let active = if self.handle_endpoint == Some(TextHandleEndpoint::Anchor) {
-                anchor
-            } else {
-                cursor
-            };
-            let viewport = self
-                .canvas
-                .runs
-                .iter()
-                .find(|run| active >= run.offset && active <= run.offset + run.len)
-                .and_then(|run| run.clip)
-                .map(|clip| clip.translate(origin))
-                .unwrap_or(Rect {
+            let viewport = self.canvas.selection_viewport(
+                self.canvas.viewport.unwrap_or(Rect {
                     pos: origin,
                     size: dvec2(width, height),
-                });
+                }),
+                self.handle_endpoint,
+            );
             self.selection_handles
                 .draw(cx, self.area, viewport, a, b, anchor == cursor, false);
         }
@@ -1583,6 +1728,17 @@ impl ChatRowRef {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn selection_scroll_stops_when_the_row_edge_is_visible() {
+        let row = rect_xywh(0.0, 10.0, 400.0, 120.0);
+        let visible = rect_xywh(0.0, 17.0, 400.0, 100.0);
+        assert_eq!(row_scroll_delta(row, visible, -20.0), -7.0);
+        assert_eq!(row_scroll_delta(row, visible, 20.0), 13.0);
+        assert_eq!(row_scroll_delta(row, visible, 4.0), 4.0);
+        assert_eq!(row_scroll_delta(row, row, -20.0), 0.0);
+        assert_eq!(row_scroll_delta(row, row, 20.0), 0.0);
+    }
 
     fn settled() -> RowCache {
         RowCache {

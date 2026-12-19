@@ -11,13 +11,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
-use makepad_widgets::text_input::{TextInputKeyCommand, TextInputMotion};
+use makepad_widgets::text_input::{
+    EditKind, TextEditShortcut, TextInputKeyCommand, TextInputMotion, normalize_input_lines,
+};
 use makepad_widgets::*;
 
 use crate::common::paint::Font;
 use crate::theme::{Palette, with_alpha};
 
-use super::buffer::{EditKind, Selection, TextBuffer};
+use super::buffer::{Selection, TextBuffer};
 use super::geometry::char_cols;
 use crate::features::files::highlight::{self, Highlighted};
 use crate::features::files::kit::{Kit, RichFont, RichSpan, rect, spec};
@@ -38,15 +40,6 @@ pub struct EditorLook {
 pub struct EditorResult {
     pub text_changed: bool,
     pub selection_changed: bool,
-    /// A secondary click or long press at this window position (context menu).
-    pub context_menu: Option<DVec2>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DragUnit {
-    Char,
-    Word,
-    Line,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +80,7 @@ pub struct SourceEditor {
     ime_id: u64,
     ime_caret_area: Area,
     preferred_x: Option<f64>,
-    drag: Option<(DragUnit, usize, usize)>,
+    drag: TextSelectionController<usize>,
     touch_caret: Option<(DigitId, u64)>,
     thumb_drag: Option<(f64, f64)>,
     touch_scroll: makepad_widgets::scroll_bars::TouchScroll,
@@ -178,7 +171,7 @@ impl SourceEditor {
             ime_id: LiveId::unique().0,
             ime_caret_area: Area::Empty,
             preferred_x: None,
-            drag: None,
+            drag: TextSelectionController::default(),
             touch_caret: None,
             thumb_drag: None,
             touch_scroll: crate::common::widgets::touch_scroll(),
@@ -208,7 +201,7 @@ impl SourceEditor {
             self.ime_last = None;
             self.buffer
                 .set_selection(Selection::caret(self.buffer.selection.head));
-            self.drag = None;
+            // Finish with the next Cx so a pending magnifier is dismissed too.
             self.touch_caret = None;
             self.show_actions = false;
             self.selection_invalidated = true;
@@ -219,6 +212,9 @@ impl SourceEditor {
     pub fn set_focused(&mut self, cx: &mut Cx, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.buffer.end_composition();
+            self.ime_last = None;
+            self.drag.finish(cx);
             self.blink.disarm(cx);
         }
     }
@@ -231,7 +227,6 @@ impl SourceEditor {
         self.owns_selection = false;
         self.buffer
             .set_selection(Selection::caret(self.buffer.selection.head));
-        self.drag = None;
         self.touch_caret = None;
         self.thumb_drag = None;
         self.touch_scroll.reset();
@@ -240,13 +235,7 @@ impl SourceEditor {
     }
 
     fn text_action_capabilities(&self) -> TextActionCapabilities {
-        let selected = !self.buffer.selection.is_empty();
-        TextActionCapabilities {
-            copy: selected,
-            cut: selected && !self.read_only,
-            paste: !self.read_only,
-            select_all: !self.buffer.is_empty(),
-        }
+        self.buffer.text_actions(!self.read_only)
     }
 
     pub fn location(&self) -> (usize, usize) {
@@ -553,6 +542,7 @@ impl SourceEditor {
         look: &EditorLook,
         ime_area: Area,
     ) {
+        self.ime_area = ime_area;
         if self.selection_invalidated {
             self.cancel_selection_handles(cx);
             if self.owns_selection {
@@ -561,12 +551,12 @@ impl SourceEditor {
             self.owns_selection = false;
             self.selection_invalidated = false;
         }
-        self.ime_area = ime_area;
         self.owner_draw_pos = ime_area.rect(cx).pos;
-        if (self.handles_revision != self.buffer.revision || !self.focused)
-            && let Some(handles) = self.handles.as_mut()
-        {
-            handles.cancel(cx);
+        if self.handles_revision != self.buffer.revision || !self.focused {
+            self.drag.finish(cx);
+            if let Some(handles) = self.handles.as_mut() {
+                handles.cancel(cx);
+            }
         }
         self.handles_revision = self.buffer.revision;
         let p = look.palette;
@@ -579,6 +569,9 @@ impl SourceEditor {
             area.size.x - gutter - left - right,
             area.size.y,
         );
+        if self.content_rect != content || self.viewport != area {
+            self.touch_caret = None;
+        }
         self.content_rect = content;
         self.viewport = area;
         self.ensure_geometry(look, content.size.x);
@@ -660,11 +653,24 @@ impl SourceEditor {
                 .is_some_and(|before| keep.contains(&(before + row)) || before + row == head_row)
         });
         let sel = self.buffer.selection;
+        if self.focused && !self.owns_selection && !sel.is_empty() && cx.has_key_focus(ime_area) {
+            cx.claim_text_selection(ime_area);
+            self.owns_selection = true;
+        }
         let selection_color = with_alpha(p.accent, 0.35);
         let mut caret_rect = None;
         let mut action_anchor = None;
         let active_line = self.buffer.line_of(sel.head);
         let mut numbers: Vec<(usize, f64)> = Vec::new();
+        // Scrolled text and selection must not paint into the gutter, even
+        // when its background is batched below a later glyph atlas page.
+        let body = rect(
+            area.pos.x + gutter,
+            area.pos.y,
+            area.size.x - gutter,
+            area.size.y,
+        );
+        cx.begin_turtle(Walk::abs_rect(body), Layout::default());
         for row in first..last {
             let (line, within_row) = self.row_to_line(row);
             let y = content.pos.y + top + row as f64 * line_height - self.scroll.y;
@@ -710,20 +716,16 @@ impl SourceEditor {
                 }
             }
         }
-        if let Some(caret) = caret_rect {
+        if let Some(offset) = self.drag.drop_at() {
+            let point = self.caret_point(cx, kit, look, offset);
+            let pos = content.pos + point + dvec2(0.0, top) - self.scroll;
+            kit.fill(cx, rect(pos.x, pos.y, 2.0, line_height), p.accent, 0.0);
+        }
+        if let Some(caret) = caret_rect.filter(|_| !self.drag.is_moving_text()) {
             self.blink.draw(cx, &mut kit.painter, caret, p.foreground);
             // Keep KeyboardView avoidance local to the caret, not the entire pane.
             cx.add_aligned_rect_area(&mut self.ime_caret_area, caret);
-            cx.update_text_input(
-                self.ime_area,
-                self.ime_id,
-                self.buffer.text(),
-                self.buffer.selection.anchor,
-                self.buffer.selection.head,
-                false,
-                false,
-                false,
-            );
+            self.update_text_input(cx);
             cx.show_text_ime_caret(
                 self.ime_caret_area,
                 Rect {
@@ -735,6 +737,7 @@ impl SourceEditor {
             self.blink.disarm(cx);
         }
         if self.focused
+            && TextInteraction::is_mobile()
             && !self
                 .handles
                 .as_ref()
@@ -744,6 +747,16 @@ impl SourceEditor {
             self.show_actions = false;
             let anchor = action_anchor
                 .or(caret_rect)
+                .or_else(|| {
+                    // Read-only lines have no painted caret. A hold on an empty
+                    // line can still offer Select All for the rest of the file.
+                    if !self.read_only || !sel.is_empty() || self.buffer.is_empty() {
+                        return None;
+                    }
+                    let point = self.caret_point(cx, kit, look, sel.head);
+                    let pos = content.pos + point + dvec2(0.0, top) - self.scroll;
+                    Some(rect(pos.x, pos.y, 2.0, line_height))
+                })
                 .map(|r| r.clip((content.pos, content.pos + content.size)));
             if let Some(anchor) = anchor.filter(|r| r.size.x > 0.0 && r.size.y > 0.0) {
                 cx.show_text_actions(self.ime_area, anchor, self.text_action_capabilities());
@@ -752,7 +765,7 @@ impl SourceEditor {
                 cx.claim_text_selection(self.ime_area);
             }
         }
-        // Gutter over horizontally scrolled text.
+        cx.end_turtle();
         kit.fill(
             cx,
             rect(area.pos.x, area.pos.y, gutter, area.size.y),
@@ -866,7 +879,28 @@ impl SourceEditor {
         ))
     }
 
+    fn update_text_input(&self, cx: &mut Cx) {
+        if !self.read_only {
+            cx.update_text_input(
+                self.ime_area,
+                self.ime_id,
+                self.buffer.text(),
+                self.buffer.selection.anchor,
+                self.buffer.selection.head,
+                false,
+                false,
+                false,
+            );
+        }
+    }
+
+    fn selection_viewport(&self, cx: &Cx) -> (DVec2, Rect) {
+        cx.text_selection_viewport(self.ime_area, self.owner_draw_pos, self.content_rect)
+    }
+
     pub fn cancel_selection_handles(&mut self, cx: &mut Cx) {
+        self.drag.finish(cx);
+        self.show_actions = false;
         if let Some(handles) = self.handles.as_mut() {
             handles.cancel(cx);
         }
@@ -887,6 +921,26 @@ impl SourceEditor {
             self.cancel_selection_handles(cx);
             return false;
         }
+        if self.drag.is_active() {
+            let (shift, viewport) = self.selection_viewport(cx);
+            if let Some((point, delta)) = self.drag.frame(cx, event, viewport) {
+                let old_scroll = self.scroll;
+                self.scroll += delta;
+                self.clamp_scroll(look);
+                if self.scroll == old_scroll {
+                    self.drag.stop_scroll();
+                    return false;
+                }
+                let selection = self.buffer.selection;
+                let offset = self.offset_at_point(cx, kit, look, point - shift);
+                self.buffer.extend_pointer(&mut self.drag, offset);
+                if self.buffer.selection != selection {
+                    self.blink.restart(cx);
+                    self.update_text_input(cx);
+                }
+                return true;
+            }
+        }
         let Some(action) = self
             .handles
             .as_mut()
@@ -897,7 +951,7 @@ impl SourceEditor {
         self.touch_scroll.reset();
         self.touch_caret = None;
         self.thumb_drag = None;
-        self.drag = None;
+        self.drag.finish(cx);
         self.preferred_x = None;
         self.ime_last = None;
         self.reveal = None;
@@ -905,23 +959,12 @@ impl SourceEditor {
         if action.phase != TextHandlePhase::Cancel {
             self.scroll += action.scroll;
             self.clamp_scroll(look);
-            let shift = self.ime_area.rect(cx).pos - self.owner_draw_pos;
+            let (shift, _) = self.selection_viewport(cx);
             let offset = self.offset_at_point(cx, kit, look, action.abs - shift);
             self.buffer.move_selection_handle(action.endpoint, offset);
             self.blink.restart(cx);
-            if !self.read_only {
-                cx.update_text_input(
-                    self.ime_area,
-                    self.ime_id,
-                    self.buffer.text(),
-                    self.buffer.selection.anchor,
-                    self.buffer.selection.head,
-                    false,
-                    false,
-                    false,
-                );
-            }
-            self.show_actions = action.phase == TextHandlePhase::End && cfg!(target_os = "android");
+            self.update_text_input(cx);
+            self.show_actions = action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
         }
         true
     }
@@ -950,13 +993,26 @@ impl SourceEditor {
         if matches!(event, Event::KeyFocus(_)) {
             self.touch_caret = None;
         }
-        if matches!(event, Event::TouchUpdate(update) if update.cancelled) {
+        if matches!(event, Event::TouchUpdate(update) if update.cancelled)
+            || matches!(
+                event,
+                Event::Pause | Event::Background | Event::Shutdown | Event::AppLostFocus
+            )
+        {
             self.touch_caret = None;
-            self.drag = None;
             self.thumb_drag = None;
             self.touch_scroll.reset();
             self.show_actions = false;
         }
+    }
+
+    fn claim_pointer(&mut self, cx: &mut Cx) {
+        cx.claim_text_selection(self.ime_area);
+        self.owns_selection = true;
+        self.show_actions = false;
+        self.preferred_x = None;
+        self.ime_last = None;
+        self.reveal = None;
     }
 
     /// Pointer and keyboard input already routed to the editor.
@@ -978,54 +1034,51 @@ impl SourceEditor {
         let mut result = EditorResult::default();
         let before = (self.buffer.revision, self.buffer.selection);
         match hit {
-            Hit::FingerDown(fe) => {
-                if !fe.device.is_touch() {
+            Hit::FingerDown(fe) if fe.device.mouse_button().is_some_and(|b| b.is_secondary()) => {
+                self.cancel_selection_handles(cx);
+                self.touch_scroll.reset();
+                self.touch_caret = None;
+                self.thumb_drag = None;
+                let offset = self.offset_at_point(cx, kit, look, fe.abs);
+                self.claim_pointer(cx);
+                self.buffer.context_click(offset);
+                let (shift, _) = self.selection_viewport(cx);
+                cx.show_text_context_menu(
+                    self.ime_area,
+                    fe.abs + shift,
+                    self.text_action_capabilities(),
+                );
+            }
+            Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
+                if fe.device.is_touch() {
+                    self.drag.finish(cx);
+                } else {
                     self.cancel_selection_handles(cx);
                 }
                 self.touch_scroll.reset();
                 self.touch_caret = None;
-                if fe.device.mouse_button().is_some_and(|b| b.is_secondary()) {
-                    result.context_menu = Some(fe.abs);
-                    return result;
-                }
-                if let Some((thumb, ratio)) = self.thumb(look)
+                if let Some((thumb, _)) = self.thumb(look)
                     && thumb.contains(fe.abs)
                 {
                     self.thumb_drag = Some((fe.abs.y, self.scroll.y));
-                    let _ = ratio;
                     return result;
                 }
                 self.touch_scroll.handle_hit(hit);
                 if fe.device.is_touch() {
                     self.touch_caret = Some((fe.digit_id, self.buffer.revision));
-                    self.drag = None;
                     return result;
                 }
-                cx.claim_text_selection(self.ime_area);
-                self.owns_selection = true;
                 let offset = self.offset_at_point(cx, kit, look, fe.abs);
-                self.preferred_x = None;
-                self.ime_last = None;
-                match fe.tap_count {
-                    2 => {
-                        let (a, b) = self.buffer.word_at(offset);
-                        self.buffer.set_selection(Selection { anchor: a, head: b });
-                        self.drag = Some((DragUnit::Word, a, b));
-                    }
-                    3 => {
-                        let (a, b) = self.buffer.line_range_at(offset);
-                        self.buffer.set_selection(Selection { anchor: a, head: b });
-                        self.drag = Some((DragUnit::Line, a, b));
-                    }
-                    _ => {
-                        self.buffer.move_head(offset, fe.modifiers.shift);
-                        self.drag = Some((
-                            DragUnit::Char,
-                            self.buffer.selection.anchor,
-                            self.buffer.selection.anchor,
-                        ));
-                    }
-                }
+                let (shift, _) = self.selection_viewport(cx);
+                self.claim_pointer(cx);
+                self.handles_revision = self.buffer.revision;
+                self.buffer.begin_mouse_pointer(
+                    &mut self.drag,
+                    fe,
+                    shift,
+                    offset,
+                    !self.read_only && self.content_rect.contains(fe.abs),
+                );
             }
             Hit::FingerMove(fe) => {
                 if fe.device.is_touch() && (!fe.is_over || !self.viewport.contains(fe.abs)) {
@@ -1043,89 +1096,63 @@ impl SourceEditor {
                     self.scroll_by(look, dvec2(0.0, dy));
                     return result;
                 }
-                if let Some((unit, a, b)) = self.drag {
-                    // Dragging beyond the viewport scrolls it.
-                    let line_height = self.line_height(look);
-                    if fe.abs.y < self.content_rect.pos.y {
-                        self.scroll_by(look, dvec2(0.0, -line_height));
-                    } else if fe.abs.y > self.content_rect.pos.y + self.content_rect.size.y {
-                        self.scroll_by(look, dvec2(0.0, line_height));
+                if self.drag.is_active() {
+                    let (shift, viewport) = self.selection_viewport(cx);
+                    if let Some(point) = self.drag.pointer(cx, fe.abs + shift, viewport) {
+                        self.show_actions = false;
+                        let offset = self.offset_at_point(cx, kit, look, point - shift);
+                        self.buffer.extend_pointer(&mut self.drag, offset);
                     }
-                    let offset = self.offset_at_point(cx, kit, look, fe.abs);
-                    let selection = match unit {
-                        DragUnit::Char => Selection {
-                            anchor: a,
-                            head: offset,
-                        },
-                        DragUnit::Word | DragUnit::Line => {
-                            let (wa, wb) = if unit == DragUnit::Word {
-                                self.buffer.word_at(offset)
-                            } else {
-                                self.buffer.line_range_at(offset)
-                            };
-                            if offset < a {
-                                Selection {
-                                    anchor: b,
-                                    head: wa,
-                                }
-                            } else {
-                                Selection {
-                                    anchor: a,
-                                    head: wb.max(b),
-                                }
-                            }
-                        }
-                    };
-                    self.buffer.set_selection(selection);
                 }
             }
             Hit::FingerUp(fe) => {
                 self.touch_scroll.release(fe.time);
-                if self.wants_touch_focus(hit) {
-                    self.touch_handles = true;
+                if self.drag.is_moving_text()
+                    && self.focused
+                    && self.ime_area.is_valid(cx)
+                    && self.viewport.contains(fe.abs)
+                    && !self.read_only
+                    && self.buffer.release_move(cx, &mut self.drag, fe, self.handles_revision)
+                {
+                    self.reveal = Some(Reveal::Caret);
+                } else if self.wants_touch_focus(hit) {
+                    self.touch_handles = TextInteraction::is_mobile();
                     let offset = self.offset_at_point(cx, kit, look, fe.abs);
                     cx.clear_text_selection(self.ime_area);
-                    cx.claim_text_selection(self.ime_area);
-                    self.owns_selection = true;
-                    self.show_actions = false;
-                    self.preferred_x = None;
-                    self.ime_last = None;
-                    let selection = match fe.tap_count {
-                        2 => {
-                            let (anchor, head) = self.buffer.word_at(offset);
-                            Selection { anchor, head }
-                        }
-                        3 => {
-                            let (anchor, head) = self.buffer.line_range_at(offset);
-                            Selection { anchor, head }
-                        }
-                        _ => Selection::caret(offset),
-                    };
-                    self.buffer.set_selection(selection);
-                    if cfg!(target_os = "android") && !selection.is_empty() {
+                    self.claim_pointer(cx);
+                    self.buffer.place_pointer(
+                        offset,
+                        TextSelectionUnit::from_taps(fe.tap_count),
+                        false,
+                    );
+                    if TextInteraction::is_mobile() && !self.buffer.selection.is_empty() {
                         self.show_actions = true;
                     }
                 }
                 self.touch_caret = None;
-                if cfg!(target_os = "android") && fe.device.is_touch() && self.drag.is_some() {
+                if TextInteraction::is_mobile() && self.drag.is_touch() {
                     self.show_actions = true;
                 }
-                self.drag = None;
+                self.drag.finish(cx);
                 self.thumb_drag = None;
             }
             Hit::FingerLongPress(fe) if self.wants_touch_focus(hit) => {
-                self.touch_handles = true;
+                self.touch_handles = TextInteraction::is_mobile();
                 self.touch_scroll.reset();
                 self.touch_caret = None;
-                cx.claim_text_selection(self.ime_area);
-                self.owns_selection = true;
                 let offset = self.offset_at_point(cx, kit, look, fe.abs);
-                let (a, b) = self.buffer.word_at(offset);
-                self.buffer.set_selection(Selection { anchor: a, head: b });
-                self.drag = Some((DragUnit::Word, a, b));
-                self.show_actions = cfg!(target_os = "android");
-                if !cfg!(target_os = "android") {
-                    result.context_menu = Some(fe.abs);
+                let unit = TextSelectionUnit::Word;
+                self.claim_pointer(cx);
+                let initial = self.buffer.place_pointer(offset, unit, false);
+                let (shift, _) = self.selection_viewport(cx);
+                self.drag.begin(fe.abs + shift, true, unit, initial);
+                self.show_actions = TextInteraction::is_mobile();
+                if !self.show_actions {
+                    cx.show_text_context_menu(
+                        self.ime_area,
+                        fe.abs + shift,
+                        self.text_action_capabilities(),
+                    );
                 }
             }
             Hit::FingerScroll(fe) => {
@@ -1133,21 +1160,21 @@ impl SourceEditor {
                 // Shift+wheel already arrives as `delta.x` from the platform layer.
                 self.scroll_by(look, fe.scroll);
             }
-            Hit::KeyDown(ke) => {
-                if ke.key_code != KeyCode::KeyA || !ke.modifiers.is_primary() {
-                    self.cancel_selection_handles(cx);
-                }
-                self.handle_key(cx, kit, look, ke);
-            }
+            Hit::KeyDown(ke) => self.handle_key(cx, kit, look, ke),
             Hit::TextIme(edit) if !self.read_only => {
                 self.buffer.apply_ime(edit, false);
+                if self.drag.is_moving_text()
+                    && (self.buffer.is_composing() || self.buffer.selection != before.1)
+                {
+                    self.drag.finish(cx);
+                }
                 self.ime_last = None;
                 self.preferred_x = None;
                 self.reveal = Some(Reveal::Caret);
             }
             Hit::TextInput(te) => {
                 if !self.read_only && !te.input.is_empty() {
-                    let text = te.input.replace("\r\n", "\n").replace('\r', "\n");
+                    let text = normalize_input_lines(&te.input, false);
                     let replaced = if te.replace_last { self.ime_last } else { None };
                     let start = match replaced {
                         Some((a, b)) => {
@@ -1156,7 +1183,7 @@ impl SourceEditor {
                         }
                         None => {
                             let start = self.buffer.selection.start();
-                            let kind = if te.was_paste || text.chars().count() > 1 {
+                            let kind = if te.was_paste || text.chars().nth(1).is_some() {
                                 EditKind::Other
                             } else {
                                 EditKind::Insert
@@ -1170,14 +1197,15 @@ impl SourceEditor {
                     self.reveal = Some(Reveal::Caret);
                 }
             }
-            Hit::TextCopy(ce) => {
+            Hit::TextCopy(ce) if !self.buffer.selection.is_empty() => {
                 *ce.response.borrow_mut() = Some(self.buffer.selected_text().to_owned());
             }
-            Hit::TextCut(ce) => {
+            Hit::TextCut(ce) if !self.read_only && !self.buffer.selection.is_empty() => {
                 *ce.response.borrow_mut() = Some(self.buffer.selected_text().to_owned());
-                if !self.read_only && !self.buffer.selection.is_empty() {
-                    self.buffer.insert("", EditKind::Other);
-                }
+                self.buffer.insert("", EditKind::Other);
+                self.ime_last = None;
+                self.preferred_x = None;
+                self.reveal = Some(Reveal::Caret);
             }
             Hit::KeyFocusLost(_) => {
                 self.set_focused(cx, false);
@@ -1186,6 +1214,9 @@ impl SourceEditor {
             _ => {}
         }
         result.text_changed = self.buffer.revision != before.0;
+        if result.text_changed {
+            self.drag.finish(cx);
+        }
         result.selection_changed = self.buffer.selection != before.1;
         if result.selection_changed && !self.buffer.selection.is_empty() {
             cx.claim_text_selection(self.ime_area);
@@ -1194,17 +1225,8 @@ impl SourceEditor {
         if self.focused && (result.text_changed || result.selection_changed) {
             self.blink.restart(cx);
         }
-        if self.focused && !self.read_only {
-            cx.update_text_input(
-                self.ime_area,
-                self.ime_id,
-                self.buffer.text(),
-                self.buffer.selection.anchor,
-                self.buffer.selection.head,
-                false,
-                false,
-                false,
-            );
+        if self.focused {
+            self.update_text_input(cx);
         }
         result
     }
@@ -1242,15 +1264,32 @@ impl SourceEditor {
 
     fn handle_key(&mut self, cx: &mut Cx, kit: &mut Kit, look: &EditorLook, ke: &KeyEvent) {
         let m = ke.modifiers;
-        let primary = m.is_primary();
+        // The copy modifier can change while the mouse is held.
+        if matches!(
+            ke.key_code,
+            KeyCode::Control | KeyCode::Logo | KeyCode::Shift | KeyCode::Alt
+        ) || self.buffer.is_composing()
+        {
+            return;
+        }
         let extend = m.shift;
         let editable = !self.read_only;
+        let plain = !m.alt && !m.control && !m.logo;
         let mut keep_preferred = false;
-        let command = TextInputKeyCommand::resolve(ke.key_code, m, cfg!(target_vendor = "apple"));
-        if let Some(command) = command {
-            if self.buffer.is_composing() {
+        self.cancel_selection_handles(cx);
+        if let Some(shortcut) = TextEditShortcut::resolve(ke.key_code, m) {
+            self.touch_caret = None;
+            self.buffer.handle_shortcut(shortcut, editable);
+            if matches!(shortcut, TextEditShortcut::SelectAll) {
+                self.touch_handles = TextInteraction::is_mobile();
+                self.show_actions = self.touch_handles && !self.buffer.selection.is_empty();
+                self.preferred_x = None;
+                self.ime_last = None;
                 return;
             }
+        } else if let Some(command) =
+            TextInputKeyCommand::resolve(ke.key_code, m, cfg!(target_vendor = "apple"))
+        {
             match command {
                 TextInputKeyCommand::Move(TextInputMotion::Up | TextInputMotion::Down) => {
                     self.row_move(
@@ -1270,7 +1309,7 @@ impl SourceEditor {
             }
         } else {
             match ke.key_code {
-                KeyCode::PageUp | KeyCode::PageDown if !m.alt && !m.control && !m.logo => {
+                KeyCode::PageUp | KeyCode::PageDown if plain => {
                     let rows = (self.content_rect.size.y / self.line_height(look))
                         .floor()
                         .max(1.0) as isize;
@@ -1283,28 +1322,10 @@ impl SourceEditor {
                     self.row_move(cx, kit, look, rows, extend);
                     keep_preferred = true;
                 }
-                KeyCode::KeyA if primary => {
-                    let len = self.buffer.len();
-                    self.buffer.set_selection(Selection {
-                        anchor: 0,
-                        head: len,
-                    });
-                    return;
-                }
-                KeyCode::KeyZ if primary && editable => {
-                    if m.shift {
-                        self.buffer.redo();
-                    } else {
-                        self.buffer.undo();
-                    }
-                }
-                KeyCode::KeyY if primary && editable && !cfg!(target_vendor = "apple") => {
-                    self.buffer.redo();
-                }
-                KeyCode::ReturnKey | KeyCode::NumpadEnter if editable && !primary => {
+                KeyCode::ReturnKey | KeyCode::NumpadEnter if editable && plain => {
                     self.buffer.insert("\n", EditKind::Other);
                 }
-                KeyCode::Tab if editable && !primary && !m.shift => {
+                KeyCode::Tab if editable && plain && !m.shift => {
                     self.buffer.insert("\t", EditKind::Insert);
                 }
                 _ => return,
@@ -1317,36 +1338,6 @@ impl SourceEditor {
         self.reveal = Some(Reveal::Caret);
     }
 
-    /// Inserts pasted text from the context menu.
-    pub fn paste(&mut self, text: &str) -> bool {
-        if self.read_only || text.is_empty() {
-            return false;
-        }
-        self.buffer
-            .insert(&text.replace("\r\n", "\n"), EditKind::Other);
-        self.reveal = Some(Reveal::Caret);
-        true
-    }
-
-    /// Cuts the selection; returns the removed text.
-    pub fn cut(&mut self) -> Option<String> {
-        if self.read_only || self.buffer.selection.is_empty() {
-            return None;
-        }
-        let text = self.buffer.selected_text().to_owned();
-        self.buffer.insert("", EditKind::Other);
-        Some(text)
-    }
-
-    pub fn select_all(&mut self) {
-        self.touch_caret = None;
-        let len = self.buffer.len();
-        self.buffer.set_selection(Selection {
-            anchor: 0,
-            head: len,
-        });
-    }
-
     pub fn forget(&self) {
         highlight::forget(&self.highlight_key);
     }
@@ -1356,20 +1347,33 @@ impl SourceEditor {
 mod tests {
     use super::super::geometry::{line_cols, wrap_line};
     use super::*;
+    use makepad_widgets::makepad_draw::event::TextImeEvent;
 
-    #[test]
-    fn source_touch_does_not_focus_or_move_selection_before_release() {
-        use super::super::field::touch_tests::{cancel, down, moved_out, up};
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut kit = Kit::new(&mut cx);
-        let look = EditorLook {
+    fn source_look() -> EditorLook {
+        EditorLook {
             font_size: 14.0,
             compact: true,
             wrap: false,
             highlighting: false,
             syntax: [Vec4::default(); 20],
             palette: crate::theme::current_palette(),
-        };
+        }
+    }
+
+    fn paste(text: &str) -> Hit {
+        Hit::TextInput(TextInputEvent {
+            input: text.into(),
+            replace_last: false,
+            was_paste: true,
+        })
+    }
+
+    #[test]
+    fn source_touch_does_not_focus_or_move_selection_before_release() {
+        use super::super::field::touch_tests::{cancel, down, moved_out, up};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let look = source_look();
         for transition in 0..8 {
             let mut editor =
                 SourceEditor::new("한글 text".into(), "test.txt", "touch".into(), false);
@@ -1405,6 +1409,53 @@ mod tests {
     }
 
     #[test]
+    fn source_paste_normalizes_bare_cr_and_crlf_as_one_undoable_edit() {
+        let mut editor = SourceEditor::new("old".into(), "test.txt", "paste".into(), false);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let look = source_look();
+        editor.handle_hit(
+            &mut cx,
+            &mut kit,
+            &look,
+            &Hit::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyA,
+                modifiers: KeyModifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let result = editor.handle_hit(&mut cx, &mut kit, &look, &paste("가\r나\r\n다\n"));
+        assert!(result.text_changed);
+        assert_eq!(editor.text(), "가\n나\n다\n");
+        assert_eq!(editor.line_count(), 4);
+        assert!(editor.buffer.undo());
+        assert_eq!(editor.buffer.selected_text(), "old");
+    }
+
+    #[test]
+    fn losing_focus_releases_source_composition_for_keyboard_navigation() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut editor = SourceEditor::new(String::new(), "test.txt", "ime".into(), false);
+        editor.set_focused(&mut cx, true);
+        editor.buffer.apply_ime(
+            &TextImeEvent::new(1, 1, "한".into(), (1, 1), Some((0, 1))),
+            false,
+        );
+        assert!(editor.buffer.is_composing());
+        editor.set_focused(&mut cx, false);
+        editor.set_focused(&mut cx, true);
+        editor.buffer.handle_edit_key(
+            TextInputKeyCommand::Move(TextInputMotion::Left),
+            true,
+            true,
+        );
+        assert_eq!(editor.buffer.selected_text(), "한");
+    }
+
+    #[test]
     fn native_text_actions_respect_read_only_and_empty_selection() {
         let mut editor =
             SourceEditor::new("한글 text".into(), "test.txt", "text-actions".into(), true);
@@ -1412,14 +1463,27 @@ mod tests {
         let actions = editor.text_action_capabilities();
         assert!(actions.copy && actions.select_all);
         assert!(!actions.cut && !actions.paste);
-        assert!(editor.cut().is_none());
-        assert!(!editor.paste("replacement"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let look = source_look();
+        let clip = TextClipboardEvent {
+            response: Rc::default(),
+        };
+        let cut = Hit::TextCut(clip.clone());
+        for hit in [&cut, &paste("replacement")] {
+            let result = editor.handle_hit(&mut cx, &mut kit, &look, hit);
+            assert!(!result.text_changed);
+        }
+        assert!(clip.response.borrow().is_none());
+        editor.handle_hit(&mut cx, &mut kit, &look, &Hit::TextCopy(clip.clone()));
+        assert_eq!(clip.response.take().as_deref(), Some("한글"));
         assert_eq!(editor.buffer.selected_text(), "한글");
 
         editor.read_only = false;
         let actions = editor.text_action_capabilities();
         assert!(actions.copy && actions.cut && actions.paste);
-        assert_eq!(editor.cut().as_deref(), Some("한글"));
+        assert!(editor.handle_hit(&mut cx, &mut kit, &look, &cut).text_changed);
+        assert_eq!(clip.response.take().as_deref(), Some("한글"));
         assert_eq!(editor.text(), " text");
         let actions = editor.text_action_capabilities();
         assert!(!actions.copy && !actions.cut);
@@ -1433,6 +1497,12 @@ mod tests {
         let mut editor =
             SourceEditor::new("한글 text".into(), "test.txt", "replacement".into(), false);
         editor.select(0, "한글".len());
+        editor.drag.begin(
+            DVec2::default(),
+            true,
+            TextSelectionUnit::Word,
+            (0, "한글".len()),
+        );
         editor.show_actions = true;
         editor.sync_text("한글 text");
         assert_eq!(editor.buffer.selected_text(), "한글");
@@ -1441,9 +1511,153 @@ mod tests {
         editor.sync_text("새 문서");
         assert!(editor.buffer.selection.is_empty());
         assert!(editor.text().is_char_boundary(editor.buffer.selection.head));
-        assert!(editor.selection_invalidated);
         assert!(!editor.show_actions);
-        assert!(editor.drag.is_none());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        editor.handle_selection_handles(&mut cx, &mut kit, &source_look(), &Event::Signal);
+        assert!(!editor.drag.is_active());
+    }
+
+    #[test]
+    fn source_mouse_drop_preserves_unicode_selection_and_is_one_undoable_edit() {
+        use super::super::field::touch_tests::{down, moved_out, up};
+        if TextInteraction::is_mobile() {
+            return;
+        }
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let look = source_look();
+        let list = DrawList::new(&mut cx);
+        let frame = rect(0.0, 0.0, 200.0, 180.0);
+        cx.draw_lists[list.id()].rect_areas.push(CxRectArea {
+            rect: frame,
+            draw_clip: (frame.pos, frame.pos + frame.size),
+        });
+        let area = Area::Rect(RectArea {
+            draw_list_id: list.id(),
+            rect_id: 0,
+            redraw_id: cx.draw_lists[list.id()].redraw_id,
+        });
+        let original = "가\n\nmiddle\n\nend";
+        let selected = "가\n\n";
+        let start = dvec2(5.0, 25.0);
+        let target = dvec2(5.0, 65.0);
+        let mouse = DigitDevice::Mouse {
+            button: MouseButton::PRIMARY,
+        };
+        let Hit::FingerDown(mut press) = down() else {
+            unreachable!()
+        };
+        press.abs = start;
+        press.tap_count = 1;
+        press.device = mouse.clone();
+        let Hit::FingerMove(mut motion) = moved_out() else {
+            unreachable!()
+        };
+        motion.abs_start = start;
+        motion.abs = target;
+        motion.device = mouse.clone();
+        let mut release = up();
+        release.abs_start = start;
+        release.abs = target;
+        release.device = mouse;
+        let editor = || {
+            let mut editor = SourceEditor::new(original.into(), "test.txt", "drop".into(), false);
+            editor.content_rect = frame;
+            editor.viewport = frame;
+            editor.ime_area = area;
+            editor.focused = true;
+            editor.select(selected.len(), 0);
+            editor
+        };
+        let mut click = editor();
+        click.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerDown(press.clone()));
+        assert_eq!(click.buffer.selected_text(), selected);
+        let mut up = release.clone();
+        up.abs = start;
+        click.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerUp(up));
+        assert_eq!(click.buffer.selection, Selection::caret("가\n".len()));
+        assert!(!click.buffer.undo());
+
+        let mut shift = editor();
+        let mut extend = press.clone();
+        extend.modifiers.shift = true;
+        shift.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerDown(extend));
+        shift.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerMove(motion.clone()));
+        assert_eq!(shift.buffer.selected_text(), "middle\n");
+
+        for copy in [false, true] {
+            let mut editor = editor();
+            let before = editor.buffer.selection;
+            editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerDown(press.clone()));
+            editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerMove(motion.clone()));
+            assert_eq!(editor.buffer.selection, before);
+            assert_eq!(editor.drag.drop_at(), Some("가\n\nmiddle\n".len()));
+            if copy {
+                editor.handle_hit(
+                    &mut cx,
+                    &mut kit,
+                    &look,
+                    &Hit::KeyDown(KeyEvent {
+                        key_code: KeyCode::Control,
+                        ..Default::default()
+                    }),
+                );
+            }
+            release.modifiers.control = copy;
+            let result =
+                editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerUp(release.clone()));
+            assert!(result.text_changed);
+            let expected = if copy {
+                "가\n\nmiddle\n가\n\n\nend"
+            } else {
+                "middle\n가\n\n\nend"
+            };
+            assert_eq!(editor.text(), expected);
+            assert_eq!(editor.buffer.selected_text(), selected);
+            let after = editor.buffer.selection;
+            assert!(editor.buffer.undo());
+            assert_eq!(editor.text(), original);
+            assert_eq!(editor.buffer.selection, before);
+            assert!(!editor.buffer.undo());
+            assert!(editor.buffer.redo());
+            assert_eq!(editor.text(), expected);
+            assert_eq!(editor.buffer.selection, after);
+        }
+        for interruption in 0..7 {
+            let mut editor = editor();
+            editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerDown(press.clone()));
+            editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerMove(motion.clone()));
+            match interruption {
+                0 => {
+                    editor.handle_hit(
+                        &mut cx,
+                        &mut kit,
+                        &look,
+                        &Hit::KeyDown(KeyEvent {
+                            key_code: KeyCode::Escape,
+                            ..Default::default()
+                        }),
+                    );
+                }
+                1 => editor.set_focused(&mut cx, false),
+                2 => editor.read_only = true,
+                3 => editor.sync_text("replacement"),
+                4 => editor.buffer.set_text("new".into()),
+                5 => editor.ime_area = Area::Empty,
+                _ => release.is_over = false,
+            }
+            let result =
+                editor.handle_hit(&mut cx, &mut kit, &look, &Hit::FingerUp(release.clone()));
+            assert!(!result.text_changed);
+            let expected = match interruption {
+                3 => "replacement",
+                4 => "new",
+                _ => original,
+            };
+            assert_eq!(editor.text(), expected);
+            assert!(!editor.buffer.undo());
+        }
     }
 
     #[test]

@@ -12,16 +12,38 @@ line geometry. File Find reuses byte ranges for the current buffer revision,
 query and case option, so navigation and replacement use the same original UTF-8
 boundaries.
 
-Desktop input fields and source editors share native editing commands rather than
-interpreting modifiers independently:
+The composer, chat, Markdown preview, source editor, single-line fields, Git
+diffs, PR comments, terminal and logs share Makepad's `TextSelectionController`.
+Drag to select characters, double-click
+and drag to select whole words, or triple-click and drag by logical paragraph
+(source line in the editor). Reversing direction retains the entire starting
+word or paragraph. A wrapped visual line is not a paragraph boundary.
 
-| Action | Windows / Linux | macOS |
+Touch movement before a long press pans the surface. After a long press, small
+finger movements do not disturb the word selection. Moving to an edge continues
+scrolling with the pointer held still, up to the scroll limit. A single-line
+field scrolls horizontally; wrapped editors scroll vertically.
+
+Desktop editing follows Windows conventions, including on narrow windows.
+In chat, Enter sends and Shift+Enter inserts a line break. Android and iOS
+insert a line break on Enter and use the send button to submit.
+
+| Action | Windows, Linux and macOS | Additional macOS keys |
 | --- | --- | --- |
 | Word movement / selection | Ctrl+Left/Right, with Shift to extend | Option+Left/Right, with Shift to extend |
 | Line start / end | Home / End | Command+Left/Right |
-| Document start / end | Ctrl+Home/End | Command+Up/Down, or Home/End |
+| Document start / end | Ctrl+Home/End | Command+Up/Down |
 | Word deletion | Ctrl+Backspace/Delete | Option+Backspace/Delete |
 | Line deletion | — | Command+Backspace/Delete |
+| Undo / redo | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Command+Z / Command+Shift+Z |
+
+Right-click a selection to keep it and choose an available edit command.
+Clicking inside selected editable text places the caret on release. Dragging
+it to a new position moves the selection; hold Ctrl (or Command on macOS)
+when releasing to copy. Undo reverses the whole drop. A drop inside the
+original range leaves it alone. Passwords, read-only text and in-progress
+IME compositions cannot be moved this way. Selecting PR text does not
+overwrite the clipboard; choose Copy explicitly.
 
 Line movement follows visual rows in wrapped inputs and logical lines in the source
 editor. Leave AltGr, mixed modifiers and unimplemented paragraph shortcuts to their
@@ -48,13 +70,15 @@ add per-screen handle physics or Android editor overlays.
 
 Handle touches are routed before ordinary touch dispatch, including when the
 knob extends outside the text owner. Parent scrolling cannot steal the drag.
-Crossing the opposite endpoint preserves which endpoint is held. Frame events
+On Android and iOS a range handle stops before collapsing or crossing the opposite
+endpoint. Where crossing is allowed, the grabbed endpoint stays fixed. Frame events
 continue edge selection while the finger is stationary; release, cancellation,
 owner replacement and focus loss stop it. A completed drag restores the native
 action toolbar; cancellation does not open one.
 
-Android API 28+ supplies the magnifier; older supported Android versions retain
-the common handles without a magnifier. IME and ActionMode remain OS integrations,
+Android API 28+ supplies the magnifier. iOS uses the system text loupe when
+available and a horizontal edit menu above or below the selection. Older
+versions retain handles without magnification. IME and ActionMode remain OS integrations,
 while selection, source offsets and undo remain Rust-owned. Password capability
 restrictions remain unchanged.
 

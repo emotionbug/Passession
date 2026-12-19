@@ -222,45 +222,21 @@ impl GitPaint {
         );
     }
 
-    /// The layout `text_centered` draws for `text` (fitted to `max_width`)
-    /// and its top-left corner: geometry for selection hit tests.
-    #[allow(clippy::too_many_arguments)]
-    pub fn line_layout(
+    /// Keep the exact fitted text and origin used for drawing and selection.
+    pub fn selectable_line(
         &mut self,
         cx: &mut Cx2d,
-        font: Font,
-        size_px: f64,
-        x: f64,
-        top: f64,
-        height: f64,
+        spec: TextSpec,
+        band: Rect,
         text: &str,
-        max_width: f64,
     ) -> Option<(Rc<LaidoutText>, DVec2)> {
-        if text.is_empty() || max_width <= 0.0 {
+        if text.is_empty() || band.size.x <= 0.0 {
             return None;
         }
-        let spec = Self::spec(font, size_px, transparent());
-        let fitted = self.painter.fit(cx, spec, text, max_width);
-        let laid = self.painter.layout(cx, spec, &fitted, None);
-        let pos = dvec2(x, top + (height - laid.size_in_lpxs.height as f64) * 0.5);
+        let laid = self.painter.fitted_layout(cx, spec, text, band.size.x);
+        let pos = band.pos + dvec2(0.0, (band.size.y - laid.size_in_lpxs.height as f64) * 0.5);
+        self.painter.draw_line(cx, spec, pos, &laid);
         Some((laid, pos))
-    }
-
-    /// The layout `text_wrapped` draws for `text` at `max_width`.
-    pub fn wrapped_layout(
-        &mut self,
-        cx: &mut Cx2d,
-        font: Font,
-        size_px: f64,
-        text: &str,
-        max_width: f64,
-    ) -> Rc<LaidoutText> {
-        self.painter.layout(
-            cx,
-            Self::spec(font, size_px, transparent()),
-            text,
-            Some(max_width.max(1.0)),
-        )
     }
 
     pub fn fill(&mut self, cx: &mut Cx2d, area: Rect, color: Vec4) {

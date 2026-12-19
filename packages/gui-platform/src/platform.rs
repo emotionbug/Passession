@@ -453,10 +453,18 @@ impl PlatformHandle {
         id
     }
 
-    pub fn read_clipboard(&self, images_only: bool) -> PlatformRequestId {
+    /// Request only text. Some clipboard owners reject image probes outright.
+    pub fn read_clipboard_text(&self) -> PlatformRequestId {
         let done = self.0.completion();
         let id = done.id();
-        native::read_clipboard(self.shared(), images_only, done);
+        native::read_clipboard_text(self.shared(), done);
+        id
+    }
+
+    pub fn read_clipboard_images(&self) -> PlatformRequestId {
+        let done = self.0.completion();
+        let id = done.id();
+        native::read_clipboard_images(self.shared(), done);
         id
     }
 

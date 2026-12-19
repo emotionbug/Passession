@@ -7,15 +7,11 @@
 use makepad_widgets::*;
 
 use super::session::LogSession;
-use crate::common::{UiContext, UiEffect};
 use crate::features::terminal::find::{FindHits, FindMatch, SearchMode};
 use crate::features::terminal::grid::{
-    CellGrid, CellPos, GridPaint, GridSelection, grapheme_column, selected_text,
+    CellGrid, GridInput, GridKind, GridPaint, GridSelection, selected_text,
 };
-use crate::features::terminal::links;
 use crate::theme;
-
-const APPLE: bool = cfg!(target_vendor = "apple");
 
 live_design! {
     use link::theme::*;
@@ -63,10 +59,8 @@ pub struct WaLogView {
     pub find: FindHits,
     #[rust]
     reveal: Option<FindMatch>,
-    #[rust(GridSelection::new(cx))]
+    #[rust(GridSelection::new(cx, GridKind::Log))]
     selection: GridSelection,
-    #[rust]
-    hit_origin: DVec2,
     #[rust]
     viewport: DVec2,
     #[rust]
@@ -74,59 +68,6 @@ pub struct WaLogView {
 }
 
 impl WaLogView {
-    fn pos_to_cell(&mut self, cx: &Cx, abs: DVec2) -> Option<CellPos> {
-        let (width, height) = self.grid.cell()?;
-        let rect = self.draw_hit.area().rect(cx);
-        let local = abs - rect.pos + self.hit_origin;
-        let row = (local.y / height).floor().max(0.0) as usize;
-        let col = (local.x / width).round().max(0.0) as usize;
-        self.snap_cell(CellPos { row, col }, false)
-    }
-
-    fn snap_cell(&mut self, pos: CellPos, next: bool) -> Option<CellPos> {
-        let session = self.session.as_mut()?;
-        let row = pos.row.min(session.line_count().checked_sub(1)?);
-        let lines = session.read(row, 1);
-        let line = lines.first()?;
-        Some(CellPos {
-            row,
-            col: grapheme_column(line, pos.col, next),
-        })
-    }
-
-    fn handle_selection_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) -> bool {
-        let Some(action) = self.selection.handle_event(cx, event, self.draw_hit.area()) else {
-            return false;
-        };
-        self.scroll_bars.cancel_touch_scroll();
-        if action.phase == TextHandlePhase::Start {
-            self.follow = false;
-            cx.widget_action(
-                self.widget_uid(),
-                &scope.path,
-                WaLogViewAction::UserScrolled,
-            );
-        }
-        let mut point = None;
-        if action.phase != TextHandlePhase::Cancel {
-            if action.scroll != DVec2::default() {
-                let scroll = self.scroll_bars.get_scroll_pos();
-                self.scroll_bars.set_scroll_pos(cx, scroll + action.scroll);
-                self.hit_origin = self.scroll_bars.get_scroll_pos();
-                self.follow = false;
-                cx.widget_action(
-                    self.widget_uid(),
-                    &scope.path,
-                    WaLogViewAction::UserScrolled,
-                );
-            }
-            point = self.pos_to_cell(cx, action.abs);
-        }
-        self.selection.move_endpoint(&action, point);
-        self.redraw(cx);
-        true
-    }
-
     /// The selected text, with logical lines joined like `renderedText`.
     fn selected_text(&mut self) -> String {
         let Some((start, end)) = self.selection.ordered() else {
@@ -158,27 +99,6 @@ impl WaLogView {
         self.redraw(cx);
     }
 
-    /// The link under `abs`, following the row's soft wraps.
-    fn link_at(&mut self, cx: &Cx, abs: DVec2) -> Option<String> {
-        let (width, height) = self.grid.cell()?;
-        let local = abs - self.draw_hit.area().rect(cx).pos + self.hit_origin;
-        if local.x < 0.0 || local.y < 0.0 {
-            return None;
-        }
-        let row = (local.y / height).floor() as usize;
-        let session = self.session.as_mut()?;
-        if row >= session.line_count() {
-            return None;
-        }
-        links::link_at(session, row, (local.x / width).floor() as usize)
-    }
-
-    fn open_link(scope: &mut Scope, url: String) {
-        if let Some(ui) = scope.data.get_mut::<UiContext>() {
-            ui.push(UiEffect::OpenExternal { url });
-        }
-    }
-
     pub fn clear_selection(&mut self, cx: &mut Cx) {
         self.selection.clear(cx, self.draw_hit.area());
         self.redraw(cx);
@@ -187,133 +107,49 @@ impl WaLogView {
 
 impl Widget for WaLogView {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.handle_selection_event(cx, event, scope) {
-            return;
-        }
+        let followed = self.follow;
         let uid = self.widget_uid();
         let area = self.draw_hit.area();
         let before = self.scroll_bars.get_scroll_pos();
         self.scroll_bars
             .handle_main_event(cx, event, scope, &mut Vec::new());
-        match event.hits(cx, area) {
-            Hit::FingerHoverIn(hover) | Hit::FingerHoverOver(hover) => {
-                let primary = if APPLE {
-                    hover.modifiers.logo
-                } else {
-                    hover.modifiers.control
-                };
-                if primary && self.link_at(cx, hover.abs).is_some() {
-                    cx.set_cursor(MouseCursor::Hand);
-                }
-            }
-            Hit::FingerDown(down) => {
-                cx.claim_text_selection(area);
-                self.selection.dragging = false;
-                let primary = if APPLE {
-                    down.modifiers.logo
-                } else {
-                    down.modifiers.control
-                };
-                if !down.device.is_touch()
-                    && down.device.is_primary_hit()
-                    && primary
-                    && let Some(url) = self.link_at(cx, down.abs)
-                {
-                    // Ctrl/Cmd+click opens a link instead of starting a selection.
-                    Self::open_link(scope, url);
-                } else if !down.device.is_touch()
-                    && down.device.is_primary_hit()
-                    && let Some(pos) = self.pos_to_cell(cx, down.abs)
-                {
-                    self.selection.touch = false;
-                    self.selection.set(pos, pos);
-                    self.selection.dragging = true;
-                    self.redraw(cx);
-                }
-            }
-            Hit::FingerLongPress(press) => {
-                if let Some(pos) = self.pos_to_cell(cx, press.abs) {
-                    cx.claim_text_selection(area);
-                    self.selection.touch = true;
-                    let end = self.snap_cell(pos, true).unwrap_or(pos);
-                    self.selection.set(pos, end);
-                    self.selection.dragging = true;
-                    self.redraw(cx);
-                }
-            }
-            Hit::FingerMove(moved) => {
-                if self.selection.dragging
-                    && let (Some(pos), Some((anchor, _))) =
-                        (self.pos_to_cell(cx, moved.abs), self.selection.range())
-                {
-                    if let Event::TouchUpdate(update) = event {
-                        for touch in &update.touches {
-                            if matches!(
-                                touch.state,
-                                makepad_widgets::makepad_draw::event::TouchState::Move
-                            ) {
-                                touch.handled.set(area);
-                            }
-                        }
-                    }
-                    self.selection.set(anchor, pos);
-                    self.redraw(cx);
-                }
-            }
-            Hit::FingerUp(up) => {
-                if up.device.is_touch() && up.was_tap() && !self.selection.dragging {
-                    self.clear_selection(cx);
-                    // Tapping a link opens it (phones have no Ctrl/Cmd+click).
-                    if let Some(url) = self.link_at(cx, up.abs) {
-                        Self::open_link(scope, url);
-                    }
-                }
-                if cfg!(target_os = "android") && up.device.is_touch() && self.selection.dragging {
-                    self.selection.show_actions = self.selection.has_text();
-                    self.redraw(cx);
-                }
-                self.selection.dragging = false;
-                if self.selection.range().is_some() && !self.selection.has_text() {
-                    self.clear_selection(cx);
-                }
-            }
+        let hit = self.selection.handle_event(
+            cx,
+            event,
+            scope,
+            GridInput {
+                owner: area,
+                cell: self.grid.cell(),
+                session: self.session.as_mut(),
+                scroll: &mut self.scroll_bars,
+                follow: &mut self.follow,
+            },
+        );
+        match hit {
             Hit::TextCopy(copy) => {
                 let text = self.selected_text();
                 if !text.is_empty() {
                     *copy.response.borrow_mut() = Some(text);
                 }
             }
-            Hit::KeyDown(key) => {
-                if key.key_code == KeyCode::KeyF && key.modifiers.is_primary() {
-                    cx.widget_action(uid, &scope.path, WaLogViewAction::FindRequested);
-                }
-                if key.key_code == KeyCode::KeyA && key.modifiers.is_primary() {
-                    let rows = self.session.as_ref().map(|s| s.line_count()).unwrap_or(0);
-                    if rows > 0 {
-                        cx.claim_text_selection(area);
-                        let end = self
-                            .snap_cell(
-                                CellPos {
-                                    row: rows - 1,
-                                    col: usize::MAX,
-                                },
-                                false,
-                            )
-                            .unwrap_or_default();
-                        self.selection.set(CellPos::default(), end);
-                        self.redraw(cx);
-                    }
-                }
-            }
+            Hit::KeyDown(key) if TextInteraction::shortcut(key.modifiers) => match key.key_code {
+                KeyCode::KeyF => cx.widget_action(uid, &scope.path, WaLogViewAction::FindRequested),
+                KeyCode::KeyA => self.selection.select_all(cx, area, self.session.as_mut()),
+                _ => {}
+            },
             Hit::KeyFocusLost(_) => self.clear_selection(cx),
             _ => {}
         }
         self.scroll_bars
             .handle_scroll_event(cx, event, scope, &mut Vec::new());
         let after = self.scroll_bars.get_scroll_pos();
-        if (after.y - before.y).abs() > 0.5 && !matches!(event, Event::NextFrame(_)) {
+        let user_scrolled = (after.y - before.y).abs() > 0.5
+            && !matches!(event, Event::NextFrame(_) | Event::TextHandle(_));
+        if user_scrolled {
             // Scrolling away pauses following; scrolling back to the end resumes it.
             self.follow = after.y >= self.max_scroll - 1.0;
+        }
+        if user_scrolled || followed != self.follow {
             cx.widget_action(uid, &scope.path, WaLogViewAction::UserScrolled);
         }
     }
@@ -335,7 +171,6 @@ impl Widget for WaLogView {
         let first = (scroll.y / height).floor().max(0.0) as usize;
         let count = (visible_height / height).ceil() as usize + 2;
         // Hit surface over the visible viewport.
-        self.hit_origin = dvec2(scroll.x, scroll.y);
         self.draw_hit.draw_abs(
             cx,
             Rect {
@@ -345,8 +180,8 @@ impl Widget for WaLogView {
         );
         let area = self.draw_hit.area();
         let hit_rect = area.rect(cx);
-        self.grid.begin(cx, origin);
-        self.selection.begin_frame();
+        self.grid.begin_layer(cx);
+        self.selection.begin_frame(cx, area, self.session.as_ref());
         if let Some(session) = self.session.as_mut()
             && first < rows
         {
@@ -354,8 +189,7 @@ impl Widget for WaLogView {
             for (index, line) in lines.iter().enumerate() {
                 let row = first + index;
                 let highlights = self.find.row(row, line.columns.len());
-                let cells: usize = line.runs.iter().map(|run| run.cells).sum();
-                let span = self.selection.span(row, cells);
+                let span = self.selection.span(row, line.cell_count());
                 if let Some(rect) = self.grid.draw_line(
                     cx,
                     dvec2(origin.x, origin.y + row as f64 * height),
@@ -380,10 +214,10 @@ impl Widget for WaLogView {
             self.max_scroll = (content.y - viewport.y).max(0.0);
             // `end` measures the current content and viewport. Before it, scroll
             // setters clamp against the previous frame (zero on the initial draw).
-            if let Some(target) = self.reveal.take() {
+            if let (Some(target), Some(session)) = (self.reveal.take(), self.session.as_mut()) {
                 let y = (target.start_row as f64 * height - viewport.y / 3.0)
                     .clamp(0.0, self.max_scroll);
-                let x = (target.start_offset as f64 * width - viewport.x / 2.0)
+                let x = (target.start_column(session) as f64 * width - viewport.x / 2.0)
                     .clamp(0.0, (content.x - viewport.x).max(0.0));
                 self.scroll_bars.set_scroll_pos(cx, dvec2(x, y));
             } else if self.follow {
@@ -393,7 +227,7 @@ impl Widget for WaLogView {
             }
         }
         self.selection
-            .draw_overlays(cx, area, origin, (width, height), false);
+            .draw_overlays(cx, area, origin, (width, height));
         // The turtle and visible row range were drawn with `scroll`. Repaint only
         // this list when measurement or positioning changed; ordinary redraw()
         // requests are ignored inside draw. The settled frame schedules nothing.

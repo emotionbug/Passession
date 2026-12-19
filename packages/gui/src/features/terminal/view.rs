@@ -10,14 +10,14 @@
 //! Over a full-screen program (alternate screen or mouse tracking) the wheel and touch
 //! swipes go to the program instead of the local scrollback ([`input::wheel_route`]).
 
+use makepad_widgets::event::TextImeEvent;
 use makepad_widgets::*;
 use psess_gui_core::CoreHandle;
 use psess_terminal::{CellStyle, CursorShape, Key, Line, Modifiers};
 
 use super::find::{FindHits, FindMatch, SearchMode};
-use super::grid::{CellGrid, CellPos, GridPaint, GridSelection, grapheme_column, selected_text};
+use super::grid::{CellGrid, GridInput, GridKind, GridPaint, GridSelection, selected_text};
 use super::input::{self, IME_SENTINEL, ImeBridge, KeyCommand, ReplaceTracker, WheelRoute};
-use super::links;
 use super::stream::Stream;
 use crate::common::{UiContext, UiEffect};
 use crate::theme;
@@ -39,7 +39,6 @@ live_design! {
 
 const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 const APPLE: bool = cfg!(target_vendor = "apple");
-const ANDROID: bool = cfg!(target_os = "android");
 /// `TERMINAL_RESIZE_DEBOUNCE_MS`.
 const RESIZE_DEBOUNCE: f64 = 0.1;
 
@@ -74,7 +73,7 @@ pub struct WaTerminalView {
     pub connected: bool,
     #[rust]
     pub follow: bool,
-    #[rust(GridSelection::new(cx))]
+    #[rust(GridSelection::new(cx, GridKind::Terminal))]
     selection: GridSelection,
     #[rust]
     hit_origin: DVec2,
@@ -103,7 +102,7 @@ pub struct WaTerminalView {
     ime_text: String,
     #[rust((IME_SENTINEL.len(), IME_SENTINEL.len()))]
     ime_selection: (usize, usize),
-    /// Republish the editor as [`IME_SENTINEL`] in a new input session on the next draw.
+    /// Republish [`IME_SENTINEL`] on the next draw without active composition.
     #[rust]
     ime_reset: bool,
     /// The input method's composing text (a Hangul syllable being typed): drawn at the
@@ -146,35 +145,33 @@ fn core_of(scope: &mut Scope) -> Option<CoreHandle> {
     scope.data.get_mut::<UiContext>().map(|ui| ui.core.clone())
 }
 
-/// The grapheme, style and cell width at `col` of a presented row.
-fn cell_at(line: &Line, col: usize) -> Option<(String, CellStyle, usize)> {
-    let mut start = 0;
-    let mut first_char = 0;
-    for run in &line.runs {
-        let count = run.text.chars().count();
-        let columns = line
-            .columns
-            .get(first_char..first_char + count)
-            .unwrap_or(&[]);
-        if col < start + run.cells {
-            let text = run
-                .text
-                .chars()
-                .zip(columns)
-                .filter(|(_, c)| **c == col)
-                .map(|(ch, _)| ch)
-                .collect();
-            let next = columns
-                .iter()
-                .copied()
-                .find(|c| *c > col)
-                .unwrap_or(start + run.cells);
-            return Some((text, run.style, next.saturating_sub(col).max(1)));
-        }
-        start += run.cells;
-        first_char += count;
-    }
-    None
+#[derive(Debug, PartialEq)]
+struct CursorCell<'a> {
+    col: usize,
+    text: &'a str,
+    style: CellStyle,
+    span: usize,
+}
+
+/// A block cursor on either half of a wide glyph covers the whole cell.
+fn cell_at(line: &Line, col: usize) -> Option<CursorCell<'_>> {
+    let (last, cell_end) = line.cell_at_column(col)?;
+    let col = line.columns[last];
+    let first = line.columns[..last].partition_point(|&start| start < col);
+    let mut chars = line.text.char_indices();
+    let (start, _) = chars.nth(first)?;
+    let end = chars.nth(last - first).map_or(line.text.len(), |(i, _)| i);
+    let mut run_end = 0;
+    let run = line.runs.iter().find(|run| {
+        run_end += run.cells;
+        col < run_end
+    })?;
+    Some(CursorCell {
+        col,
+        text: &line.text[start..end],
+        style: run.style,
+        span: cell_end - col,
+    })
 }
 
 impl WaTerminalView {
@@ -221,6 +218,9 @@ impl WaTerminalView {
 
     /// Sends an encoded key; returns whether sticky modifiers were consumed.
     pub fn key(&mut self, cx: &mut Cx, core: &CoreHandle, key: Key, mods: Modifiers) -> bool {
+        self.replaced.clear();
+        // Both physical keys and the mobile key bar finish the editor's line.
+        self.ime_reset |= key == Key::Enter;
         let (mods, consumed) = self.take_sticky(mods);
         let Some(session) = self.session.as_mut() else {
             return consumed;
@@ -236,6 +236,10 @@ impl WaTerminalView {
             return false;
         }
         let (sticky, consumed) = self.take_sticky(Modifiers::default());
+        if !consumed && !text.contains('\n') {
+            self.send(cx, core, text.as_bytes());
+            return false;
+        }
         let bytes = if sticky.control || sticky.alt {
             match (input::sticky_key(text, sticky), self.session.as_mut()) {
                 (Some((key, mods)), Some(session)) => session.screen.encode_key(key, mods),
@@ -270,7 +274,9 @@ impl WaTerminalView {
 
     /// Pastes text: sanitized, bracketed when the program enabled bracketed paste.
     pub fn paste(&mut self, cx: &mut Cx, core: &CoreHandle, text: &str) {
+        self.suppress_text = false;
         self.replaced.clear();
+        self.ime_reset |= !text.is_empty();
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -340,26 +346,8 @@ impl WaTerminalView {
     }
 
     fn select_all(&mut self, cx: &mut Cx) {
-        let rows = self
-            .session
-            .as_ref()
-            .map(|s| s.screen.total_rows())
-            .unwrap_or(0);
-        if rows == 0 {
-            return;
-        }
-        cx.claim_text_selection(self.draw_hit.area());
-        let end = self
-            .snap_cell(
-                CellPos {
-                    row: rows - 1,
-                    col: usize::MAX,
-                },
-                false,
-            )
-            .unwrap_or_default();
-        self.selection.set(CellPos::default(), end);
-        self.redraw(cx);
+        self.selection
+            .select_all(cx, self.draw_hit.area(), self.session.as_mut());
     }
 
     /// Takes keyboard focus on the next draw.
@@ -382,14 +370,55 @@ impl WaTerminalView {
     fn reset_input(&mut self, cx: &mut Cx) {
         self.show_ime = false;
         self.has_focus = false;
-        self.preedit.clear();
-        self.replaced.clear();
-        self.ime_reset |= MOBILE;
-        self.suppress_text = false;
         self.touch_pan = None;
         self.scroll_bars.cancel_touch_scroll();
         self.selection.clear(cx, self.draw_hit.area());
+        self.clear_editor(cx);
+    }
+
+    /// A lost focus or a different terminal ends the editor, not just its overlay.
+    pub(super) fn clear_editor(&mut self, cx: &mut Cx) {
         cx.clear_text_input(self.draw_hit.area());
+        self.preedit.clear();
+        self.replaced.clear();
+        self.suppress_text = false;
+        self.reset_document();
+    }
+
+    fn reset_document(&mut self) {
+        self.ime_reset = false;
+        self.ime.reset();
+        self.ime_text.clear();
+        self.ime_text.push_str(IME_SENTINEL);
+        self.ime_selection = (IME_SENTINEL.len(), IME_SENTINEL.len());
+    }
+
+    fn apply_ime<'a>(&mut self, cx: &mut Cx, edit: &'a TextImeEvent) -> input::ImeEdit<'a> {
+        self.replaced.clear();
+        self.suppress_text = false;
+        let change = self.ime.apply(&edit.text, edit.composing);
+        // Acknowledge exactly the native snapshot. A reset is a separate
+        // publication after all the edits in this frame have been applied.
+        if self.ime_text != edit.text {
+            let (start, end, replacement) = edit.replacement(&self.ime_text);
+            self.ime_text.replace_range(start..end, replacement);
+        }
+        self.ime_selection = edit.selection_utf8();
+        cx.update_terminal_text_input(
+            self.draw_hit.area(),
+            self.ime_id,
+            &self.ime_text,
+            self.ime_selection.0,
+            self.ime_selection.1,
+        );
+        self.ime_reset |= change.reset;
+        if change.preedit != self.preedit {
+            change.preedit.clone_into(&mut self.preedit);
+            self.redraw(cx);
+        } else if change.reset {
+            self.redraw(cx);
+        }
+        change
     }
 
     pub fn show_keyboard(&mut self, cx: &mut Cx) {
@@ -416,11 +445,10 @@ impl WaTerminalView {
         if !self.has_focus || (!mobile && caret_size.is_none()) {
             return;
         }
-        if std::mem::take(&mut self.ime_reset) {
-            self.ime.reset();
-            self.ime_text.clear();
-            self.ime_text.push_str(IME_SENTINEL);
-            self.ime_selection = (IME_SENTINEL.len(), IME_SENTINEL.len());
+        // Enter (or a long commit) and the next syllable can arrive before
+        // one draw. Replacing that newer snapshot would unmark unsent text.
+        if self.ime_reset && self.preedit.is_empty() {
+            self.reset_document();
         }
         cx.update_terminal_text_input(
             area,
@@ -486,63 +514,23 @@ impl WaTerminalView {
         reflowed
     }
 
-    fn pos_to_cell(&mut self, cx: &Cx, abs: DVec2) -> Option<CellPos> {
-        let (width, height) = self.grid.cell()?;
-        let rect = self.draw_hit.area().rect(cx);
-        let local = abs - rect.pos + self.hit_origin;
-        let row = (local.y / height).floor().max(0.0) as usize;
-        let col = (local.x / width).round().max(0.0) as usize;
-        self.snap_cell(CellPos { row, col }, false)
-    }
-
-    fn snap_cell(&mut self, pos: CellPos, next: bool) -> Option<CellPos> {
-        let session = self.session.as_mut()?;
-        let row = pos.row.min(session.screen.total_rows().checked_sub(1)?);
-        let lines = session.read(row, 1);
-        let line = lines.first()?;
-        Some(CellPos {
-            row,
-            col: grapheme_column(line, pos.col, next),
-        })
-    }
-
-    fn handle_selection_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let Some(action) = self.selection.handle_event(cx, event, self.draw_hit.area()) else {
-            return false;
-        };
-        self.scroll_bars.cancel_touch_scroll();
-        if action.phase == TextHandlePhase::Start {
-            self.follow = false;
-        }
-        let mut point = None;
-        if action.phase != TextHandlePhase::Cancel {
-            if action.scroll != DVec2::default() {
-                let scroll = self.scroll_bars.get_scroll_pos();
-                self.scroll_bars.set_scroll_pos(cx, scroll + action.scroll);
-                self.hit_origin = self.scroll_bars.get_scroll_pos();
-                self.follow = false;
-            }
-            point = self.pos_to_cell(cx, action.abs);
-        }
-        self.selection.move_endpoint(&action, point);
-        self.redraw(cx);
-        true
-    }
-
-    fn key_down(&mut self, cx: &mut Cx, core: Option<&CoreHandle>, key: &KeyEvent) -> bool {
+    fn key_down(
+        &mut self,
+        cx: &mut Cx,
+        core: Option<&CoreHandle>,
+        key: &KeyEvent,
+        select_all: bool,
+    ) -> bool {
         self.suppress_text = false;
-        self.replaced.clear();
         match input::key_command(
             key.key_code,
             key.modifiers,
             self.selection.has_text(),
             APPLE,
-            ANDROID,
+            select_all,
         ) {
             KeyCommand::Send(code, mods) => {
                 self.suppress_text = matches!(code, Key::Char(_) | Key::Space);
-                // A finished line starts the input method's editor over (`ImeBridge`).
-                self.ime_reset |= MOBILE && code == Key::Enter;
                 core.is_some_and(|core| self.key(cx, core, code, mods))
             }
             KeyCommand::Copy => {
@@ -572,11 +560,6 @@ impl WaTerminalView {
             (local.y / height).floor() as usize,
             (local.x / width).floor() as usize,
         ))
-    }
-
-    fn link_at(&mut self, cx: &Cx, abs: DVec2) -> Option<String> {
-        let (row, col) = self.raw_cell(cx, abs)?;
-        links::link_at(self.session.as_mut()?, row, col)
     }
 
     /// Where wheel and swipes go now: a live full-screen program, else the scrollback.
@@ -678,16 +661,28 @@ impl Widget for WaTerminalView {
                 self.redraw(cx);
             }
         }
-        if self.handle_selection_event(cx, event) {
-            return;
-        }
         let uid = self.widget_uid();
         let area = self.draw_hit.area();
         let before = self.scroll_bars.get_scroll_pos();
         self.scroll_bars
             .handle_main_event(cx, event, scope, &mut Vec::new());
         let mut consumed = false;
-        match event.hits(cx, area) {
+        let hit = self.selection.handle_event(
+            cx,
+            event,
+            scope,
+            GridInput {
+                owner: area,
+                cell: self.grid.cell(),
+                session: self.session.as_mut(),
+                scroll: &mut self.scroll_bars,
+                follow: &mut self.follow,
+            },
+        );
+        if !self.selection.can_pan() {
+            self.touch_pan = None;
+        }
+        match hit {
             Hit::KeyFocus(_) => {
                 self.has_focus = true;
                 if let Some(ui) = scope.data.get_mut::<UiContext>() {
@@ -708,68 +703,12 @@ impl Widget for WaTerminalView {
                 }
                 self.redraw(cx);
             }
-            Hit::FingerHoverIn(hover) | Hit::FingerHoverOver(hover) => {
-                let primary = if APPLE {
-                    hover.modifiers.logo
-                } else {
-                    hover.modifiers.control
-                };
-                if primary && self.link_at(cx, hover.abs).is_some() {
-                    cx.set_cursor(MouseCursor::Hand);
-                }
-            }
             Hit::FingerDown(down) => {
-                if !down.device.is_touch() {
-                    cx.set_key_focus(area);
-                }
-                self.selection.dragging = false;
-                let primary = if APPLE {
-                    down.modifiers.logo
-                } else {
-                    down.modifiers.control
-                };
-                self.touch_pan = (down.device.is_touch()
-                    && self.wheel_route() != WheelRoute::Scrollback)
+                self.touch_pan = (self.wheel_route() != WheelRoute::Scrollback)
                     .then_some((down.abs.y, 0.0));
-                if !down.device.is_touch()
-                    && down.device.is_primary_hit()
-                    && primary
-                    && let Some(url) = self.link_at(cx, down.abs)
-                {
-                    // Ctrl/Cmd+click opens a link instead of starting a selection.
-                    if let Some(ui) = scope.data.get_mut::<UiContext>() {
-                        ui.push(UiEffect::OpenExternal { url });
-                    }
-                } else if !down.device.is_touch()
-                    && down.device.is_primary_hit()
-                    && let Some(pos) = self.pos_to_cell(cx, down.abs)
-                {
-                    self.selection.touch = false;
-                    self.selection.set(pos, pos);
-                    self.selection.dragging = true;
-                    self.redraw(cx);
-                }
-            }
-            Hit::FingerLongPress(press) => {
-                if let Some(pos) = self.pos_to_cell(cx, press.abs) {
-                    cx.claim_text_selection(area);
-                    self.selection.touch = true;
-                    let end = self.snap_cell(pos, true).unwrap_or(pos);
-                    self.selection.set(pos, end);
-                    self.selection.dragging = true;
-                    self.redraw(cx);
-                }
             }
             Hit::FingerMove(moved) => {
-                if self.selection.dragging
-                    && let (Some(pos), Some((anchor, _))) =
-                        (self.pos_to_cell(cx, moved.abs), self.selection.range())
-                {
-                    claim_touch_moves(event, area);
-                    self.follow = false;
-                    self.selection.set(anchor, pos);
-                    self.redraw(cx);
-                } else if moved.device.is_touch()
+                if moved.device.is_touch()
                     && let Some((last, carry)) = self.touch_pan
                 {
                     // A swipe over a full-screen program scrolls the program (`less`, `vim`).
@@ -793,29 +732,8 @@ impl Widget for WaTerminalView {
                     }
                 }
             }
-            Hit::FingerUp(up) => {
-                self.touch_pan = None;
-                if up.device.is_touch() && up.is_over && up.was_tap() && !self.selection.dragging {
-                    self.selection.clear(cx, area);
-                    if let Some(url) = self.link_at(cx, up.abs) {
-                        // Tapping a link opens it (phones have no Ctrl/Cmd+click).
-                        if let Some(ui) = scope.data.get_mut::<UiContext>() {
-                            ui.push(UiEffect::OpenExternal { url });
-                        }
-                    } else {
-                        // Tapping the grid shows the soft keyboard (original `showKeyboard`).
-                        self.show_keyboard(cx);
-                    }
-                }
-                if cfg!(target_os = "android") && up.device.is_touch() && self.selection.dragging {
-                    self.selection.show_actions = self.selection.has_text();
-                    self.redraw(cx);
-                }
-                self.selection.dragging = false;
-                if self.selection.range().is_some() && !self.selection.has_text() {
-                    self.clear_selection(cx);
-                }
-            }
+            // GridSelection only passes through uncancelled, non-link taps.
+            Hit::FingerUp(_) => self.show_keyboard(cx),
             Hit::TextPasteShortcut(request) => {
                 request
                     .allowed
@@ -823,7 +741,8 @@ impl Widget for WaTerminalView {
             }
             Hit::KeyDown(key) => {
                 let core = core_of(scope);
-                consumed = self.key_down(cx, core.as_ref(), &key);
+                consumed =
+                    self.key_down(cx, core.as_ref(), &key, matches!(event, Event::TextSelectAll));
                 if std::mem::take(&mut self.find_pending) {
                     cx.widget_action(uid, &scope.path, WaTerminalViewAction::FindRequested);
                 }
@@ -836,6 +755,7 @@ impl Widget for WaTerminalView {
                     } else if std::mem::take(&mut self.suppress_text) {
                         // Already sent by the key press (Option/Alt characters on macOS).
                     } else {
+                        self.ime_reset |= text.input.contains(['\r', '\n']);
                         let removed = self.replaced.apply(&text.input, text.replace_last);
                         self.rub_out(cx, core, removed);
                         consumed = self.text(cx, core, &text.input);
@@ -843,32 +763,10 @@ impl Widget for WaTerminalView {
                 }
             }
             Hit::TextIme(edit) => {
-                let change = self.ime.apply(&edit.text, edit.composing);
+                let change = self.apply_ime(cx, &edit);
                 if let Some(core) = core_of(scope).as_ref() {
                     self.rub_out(cx, core, change.removed);
                     consumed = self.text(cx, core, &change.inserted);
-                }
-                // Acknowledge the snapshot unchanged so the platform's copy matches the editor;
-                // a reset is published on draw, outside this edit, as a new input session.
-                if self.ime_text != edit.text {
-                    let (start, end, replacement) = edit.replacement(&self.ime_text);
-                    self.ime_text.replace_range(start..end, replacement);
-                }
-                self.ime_selection = edit.selection_utf8();
-                cx.update_terminal_text_input(
-                    area,
-                    self.ime_id,
-                    &self.ime_text,
-                    self.ime_selection.0,
-                    self.ime_selection.1,
-                );
-                if change.preedit != self.preedit {
-                    change.preedit.clone_into(&mut self.preedit);
-                    self.redraw(cx);
-                }
-                if change.reset {
-                    self.ime_reset = true;
-                    self.redraw(cx);
                 }
             }
             Hit::TextCopy(copy) => {
@@ -909,7 +807,9 @@ impl Widget for WaTerminalView {
         self.scroll_bars
             .handle_scroll_event(cx, event, scope, &mut Vec::new());
         let after = self.scroll_bars.get_scroll_pos();
-        if (after.y - before.y).abs() > 0.5 && !matches!(event, Event::NextFrame(_)) {
+        if (after.y - before.y).abs() > 0.5
+            && !matches!(event, Event::NextFrame(_) | Event::TextHandle(_))
+        {
             // Scrolling back to the bottom follows output again.
             self.follow = after.y >= self.max_scroll - 1.0;
         }
@@ -954,8 +854,8 @@ impl Widget for WaTerminalView {
         if std::mem::take(&mut self.focus_requested) {
             cx.set_key_focus(area);
         }
-        self.grid.begin(cx, origin);
-        self.selection.begin_frame();
+        self.grid.begin_layer(cx);
+        self.selection.begin_frame(cx, area, self.session.as_ref());
         let mut caret = None;
         if let Some(session) = self.session.as_mut() {
             let cursor = session.screen.cursor();
@@ -964,8 +864,7 @@ impl Widget for WaTerminalView {
                 let lines = session.read(first, count.min(rows - first));
                 for (index, line) in lines.iter().enumerate() {
                     let row = first + index;
-                    let cells: usize = line.runs.iter().map(|run| run.cells).sum();
-                    let span = self.selection.span(row, cells);
+                    let span = self.selection.span(row, line.cell_count());
                     let highlights = self.find.row(row, line.columns.len());
                     if let Some(rect) = self.grid.draw_line(
                         cx,
@@ -983,38 +882,25 @@ impl Widget for WaTerminalView {
                 if (first..first + lines.len()).contains(&row) {
                     let line = lines[row - first];
                     let y = origin.y + row as f64 * height;
-                    // Composing text covers the cells from the cursor, clamped to the row; the
-                    // cell batch paints under glyphs, so covered glyphs are first repainted in
-                    // the background colour, like the block cursor's glyph.
-                    let preedit = if self.has_focus && !exited {
-                        input::preedit_cells(&self.preedit)
+                    // A separate, opaque layer covers the row's glyphs, including
+                    // colour emoji that cannot be erased by changing their tint.
+                    let composing = if self.has_focus && !exited {
+                        self.preedit.as_str()
                     } else {
-                        Vec::new()
+                        ""
                     };
-                    let preedit_cells: usize = preedit.iter().map(|(_, cells)| cells).sum();
+                    let (preedit_cells, preedit) = input::preedit_cells(composing, cols);
                     let mut col = col;
                     if preedit_cells > 0 {
+                        self.grid.begin_layer(cx);
                         let start = col.min(cols.saturating_sub(preedit_cells));
                         let rect = Rect {
                             pos: dvec2(origin.x + start as f64 * width, y),
                             size: dvec2(preedit_cells as f64 * width, height),
                         };
                         self.grid.fill(cx, rect, palette.surface0);
-                        for covered in start..start + preedit_cells {
-                            if let Some((text, style, _)) = cell_at(line, covered)
-                                .filter(|(text, _, _)| !text.trim().is_empty())
-                            {
-                                self.grid.draw_glyph(
-                                    cx,
-                                    dvec2(origin.x + covered as f64 * width, y),
-                                    &text,
-                                    &style,
-                                    palette.surface0,
-                                );
-                            }
-                        }
                         let mut x = rect.pos.x;
-                        for (grapheme, cells) in &preedit {
+                        for (grapheme, cells) in preedit {
                             self.grid.draw_glyph(
                                 cx,
                                 dvec2(x, y),
@@ -1022,7 +908,7 @@ impl Widget for WaTerminalView {
                                 &CellStyle::default(),
                                 palette.foreground,
                             );
-                            x += *cells as f64 * width;
+                            x += cells as f64 * width;
                         }
                         self.grid.fill(
                             cx,
@@ -1032,24 +918,36 @@ impl Widget for WaTerminalView {
                             },
                             palette.foreground,
                         );
-                        col = (start + preedit_cells).min(cols.saturating_sub(1));
+                        col = (start + preedit_cells).min(cols);
                     }
                     let cell = if preedit_cells > 0 {
                         None
                     } else {
                         cell_at(line, col)
                     };
-                    let span = cell.as_ref().map(|(_, _, span)| *span).unwrap_or(1);
-                    let rect = Rect {
-                        pos: origin + dvec2(col as f64 * width, row as f64 * height),
+                    let span = cell.as_ref().map_or(1, |cell| cell.span);
+                    let col = cell.as_ref().map_or(col, |cell| cell.col);
+                    // A block in the last column would hide the final composing
+                    // glyph. Keep the IME anchor at its trailing edge instead.
+                    let at_edge = col == cols;
+                    let mut rect = Rect {
+                        pos: dvec2(origin.x + col as f64 * width, y),
                         size: dvec2(span as f64 * width, height),
                     };
+                    if at_edge {
+                        rect.pos.x -= 1.0;
+                        rect.size.x = 1.0;
+                    }
                     caret = Some(rect);
                     if cursor.visible && !exited {
+                        if preedit_cells == 0 {
+                            self.grid.begin_layer(cx);
+                        }
                         let color = palette.foreground;
                         let line_w = 1.0_f64.max((width * 0.12).round());
                         let hollow = !self.has_focus || cursor.shape == CursorShape::BlockHollow;
                         match cursor.shape {
+                            _ if at_edge => self.grid.fill(cx, rect, color),
                             CursorShape::Bar => self.grid.fill(
                                 cx,
                                 Rect {
@@ -1089,17 +987,13 @@ impl Widget for WaTerminalView {
                                 }
                             }
                             _ => {
-                                // The cell batch paints under every glyph: the glyph under the
-                                // block is redrawn in the background colour on top.
                                 self.grid.fill(cx, rect, color);
-                                if let Some((text, style, _)) =
-                                    cell.filter(|(text, _, _)| !text.trim().is_empty())
-                                {
+                                if let Some(cell) = cell {
                                     self.grid.draw_glyph(
                                         cx,
                                         rect.pos,
-                                        &text,
-                                        &style,
+                                        cell.text,
+                                        &cell.style,
                                         palette.surface0,
                                     );
                                 }
@@ -1119,11 +1013,11 @@ impl Widget for WaTerminalView {
         if viewport.y > 0.0 {
             self.viewport = viewport;
             self.max_scroll = (content.y - viewport.y).max(0.0);
-            if let Some(target) = self.reveal.take() {
+            if let (Some(target), Some(session)) = (self.reveal.take(), self.session.as_mut()) {
                 // A find match: its row a third down the viewport, its column in view.
                 let y = (target.start_row as f64 * height - viewport.y / 3.0)
                     .clamp(0.0, self.max_scroll);
-                let x = (target.start_offset as f64 * width - viewport.x / 2.0)
+                let x = (target.start_column(session) as f64 * width - viewport.x / 2.0)
                     .clamp(0.0, (content.x - viewport.x).max(0.0));
                 self.scroll_bars.set_scroll_pos(cx, dvec2(x, y));
             } else if self.follow {
@@ -1148,7 +1042,7 @@ impl Widget for WaTerminalView {
         // when the user taps from scrollback.
         self.sync_text_input(cx, area, caret.map(|rect| rect.size), MOBILE);
         self.selection
-            .draw_overlays(cx, area, origin, (width, height), true);
+            .draw_overlays(cx, area, origin, (width, height));
         if (resized || self.scroll_bars.get_scroll_pos() != scroll)
             && let Some(draw_list) = self.scroll_bars.area().draw_list_id()
         {
@@ -1253,6 +1147,126 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reset_waits_for_the_new_composition_and_blur_drops_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        let mut view = WaTerminalView::new(&mut cx);
+        view.has_focus = true;
+        let snapshot = |revision, text: String, composing: bool| {
+            let n = text.encode_utf16().count();
+            TextImeEvent::new(1, revision, text, (n, n), composing.then_some((n - 1, n)))
+        };
+        for committed in ["ls\n".to_owned(), "a".repeat(1025)] {
+            let base = format!("{IME_SENTINEL}{committed}");
+            let enter = snapshot(1, base.clone(), false);
+            assert_eq!(view.apply_ime(&mut cx, &enter).inserted, committed);
+            let composing = snapshot(2, format!("{base}ㅎ"), true);
+            assert!(view.apply_ime(&mut cx, &composing).inserted.is_empty());
+            view.sync_text_input(&mut cx, Area::Empty, None, true);
+            assert_eq!(view.ime_text, composing.text);
+            assert_eq!(view.ime_selection, composing.selection_utf8());
+            assert_eq!(view.preedit, "ㅎ");
+
+            let finish = snapshot(3, format!("{base}한"), false);
+            let delta = view.apply_ime(&mut cx, &finish);
+            assert_eq!((delta.removed, delta.inserted.as_str()), (0, "한"));
+            view.sync_text_input(&mut cx, Area::Empty, None, true);
+            assert_eq!(view.ime_text, IME_SENTINEL);
+            assert!(view.preedit.is_empty());
+        }
+
+        let composing = snapshot(4, format!("{IME_SENTINEL}a\r한"), true);
+        let delta = view.apply_ime(&mut cx, &composing);
+        assert_eq!(delta.inserted, "a\r");
+        view.blur(&mut cx);
+        assert!(view.preedit.is_empty());
+        assert_eq!(view.ime_text, IME_SENTINEL);
+        view.has_focus = true;
+        let fresh = snapshot(5, format!("{IME_SENTINEL}글"), false);
+        let delta = view.apply_ime(&mut cx, &fresh);
+        assert_eq!((delta.removed, delta.inserted.as_str()), (0, "글"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_paints_wide_find_and_italic_bounds_before_cursor_and_preedit() {
+        use makepad_widgets::makepad_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        cx.live_scan_dependencies();
+        cx.native_load_dependencies();
+        let mut view = WaTerminalView::new_local(&mut cx);
+        let mut session = super::super::session::open("h", "t", 100).unwrap();
+        session
+            .screen
+            .write("\x1b[3mA\x1b[0m\r\nA\r\nA😀\r\x1b[2 q".as_bytes());
+        session.publish();
+        view.find
+            .search(&session, "😀", SearchMode::Reset { previous: false });
+        view.session = Some(session);
+        view.has_focus = true;
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(800.0, 500.0));
+        let mut list = DrawList2d::new(&mut cx);
+        for preedit in ["", "A"] {
+            preedit.clone_into(&mut view.preedit);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            draw.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut draw);
+            let mut draw = Cx2d::new(&mut draw);
+            draw.begin_pass_sized_turtle(Layout::flow_overlay());
+            let _ = view.draw_walk(&mut draw, &mut Scope::empty(), Walk::fill());
+            draw.end_pass_sized_turtle();
+            list.end(&mut draw);
+            draw.end_pass(&pass);
+
+            // Inspect the submitted quads in GPU order, not the order of Rust calls.
+            let items = &draw.draw_lists[list.id()].draw_items;
+            let mut glyphs = Vec::new();
+            let mut fills = Vec::new();
+            for index in 0..items.len() {
+                let Some(call) = items[index].draw_call() else {
+                    continue;
+                };
+                let shader = &draw.draw_shaders[call.draw_shader.draw_shader_id];
+                let Some(size) = shader.mapping.rect_size else {
+                    continue;
+                };
+                let atlas = shader
+                    .mapping
+                    .instances
+                    .inputs
+                    .iter()
+                    .find(|field| field.id == live_id!(texture_index));
+                let instances = items[index].instances.as_ref().unwrap();
+                for quad in instances.chunks_exact(call.total_instance_slots) {
+                    if let Some(atlas) = atlas {
+                        glyphs.push((index, quad[atlas.offset], quad[size], quad[size + 1]));
+                    } else if shader.type_name == live_id!(DrawColor) {
+                        fills.push((index, quad[size]));
+                    }
+                }
+            }
+            let (width, _) = view.grid.cell().unwrap();
+            let [italic, plain, mixed, emoji, overlay] = glyphs.as_slice() else {
+                panic!("unexpected terminal glyphs: {glyphs:?}");
+            };
+            assert!(fills
+                .iter()
+                .any(|&(i, w)| i < italic.0 && (w - 2.0 * width as f32).abs() < 0.01));
+            assert!((italic.2 - plain.2 - 0.2 * plain.3).abs() < 0.01);
+            assert_eq!((mixed.1, emoji.1, overlay.1), (0.0, 1.0, 0.0));
+            assert!(fills.iter().any(|&(i, _)| emoji.0 < i && i < overlay.0));
+        }
+    }
+
+    #[test]
     fn cursor_cells_know_wide_glyphs() {
         let style = CellStyle {
             bold: true,
@@ -1275,12 +1289,18 @@ mod tests {
             ],
             wraps_next: false,
         };
+        assert_eq!(cell_at(&line, 0).unwrap().text, "a");
         assert_eq!(
-            cell_at(&line, 0),
-            Some(("a".into(), CellStyle::default(), 1))
+            cell_at(&line, 1),
+            Some(CursorCell {
+                col: 1,
+                text: "한",
+                style,
+                span: 2,
+            })
         );
-        assert_eq!(cell_at(&line, 1), Some(("한".into(), style, 2)));
-        assert_eq!(cell_at(&line, 3), Some(("b".into(), style, 1)));
+        assert_eq!(cell_at(&line, 2), cell_at(&line, 1));
+        assert_eq!(cell_at(&line, 3).unwrap().text, "b");
         assert_eq!(cell_at(&line, 9), None);
     }
 }

@@ -616,8 +616,14 @@ final class PsessBridge {
                 case "copyText":
                     clipboard().setPrimaryClip(ClipData.newPlainText("PSESS", args.getString("text")));
                     return ok(null);
-                case "readClipboard":
-                    return readClipboard(args.optBoolean("imagesOnly"), new File(args.getString("target")));
+                case "readClipboardText": {
+                    ClipData clip = clipboard().getPrimaryClip();
+                    if (clip == null || clip.getItemCount() == 0) return ok(null);
+                    CharSequence text = clip.getItemAt(0).getText();
+                    return ok(text == null ? null : text.toString());
+                }
+                case "readClipboardImage":
+                    return readClipboardImage(new File(args.getString("target")));
                 case "copyImage": {
                     Uri uri = FileProvider.getUriForFile(activity, AUTHORITY, new File(args.getString("path")));
                     clipboard().setPrimaryClip(ClipData.newUri(activity.getContentResolver(), "PSESS image", uri));
@@ -841,7 +847,7 @@ final class PsessBridge {
         }
     }
 
-    private String readClipboard(boolean imagesOnly, File target) throws Exception {
+    private String readClipboardImage(File target) throws Exception {
         ClipboardManager clipboard = clipboard();
         if (!clipboard.hasPrimaryClip()) return ok(new JSONObject());
         ClipData clip = clipboard.getPrimaryClip();
@@ -863,9 +869,7 @@ final class PsessBridge {
             }
             return ok(new JSONObject().put("imagePath", out.getAbsolutePath()).put("mimeType", type));
         }
-        if (imagesOnly) return ok(new JSONObject());
-        CharSequence text = clip.getItemAt(0).coerceToText(activity);
-        return ok(new JSONObject().put("text", text == null ? JSONObject.NULL : text.toString()));
+        return ok(new JSONObject());
     }
 
     static void copy(InputStream input, OutputStream output) throws java.io.IOException {

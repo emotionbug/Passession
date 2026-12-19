@@ -212,6 +212,8 @@ pub use {
             TextInputEvent,
             TextClipboardEvent,
             TextActionCapabilities,
+            TextInteraction,
+            TextMenu, TextMenuCommand, TextMenuPaste,
             TextHandleAction,
             TextHandleEndpoint,
             TextHandleEvent,

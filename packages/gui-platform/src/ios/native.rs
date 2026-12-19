@@ -986,7 +986,14 @@ pub(crate) fn copy_text(_shared: &Arc<Shared>, text: String, done: Completion) {
     });
 }
 
-pub(crate) fn read_clipboard(_shared: &Arc<Shared>, images_only: bool, done: Completion) {
+pub(crate) fn read_clipboard_text(_shared: &Arc<Shared>, done: Completion) {
+    apple::on_main_queue(move || unsafe {
+        let text: Id = msg_send![pasteboard(), string];
+        done.ok(PlatformValue::Text(rust_string(text)));
+    });
+}
+
+pub(crate) fn read_clipboard_images(_shared: &Arc<Shared>, done: Completion) {
     apple::on_main_queue(move || unsafe {
         let board = pasteboard();
         let mut bytes = Vec::new();
@@ -1016,27 +1023,16 @@ pub(crate) fn read_clipboard(_shared: &Arc<Shared>, images_only: bool, done: Com
             }
         }
         if let Some(mime) = crate::image::sniff_image_mime_with_hint(&bytes, hint) {
-            done.ok(PlatformValue::Clipboard(ClipboardContent {
-                images: vec![ClipboardImage {
-                    bytes: Arc::new(bytes),
-                    mime_type: mime.to_owned(),
-                }],
-                text: None,
-            }));
-            return;
-        }
-        if images_only {
+            done.ok(PlatformValue::ClipboardImages(vec![ClipboardImage {
+                bytes: Arc::new(bytes),
+                mime_type: mime.to_owned(),
+            }]));
+        } else {
             done.fail(PlatformError::new(
                 "no_image",
                 "No image in the current clipboard.",
             ));
-            return;
         }
-        let text: Id = msg_send![board, string];
-        done.ok(PlatformValue::Clipboard(ClipboardContent {
-            images: Vec::new(),
-            text: rust_string(text),
-        }));
     });
 }
 

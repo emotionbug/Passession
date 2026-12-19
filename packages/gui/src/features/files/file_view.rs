@@ -119,7 +119,6 @@ enum Pending {
     More,
     GoTo,
     Reload,
-    Context,
     OpenWith {
         cwd: String,
         path: String,
@@ -382,6 +381,14 @@ impl FileView {
         }
     }
 
+    fn focus_touch(&mut self, cx: &mut Cx, focus: Focus) {
+        // The old and new fields share an Area. Reclaim it after clearing the
+        // old field, and request the keyboard even on a tap after IME dismissal.
+        self.set_focus(cx, focus);
+        cx.set_key_focus(self.area);
+        cx.claim_text_selection(self.area);
+    }
+
     /// Mounts the session and keeps the source editor and an open HTML view in step with it.
     fn sync(&mut self, cx: &mut Cx, ui: &mut UiContext, observing: bool) {
         let Some(target) = self.target.clone() else {
@@ -464,7 +471,11 @@ impl FileView {
         match self.editor.as_mut() {
             Some(editor) if self.editor_session == Some(id) => {
                 if editor.read_only == editable {
+                    editor.cancel_selection_handles(cx);
                     editor.read_only = !editable;
+                    if editor.focused && editor.read_only {
+                        cx.clear_text_input(self.area);
+                    }
                 }
                 if let Some(text) = &changed_text {
                     editor.sync_text(text);
@@ -1077,74 +1088,6 @@ impl FileView {
         let _ = cx;
     }
 
-    fn context_menu(&mut self, ui: &mut UiContext, at: DVec2) {
-        let Some(editor) = self.editor.as_ref() else {
-            return;
-        };
-        let has_selection = !editor.buffer.selection.is_empty();
-        let editable = !editor.read_only;
-        let mut entries = Vec::new();
-        if editable {
-            entries.push(
-                MenuItem::new("cut", l("Cut"))
-                    .icon("scissors")
-                    .enabled(has_selection)
-                    .entry(),
-            );
-        }
-        entries.push(
-            MenuItem::new("copy", t("common.actions.copy"))
-                .icon("copy")
-                .enabled(has_selection)
-                .entry(),
-        );
-        if editable {
-            entries.push(
-                MenuItem::new("paste", l("Paste"))
-                    .icon("clipboard-paste")
-                    .entry(),
-            );
-        }
-        entries.push(
-            MenuItem::new("all", t("common.actions.selectAll"))
-                .icon("text-select")
-                .entry(),
-        );
-        let id = overlay::open_menu(
-            ui,
-            kit::shifted(rect(at.x, at.y, 0.0, 0.0), self.hit_shift),
-            None,
-            entries,
-        );
-        self.overlays.insert(id, Pending::Context);
-    }
-
-    fn run_context(&mut self, cx: &mut Cx, ui: &mut UiContext, action: &str) {
-        let Some(editor) = self.editor.as_mut() else {
-            return;
-        };
-        match action {
-            "cut" => {
-                if let Some(text) = editor.cut() {
-                    host::copy_text(ui, text, None);
-                    self.edited(cx, ui);
-                }
-            }
-            "copy" => {
-                let text = editor.buffer.selected_text().to_owned();
-                if !text.is_empty() {
-                    host::copy_text(ui, text, None);
-                }
-            }
-            "paste" => {
-                let owner = self.owner.clone();
-                store::with(|s| s.read_clipboard(&owner));
-            }
-            "all" => editor.select_all(),
-            _ => {}
-        }
-    }
-
     /// Overlay answers addressed to this tab.
     fn handle_commands(&mut self, cx: &mut Cx, ui: &mut UiContext) -> bool {
         let mut answers = Vec::new();
@@ -1168,11 +1111,6 @@ impl FileView {
                 Pending::More => {
                     if let Some(value) = args.get("value").and_then(Value::as_str) {
                         self.run_more(cx, ui, value);
-                    }
-                }
-                Pending::Context => {
-                    if let Some(value) = args.get("value").and_then(Value::as_str) {
-                        self.run_context(cx, ui, value);
                     }
                 }
                 Pending::Reload => {
@@ -1220,47 +1158,37 @@ impl FileView {
         any
     }
 
-    fn handle_owner_events(&mut self, cx: &mut Cx, ui: &mut UiContext) -> bool {
+    fn handle_owner_events(&mut self, ui: &mut UiContext) -> bool {
         let events = store::with(|s| s.take_owner_events(&self.owner));
         let any = !events.is_empty();
-        for event in events {
-            match event {
-                OwnerEvent::Clipboard(text) => {
-                    if let Some(editor) = self.editor.as_mut()
-                        && editor.paste(&text)
-                    {
-                        self.edited(cx, ui);
-                    }
-                }
-                OwnerEvent::EditorTargets {
-                    targets,
+        for OwnerEvent::EditorTargets {
+            targets,
+            cwd,
+            path,
+            line,
+            column,
+        } in events
+        {
+            let entries = targets
+                .into_iter()
+                .map(|(id, label)| MenuItem::new(id, label).entry())
+                .collect();
+            let anchor = self.hits.rect_of(&Hot::More).unwrap_or_default();
+            let id = overlay::open_menu(
+                ui,
+                kit::shifted(anchor, self.hit_shift),
+                Some(l("Open with").to_owned()),
+                entries,
+            );
+            self.overlays.insert(
+                id,
+                Pending::OpenWith {
                     cwd,
                     path,
                     line,
                     column,
-                } => {
-                    let entries = targets
-                        .into_iter()
-                        .map(|(id, label)| MenuItem::new(id, label).entry())
-                        .collect();
-                    let anchor = self.hits.rect_of(&Hot::More).unwrap_or_default();
-                    let id = overlay::open_menu(
-                        ui,
-                        kit::shifted(anchor, self.hit_shift),
-                        Some(l("Open with").to_owned()),
-                        entries,
-                    );
-                    self.overlays.insert(
-                        id,
-                        Pending::OpenWith {
-                            cwd,
-                            path,
-                            line,
-                            column,
-                        },
-                    );
-                }
-            }
+                },
+            );
         }
         any
     }
@@ -1332,7 +1260,7 @@ impl FileView {
             }
         }
         changed |= self.handle_commands(cx, ui);
-        changed |= self.handle_owner_events(cx, ui);
+        changed |= self.handle_owner_events(ui);
         self.sync(cx, ui, observing);
         if matches!(event, Event::Signal) && !self.markdown.image_keys().is_empty() {
             self.request_markdown_images(cx, ui);
@@ -1375,9 +1303,12 @@ impl FileView {
             }
         }
         if handle_consumed {
-            self.pressed = None;
-            self.editor_drag = false;
-            self.preview_drag = false;
+            // Edge scrolling continues the ordinary captured drag until release.
+            if !matches!(event, Event::NextFrame(_)) {
+                self.pressed = None;
+                self.editor_drag = false;
+                self.preview_drag = false;
+            }
             return true;
         }
         let hit = kit::unshift_hit(event.hits(cx, self.area), self.hit_shift);
@@ -1481,13 +1412,9 @@ impl FileView {
                         if !fe.device.is_touch() {
                             self.set_focus(cx, Focus::Editor);
                         }
-                        self.editor_drag = true;
-                        let result = self
-                            .editor
-                            .as_mut()
-                            .map(|editor| editor.handle_hit(cx, kit, &look, hit));
-                        if let Some(at) = result.and_then(|result| result.context_menu) {
-                            self.context_menu(ui, at);
+                        self.editor_drag = fe.device.is_primary_hit();
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.handle_hit(cx, kit, &look, hit);
                         }
                     }
                     Some(Hot::FindField) => {
@@ -1504,7 +1431,7 @@ impl FileView {
                     }
                     Some(Hot::Preview) => {
                         self.set_focus(cx, Focus::Editor);
-                        self.preview_drag = true;
+                        self.preview_drag = fe.device.is_primary_hit();
                         self.markdown.handle_hit(cx, self.area, hit);
                     }
                     Some(Hot::Image) => {
@@ -1557,15 +1484,10 @@ impl FileView {
                             .is_some_and(|editor| editor.wants_touch_focus(hit)) =>
                     {
                         self.editor_drag = true;
-                        let result = self
-                            .editor
-                            .as_mut()
-                            .map(|editor| editor.handle_hit(cx, kit, &look, hit));
-                        self.set_focus(cx, Focus::Editor);
-                        cx.set_key_focus(self.area);
-                        if let Some(at) = result.and_then(|result| result.context_menu) {
-                            self.context_menu(ui, at);
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.handle_hit(cx, kit, &look, hit);
                         }
+                        self.focus_touch(cx, Focus::Editor);
                     }
                     Some(Hot::Preview) => {
                         self.set_focus(cx, Focus::Editor);
@@ -1574,13 +1496,11 @@ impl FileView {
                     }
                     Some(Hot::FindField) if self.query.wants_touch_focus(hit) => {
                         self.query.handle_hit(cx, kit, hit);
-                        self.set_focus(cx, Focus::Find);
-                        cx.set_key_focus(self.area);
+                        self.focus_touch(cx, Focus::Find);
                     }
                     Some(Hot::ReplaceField) if self.replacement.wants_touch_focus(hit) => {
                         self.replacement.handle_hit(cx, kit, hit);
-                        self.set_focus(cx, Focus::Replace);
-                        cx.set_key_focus(self.area);
+                        self.focus_touch(cx, Focus::Replace);
                     }
                     _ => {}
                 }
@@ -1618,8 +1538,9 @@ impl FileView {
                 }
                 if self.editor_drag
                     && let Some(editor) = self.editor.as_mut()
+                    && editor.handle_hit(cx, kit, &look, hit).text_changed
                 {
-                    editor.handle_hit(cx, kit, &look, hit);
+                    self.edited(cx, ui);
                 }
                 if self.preview_drag
                     && let PreviewEvent::Link(href) = self.markdown.handle_hit(cx, self.area, hit)
@@ -1631,13 +1552,14 @@ impl FileView {
                     );
                 }
                 if self.pressed == Some(Hot::FindField) {
-                    self.query.handle_hit(cx, kit, hit);
+                    if self.query.handle_hit(cx, kit, hit) == FieldEvent::Changed {
+                        self.count_matches();
+                    }
                 } else if self.pressed == Some(Hot::ReplaceField) {
                     self.replacement.handle_hit(cx, kit, hit);
                 }
                 if let Some(focus) = touch_focus {
-                    self.set_focus(cx, focus);
-                    cx.set_key_focus(self.area);
+                    self.focus_touch(cx, focus);
                 }
                 self.editor_drag = false;
                 self.preview_drag = false;
@@ -1745,7 +1667,10 @@ impl FileView {
         hit: &Hit,
         ke: &KeyEvent,
     ) -> bool {
-        let primary = ke.modifiers.is_primary();
+        let primary = TextInteraction::shortcut(ke.modifiers)
+            && !ke.modifiers.alt
+            && !ke.modifiers.shift
+            && ke.modifiers.control != ke.modifiers.logo;
         if primary && ke.key_code == KeyCode::KeyS {
             self.save(cx, ui);
             return true;
@@ -1760,10 +1685,6 @@ impl FileView {
         }
         match self.focus {
             Focus::Find | Focus::Replace => {
-                if ke.key_code == KeyCode::Escape {
-                    self.close_find(cx);
-                    return true;
-                }
                 let field = if self.focus == Focus::Find {
                     &mut self.query
                 } else {
@@ -1774,6 +1695,7 @@ impl FileView {
                         self.find_next(shift)
                     }
                     FieldEvent::Changed if self.focus == Focus::Find => self.count_matches(),
+                    FieldEvent::Escaped => self.close_find(cx),
                     _ => {}
                 }
                 true

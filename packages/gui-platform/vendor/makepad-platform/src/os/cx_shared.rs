@@ -325,7 +325,7 @@ impl Cx {
             return;
         }
         self.pointer_event_starting(event);
-        if self.route_text_handle_event(event) {
+        if self.route_text_menu_event(event) || self.route_text_handle_event(event) {
             self.keyboard.text_selection_outside_tap = None;
             self.inner_key_focus_change();
             self.handle_triggers();
@@ -359,7 +359,7 @@ impl Cx {
             return;
         }
         if !matches!(event, Event::MouseDown(_) | Event::TouchUpdate(_))
-            && !(leaving && cfg!(target_os = "android"))
+            && !(leaving && crate::event::TextInteraction::is_mobile())
         {
             return;
         }
@@ -401,7 +401,7 @@ impl Cx {
             }
             _ => false,
         };
-        if outside || (leaving && cfg!(target_os = "android")) {
+        if outside || (leaving && crate::event::TextInteraction::is_mobile()) {
             self.clear_text_selection(owner);
             self.clear_key_focus_if(owner);
             // Deliver loss before the completed tap/click so the old owner
@@ -428,6 +428,7 @@ impl Cx {
 
         self.call_event_handler(&Event::Draw(draw_event));
         self.in_draw_event = false;
+        self.finish_text_menu_layout();
         self.draw_lists.release_unused();
         self.release_idle_textures();
         self.frame_trace_texture_memory();
@@ -745,6 +746,124 @@ mod outside_text_selection_tests {
                 handled: Cell::new(Area::Empty), sweep_lock: Cell::new(Area::Empty),
             }],
         })
+    }
+
+    #[test]
+    fn menu_waits_for_the_final_parent_clip_and_follows_the_visible_caret() {
+        use crate::event::{TextActionCapabilities, TextActionsAnchor};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let handle = WindowHandle::new(&mut cx);
+        let window = handle.window_id();
+        let (_pass, list, owner) = editor(&mut cx, window, 0.0);
+        let (_caret_pass, caret_list, caret) = editor(&mut cx, window, 20.0);
+        focus(&mut cx, owner);
+        let view = Rect { pos: dvec2(0.0, 0.0), size: dvec2(500.0, 300.0) };
+        let caps = TextActionCapabilities { copy: true, ..Default::default() };
+        let visible = (view.pos, view.pos + view.size);
+        let provisional = (view.pos, view.pos);
+        let at = dvec2(15.0, 30.0);
+        cx.show_text_context_menu(owner, at, caps);
+        cx.draw_lists[list.id()].rect_areas[0].draw_clip = provisional;
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().bounds.pos, at);
+        cx.draw_lists[list.id()].rect_areas[0].draw_clip = visible;
+        cx.finish_text_menu_layout();
+        assert!(cx.text_actions_active(owner));
+
+        cx.hide_text_actions(owner);
+        cx.keyboard.show_text_actions(owner, TextActionsAnchor::Area(caret), caps);
+        cx.draw_lists[caret_list.id()].rect_areas[0].draw_clip = provisional;
+        assert!(cx.text_menu_for_window(window, view).is_none());
+        cx.draw_lists[caret_list.id()].rect_areas[0].draw_clip = visible;
+        cx.finish_text_menu_layout();
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().bounds.pos.x, 20.0);
+        cx.draw_lists[caret_list.id()].rect_areas[0].rect.pos.x = 35.0;
+        cx.finish_text_menu_layout();
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().bounds.pos.x, 35.0);
+        cx.draw_lists[caret_list.id()].rect_areas[0].draw_clip = provisional;
+        cx.finish_text_menu_layout();
+        assert!(!cx.text_actions_active(owner));
+    }
+
+    #[test]
+    fn edit_menu_keyboard_choice_survives_rehover_until_the_mouse_moves() {
+        use crate::event::{KeyCode, KeyEvent, MouseMoveEvent, TextActionCapabilities, TextMenuCommand};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let handle = WindowHandle::new(&mut cx);
+        let window = handle.window_id();
+        cx.windows[window].is_created = true;
+        cx.set_window_keyboard_focus(window, true);
+        let (_pass, _list, owner) = editor(&mut cx, window, 0.0);
+        focus(&mut cx, owner);
+        let view = Rect { pos: dvec2(0.0, 0.0), size: dvec2(360.0, 120.0) };
+        let at = dvec2(35.0, 95.0);
+        let caps = TextActionCapabilities { copy: true, select_all: true, ..Default::default() };
+        cx.show_text_context_menu(owner, at, caps);
+        let menu = cx.text_menu_for_window(window, view).unwrap();
+        let hover = |abs| Event::MouseMove(MouseMoveEvent {
+            abs, window_id: window, modifiers: Default::default(), time: 0.0, handled: Default::default(),
+        });
+        cx.call_event_handler(&hover(at));
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().active, None);
+        let last = menu.items().last().unwrap().1.center();
+        cx.call_event_handler(&hover(last));
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().active, Some(TextMenuCommand::SelectAll));
+        cx.call_window_event_handler(window, &Event::KeyDown(KeyEvent {
+            key_code: KeyCode::ArrowDown, ..Default::default()
+        }));
+        cx.call_event_handler(&hover(last));
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().active, Some(TextMenuCommand::Copy));
+        cx.call_event_handler(&hover(last + dvec2(1.0, 0.0)));
+        assert_eq!(cx.text_menu_for_window(window, view).unwrap().active, Some(TextMenuCommand::SelectAll));
+    }
+
+    #[test]
+    fn edit_menu_preserves_focus_and_rejects_delayed_paste_after_owner_change() {
+        use crate::event::{KeyCode, KeyEvent, TextActionCapabilities};
+        let copied = Rc::new(Cell::new(0));
+        let count = copied.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::TextCopy(copy) = event {
+                count.set(count.get() + 1);
+                *copy.response.borrow_mut() = Some("선택".to_string());
+            }
+        }));
+        let handle = WindowHandle::new(&mut cx);
+        let window = handle.window_id();
+        cx.windows[window].is_created = true;
+        cx.set_window_keyboard_focus(window, true);
+        let (_pass, _list, owner) = editor(&mut cx, window, 0.0);
+        let (_other_pass, _other_list, other) = editor(&mut cx, window, 110.0);
+        focus(&mut cx, owner);
+        let view = Rect { pos: dvec2(0.0, 0.0), size: dvec2(500.0, 300.0) };
+        let at = dvec2(90.0, 33.0);
+        cx.show_text_context_menu(owner, at, TextActionCapabilities { copy: true, ..Default::default() });
+        cx.text_menu_for_window(window, view).unwrap();
+        // Menu is outside the input, but its tap must not blur the owner.
+        cx.call_event_handler(&touch(window, TouchState::Start, 170.0, 0.0));
+        cx.call_event_handler(&touch(window, TouchState::Stop, 170.0, 0.1));
+        assert_eq!(copied.get(), 1);
+        assert!(cx.has_key_focus(owner));
+        assert!(!cx.text_actions_active(owner));
+        assert!(cx.platform_ops.iter().any(|op| matches!(op, crate::cx_api::CxOsOp::CopyToClipboard(s) if s == "선택")));
+
+        let paste = |cx: &mut Cx| {
+            cx.show_text_context_menu(owner, at, TextActionCapabilities { paste: true, ..Default::default() });
+            cx.text_menu_for_window(window, view).unwrap();
+            let token = cx.keyboard.text_actions.unwrap().token;
+            for key_code in [KeyCode::ArrowDown, KeyCode::ReturnKey] {
+                cx.call_window_event_handler(window, &Event::KeyDown(KeyEvent { key_code, ..Default::default() }));
+            }
+            assert!(cx.text_menu_for_window(window, view).is_none());
+            token
+        };
+        let first = paste(&mut cx);
+        focus(&mut cx, other);
+        assert!(cx.complete_text_menu_paste(first, Some("wrong owner")).is_none());
+        focus(&mut cx, owner);
+        let second = paste(&mut cx);
+        assert!(cx.complete_text_menu_paste(first, Some("stale")).is_none());
+        assert!(matches!(cx.complete_text_menu_paste(second, Some("new")), Some(Event::TextInput(input)) if input.input == "new" && input.was_paste));
+        assert!(cx.complete_text_menu_paste(second, Some("duplicate")).is_none());
     }
 
     #[test]

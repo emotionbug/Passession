@@ -25,8 +25,9 @@ pub struct TextActionCapabilities {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TextActionsAnchor {
     /// Relative to the owner's unaligned origin; resolved after layout.
-    #[cfg(any(target_os = "android", test))]
     Rect(crate::makepad_math::Rect),
+    /// Desktop context menus stay at the click, not the moving caret.
+    Point(crate::makepad_math::DVec2),
     /// Painted caret/selection instances, including final alignment and clipping.
     Area(Area),
 }
@@ -62,7 +63,7 @@ pub struct CxKeyboard {
     pub(crate) text_handles: Option<super::text_handle::TextHandleRegistration>,
     pub(crate) text_handle_drag: Option<super::text_handle::TextHandleDrag>,
     pub(crate) text_selection_outside_tap: Option<TextSelectionOutsideTap>,
-    #[cfg(any(target_os = "android", test))]
+    pub(crate) text_menu: super::TextMenuState,
     text_action_token: u64,
 }
 
@@ -124,7 +125,6 @@ impl CxKeyboard {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
     pub(crate) fn show_text_actions(
         &mut self,
         area: Area,
@@ -135,6 +135,7 @@ impl CxKeyboard {
         let token = if let Some(request) = self.text_actions {
             request.token
         } else {
+            self.text_menu = Default::default();
             self.text_action_token += 1;
             self.text_action_token
         };

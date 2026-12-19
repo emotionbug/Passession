@@ -533,7 +533,7 @@ impl TerminalPanel {
                     }
                     Control::Paste => {
                         if let Some(platform) = psess_gui_platform::platform() {
-                            self.paste_request = Some(platform.read_clipboard(false));
+                            self.paste_request = Some(platform.read_clipboard_text());
                         }
                     }
                     Control::KeyboardToggle => {
@@ -557,8 +557,8 @@ impl TerminalPanel {
                 continue;
             }
             self.paste_request = None;
-            if let Ok(PlatformValue::Clipboard(content)) = result
-                && let Some(text) = content.text.as_deref().filter(|text| !text.is_empty())
+            if let Ok(PlatformValue::Text(Some(text))) = result
+                && !text.is_empty()
                 && let Some(mut view) = output.borrow_mut()
             {
                 view.paste(cx, &ctx.core, text);
@@ -963,6 +963,8 @@ impl TerminalPanelRef {
             inner.create_pending = Pending::default();
             if let Some(mut view) = inner.output().borrow_mut() {
                 view.clear_selection(cx);
+                view.clear_editor(cx);
+                view.set_sticky(psess_terminal::Modifiers::default());
                 view.session = None;
                 view.redraw(cx);
             }

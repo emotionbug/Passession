@@ -149,7 +149,7 @@ impl Tag {
 /// Platform requests (clipboard, pickers, open URL).
 #[derive(Clone, Debug)]
 pub enum PlatformTag {
-    Paste { images_only: bool, silent: bool },
+    Paste { silent: bool },
     Pick { images: bool },
     OpenUrl,
 }
@@ -1442,17 +1442,12 @@ impl Controller {
         self.update_draft(json!({"images": current}));
     }
 
-    /// Flutter `_paste`: clipboard images become image pills; text pastes as text. `silent`
-    /// is the Ctrl/Cmd+V path, where the platform already inserted any text natively.
-    pub fn paste(&mut self, images_only: bool, silent: bool) {
+    /// Ctrl/Cmd+V already delivers text natively, so a missing image is silent.
+    pub fn paste_image(&mut self, silent: bool) {
         if let Some(platform) = psess_gui_platform::platform() {
-            let id = platform.read_clipboard(images_only && !silent);
             self.platform_requests.insert(
-                id,
-                PlatformTag::Paste {
-                    images_only,
-                    silent,
-                },
+                platform.read_clipboard_images(),
+                PlatformTag::Paste { silent },
             );
         }
     }
@@ -2486,38 +2481,17 @@ impl Controller {
             return Outputs::default();
         };
         match (tag, result) {
-            (
-                PlatformTag::Paste {
-                    images_only,
-                    silent,
-                },
-                Ok(PlatformValue::Clipboard(content)),
-            ) => {
-                if let Some(image) = content.images.into_iter().next() {
+            (PlatformTag::Paste { silent }, Ok(PlatformValue::ClipboardImages(images))) => {
+                if let Some(image) = images.into_iter().next() {
                     let token = service::with(|svc| svc.store_image_bytes(self.panel, image));
                     self.blob_tokens.insert(token, false);
-                } else if silent {
-                    // Ctrl/Cmd+V: the platform already pasted any text into the editor.
-                } else if let (Some(text), false) = (content.text, images_only) {
-                    out.insert = Some(EditorInsert::Text(text));
-                } else if images_only {
+                } else if !silent {
                     ui.toast(t("composer.errors.noClipboardImage"), true);
                 }
             }
-            (
-                PlatformTag::Paste {
-                    images_only,
-                    silent,
-                },
-                Err(error),
-            ) => {
+            (PlatformTag::Paste { silent }, Err(error)) => {
                 if error.code != "cancelled" && !silent {
-                    let message = if images_only {
-                        t("composer.errors.pasteImageFailed")
-                    } else {
-                        error.message
-                    };
-                    ui.toast(message, true);
+                    ui.toast(t("composer.errors.pasteImageFailed"), true);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]

@@ -71,10 +71,9 @@ pub(crate) mod native {
 #[cfg(target_arch = "wasm32")]
 pub use action::PickedFileBytes;
 pub use action::{
-    ClipboardContent, ClipboardImage, EditorTarget, ImageShareError, PermissionSettings,
-    PermissionState, PickedFile, PlatformAction, PlatformError, PlatformEvent, PlatformRequestId,
-    PlatformRoute, PlatformValue, QuitReason, SafeInsets, SharedImages, TailnetControl,
-    TailnetPresence, TailnetPresenceState,
+    ClipboardImage, EditorTarget, ImageShareError, PermissionSettings, PermissionState, PickedFile,
+    PlatformAction, PlatformError, PlatformEvent, PlatformRequestId, PlatformRoute, PlatformValue,
+    QuitReason, SafeInsets, SharedImages, TailnetControl, TailnetPresence, TailnetPresenceState,
 };
 pub use notification_policy::{AttentionView, NotificationRequest};
 pub use platform::{

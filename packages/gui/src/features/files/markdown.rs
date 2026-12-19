@@ -10,11 +10,12 @@ use std::rc::Rc;
 
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
 use makepad_widgets::makepad_draw::text::selection::Cursor as TextCursor;
+use makepad_widgets::text_input::TextEditShortcut;
 use makepad_widgets::*;
 use pulldown_cmark::{CodeBlockKind, Event as MdEvent, Options, Tag, TagEnd};
 use serde_json::Value;
 
-use crate::features::timeline::canvas::range_rects;
+use crate::features::timeline::canvas::{range_rects, range_rects_visible};
 use crate::features::timeline::markdown::parser::{Markdown, StyleDepth};
 use crate::theme::{Palette, Typography, with_alpha};
 
@@ -614,6 +615,9 @@ pub enum PreviewEvent {
     Link(String),
 }
 
+/// Document-order run and UTF-8 byte within its unwrapped source.
+type RunPoint = (usize, usize);
+
 pub struct MarkdownPreview {
     source_revision: Option<(u64, u64)>,
     front: Vec<(String, String)>,
@@ -631,12 +635,12 @@ pub struct MarkdownPreview {
     pub scroll_y: f64,
     area: Rect,
     origin: DVec2,
-    selection: Option<((usize, usize), (usize, usize))>,
+    selection: Option<(RunPoint, RunPoint)>,
     owner: Area,
     selection_invalidated: bool,
     show_actions: bool,
     owns_selection: bool,
-    dragging: bool,
+    drag: TextSelectionController<RunPoint>,
     thumb_drag: Option<(f64, f64)>,
     touch_scroll: makepad_widgets::scroll_bars::TouchScroll,
     selection_handles: Option<TextSelectionHandles>,
@@ -670,7 +674,7 @@ impl Default for MarkdownPreview {
             selection_invalidated: false,
             show_actions: false,
             owns_selection: false,
-            dragging: false,
+            drag: TextSelectionController::default(),
             thumb_drag: None,
             touch_scroll: crate::common::widgets::touch_scroll(),
             selection_handles: None,
@@ -827,7 +831,6 @@ impl Ctx<'_> {
         let laid =
             self.kit
                 .layout_rich(cx, &inline.text[range], &spans, Some(width.max(1.0)), 1.15);
-        let size_px = laidout_size(&laid);
         for (a, b) in code_ranges {
             for r in range_rects(&laid, a, b) {
                 let fill = rect(
@@ -847,10 +850,20 @@ impl Ctx<'_> {
                 ));
             }
         }
+        self.add_run(laid, pos, links).y
+    }
+
+    fn add_run(
+        &mut self,
+        laid: Rc<LaidoutText>,
+        pos: DVec2,
+        links: Vec<(usize, usize, String)>,
+    ) -> DVec2 {
+        let size = laidout_size(&laid);
         let index = self.runs.len();
         self.runs.push(Run { laid, pos, links });
-        self.items.push((pos.y, size_px.y, Item::Text(index)));
-        size_px.y
+        self.items.push((pos.y, size.y, Item::Text(index)));
+        size
     }
 
     #[allow(clippy::too_many_arguments)] // independent text layout inputs
@@ -873,15 +886,7 @@ impl Ctx<'_> {
         let laid = self
             .kit
             .layout_rich(cx, text, &spans, width.map(|w| w.max(1.0)), 1.15);
-        let size_px = laidout_size(&laid);
-        let index = self.runs.len();
-        self.runs.push(Run {
-            laid,
-            pos,
-            links: Vec::new(),
-        });
-        self.items.push((pos.y, size_px.y, Item::Text(index)));
-        size_px
+        self.add_run(laid, pos, Vec::new())
     }
 
     fn fill(&mut self, r: Rect, color: Vec4, radius: f64) {
@@ -1010,15 +1015,7 @@ impl Ctx<'_> {
                     );
                     let h = laidout_size(&measured).y + 24.0;
                     self.fill(rect(x, y, width, h), p.surface2, 6.0);
-                    self.plain(
-                        cx,
-                        code,
-                        RichFont::Mono,
-                        code_size,
-                        p.foreground,
-                        Some(width - 24.0),
-                        dvec2(x + 12.0, y + 12.0),
-                    );
+                    self.add_run(measured, dvec2(x + 12.0, y + 12.0), Vec::new());
                     y += h;
                 }
                 Block::Html(html) => {
@@ -1134,7 +1131,7 @@ impl MarkdownPreview {
         self.source_revision = Some(revision);
         self.layout_key = None;
         self.selection = None;
-        self.dragging = false;
+        // The next set_owner has the Cx needed to finish the gesture and dismiss its magnifier.
         self.thumb_drag = None;
         self.touch_scroll.reset();
         self.show_actions = false;
@@ -1181,61 +1178,37 @@ impl MarkdownPreview {
             let base = t.ui_base_font_size;
             let top = y;
             for (index, (key, value)) in self.front.iter().enumerate() {
-                let key_h = ctx
-                    .kit
-                    .layout_rich(
-                        cx,
-                        key,
-                        &[RichSpan {
-                            len: key.len(),
-                            font: RichFont::Mono,
-                            size: base,
-                            color: p.muted,
-                        }],
-                        Some((key_w - 24.0).max(1.0)),
-                        1.15,
-                    )
-                    .size_in_lpxs
-                    .height as f64;
-                let value_h = ctx
-                    .kit
-                    .layout_rich(
-                        cx,
-                        value,
-                        &[RichSpan {
-                            len: value.len(),
-                            font: RichFont::Regular,
-                            size: base,
-                            color: p.foreground,
-                        }],
-                        Some((inner - key_w - 24.0).max(1.0)),
-                        1.15,
-                    )
-                    .size_in_lpxs
-                    .height as f64;
-                let row_h = key_h.max(value_h) + 16.0;
+                let key = ctx.kit.layout_rich(
+                    cx,
+                    key,
+                    &[RichSpan {
+                        len: key.len(),
+                        font: RichFont::Mono,
+                        size: base,
+                        color: p.muted,
+                    }],
+                    Some(key_w - 24.0),
+                    1.15,
+                );
+                let value = ctx.kit.layout_rich(
+                    cx,
+                    value,
+                    &[RichSpan {
+                        len: value.len(),
+                        font: RichFont::Regular,
+                        size: base,
+                        color: p.foreground,
+                    }],
+                    Some(inner - key_w - 24.0),
+                    1.15,
+                );
+                let row_h = laidout_size(&key).y.max(laidout_size(&value).y) + 16.0;
                 if index > 0 {
                     ctx.fill(rect(x, y, inner, 1.0), p.border, 0.0);
                 }
                 ctx.fill(rect(x, y, key_w, row_h), p.surface2, 0.0);
-                ctx.plain(
-                    cx,
-                    key,
-                    RichFont::Mono,
-                    base,
-                    p.muted,
-                    Some(key_w - 24.0),
-                    dvec2(x + 12.0, y + 8.0),
-                );
-                ctx.plain(
-                    cx,
-                    value,
-                    RichFont::Regular,
-                    base,
-                    p.foreground,
-                    Some(inner - key_w - 24.0),
-                    dvec2(x + key_w + 12.0, y + 8.0),
-                );
+                ctx.add_run(key, dvec2(x + 12.0, y + 8.0), Vec::new());
+                ctx.add_run(value, dvec2(x + key_w + 12.0, y + 8.0), Vec::new());
                 y += row_h;
             }
             ctx.border(rect(x, top, inner, y - top), p.border, 8.0);
@@ -1293,6 +1266,7 @@ impl MarkdownPreview {
                 ),
                 Item::Text(index) => {
                     let run = &self.runs[*index];
+                    let pos = run.pos + self.origin;
                     if let Some(((sa, sb), (ea, eb))) = selection
                         && *index >= sa
                         && *index <= ea
@@ -1303,25 +1277,15 @@ impl MarkdownPreview {
                         } else {
                             run.laid.text.len()
                         };
-                        for r in range_rects(&run.laid, a, b) {
-                            kit.fill(
-                                cx,
-                                r.translate(run.pos + self.origin),
-                                with_alpha(p.accent, 0.35),
-                                0.0,
-                            );
-                            let visible = r
-                                .translate(run.pos + self.origin)
-                                .clip((area.pos, area.pos + area.size));
-                            if action_anchor.is_none()
-                                && visible.size.x > 0.0
-                                && visible.size.y > 0.0
-                            {
-                                action_anchor = Some(visible);
+                        for r in range_rects_visible(&run.laid, a, b, pos, Some(area)) {
+                            let visible = r.translate(pos).clip((area.pos, area.pos + area.size));
+                            if visible.size.x > 0.0 && visible.size.y > 0.0 {
+                                kit.fill(cx, visible, with_alpha(p.accent, 0.35), 0.0);
+                                action_anchor.get_or_insert(visible);
                             }
                         }
                     }
-                    kit.draw_rich(cx, run.pos + self.origin, &run.laid);
+                    kit.draw_rich(cx, pos, &run.laid);
                 }
                 Item::Image {
                     rect: r, key, alt, ..
@@ -1359,23 +1323,16 @@ impl MarkdownPreview {
                 .get_or_insert_with(|| TextSelectionHandles::new(cx))
                 .draw(cx, owner, area, a, b, anchor == cursor, false);
         }
-        if !self
-            .selection_handles
-            .as_ref()
-            .is_some_and(TextSelectionHandles::is_dragging)
+        if TextInteraction::is_mobile()
+            && !self
+                .selection_handles
+                .as_ref()
+                .is_some_and(TextSelectionHandles::is_dragging)
             && (self.show_actions || (self.owns_selection && cx.text_actions_active(self.owner)))
         {
             self.show_actions = false;
             if let Some(anchor) = action_anchor {
-                cx.show_text_actions(
-                    self.owner,
-                    anchor,
-                    TextActionCapabilities {
-                        copy: true,
-                        select_all: true,
-                        ..Default::default()
-                    },
-                );
+                cx.show_text_actions(self.owner, anchor, self.text_actions());
             } else {
                 cx.clear_text_selection(self.owner);
                 cx.claim_text_selection(self.owner);
@@ -1404,14 +1361,14 @@ impl MarkdownPreview {
         }
         self.owns_selection = false;
         self.selection = None;
-        self.dragging = false;
+        self.drag.finish(cx);
         self.thumb_drag = None;
         self.touch_scroll.reset();
         self.show_actions = false;
         self.selection_invalidated = false;
     }
 
-    fn ordered_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+    fn ordered_selection(&self) -> Option<(RunPoint, RunPoint)> {
         let (a, b) = self.selection?;
         if a == b {
             return None;
@@ -1419,8 +1376,16 @@ impl MarkdownPreview {
         Some(if a <= b { (a, b) } else { (b, a) })
     }
 
+    fn text_actions(&self) -> TextActionCapabilities {
+        TextActionCapabilities {
+            copy: self.ordered_selection().is_some(),
+            select_all: !self.runs.is_empty(),
+            ..Default::default()
+        }
+    }
+
     /// (run, byte) under a window point, nearest run by vertical distance.
-    fn point_at(&self, abs: DVec2) -> Option<(usize, usize)> {
+    fn point_at(&self, abs: DVec2) -> Option<RunPoint> {
         let rel = abs - self.origin;
         let mut best: Option<(f64, usize)> = None;
         for (index, run) in self.runs.iter().enumerate() {
@@ -1453,7 +1418,7 @@ impl MarkdownPreview {
         Some((index, cursor.index))
     }
 
-    fn caret_rect(&self, point: (usize, usize), prefer_next: bool) -> Option<Rect> {
+    fn caret_rect(&self, point: RunPoint, prefer_next: bool) -> Option<Rect> {
         let run = self.runs.get(point.0)?;
         if run.laid.rows.is_empty() {
             return None;
@@ -1474,11 +1439,91 @@ impl MarkdownPreview {
         })
     }
 
+    fn selection_span(
+        &self,
+        (run, offset): RunPoint,
+        unit: TextSelectionUnit,
+    ) -> (RunPoint, RunPoint) {
+        let (start, end) = unit.span(self.runs[run].laid.text.as_str(), offset);
+        ((run, start), (run, end))
+    }
+
+    // FileView unshifts hits into drawn coordinates. Pointer tracking and the magnifier
+    // need window coordinates, including any parent alignment applied after drawing.
+    fn selection_viewport(&self, cx: &Cx) -> (DVec2, Rect) {
+        cx.text_selection_viewport(self.owner, self.owner_draw_pos, self.area)
+    }
+
+    fn begin_selection(
+        &mut self,
+        cx: &mut Cx,
+        abs: DVec2,
+        touch: bool,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) {
+        let Some(point) = self.point_at(abs) else {
+            return;
+        };
+        let range = if shift
+            && unit == TextSelectionUnit::Character
+            && let Some((anchor, _)) = self.selection
+        {
+            (anchor, point)
+        } else {
+            self.selection_span(point, unit)
+        };
+        let (translation, _) = self.selection_viewport(cx);
+        self.drag.begin(abs + translation, touch, unit, range);
+        self.selection = Some(range);
+        self.touch_selection = TextInteraction::is_mobile() && touch;
+        self.show_actions = self.touch_selection && range.0 != range.1;
+        cx.claim_text_selection(self.owner);
+        self.owns_selection = true;
+        if touch && !TextInteraction::is_mobile() {
+            cx.show_text_context_menu(self.owner, abs + translation, self.text_actions());
+        }
+    }
+
+    fn extend_selection(&mut self, abs: DVec2) {
+        if let Some(point) = self.point_at(abs) {
+            self.selection = self
+                .drag
+                .extend(point, |unit| self.selection_span(point, unit));
+        }
+    }
+
+    fn scroll_selection(&mut self, dy: f64) -> bool {
+        let old = self.scroll_y;
+        self.scroll_y = (old + dy).clamp(0.0, (self.height - self.area.size.y).max(0.0));
+        self.origin.y = self.area.pos.y - self.scroll_y;
+        self.scroll_y != old
+    }
+
     /// Routed before the file panel's ordinary hit/scroll dispatch.
     pub fn handle_selection_handles(&mut self, cx: &mut Cx, event: &Event) -> bool {
         if self.selection_invalidated || !self.owner.is_valid(cx) {
             self.clear_selection(cx);
             return false;
+        }
+        if matches!(event, Event::TouchUpdate(update) if update.cancelled) {
+            self.thumb_drag = None;
+            self.touch_scroll.reset();
+            self.show_actions = false;
+        }
+        if self.drag.is_active() {
+            let (shift, viewport) = self.selection_viewport(cx);
+            if let Some((abs, delta)) = self.drag.frame(cx, event, viewport) {
+                if !self.scroll_selection(delta.y) {
+                    self.drag.stop_scroll();
+                    return false;
+                }
+                self.extend_selection(abs - shift);
+                return true;
+            }
+            if !self.drag.is_active() {
+                self.show_actions = false;
+            }
         }
         let Some(action) = self
             .selection_handles
@@ -1489,22 +1534,22 @@ impl MarkdownPreview {
         };
         self.touch_scroll.reset();
         self.show_actions = false;
-        self.dragging = false;
+        self.drag.finish(cx);
         self.thumb_drag = None;
         if action.phase != TextHandlePhase::Cancel {
-            self.scroll_y = (self.scroll_y + action.scroll.y)
-                .clamp(0.0, (self.height - self.area.size.y).max(0.0));
-            self.origin.y = self.area.pos.y - self.scroll_y;
-            let abs = action.abs - (self.owner.rect(cx).pos - self.owner_draw_pos);
-            if let (Some(point), Some((anchor, cursor))) = (self.point_at(abs), self.selection) {
-                self.selection = Some(match action.endpoint {
-                    TextHandleEndpoint::Anchor => (point, cursor),
-                    TextHandleEndpoint::Cursor | TextHandleEndpoint::Caret => (anchor, point),
-                });
+            self.scroll_selection(action.scroll.y);
+            let (shift, _) = self.selection_viewport(cx);
+            let abs = action.abs - shift;
+            if let (Some(point), Some(range)) = (self.point_at(abs), self.selection) {
+                self.selection = Some(TextSelectionController::handle_range(
+                    range,
+                    action.endpoint,
+                    point,
+                ));
             }
         }
         if action.phase == TextHandlePhase::End {
-            self.show_actions = self.ordered_selection().is_some();
+            self.show_actions = TextInteraction::is_mobile() && self.ordered_selection().is_some();
         }
         self.owner.redraw(cx);
         true
@@ -1523,9 +1568,22 @@ impl MarkdownPreview {
                 return Some(link.clone());
             }
         }
+        let pointer = rect(rel.x, rel.y, 0.0, 0.0);
         for run in &self.runs {
-            for (a, b, href) in &run.links {
-                for r in range_rects(&run.laid, *a, *b) {
+            if run.links.is_empty() {
+                continue;
+            }
+            let y = (rel.y - run.pos.y) as f32;
+            let rows = &run.laid.rows[run.laid.visible_row_range(y, y)];
+            let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+                continue;
+            };
+            let start = run.links.partition_point(|(_, b, _)| *b <= first.text.start_in_parent());
+            for (a, b, href) in &run.links[start..] {
+                if *a >= last.text.end_in_parent() {
+                    break;
+                }
+                for r in range_rects_visible(&run.laid, *a, *b, run.pos, Some(pointer)) {
                     if r.translate(run.pos).contains(rel) {
                         return Some(href.clone());
                     }
@@ -1556,6 +1614,8 @@ impl MarkdownPreview {
 
     pub fn animate_scroll(&mut self, cx: &mut Cx, event: &Event, enabled: bool) -> bool {
         if !enabled {
+            self.drag.finish(cx);
+            self.thumb_drag = None;
             self.touch_scroll.reset();
             return false;
         }
@@ -1569,44 +1629,49 @@ impl MarkdownPreview {
     pub fn handle_hit(&mut self, cx: &mut Cx, owner: Area, hit: &Hit) -> PreviewEvent {
         self.set_owner(cx, owner);
         match hit {
+            Hit::FingerDown(fe) if fe.device.mouse_button().is_some_and(|b| b.is_secondary()) => {
+                self.drag.finish(cx);
+                self.touch_scroll.reset();
+                self.thumb_drag = None;
+                if let Some(point) = self.point_at(fe.abs) {
+                    if !self
+                        .ordered_selection()
+                        .is_some_and(|(a, b)| (a..=b).contains(&point))
+                    {
+                        self.selection = Some((point, point));
+                    }
+                    cx.claim_text_selection(self.owner);
+                    self.owns_selection = true;
+                    let (shift, _) = self.selection_viewport(cx);
+                    cx.show_text_context_menu(self.owner, fe.abs + shift, self.text_actions());
+                }
+            }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
+                self.drag.finish(cx);
                 self.touch_scroll.reset();
                 let max = (self.height - self.area.size.y).max(0.0);
                 if max > 0.0 && fe.abs.x > self.area.pos.x + self.area.size.x - 10.0 {
                     self.thumb_drag = Some((fe.abs.y, self.scroll_y));
                     return PreviewEvent::None;
                 }
-                self.touch_scroll.handle_hit(hit);
-                self.dragging = !fe.device.is_touch();
                 if fe.device.is_touch() {
-                    // A press pans and a long press selects, as in the source view and the
-                    // chat: a second swipe from the same spot arrives as a double tap.
+                    // A second swipe from the same spot arrives as a double tap.
+                    self.touch_scroll.handle_hit(hit);
                     return PreviewEvent::None;
                 }
-                self.touch_selection = false;
-                self.selection = self.point_at(fe.abs).map(|(run, offset)| {
-                    let (a, b) = if fe.tap_count == 2 {
-                        word_bounds(self.runs[run].laid.text.as_str(), offset)
-                    } else {
-                        (offset, offset)
-                    };
-                    ((run, a), (run, b))
-                });
-                if self.selection.is_some() {
-                    cx.claim_text_selection(self.owner);
-                    self.owns_selection = true;
-                }
+                self.begin_selection(
+                    cx,
+                    fe.abs,
+                    false,
+                    TextSelectionUnit::from_taps(fe.tap_count),
+                    fe.modifiers.shift,
+                );
             }
-            Hit::FingerLongPress(fe) => {
+            Hit::FingerLongPress(fe)
+                if self.touch_scroll.is_dragging() && !self.touch_scroll.is_panning() =>
+            {
                 self.touch_scroll.reset();
-                self.touch_selection = true;
-                if let Some((run, offset)) = self.point_at(fe.abs) {
-                    let (a, b) = word_bounds(self.runs[run].laid.text.as_str(), offset);
-                    self.selection = Some(((run, a), (run, b)));
-                    self.dragging = true;
-                    cx.claim_text_selection(self.owner);
-                    self.owns_selection = true;
-                }
+                self.begin_selection(cx, fe.abs, true, TextSelectionUnit::Word, false);
             }
             Hit::FingerMove(fe) => {
                 if let Some((start_y, start_scroll)) = self.thumb_drag {
@@ -1622,33 +1687,34 @@ impl MarkdownPreview {
                     );
                     return PreviewEvent::None;
                 }
-                if self.dragging {
-                    if fe.abs.y < self.area.pos.y {
-                        self.scroll_y -= 20.0;
-                    } else if fe.abs.y > self.area.pos.y + self.area.size.y {
-                        self.scroll_y += 20.0;
-                    }
-                    if let (Some((anchor, _)), Some(point)) =
-                        (self.selection, self.point_at(fe.abs))
-                    {
-                        self.selection = Some((anchor, point));
+                if self.drag.is_active() {
+                    let (shift, viewport) = self.selection_viewport(cx);
+                    if let Some(abs) = self.drag.pointer(cx, fe.abs + shift, viewport) {
+                        self.show_actions = false;
+                        self.extend_selection(abs - shift);
                     }
                 }
             }
             Hit::FingerUp(fe) => {
                 self.touch_scroll.release(fe.time);
-                self.thumb_drag = None;
-                let was_drag = self.dragging;
-                self.dragging = false;
-                if fe.device.is_touch() && fe.was_tap() && !was_drag {
+                let thumb = self.thumb_drag.take().is_some();
+                let was_drag = self.drag.is_active();
+                let held = was_drag && self.drag.is_touch();
+                self.drag.finish(cx);
+                if held {
+                    self.show_actions =
+                        TextInteraction::is_mobile() && self.ordered_selection().is_some();
+                    return PreviewEvent::None;
+                }
+                if thumb || !fe.was_tap() || !fe.device.is_primary_hit() {
+                    return PreviewEvent::None;
+                }
+                if fe.device.is_touch() {
                     self.clear_selection(cx);
                 }
-                if cfg!(target_os = "android") && was_drag && fe.device.is_touch() {
-                    self.show_actions = self.ordered_selection().is_some();
-                }
-                if (was_drag || fe.device.is_touch())
+                // A linked image can be the entire document, with no selectable run.
+                if (was_drag || fe.device.is_touch() || self.runs.is_empty())
                     && fe.is_over
-                    && fe.was_tap()
                     && self.ordered_selection().is_none()
                     && let Some(href) = self.link_at(fe.abs)
                 {
@@ -1664,13 +1730,22 @@ impl MarkdownPreview {
                     *ce.response.borrow_mut() = Some(text);
                 }
             }
-            Hit::KeyDown(ke) if ke.key_code == KeyCode::KeyA && ke.modifiers.is_primary() => {
+            Hit::KeyDown(ke)
+                if matches!(
+                    TextEditShortcut::resolve(ke.key_code, ke.modifiers),
+                    Some(TextEditShortcut::SelectAll)
+                ) =>
+            {
                 if let Some(last) = self.runs.len().checked_sub(1) {
+                    self.drag.finish(cx);
                     self.selection = Some(((0, 0), (last, self.runs[last].laid.text.len())));
+                    self.touch_selection = TextInteraction::is_mobile();
+                    self.show_actions = self.touch_selection && self.ordered_selection().is_some();
                     cx.claim_text_selection(self.owner);
                     self.owns_selection = true;
                 }
             }
+            Hit::KeyDown(ke) if ke.key_code == KeyCode::Escape => self.clear_selection(cx),
             Hit::KeyFocusLost(_) => self.clear_selection(cx),
             _ => {}
         }
@@ -1682,22 +1757,68 @@ impl MarkdownPreview {
     }
 }
 
-fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
-    use unicode_segmentation::UnicodeSegmentation;
-    for (index, word) in text.split_word_bound_indices() {
-        if offset >= index && offset < index + word.len() {
-            return (index, index + word.len());
-        }
-    }
-    (offset, offset)
-}
-
 /// Per-panel cache of resolved image states by source (keeps `HashMap` lookups off `Kit`).
 pub type ImageCache = HashMap<String, ImageSlot>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_widgets::makepad_draw::event::FingerLongPressEvent;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_scroll_paints_only_local_glyphs_and_keeps_the_selected_prefix() {
+        use crate::features::files::editor::view::{EditorLook, SourceEditor};
+        use makepad_widgets::makepad_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        cx.live_scan_dependencies();
+        cx.native_load_dependencies();
+        let module = Kit::live_type_info(&mut cx).module_id;
+        let mut kit = Kit::new_from_module(&mut cx, module, live_id!(FilesKit)).unwrap();
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(400.0, 160.0));
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&pass, Some(1.5));
+        list.begin_always(&mut draw);
+        let mut draw = Cx2d::new(&mut draw);
+        draw.begin_pass_sized_turtle(Layout::default());
+        let area = rect(40.0, 20.0, 180.0, 90.0);
+        let text = "한A\tB".repeat(1024);
+        let mut editor = SourceEditor::new(text.clone(), "file.txt", "scroll".into(), false);
+        let look = EditorLook {
+            font_size: 14.0,
+            compact: false,
+            wrap: false,
+            highlighting: false,
+            syntax: [Vec4::default(); 20],
+            palette: crate::theme::current_palette(),
+        };
+        editor.select(0, text.len() / 2);
+        editor.draw(&mut draw, &mut kit, area, &look, Area::Empty);
+        draw.end_pass_sized_turtle();
+        list.end(&mut draw);
+        draw.end_pass(&pass);
+
+        let drawer = &kit.painter.text_regular;
+        let glyphs: usize = drawer
+            .draw_areas()
+            .map(|a| match a {
+                Area::Instance(i) => i.instance_count,
+                _ => 0,
+            })
+            .sum();
+        assert!((1..64).contains(&glyphs), "{glyphs}");
+        let full = drawer.area().rect(&draw);
+        assert!(full.pos.x < -area.size.x);
+        assert!(full.pos.x + full.size.x > area.pos.x + area.size.x);
+        assert_eq!(editor.buffer.selected_text(), &text[..text.len() / 2]);
+    }
 
     #[test]
     fn hidden_markdown_changes_prepare_only_the_revealed_revision() {
@@ -1885,6 +2006,12 @@ mod tests {
         fn new(document_height: f64) -> Self {
             let mut cx = Cx::new(Box::new(|_, _| {}));
             let list = DrawList::new(&mut cx);
+            // Parent alignment moved the panel after drawing at (0, 0).
+            let owner = rect(40.0, 220.0, 357.0, 760.0);
+            cx.draw_lists[list.id()].rect_areas.push(CxRectArea {
+                rect: owner,
+                draw_clip: (owner.pos, owner.pos + owner.size),
+            });
             let preview = MarkdownPreview {
                 area: rect(0.0, 96.0, 357.0, 600.0),
                 height: document_height,
@@ -1896,6 +2023,28 @@ mod tests {
                 area: Area::Empty,
                 preview,
             };
+            panel.repaint();
+            panel
+        }
+
+        fn document(source: &str) -> Self {
+            let mut panel = Self::new(0.0);
+            let mut kit = Kit::new(&mut panel.cx);
+            let look = MarkdownLook {
+                palette: crate::theme::current_palette(),
+                typography: crate::theme::current_typography(),
+                compact_width: true,
+            };
+            panel.preview.prepare(true, Some(((1, 0), source)));
+            panel.preview.layout(
+                &mut panel.cx,
+                &mut kit,
+                &look,
+                panel.preview.area.size.x,
+                &|_| ImageState::Loading,
+                0,
+            );
+            panel.preview.origin = panel.preview.area.pos;
             panel.repaint();
             panel
         }
@@ -1977,6 +2126,93 @@ mod tests {
             panel.hit(touch_move(start, abs, 0.016 * step as f64));
         }
         abs
+    }
+
+    #[test]
+    fn preview_select_all_copies_rendered_link_text_and_ignores_altgr() {
+        let mut panel = Panel::document("한글 [guide](guide.md)\n\n`code`");
+        let select_all = |alt| {
+            Hit::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyA,
+                modifiers: KeyModifiers {
+                    control: true,
+                    alt,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        panel.hit(select_all(true));
+        assert!(!panel.preview.text_actions().copy);
+        panel.hit(select_all(false));
+        let caps = panel.preview.text_actions();
+        assert!(caps.copy && caps.select_all && !caps.cut && !caps.paste);
+        let response = Rc::default();
+        panel.hit(Hit::TextCopy(TextClipboardEvent {
+            response: Rc::clone(&response),
+        }));
+        assert_eq!(response.borrow().as_deref(), Some("한글 guide\ncode"));
+        panel.hit(Hit::KeyDown(KeyEvent {
+            key_code: KeyCode::Escape,
+            ..Default::default()
+        }));
+        assert!(panel.preview.selected_text().is_none());
+    }
+
+    #[test]
+    fn triple_click_drag_reverses_across_runs_without_losing_the_starting_paragraph() {
+        let mut panel = Panel::document("before text\n\n한글 **middle**\n\nafter text");
+        let at = |i: usize| panel.preview.origin + panel.preview.runs[i].pos;
+        let (first, middle, last) = (at(0), at(1), at(2));
+        let mouse = DigitDevice::Mouse {
+            button: MouseButton::PRIMARY,
+        };
+        let Hit::FingerDown(mut down) = touch_down(middle, 0.0, 3) else {
+            unreachable!()
+        };
+        down.device = mouse.clone();
+        panel.hit(Hit::FingerDown(down));
+        assert_eq!(
+            panel.preview.selected_text().as_deref(),
+            Some("한글 middle")
+        );
+        for (target, expected) in [
+            (first, "before text\n한글 middle"),
+            (last, "한글 middle\nafter text"),
+        ] {
+            let Hit::FingerMove(mut moved) = touch_move(middle, target, 0.1) else {
+                unreachable!()
+            };
+            moved.device = mouse.clone();
+            panel.hit(Hit::FingerMove(moved));
+            assert_eq!(panel.preview.selected_text().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn held_word_survives_stationary_moves_and_extends_instead_of_panning() {
+        let mut panel = Panel::document("first\n\nmiddle\n\nlast");
+        let start = panel.preview.origin + panel.preview.runs[1].pos;
+        panel.hit(touch_down(start, 0.0, 1));
+        panel.hit(Hit::FingerLongPress(FingerLongPressEvent {
+            window_id: WindowId(0, 0),
+            abs: start,
+            capture_time: 0.0,
+            time: 0.5,
+            digit_id: live_id_num!(touch, 1).into(),
+            device: DigitDevice::Touch { uid: 1 },
+            rect: panel.preview.area,
+        }));
+        panel.hit(touch_move(start, start, 0.51));
+        assert_eq!(panel.preview.selected_text().as_deref(), Some("middle"));
+        let end = dvec2(start.x, panel.preview.area.pos.y);
+        panel.hit(touch_move(start, end, 0.6));
+        panel.hit(touch_up(start, end, 0.7));
+        assert_eq!(
+            panel.preview.selected_text().as_deref(),
+            Some("first\nmiddle")
+        );
+        assert!(!panel.preview.touch_scroll.is_flinging());
     }
 
     #[test]

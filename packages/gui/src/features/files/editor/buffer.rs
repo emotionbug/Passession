@@ -3,10 +3,18 @@
 //! navigation, grouped undo/redo and literal find/replace. All offsets are UTF-8 byte offsets on
 //! char boundaries.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use makepad_widgets::event::TextImeEvent;
-use makepad_widgets::text_input::{TextInputKeyCommand, TextInputMotion, text_input_word_boundary};
+use makepad_widgets::text_input::{
+    EditKind, InputMode, TextEditShortcut, TextInputKeyCommand, TextInputMotion,
+    text_input_word_boundary,
+};
+use makepad_widgets::{
+    Cx, DVec2, FingerDownEvent, FingerUpEvent, MouseButton, TextActionCapabilities, TextDrop,
+    TextHandleEndpoint, TextInteraction, TextSelectionController, TextSelectionUnit,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::geometry::Geometry;
@@ -36,15 +44,6 @@ impl Selection {
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EditKind {
-    Insert,
-    Backspace,
-    Delete,
-    Ime,
-    Other,
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +178,7 @@ impl TextBuffer {
         };
         self.undo.clear();
         self.redo.clear();
-        self.open_group = false;
+        self.end_composition();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -195,25 +194,14 @@ impl TextBuffer {
     /// Move one semantic endpoint without swapping the fixed end when handles cross.
     /// Layout hit tests use source byte offsets; clamp through the same UTF-8 boundary
     /// path as keyboard selection without editing text or disturbing IME composition.
-    pub fn move_selection_handle(
-        &mut self,
-        endpoint: makepad_widgets::TextHandleEndpoint,
-        offset: usize,
-    ) {
-        use makepad_widgets::TextHandleEndpoint;
-        let selection = match endpoint {
-            TextHandleEndpoint::Caret => Selection::caret(offset),
-            TextHandleEndpoint::Anchor => Selection {
-                anchor: offset,
-                head: self.selection.head,
-            },
-            TextHandleEndpoint::Cursor => Selection {
-                anchor: self.selection.anchor,
-                head: offset,
-            },
-        };
+    pub fn move_selection_handle(&mut self, endpoint: TextHandleEndpoint, offset: usize) {
+        let (anchor, head) = TextSelectionController::handle_range(
+            (self.selection.anchor, self.selection.head),
+            endpoint,
+            floor_boundary(&self.text, offset),
+        );
         let composing_group = self.ime_composing && self.open_group;
-        self.set_selection(selection);
+        self.set_selection(Selection { anchor, head });
         if composing_group {
             self.open_group = true;
             if let Some(group) = self.undo.last_mut() {
@@ -263,27 +251,42 @@ impl TextBuffer {
         self.text.replace_range(start..end, inserted);
     }
 
-    fn apply(&mut self, start: usize, end: usize, inserted: &str) -> Edit {
-        let removed = self.text[start..end].to_owned();
-        self.replace_text(start, end, inserted);
-        self.revision = self.revision.wrapping_add(1);
-        Edit {
-            start,
-            removed,
-            inserted: inserted.to_owned(),
-        }
-    }
-
     /// Replaces `start..end` with `text`, recording undo; the caret lands after the insertion.
     pub fn replace(&mut self, start: usize, end: usize, text: &str, kind: EditKind) {
         let start = floor_boundary(&self.text, start.min(self.text.len()));
         let end = floor_boundary(&self.text, end.min(self.text.len())).max(start);
-        if start == end && text.is_empty() {
+        if &self.text[start..end] == text {
+            if start != end {
+                self.set_selection(Selection::caret(end));
+            }
             return;
         }
+        self.ime_composing = false;
+        self.record_edit(
+            start..end,
+            Cow::Borrowed(text),
+            kind,
+            Selection::caret(start + text.len()),
+        );
+    }
+
+    fn record_edit(
+        &mut self,
+        range: Range<usize>,
+        text: Cow<'_, str>,
+        kind: EditKind,
+        after: Selection,
+    ) {
         let before = self.selection;
-        let edit = self.apply(start, end, text);
-        let after = Selection::caret(start + text.len());
+        let start = range.start;
+        let removed = self.text[range.clone()].to_owned();
+        self.replace_text(start, range.end, &text);
+        self.revision = self.revision.wrapping_add(1);
+        let edit = Edit {
+            start,
+            removed,
+            inserted: text.into_owned(),
+        };
         self.selection = after;
         self.redo.clear();
         let extend = self.open_group
@@ -316,53 +319,147 @@ impl TextBuffer {
         self.replace(start, end, text, kind);
     }
 
-    /// Apply the Android editor snapshot without resetting native undo history.
+    /// Apply a native editor snapshot without resetting undo history.
     pub fn apply_ime(&mut self, event: &TextImeEvent, single_line: bool) {
-        let changed = self.text != event.text;
-        let composition = self.ime_composing || event.composing.is_some();
-        if changed {
-            if !self.ime_composing && composition {
-                self.open_group = false;
+        let edit = InputMode::lines(single_line).ime_edit(
+            event,
+            &self.text,
+            (self.selection.anchor, self.selection.head),
+            self.ime_composing,
+        );
+        let (anchor, head) = edit.selection;
+        let after = Selection { anchor, head };
+        if edit.composing && !self.ime_composing {
+            self.open_group = false;
+        }
+        if let Some(kind) = edit.kind {
+            self.record_edit(edit.range, edit.replacement, kind, after);
+        } else {
+            self.selection = after;
+            if self.ime_composing
+                && self.open_group
+                && let Some(group) = self.undo.last_mut()
+                && group.kind == EditKind::Ime
+            {
+                group.after = after;
             }
-            let (start, end, replacement) = event.replacement(&self.text);
-            let replacement = if single_line && replacement.contains(['\n', '\r']) {
-                std::borrow::Cow::Owned(replacement.replace(['\n', '\r'], " "))
-            } else if replacement.contains('\r') {
-                std::borrow::Cow::Owned(replacement.replace("\r\n", "\n").replace('\r', "\n"))
-            } else {
-                std::borrow::Cow::Borrowed(replacement)
-            };
-            let kind = if composition {
-                EditKind::Ime
-            } else if start == end && replacement.chars().count() == 1 {
-                EditKind::Insert
-            } else if replacement.is_empty() && self.selection.is_empty() {
-                if end == self.selection.head {
-                    EditKind::Backspace
-                } else {
-                    EditKind::Delete
-                }
-            } else {
-                EditKind::Other
-            };
-            self.replace(start, end, &replacement, kind);
         }
-        let (anchor, head) = event.selection_utf8();
-        self.selection = Selection {
-            anchor: floor_boundary(&self.text, anchor.min(self.text.len())),
-            head: floor_boundary(&self.text, head.min(self.text.len())),
-        };
-        if changed && let Some(group) = self.undo.last_mut() {
-            group.after = self.selection;
-        }
-        self.ime_composing = event.composing.is_some();
-        if !self.ime_composing && (composition || !changed) {
+        self.ime_composing = edit.composing;
+        if edit.close_group {
             self.open_group = false;
         }
     }
 
+    pub(super) fn end_composition(&mut self) {
+        self.ime_composing = false;
+        self.open_group = false;
+    }
+
     pub fn is_composing(&self) -> bool {
         self.ime_composing
+    }
+
+    pub(super) fn text_actions(&self, editable: bool) -> TextActionCapabilities {
+        let selected = !self.selection.is_empty();
+        TextActionCapabilities {
+            copy: selected,
+            cut: selected && editable,
+            paste: editable,
+            select_all: !self.is_empty(),
+        }
+    }
+
+    /// A secondary click can target a new paste position without disturbing a
+    /// selection under the pointer (including the trailing half of its last glyph).
+    pub(super) fn context_click(&mut self, offset: usize) {
+        if !(self.selection.start()..=self.selection.end()).contains(&offset) {
+            self.move_head(offset, false);
+        }
+    }
+
+    pub(super) fn begin_mouse_pointer(
+        &mut self,
+        drag: &mut TextSelectionController<usize>,
+        event: &FingerDownEvent,
+        shift: DVec2,
+        offset: usize,
+        allow_move: bool,
+    ) {
+        let unit = TextSelectionUnit::from_taps(event.tap_count);
+        let abs = event.abs + shift;
+        if allow_move
+            && event.device.mouse_button() == Some(MouseButton::PRIMARY)
+            && unit == TextSelectionUnit::Character
+            && !event.modifiers.shift
+            && !event.modifiers.alt
+            && !self.is_composing()
+            && drag.begin_move(abs, (self.selection.anchor, self.selection.head), offset)
+        {
+            return;
+        }
+        let initial = self.place_pointer(offset, unit, event.modifiers.shift);
+        drag.begin(abs, false, unit, initial);
+    }
+
+    /// The controller holds offsets into the original revision. Never slice a
+    /// replacement model, even if the mouse is released before the next draw.
+    pub(super) fn release_move(
+        &mut self,
+        cx: &mut Cx,
+        drag: &mut TextSelectionController<usize>,
+        event: &FingerUpEvent,
+        revision: u64,
+    ) -> bool {
+        if event.device.mouse_button() != Some(MouseButton::PRIMARY)
+            || event.is_sweep
+            || !event.is_over
+            || revision != self.revision
+            || self.is_composing()
+        {
+            return false;
+        }
+        let Some(drop) = drag.drop_text(cx, self.text(), TextInteraction::shortcut(event.modifiers))
+        else {
+            return false;
+        };
+        match drop {
+            TextDrop::Keep => {}
+            TextDrop::Caret(offset) => self.move_head(offset, false),
+            TextDrop::Edit {
+                start,
+                end,
+                text,
+                selected: (anchor, head),
+            } => {
+                self.end_composition();
+                self.record_edit(
+                    start..end,
+                    Cow::Owned(text),
+                    EditKind::Other,
+                    Selection { anchor, head },
+                );
+            }
+        }
+        true
+    }
+
+    pub(super) fn handle_shortcut(&mut self, shortcut: TextEditShortcut, editable: bool) {
+        if self.is_composing() {
+            return;
+        }
+        match shortcut {
+            TextEditShortcut::SelectAll => self.set_selection(Selection {
+                anchor: 0,
+                head: self.len(),
+            }),
+            TextEditShortcut::Undo if editable => {
+                self.undo();
+            }
+            TextEditShortcut::Redo if editable => {
+                self.redo();
+            }
+            _ => {}
+        }
     }
 
     /// Apply source-indexed commands; the view owns vertical visual-row movement.
@@ -417,7 +514,7 @@ impl TextBuffer {
         self.revision = self.revision.wrapping_add(1);
         self.selection = group.before;
         self.redo.push(group);
-        self.open_group = false;
+        self.end_composition();
         true
     }
 
@@ -432,7 +529,7 @@ impl TextBuffer {
         self.revision = self.revision.wrapping_add(1);
         self.selection = group.after;
         self.undo.push(group);
-        self.open_group = false;
+        self.end_composition();
         true
     }
 
@@ -448,28 +545,55 @@ impl TextBuffer {
         next_grapheme(&self.text, offset)
     }
 
-    /// The word around `offset` (double click).
-    pub fn word_at(&self, offset: usize) -> (usize, usize) {
+    /// A paragraph is one logical source line, including its newline. Limit word
+    /// segmentation to that line even when the file is large or visually wrapped.
+    fn pointer_span(&self, unit: TextSelectionUnit, offset: usize) -> (usize, usize) {
         let line = self.line_of(offset);
-        let (start, end) = (self.line_start(line), self.line_end(line));
-        for (index, word) in self.text[start..end].split_word_bound_indices() {
-            let (a, b) = (start + index, start + index + word.len());
-            if offset >= a && offset < b {
-                return (a, b);
-            }
+        let start = self.line_start(line);
+        if unit == TextSelectionUnit::Paragraph {
+            let end = self
+                .line_starts
+                .get(line + 1)
+                .copied()
+                .unwrap_or(self.len());
+            return (start, end);
         }
-        (offset, offset)
+        let text = self.line(line);
+        // A hit in the empty space after the source line is an insertion point.
+        if offset == start + text.len() {
+            return (offset, offset);
+        }
+        let (a, b) = unit.span(text, offset - start);
+        (start + a, start + b)
     }
 
-    /// The whole line around `offset`, including its `\n` (triple click).
-    pub fn line_range_at(&self, offset: usize) -> (usize, usize) {
-        let line = self.line_of(offset);
-        let end = self
-            .line_starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or(self.text.len());
-        (self.line_start(line), end)
+    pub(super) fn place_pointer(
+        &mut self,
+        offset: usize,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) -> (usize, usize) {
+        if unit == TextSelectionUnit::Character {
+            self.move_head(offset, shift);
+        } else {
+            let (anchor, head) = self.pointer_span(unit, offset);
+            self.set_selection(Selection { anchor, head });
+        }
+        (self.selection.anchor, self.selection.head)
+    }
+
+    pub(super) fn extend_pointer(
+        &mut self,
+        drag: &mut TextSelectionController<usize>,
+        offset: usize,
+    ) {
+        if drag.is_moving_text() {
+            drag.update_drop(offset);
+        } else if let Some((anchor, head)) =
+            drag.extend(offset, |unit| self.pointer_span(unit, offset))
+        {
+            self.set_selection(Selection { anchor, head });
+        }
     }
 
     /// Byte ranges of literal, non-overlapping matches (Flutter `_matches`).
@@ -653,24 +777,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_selection_reverses_across_words_and_logical_lines_in_source_bytes() {
+        use TextSelectionUnit::{Character, Paragraph, Word};
+        use makepad_widgets::DVec2;
+
+        let mut buffer = TextBuffer::new("한글\talpha beta\n다음\n끝".into());
+        let mut drag = TextSelectionController::default();
+        let initial = buffer.place_pointer("한글\ta".len(), Word, false);
+        drag.begin(DVec2::default(), false, Word, initial);
+        buffer.extend_pointer(&mut drag, 0);
+        assert_eq!(buffer.selected_text(), "한글\talpha");
+        assert_eq!(buffer.selection.head, 0);
+        buffer.extend_pointer(&mut drag, "한글\talpha b".len());
+        assert_eq!(buffer.selected_text(), "alpha beta");
+
+        let end = buffer.line_end(0);
+        buffer.place_pointer(end, Word, false);
+        assert_eq!(buffer.selection, Selection::caret(end));
+
+        let initial = buffer.place_pointer(buffer.line_start(1), Paragraph, false);
+        drag.begin(DVec2::default(), false, Paragraph, initial);
+        buffer.extend_pointer(&mut drag, 0);
+        assert_eq!(buffer.selected_text(), "한글\talpha beta\n다음\n");
+        buffer.extend_pointer(&mut drag, buffer.line_start(2));
+        assert_eq!(buffer.selected_text(), "다음\n끝");
+
+        let initial = buffer.place_pointer(0, Character, true);
+        drag.begin(DVec2::default(), false, Character, initial);
+        buffer.extend_pointer(&mut drag, "한글".len());
+        assert_eq!(buffer.selected_text(), "\talpha beta\n");
+        assert_eq!(buffer.selection.head, "한글".len());
+    }
+
+    #[test]
     fn selection_handles_cross_without_moving_the_opposite_endpoint_or_text() {
         use makepad_widgets::TextHandleEndpoint::{Anchor, Caret, Cursor};
         let mut buffer = TextBuffer::new("한😀글".into());
         buffer.set_selection(Selection { anchor: 0, head: 3 });
         let revision = buffer.revision;
         buffer.move_selection_handle(Anchor, 3);
-        assert_eq!(buffer.selection, Selection::caret(3));
+        if makepad_widgets::TextInteraction::is_mobile() {
+            assert_eq!(buffer.selection, Selection { anchor: 0, head: 3 });
+        } else {
+            assert_eq!(buffer.selection, Selection::caret(3));
+        }
         buffer.move_selection_handle(Anchor, 8);
-        assert_eq!(buffer.selection, Selection { anchor: 7, head: 3 });
-        assert_eq!(buffer.selected_text(), "😀");
+        let anchor = if makepad_widgets::TextInteraction::is_mobile() {
+            assert_eq!(buffer.selected_text(), "한");
+            0
+        } else {
+            assert_eq!(buffer.selected_text(), "😀");
+            7
+        };
+        assert_eq!(buffer.selection, Selection { anchor, head: 3 });
         buffer.move_selection_handle(Cursor, usize::MAX);
-        assert_eq!(
-            buffer.selection,
-            Selection {
-                anchor: 7,
-                head: 10
-            }
-        );
+        assert_eq!(buffer.selection, Selection { anchor, head: 10 });
         buffer.move_selection_handle(Caret, 5);
         assert_eq!(buffer.selection, Selection::caret(3));
         assert_eq!(buffer.revision, revision);
@@ -726,6 +887,53 @@ mod tests {
         buffer.redo();
         assert_eq!(buffer.text(), "A😀한Z\nunchanged\n");
         assert_full_line_index(&buffer);
+    }
+
+    #[test]
+    fn ime_crlf_crossing_unchanged_lf_maps_reversed_selection_and_history() {
+        let mut buffer = TextBuffer::new("a\n한😀".into());
+        buffer.set_selection(Selection::caret(1));
+        let edit = TextImeEvent::new(1, 1, "a😀\r\n한😀".into(), (6, 3), Some((1, 5)));
+        buffer.apply_ime(&edit, false);
+        assert_eq!(buffer.text(), "a😀\n한😀");
+        assert_eq!(buffer.selected_text(), "\n한");
+        assert_eq!(buffer.selection.head, "a😀".len());
+        assert!(!buffer.is_composing());
+        assert_full_line_index(&buffer);
+        let revision = buffer.revision;
+        buffer.apply_ime(&edit, false);
+        assert_eq!(buffer.revision, revision);
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "a\n한😀");
+        assert_eq!(buffer.selection, Selection::caret(1));
+        assert!(!buffer.undo());
+        assert!(buffer.redo());
+        assert_eq!(buffer.selected_text(), "\n한");
+        assert_full_line_index(&buffer);
+    }
+
+    #[test]
+    fn ime_selection_only_composition_updates_do_not_split_undo_or_lose_redo_selection() {
+        let mut buffer = TextBuffer::new("AB".into());
+        buffer.set_selection(Selection::caret(1));
+        for (revision, text, selection, composing) in [
+            (1, "AㅎB", (2, 2), Some((1, 2))),
+            (2, "AㅎB", (2, 1), Some((1, 2))),
+            (3, "A한B", (2, 2), Some((1, 2))),
+            (4, "A한B", (2, 1), None),
+        ] {
+            buffer.apply_ime(
+                &TextImeEvent::new(1, revision, text.into(), selection, composing),
+                false,
+            );
+        }
+        assert_eq!(buffer.revision, 2);
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "AB");
+        assert!(!buffer.undo());
+        assert!(buffer.redo());
+        assert_eq!(buffer.selected_text(), "한");
+        assert_eq!(buffer.selection.head, 1);
     }
 
     #[test]
@@ -933,6 +1141,46 @@ mod tests {
         assert!(buffer.matches("i\u{307}", true).is_empty());
         assert_eq!(buffer.matches("İ", true), &[0..2, 3..5]);
         assert_eq!(buffer.find.scans, 5);
+    }
+
+    #[test]
+    fn context_click_preserves_reverse_selection_and_targets_paste_outside_it() {
+        let mut buffer = TextBuffer::new("a한글!".to_owned());
+        let range = Selection { anchor: 7, head: 1 };
+        buffer.set_selection(range);
+        buffer.context_click(4);
+        buffer.context_click(7);
+        assert_eq!(buffer.selection, range);
+        buffer.context_click(8);
+        assert!(!buffer.text_actions(true).cut);
+        buffer.insert("?", EditKind::Other);
+        assert_eq!(buffer.text(), "a한글!?");
+    }
+
+    #[test]
+    fn pc_line_and_document_commands_extend_from_the_original_utf8_anchor() {
+        use makepad_widgets::{KeyCode, KeyModifiers};
+        for apple in [false, true] {
+            let mut buffer = TextBuffer::new("abc\n한글\nend".to_owned());
+            let middle = "abc\n한".len();
+            buffer.move_head(middle, false);
+            for (key, control, expected) in [
+                (KeyCode::Home, false, "한"),
+                (KeyCode::End, false, "글"),
+                (KeyCode::Home, true, "abc\n한"),
+                (KeyCode::End, true, "글\nend"),
+            ] {
+                let modifiers = KeyModifiers {
+                    control,
+                    shift: true,
+                    ..Default::default()
+                };
+                let motion = TextInputKeyCommand::resolve(key, modifiers, apple).unwrap();
+                buffer.handle_edit_key(motion, true, false);
+                assert_eq!(buffer.selection.anchor, middle);
+                assert_eq!(buffer.selected_text(), expected);
+            }
+        }
     }
 
     #[test]

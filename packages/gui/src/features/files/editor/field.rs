@@ -3,13 +3,15 @@
 //! inset, optional trailing status text.
 
 use makepad_widgets::makepad_draw::event::DigitId;
-use makepad_widgets::text_input::TextInputKeyCommand;
+use makepad_widgets::text_input::{
+    EditKind, TextEditShortcut, TextInputKeyCommand, normalize_input_lines,
+};
 use makepad_widgets::*;
 
 use crate::common::paint::Font;
 use crate::theme::{Palette, with_alpha};
 
-use super::buffer::{EditKind, Selection, TextBuffer};
+use super::buffer::{Selection, TextBuffer};
 use crate::features::files::kit::{Kit, rect, spec};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +32,7 @@ pub struct TextField {
     scroll_x: f64,
     text_rect: Rect,
     font_size: f64,
-    drag_anchor: Option<usize>,
+    drag: TextSelectionController<usize>,
     touch_focus: Option<(DigitId, u64)>,
     frame: Rect,
     ime_id: u64,
@@ -49,7 +51,7 @@ pub struct TextField {
 
 impl TextField {
     pub fn new(text: &str) -> TextField {
-        let mut buffer = TextBuffer::new(text.replace('\n', " "));
+        let mut buffer = TextBuffer::new(normalize_input_lines(text, true).into_owned());
         let len = buffer.len();
         buffer.set_selection(Selection::caret(len));
         TextField {
@@ -59,7 +61,7 @@ impl TextField {
             scroll_x: 0.0,
             text_rect: Rect::default(),
             font_size: 14.0,
-            drag_anchor: None,
+            drag: TextSelectionController::default(),
             touch_focus: None,
             frame: Rect::default(),
             ime_id: LiveId::unique().0,
@@ -82,12 +84,13 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.buffer.set_text(text.replace('\n', " "));
+        self.buffer
+            .set_text(normalize_input_lines(text, true).into_owned());
         let len = self.buffer.len();
         self.buffer.set_selection(Selection::caret(len));
-        self.drag_anchor = None;
         self.touch_focus = None;
         self.show_actions = false;
+        // Finish the drag with the next Cx so a live magnifier is dismissed too.
         self.selection_invalidated = true;
         self.touch_handles = false;
     }
@@ -104,6 +107,8 @@ impl TextField {
     pub fn set_focused(&mut self, cx: &mut Cx, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.buffer.end_composition();
+            self.drag.finish(cx);
             self.blink.disarm(cx);
         }
     }
@@ -116,7 +121,6 @@ impl TextField {
         self.owns_selection = false;
         self.buffer
             .set_selection(Selection::caret(self.buffer.selection.head));
-        self.drag_anchor = None;
         self.touch_focus = None;
         self.show_actions = false;
         self.selection_invalidated = false;
@@ -136,6 +140,7 @@ impl TextField {
         p: &Palette,
         ime_area: Area,
     ) {
+        self.ime_area = ime_area;
         if self.selection_invalidated {
             self.cancel_selection_handles(cx);
             if self.owns_selection {
@@ -144,14 +149,17 @@ impl TextField {
             self.owns_selection = false;
             self.selection_invalidated = false;
         }
+        if self.frame != frame {
+            self.touch_focus = None;
+        }
         self.font_size = font_size;
         self.frame = frame;
-        self.ime_area = ime_area;
         self.owner_draw_pos = ime_area.rect(cx).pos;
-        if (self.handles_revision != self.buffer.revision || !self.focused)
-            && let Some(handles) = self.handles.as_mut()
-        {
-            handles.cancel(cx);
+        if self.handles_revision != self.buffer.revision || !self.focused {
+            self.drag.finish(cx);
+            if let Some(handles) = self.handles.as_mut() {
+                handles.cancel(cx);
+            }
         }
         self.handles_revision = self.buffer.revision;
         // Focus shows on the surface2 fill (border_accent is ~1.1:1 against it).
@@ -206,12 +214,17 @@ impl TextField {
                 .unwrap_or(0.0)
         };
         let sel = self.buffer.selection;
+        if self.focused && !self.owns_selection && !sel.is_empty() && cx.has_key_focus(ime_area) {
+            cx.claim_text_selection(ime_area);
+            self.owns_selection = true;
+        }
         let caret_x = x_of(sel.head);
         self.max_scroll_x = (laid.size_in_lpxs.width as f64 - text_rect.size.x + 2.0).max(0.0);
-        if !self
-            .handles
-            .as_ref()
-            .is_some_and(TextSelectionHandles::is_dragging)
+        if !self.drag.is_active()
+            && !self
+                .handles
+                .as_ref()
+                .is_some_and(TextSelectionHandles::is_dragging)
         {
             let reveal_x = if self.scroll_follows_anchor {
                 x_of(sel.anchor)
@@ -240,22 +253,17 @@ impl TextField {
         if !self.buffer.is_empty() {
             kit.draw_laidout(cx, s, dvec2(x0, y), &laid);
         }
-        if self.focused {
+        if let Some(index) = self.drag.drop_at() {
+            let marker = rect(x0 + x_of(index), y, 2.0, h.max(font_size * 1.2));
+            kit.fill(cx, marker, p.accent, 0.0);
+        }
+        if self.focused && !self.drag.is_moving_text() {
             let caret = rect(x0 + caret_x, y, 1.5, h.max(font_size * 1.2));
             self.blink.draw(cx, &mut kit.painter, caret, p.foreground);
             // KeyboardView avoids the supplied area's bottom, not the relative
             // caret position. Using the owner area would pan the whole file pane.
             cx.add_aligned_rect_area(&mut self.ime_caret_area, caret);
-            cx.update_text_input(
-                self.ime_area,
-                self.ime_id,
-                self.buffer.text(),
-                sel.anchor,
-                sel.head,
-                false,
-                false,
-                true,
-            );
+            self.update_text_input(cx);
             cx.show_text_ime_caret(
                 self.ime_caret_area,
                 Rect {
@@ -281,6 +289,7 @@ impl TextField {
                 );
         }
         if self.focused
+            && TextInteraction::is_mobile()
             && !self
                 .handles
                 .as_ref()
@@ -293,16 +302,7 @@ impl TextField {
             let anchor = rect(x0 + a, y, (b - a).max(1.5), h.max(font_size * 1.2))
                 .clip((text_rect.pos, text_rect.pos + text_rect.size));
             if anchor.size.x > 0.0 && anchor.size.y > 0.0 {
-                cx.show_text_actions(
-                    self.ime_area,
-                    anchor,
-                    TextActionCapabilities {
-                        copy: !sel.is_empty(),
-                        cut: !sel.is_empty(),
-                        paste: true,
-                        select_all: !self.buffer.is_empty(),
-                    },
-                );
+                cx.show_text_actions(self.ime_area, anchor, self.buffer.text_actions(true));
             } else {
                 cx.clear_text_selection(self.ime_area);
                 cx.claim_text_selection(self.ime_area);
@@ -321,7 +321,26 @@ impl TextField {
             .min(self.buffer.len())
     }
 
+    fn update_text_input(&self, cx: &mut Cx) {
+        cx.update_text_input(
+            self.ime_area,
+            self.ime_id,
+            self.buffer.text(),
+            self.buffer.selection.anchor,
+            self.buffer.selection.head,
+            false,
+            false,
+            true,
+        );
+    }
+
+    fn selection_viewport(&self, cx: &Cx) -> (DVec2, Rect) {
+        cx.text_selection_viewport(self.ime_area, self.owner_draw_pos, self.text_rect)
+    }
+
     pub fn cancel_selection_handles(&mut self, cx: &mut Cx) {
+        self.drag.finish(cx);
+        self.show_actions = false;
         if let Some(handles) = self.handles.as_mut() {
             handles.cancel(cx);
         }
@@ -338,6 +357,25 @@ impl TextField {
             self.cancel_selection_handles(cx);
             return false;
         }
+        if self.drag.is_active() {
+            let (shift, viewport) = self.selection_viewport(cx);
+            if let Some((point, delta)) = self.drag.frame(cx, event, viewport) {
+                let old_scroll = self.scroll_x;
+                self.scroll_x = (self.scroll_x + delta.x).clamp(0.0, self.max_scroll_x);
+                if self.scroll_x == old_scroll {
+                    self.drag.stop_scroll();
+                    return false;
+                }
+                let selection = self.buffer.selection;
+                let index = self.index_at(cx, kit, point - shift);
+                self.buffer.extend_pointer(&mut self.drag, index);
+                if self.buffer.selection != selection {
+                    self.blink.restart(cx);
+                    self.update_text_input(cx);
+                }
+                return true;
+            }
+        }
         let Some(action) = self
             .handles
             .as_mut()
@@ -346,26 +384,17 @@ impl TextField {
             return false;
         };
         self.touch_focus = None;
-        self.drag_anchor = None;
+        self.drag.finish(cx);
         self.show_actions = false;
         if action.phase != TextHandlePhase::Cancel {
             self.scroll_x = (self.scroll_x + action.scroll.x).clamp(0.0, self.max_scroll_x);
-            let shift = self.ime_area.rect(cx).pos - self.owner_draw_pos;
+            let (shift, _) = self.selection_viewport(cx);
             let index = self.index_at(cx, kit, action.abs - shift);
             self.buffer.move_selection_handle(action.endpoint, index);
             self.scroll_follows_anchor = action.endpoint == TextHandleEndpoint::Anchor;
             self.blink.restart(cx);
-            cx.update_text_input(
-                self.ime_area,
-                self.ime_id,
-                self.buffer.text(),
-                self.buffer.selection.anchor,
-                self.buffer.selection.head,
-                false,
-                false,
-                true,
-            );
-            self.show_actions = action.phase == TextHandlePhase::End && cfg!(target_os = "android");
+            self.update_text_input(cx);
+            self.show_actions = action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
         }
         true
     }
@@ -395,32 +424,22 @@ impl TextField {
         if matches!(event, Event::KeyFocus(_)) {
             self.touch_focus = None;
         }
-        if matches!(event, Event::TouchUpdate(update) if update.cancelled) {
+        if matches!(event, Event::TouchUpdate(update) if update.cancelled)
+            || matches!(
+                event,
+                Event::Pause | Event::Background | Event::Shutdown | Event::AppLostFocus
+            )
+        {
             self.touch_focus = None;
-            self.drag_anchor = None;
             self.show_actions = false;
         }
     }
 
-    fn place_pointer_cursor(
-        &mut self,
-        cx: &mut Cx,
-        kit: &mut Kit,
-        abs: DVec2,
-        tap_count: u32,
-        shift: bool,
-    ) {
+    fn claim_pointer(&mut self, cx: &mut Cx) {
         cx.claim_text_selection(self.ime_area);
         self.owns_selection = true;
-        let index = self.index_at(cx, kit, abs);
-        match tap_count {
-            2 => {
-                let (a, b) = self.buffer.word_at(index);
-                self.buffer.set_selection(Selection { anchor: a, head: b });
-            }
-            3 => self.select_all(),
-            _ => self.buffer.move_head(index, shift),
-        }
+        self.show_actions = false;
+        self.scroll_follows_anchor = false;
     }
 
     pub fn handle_hit(&mut self, cx: &mut Cx, kit: &mut Kit, hit: &Hit) -> FieldEvent {
@@ -435,89 +454,140 @@ impl TextField {
         let (revision, selection) = (self.buffer.revision, self.buffer.selection);
         let mut event = FieldEvent::None;
         match hit {
+            Hit::FingerDown(fe) if fe.device.mouse_button().is_some_and(|b| b.is_secondary()) => {
+                self.cancel_selection_handles(cx);
+                self.touch_focus = None;
+                let index = self.index_at(cx, kit, fe.abs);
+                self.claim_pointer(cx);
+                self.buffer.context_click(index);
+                let (shift, _) = self.selection_viewport(cx);
+                cx.show_text_context_menu(
+                    self.ime_area,
+                    fe.abs + shift,
+                    self.buffer.text_actions(true),
+                );
+            }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
                 self.touch_focus = fe
                     .device
                     .is_touch()
                     .then_some((fe.digit_id, self.buffer.revision));
-                if !fe.device.is_touch() {
-                    self.cancel_selection_handles(cx);
-                }
                 if fe.device.is_touch() {
-                    self.drag_anchor = None;
+                    self.drag.finish(cx);
                     return FieldEvent::None;
                 }
-                self.place_pointer_cursor(cx, kit, fe.abs, fe.tap_count, fe.modifiers.shift);
-                self.drag_anchor = (!fe.device.is_touch()).then_some(self.buffer.selection.anchor);
+                self.cancel_selection_handles(cx);
+                self.claim_pointer(cx);
+                let index = self.index_at(cx, kit, fe.abs);
+                let (shift, _) = self.selection_viewport(cx);
+                self.handles_revision = self.buffer.revision;
+                self.buffer.begin_mouse_pointer(
+                    &mut self.drag,
+                    fe,
+                    shift,
+                    index,
+                    self.text_rect.contains(fe.abs),
+                );
             }
             Hit::FingerLongPress(fe) if self.wants_touch_focus(hit) => {
                 self.touch_focus = None;
-                self.touch_handles = true;
-                cx.claim_text_selection(self.ime_area);
-                self.owns_selection = true;
+                self.touch_handles = TextInteraction::is_mobile();
+                let unit = TextSelectionUnit::Word;
+                self.claim_pointer(cx);
                 let index = self.index_at(cx, kit, fe.abs);
-                let (a, b) = self.buffer.word_at(index);
-                self.buffer.set_selection(Selection { anchor: a, head: b });
-                self.drag_anchor = Some(a);
-                self.show_actions = cfg!(target_os = "android");
+                let initial = self.buffer.place_pointer(index, unit, false);
+                let (shift, _) = self.selection_viewport(cx);
+                self.drag.begin(fe.abs + shift, true, unit, initial);
+                self.show_actions = TextInteraction::is_mobile();
+                if !self.show_actions {
+                    cx.show_text_context_menu(
+                        self.ime_area,
+                        fe.abs + shift,
+                        self.buffer.text_actions(true),
+                    );
+                }
             }
             Hit::FingerMove(fe) => {
                 if fe.device.is_touch() && (!fe.is_over || !self.frame.contains(fe.abs)) {
                     self.touch_focus = None;
                 }
-                if let Some(anchor) = self.drag_anchor {
-                    let index = self.index_at(cx, kit, fe.abs);
-                    self.buffer.set_selection(Selection {
-                        anchor,
-                        head: index,
-                    });
+                if self.drag.is_active() {
+                    let (shift, viewport) = self.selection_viewport(cx);
+                    if let Some(point) = self.drag.pointer(cx, fe.abs + shift, viewport) {
+                        self.show_actions = false;
+                        let index = self.index_at(cx, kit, point - shift);
+                        self.buffer.extend_pointer(&mut self.drag, index);
+                    }
                 }
             }
             Hit::FingerUp(fe) => {
-                if self.wants_touch_focus(hit) {
-                    self.touch_handles = true;
-                    self.place_pointer_cursor(cx, kit, fe.abs, fe.tap_count, false);
-                    if cfg!(target_os = "android") && !self.buffer.selection.is_empty() {
+                if self.drag.is_moving_text()
+                    && self.focused
+                    && self.ime_area.is_valid(cx)
+                    && self.frame.contains(fe.abs)
+                {
+                    self.buffer
+                        .release_move(cx, &mut self.drag, fe, self.handles_revision);
+                } else if self.wants_touch_focus(hit) {
+                    self.touch_handles = TextInteraction::is_mobile();
+                    cx.clear_text_selection(self.ime_area);
+                    self.claim_pointer(cx);
+                    let index = self.index_at(cx, kit, fe.abs);
+                    self.buffer.place_pointer(
+                        index,
+                        TextSelectionUnit::from_taps(fe.tap_count),
+                        false,
+                    );
+                    if TextInteraction::is_mobile() && !self.buffer.selection.is_empty() {
                         self.show_actions = true;
                     }
                 }
                 self.touch_focus = None;
-                if cfg!(target_os = "android") && fe.device.is_touch() && self.drag_anchor.is_some()
-                {
+                if TextInteraction::is_mobile() && self.drag.is_touch() {
                     self.show_actions = true;
                 }
-                self.drag_anchor = None;
+                self.drag.finish(cx);
             }
-            Hit::KeyDown(ke) => {
-                if ke.key_code != KeyCode::KeyA || !ke.modifiers.is_primary() {
-                    self.cancel_selection_handles(cx);
-                }
+            Hit::KeyDown(ke) if ke.key_code == KeyCode::Escape && self.drag.is_moving_text() => {
+                self.drag.finish(cx);
+            }
+            Hit::KeyDown(ke) if !self.buffer.is_composing() => {
                 let m = ke.modifiers;
-                let command =
-                    TextInputKeyCommand::resolve(ke.key_code, m, cfg!(target_vendor = "apple"));
-                if let Some(command) = command {
+                if let Some(shortcut) = TextEditShortcut::resolve(ke.key_code, m) {
+                    self.cancel_selection_handles(cx);
+                    self.touch_focus = None;
+                    self.buffer.handle_shortcut(shortcut, true);
+                    if matches!(shortcut, TextEditShortcut::SelectAll) {
+                        self.touch_handles = TextInteraction::is_mobile();
+                        self.show_actions = self.touch_handles && !self.buffer.selection.is_empty();
+                    }
+                } else if let Some(command) =
+                    TextInputKeyCommand::resolve(ke.key_code, m, cfg!(target_vendor = "apple"))
+                {
+                    self.cancel_selection_handles(cx);
                     self.buffer.handle_edit_key(command, m.shift, true);
                 } else {
                     match ke.key_code {
-                        KeyCode::ReturnKey | KeyCode::NumpadEnter => {
+                        KeyCode::ReturnKey | KeyCode::NumpadEnter
+                            if !m.control && !m.logo && !m.alt =>
+                        {
                             return FieldEvent::Submitted { shift: m.shift };
                         }
                         KeyCode::Escape => return FieldEvent::Escaped,
-                        KeyCode::KeyA if m.is_primary() => self.select_all(),
-                        KeyCode::KeyZ if m.is_primary() => {
-                            if m.shift {
-                                self.buffer.redo();
-                            } else {
-                                self.buffer.undo();
-                            }
-                        }
                         _ => {}
                     }
                 }
             }
-            Hit::TextIme(edit) => self.buffer.apply_ime(edit, true),
+            Hit::TextIme(edit) => {
+                self.buffer.apply_ime(edit, true);
+                if self.drag.is_moving_text()
+                    && (self.buffer.is_composing() || self.buffer.selection != selection)
+                {
+                    self.drag.finish(cx);
+                }
+            }
             Hit::TextInput(te) => {
-                let text = te.input.replace(['\n', '\r'], " ");
+                let text = normalize_input_lines(&te.input, true);
                 if !text.is_empty() {
                     self.buffer.insert(
                         &text,
@@ -529,14 +599,12 @@ impl TextField {
                     );
                 }
             }
-            Hit::TextCopy(ce) => {
+            Hit::TextCopy(ce) if !self.buffer.selection.is_empty() => {
                 *ce.response.borrow_mut() = Some(self.buffer.selected_text().to_owned());
             }
-            Hit::TextCut(ce) => {
+            Hit::TextCut(ce) if !self.buffer.selection.is_empty() => {
                 *ce.response.borrow_mut() = Some(self.buffer.selected_text().to_owned());
-                if !self.buffer.selection.is_empty() {
-                    self.buffer.insert("", EditKind::Other);
-                }
+                self.buffer.insert("", EditKind::Other);
             }
             Hit::KeyFocusLost(_) => {
                 self.set_focused(cx, false);
@@ -549,6 +617,7 @@ impl TextField {
             self.owns_selection = true;
         }
         if self.buffer.revision != revision {
+            self.drag.finish(cx);
             event = FieldEvent::Changed;
         }
         if self.buffer.revision != revision || self.buffer.selection != selection {
@@ -558,16 +627,7 @@ impl TextField {
             }
         }
         if self.focused {
-            cx.update_text_input(
-                self.ime_area,
-                self.ime_id,
-                self.buffer.text(),
-                self.buffer.selection.anchor,
-                self.buffer.selection.head,
-                false,
-                false,
-                true,
-            );
+            self.update_text_input(cx);
         }
         event
     }
@@ -684,7 +744,7 @@ pub(super) mod touch_tests {
             ),
             FieldEvent::Changed
         );
-        assert_eq!(field.text(), "/home/한 next  line");
+        assert_eq!(field.text(), "/home/한 next line");
         assert_eq!(
             field.handle_hit(
                 &mut cx,
@@ -694,6 +754,150 @@ pub(super) mod touch_tests {
             FieldEvent::Changed
         );
         assert_eq!(field.text(), "a b");
+    }
+
+    #[test]
+    fn single_line_field_normalizes_whitespace_paste_and_ime_selection_identically() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let mut field = TextField::new("a\r\nb\rc");
+        assert_eq!(field.text(), "a b c");
+        field.set_text("a\r\n한");
+        assert_eq!(field.text(), "a 한");
+        field.buffer.set_selection(Selection::caret(1));
+        let paste = Hit::TextInput(TextInputEvent {
+            input: " \r\n\t".into(),
+            was_paste: true,
+            replace_last: false,
+        });
+        assert_eq!(
+            field.handle_hit(&mut cx, &mut kit, &paste),
+            FieldEvent::Changed
+        );
+        assert_eq!(field.text(), "a  \t 한");
+        assert_eq!(field.buffer.selection, Selection::caret(4));
+        assert!(field.buffer.undo());
+        let ime = Hit::TextIme(TextImeEvent::new(1, 1, "a \r\n\t 한".into(), (5, 5), None));
+        assert_eq!(
+            field.handle_hit(&mut cx, &mut kit, &ime),
+            FieldEvent::Changed
+        );
+        assert_eq!(field.text(), "a  \t 한");
+        assert_eq!(field.buffer.selection, Selection::caret(4));
+        assert_eq!(field.handle_hit(&mut cx, &mut kit, &ime), FieldEvent::None);
+        assert!(field.buffer.undo());
+        assert_eq!(field.text(), "a 한");
+        assert!(!field.buffer.undo());
+    }
+
+    #[test]
+    fn field_drop_replaces_the_path_once_and_escape_keeps_editing() {
+        if TextInteraction::is_mobile() {
+            return;
+        }
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        cx.live_scan_dependencies();
+        cx.native_load_dependencies();
+        let module = Kit::live_type_info(&mut cx).module_id;
+        let mut kit = Kit::new_from_module(&mut cx, module, live_id!(FilesKit)).unwrap();
+        let list = DrawList::new(&mut cx);
+        let frame = rect(0.0, 0.0, 200.0, 30.0);
+        cx.draw_lists[list.id()].rect_areas.push(CxRectArea {
+            rect: frame,
+            draw_clip: (frame.pos, frame.pos + frame.size),
+        });
+        let mut field = TextField::new("home/한글");
+        field.ime_area = Area::Rect(RectArea {
+            draw_list_id: list.id(),
+            rect_id: 0,
+            redraw_id: cx.draw_lists[list.id()].redraw_id,
+        });
+        field.focused = true;
+        field.frame = frame;
+        field.text_rect = frame;
+        let selected = Selection { anchor: 5, head: 11 };
+        field.buffer.set_selection(selected);
+        let mut release = up();
+        release.device = DigitDevice::Mouse {
+            button: MouseButton::PRIMARY,
+        };
+        release.abs = dvec2(0.0, 10.0);
+        for key_code in [KeyCode::Escape, KeyCode::Control] {
+            let start = dvec2(60.0, 10.0);
+            assert!(field.drag.begin_move(start, (5, 11), 8));
+            let Hit::FingerMove(mut motion) = moved_out() else {
+                unreachable!()
+            };
+            motion.abs_start = start;
+            motion.abs = release.abs;
+            motion.device = release.device.clone();
+            field.handle_hit(&mut cx, &mut kit, &Hit::FingerMove(motion));
+            assert_eq!(field.buffer.selection, selected);
+            assert_eq!(field.drag.drop_at(), Some(0));
+            let key = Hit::KeyDown(KeyEvent {
+                key_code,
+                ..Default::default()
+            });
+            assert_eq!(field.handle_hit(&mut cx, &mut kit, &key), FieldEvent::None);
+            release.modifiers.control = key_code == KeyCode::Control;
+            let event = field.handle_hit(&mut cx, &mut kit, &Hit::FingerUp(release.clone()));
+            if key_code == KeyCode::Escape {
+                assert_eq!(event, FieldEvent::None);
+                assert_eq!(field.text(), "home/한글");
+                assert_eq!(field.buffer.selection, selected);
+            } else {
+                assert_eq!(event, FieldEvent::Changed);
+                assert_eq!(field.text(), "한글home/한글");
+                assert_eq!(field.buffer.selected_text(), "한글");
+                assert!(field.buffer.undo());
+                assert_eq!(field.text(), "home/한글");
+                assert_eq!(field.buffer.selection, selected);
+            }
+        }
+    }
+
+    #[test]
+    fn field_redo_accepts_both_pc_shortcuts_but_not_altgr_or_ime_confirmation() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut kit = Kit::new(&mut cx);
+        let mut field = TextField::new("/old");
+        field.select_all();
+        field.buffer.insert("/새", EditKind::Other);
+        let key = |key_code, shift, alt| {
+            Hit::KeyDown(KeyEvent {
+                key_code,
+                modifiers: KeyModifiers {
+                    control: true,
+                    shift,
+                    alt,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        for (code, shift) in [(KeyCode::KeyY, false), (KeyCode::KeyZ, true)] {
+            field.handle_hit(&mut cx, &mut kit, &key(KeyCode::KeyZ, false, false));
+            assert_eq!(field.buffer.selected_text(), "/old");
+            field.handle_hit(&mut cx, &mut kit, &key(code, shift, true));
+            assert_eq!(field.buffer.selected_text(), "/old");
+            field.handle_hit(&mut cx, &mut kit, &key(code, shift, false));
+            assert_eq!(field.text(), "/새");
+        }
+        field.buffer.apply_ime(
+            &TextImeEvent::new(1, 1, "/새ㅎ".into(), (3, 3), Some((2, 3))),
+            true,
+        );
+        field.handle_hit(&mut cx, &mut kit, &key(KeyCode::KeyZ, false, false));
+        let enter = Hit::KeyDown(KeyEvent {
+            key_code: KeyCode::ReturnKey,
+            ..Default::default()
+        });
+        assert_eq!(field.handle_hit(&mut cx, &mut kit, &enter), FieldEvent::None);
+        assert_eq!(field.text(), "/새ㅎ");
+        assert!(field.buffer.is_composing());
     }
 
     #[test]

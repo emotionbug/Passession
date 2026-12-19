@@ -481,9 +481,16 @@ teardown remain separate selection-invalidating operations.
 `event/text_handle.rs`, the keyboard ownership registry and `os/cx_shared.rs`
 route `Event::TextHandle` before ordinary touch updates. Registration follows
 redraw area remapping; the captured touch and endpoint remain stable across
-selection crossing. One controller supplies slop, bounded elapsed-time edge
-scrolling, lifecycle cancellation and magnifier requests for every text owner.
+selection crossing. `TextDragMotion` shares touch slop, vertical hysteresis
+and bounded elapsed-time edge scrolling between handles and text drags.
+Frame requests start at an edge, not on a stationary press. Both paths use
+the same clipped screen coordinates and the available Android or iOS magnifier.
 The crate root reexports the event/action/endpoint/phase/target types.
+
+`TextInteraction` selects desktop or mobile editing independently of screen
+size. `event/text_menu.rs` routes desktop context menus and iOS selection
+actions before outside-tap dismissal. Clipboard replies are valid only for
+the requesting owner and token. Android keeps its system ActionMode.
 
 Android JNI connects these requests to the packaged Java API-28 Magnifier.
 Selection and editing remain Rust-owned; this does not add a native EditText.

@@ -6,6 +6,8 @@
 use makepad_widgets::*;
 use psess_terminal::{CellStyle, Color, Line};
 
+use super::{links, screen::Screen, stream::Stream};
+use crate::common::{UiContext, UiEffect};
 use crate::theme::{self, Palette, Typography};
 
 live_design! {
@@ -24,20 +26,19 @@ live_design! {
         // shear 0.2 around the bottom of their box.
         draw_text_italic: {
             text_style: <PSESS_FONT_MONO> { line_spacing: 1.0 }
-            fn vertex(self) -> vec4 {
-                let p = mix(self.rect_pos, self.rect_pos + self.rect_size, self.geom_pos);
-                let p_clipped = clamp(p, self.draw_clip.xy, self.draw_clip.zw);
-                let p_normalized: vec2 = (p_clipped - self.rect_pos) / self.rect_size;
-                self.pos = p_normalized;
-                self.t = mix(self.t_min, self.t_max, p_normalized.xy);
-                let shear = (self.rect_pos.y + self.rect_size.y - p_clipped.y) * 0.2;
-                self.world = self.view_transform * vec4(
-                    p_clipped.x + shear,
-                    p_clipped.y,
-                    self.glyph_depth + self.draw_zbias,
-                    1.
-                );
-                return self.camera_projection * (self.camera_view * (self.world));
+            uniform glyph_shear: float
+            fn pixel(self) -> vec4 {
+                // DrawText padded the quad before clipping and view transforms.
+                // Sample only inside this glyph, never a neighbour in the atlas.
+                let pad = self.rect_size.y * self.glyph_shear;
+                let x = (self.pos.x * self.rect_size.x - (1.0 - self.pos.y) * pad)
+                    / (self.rect_size.x - pad);
+                let uv = mix(self.t_min, self.t_max, vec2(clamp(x, 0.0, 1.0), self.pos.y));
+                let color = self.sample_glyph(uv);
+                if x < 0.0 || x > 1.0 {
+                    return vec4(0.0);
+                }
+                return color;
             }
         }
         draw_cell: {}
@@ -200,6 +201,7 @@ impl CellGrid {
         ] {
             drawer.text_style.font_size = Typography::pt(px);
         }
+        self.draw_text_italic.set_glyph_shear(cx, 0.2);
         let laid = self
             .draw_text
             .layout(cx, 0.0, 0.0, None, false, Align::default(), "MMMMMMMMMM");
@@ -215,17 +217,19 @@ impl CellGrid {
         self.cell.map(|(width, height, _, _)| (width, height))
     }
 
-    /// Makepad batches later instances into the first draw call. Start the cell batch before
-    /// any text, or a background on a later row can cover that row's glyphs.
-    pub fn begin(&mut self, cx: &mut Cx2d, origin: DVec2) {
-        self.draw_cell.color = Vec4::default();
-        self.draw_cell.draw_abs(
-            cx,
-            Rect {
-                pos: origin,
-                size: dvec2(1.0, 1.0),
-            },
-        );
+    /// Makepad can append to any earlier batch with matching atlas pages.
+    /// Keep backgrounds below all glyphs in this layer, but above prior layers.
+    pub fn begin_layer(&mut self, cx: &mut Cx2d) {
+        let group = LiveId::unique();
+        for vars in [
+            &mut self.draw_cell.draw_vars,
+            &mut self.draw_text.draw_vars,
+            &mut self.draw_text_bold.draw_vars,
+            &mut self.draw_text_italic.draw_vars,
+        ] {
+            vars.set_draw_call_group(group);
+        }
+        self.draw_cell.new_draw_call(cx);
     }
 
     pub fn fill(&mut self, cx: &mut Cx2d, rect: Rect, color: Vec4) {
@@ -261,13 +265,8 @@ impl CellGrid {
         }
         // Find highlights in char offsets, painted under the glyphs.
         for &(start, end, active) in highlights {
-            let from = line.columns.get(start).copied().unwrap_or(0);
-            let to = line
-                .columns
-                .get(end - 1)
-                .copied()
-                .map(|c| c + 1)
-                .unwrap_or(from + 1);
+            let from = line.columns[start];
+            let to = line.cell_end(end - 1);
             let base = if active { paint.ansi[4] } else { paint.ansi[3] };
             self.fill(
                 cx,
@@ -295,22 +294,7 @@ impl CellGrid {
                 col += run.cells;
                 continue;
             }
-            if !run.text.trim().is_empty() {
-                // The code font has one weight: bold is synthesized by a second pass half a
-                // pixel to the right, italic by the sheared drawer.
-                let drawer = if style.italic {
-                    &mut self.draw_text_italic
-                } else if style.bold {
-                    &mut self.draw_text_bold
-                } else {
-                    &mut self.draw_text
-                };
-                drawer.color = fg;
-                drawer.draw_abs(cx, pos, &run.text);
-                if style.bold {
-                    drawer.draw_abs(cx, pos + dvec2(0.5, 0.0), &run.text);
-                }
-            }
+            self.draw_glyph(cx, pos, &run.text, style, fg);
             if style.underline {
                 self.fill(
                     cx,
@@ -337,7 +321,7 @@ impl CellGrid {
         selected
     }
 
-    /// Draws `text` (one grapheme) in `style`'s weight at a cell position with `color`.
+    /// Main rows and cursor overpaint use the same synthetic styles.
     pub fn draw_glyph(
         &mut self,
         cx: &mut Cx2d,
@@ -346,6 +330,9 @@ impl CellGrid {
         style: &CellStyle,
         color: Vec4,
     ) {
+        if style.hidden || text.trim().is_empty() {
+            return;
+        }
         let drawer = if style.italic {
             &mut self.draw_text_italic
         } else if style.bold {
@@ -366,7 +353,7 @@ impl CellGrid {
 pub fn grapheme_column(line: &Line, col: usize, next: bool) -> usize {
     use unicode_segmentation::UnicodeSegmentation;
     let mut chars = 0;
-    let cells: usize = line.runs.iter().map(|run| run.cells).sum();
+    let cells = line.cell_count();
     for grapheme in line.text.graphemes(true) {
         let start = line.columns.get(chars).copied().unwrap_or(cells);
         chars += grapheme.chars().count();
@@ -407,24 +394,227 @@ pub fn selected_text(lines: &[&Line], start: CellPos, end: CellPos) -> String {
     out
 }
 
-/// Drag/long-press selection over presented rows, with the platform touch handles and the
-/// floating copy actions (Android).
+/// Logs end at the last published output row; interactive terminals also expose
+/// the rest of the screen and can paste into the PTY.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GridKind {
+    Log,
+    Terminal,
+}
+
+impl GridKind {
+    fn rows(self, screen: &Screen) -> usize {
+        if !screen.is_retained() {
+            return 0;
+        }
+        match self {
+            Self::Log => screen.line_count().min(screen.total_rows()),
+            Self::Terminal => screen.total_rows(),
+        }
+    }
+}
+
+pub struct GridInput<'a> {
+    pub owner: Area,
+    pub cell: Option<(f64, f64)>,
+    pub session: Option<&'a mut Stream>,
+    pub scroll: &'a mut ScrollBars,
+    pub follow: &'a mut bool,
+}
+
+impl GridInput<'_> {
+    fn raw_cell(&self, cx: &Cx, abs: DVec2, caret: bool) -> Option<CellPos> {
+        let (width, height) = self.cell?;
+        let rect = self.owner.rect(cx);
+        let (shift, _) = cx.text_selection_viewport(self.owner, rect.pos, rect);
+        let local = abs - shift - rect.pos + self.scroll.get_scroll_pos();
+        let x = local.x / width;
+        Some(CellPos {
+            row: (local.y / height).floor() as usize,
+            col: (if caret { x.round() } else { x.floor() }) as usize,
+        })
+    }
+
+    /// Character drags target the nearest caret. Word and line drags use the
+    /// cell under the pointer, including the right half of the final glyph.
+    fn hit(
+        &mut self,
+        cx: &Cx,
+        abs: DVec2,
+        kind: GridKind,
+        unit: TextSelectionUnit,
+    ) -> Option<(&mut Screen, usize, CellPos)> {
+        let caret = unit == TextSelectionUnit::Character;
+        let mut pos = self.raw_cell(cx, abs, caret)?;
+        let screen = &mut self.session.as_deref_mut()?.screen;
+        let rows = kind.rows(screen);
+        pos.row = pos.row.min(rows.checked_sub(1)?);
+        if caret {
+            pos.col = grapheme_column(screen.read(pos.row, 1).first()?, pos.col, false);
+        }
+        Some((screen, rows, pos))
+    }
+
+    fn link(&mut self, cx: &Cx, abs: DVec2) -> Option<String> {
+        let pos = self.raw_cell(cx, abs, false)?;
+        links::link_at(self.session.as_deref_mut()?, pos.row, pos.col)
+    }
+
+    fn scroll_by(&mut self, cx: &mut Cx, delta: DVec2) -> bool {
+        let before = self.scroll.get_scroll_pos();
+        self.scroll.set_scroll_pos(cx, before + delta);
+        before != self.scroll.get_scroll_pos()
+    }
+}
+
+fn cell_span(
+    screen: &mut Screen,
+    rows: usize,
+    hit: CellPos,
+    unit: TextSelectionUnit,
+) -> (CellPos, CellPos) {
+    if unit == TextSelectionUnit::Character {
+        return (hit, hit);
+    }
+    let wraps = |screen: &mut Screen, row| screen.read(row, 1)[0].wraps_next;
+    let mut first = hit.row;
+    while first > 0 && wraps(screen, first - 1) {
+        first -= 1;
+    }
+    let mut last = hit.row;
+    while last + 1 < rows && wraps(screen, last) {
+        last += 1;
+    }
+    if unit == TextSelectionUnit::Paragraph {
+        // Include the hard newline, never a newline at a soft wrap or past EOF.
+        let end = if last + 1 < rows {
+            CellPos {
+                row: last + 1,
+                col: 0,
+            }
+        } else {
+            CellPos {
+                row: last,
+                col: screen.read(last, 1)[0].cell_count(),
+            }
+        };
+        return (CellPos { row: first, col: 0 }, end);
+    }
+    let lines = screen.read(first, last - first + 1);
+    word_span(&lines, first, hit)
+}
+
+/// Unicode word boundaries are byte offsets in a logical line. Convert back
+/// through the emulator's columns, not character counts or a guessed width.
+fn word_span(lines: &[&Line], first: usize, hit: CellPos) -> (CellPos, CellPos) {
+    let index = hit.row - first;
+    let line = lines[index];
+    let Some((char_index, _)) = line.cell_at_column(hit.col) else {
+        let caret = CellPos {
+            row: hit.row,
+            col: line.cell_count(),
+        };
+        return (caret, caret);
+    };
+    let byte = line.text.char_indices().nth(char_index).unwrap().0;
+    let offset = lines[..index]
+        .iter()
+        .map(|line| line.text.len())
+        .sum::<usize>()
+        + byte;
+    let joined;
+    let text = if lines.len() == 1 {
+        &line.text
+    } else {
+        joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        &joined
+    };
+    let (start, end) = TextSelectionUnit::Word.span(text, offset);
+    let position = |mut byte: usize, trailing: bool| {
+        for (i, line) in lines.iter().enumerate() {
+            if byte < line.text.len() || (trailing && byte == line.text.len()) {
+                let n = line.text[..byte].chars().count();
+                let col = if trailing && n > 0 {
+                    line.cell_end(n - 1)
+                } else {
+                    line.columns[n]
+                };
+                return CellPos {
+                    row: first + i,
+                    col,
+                };
+            }
+            byte -= line.text.len();
+        }
+        unreachable!("word boundary belongs to the logical line")
+    };
+    (position(start, false), position(end, true))
+}
+
+/// Reflow and a replaced or trimmed scrollback invalidate presented coordinates,
+/// but ordinary appended output must not interrupt a selection.
+struct GridSource {
+    epoch: u64,
+    revision: u64,
+    alternate: bool,
+    history: Option<psess_terminal::HistoryStart>,
+}
+
+impl GridSource {
+    fn new(screen: &Screen) -> Self {
+        Self {
+            epoch: screen.search_epoch(),
+            revision: screen.row_revision(),
+            alternate: screen.modes().alternate_screen,
+            history: screen.history_start(),
+        }
+    }
+
+    fn current(&mut self, screen: &Screen) -> bool {
+        if self.epoch != screen.search_epoch() {
+            return false;
+        }
+        if self.revision == screen.row_revision() {
+            return true;
+        }
+        if self.alternate != screen.modes().alternate_screen
+            || self
+                .history
+                .as_ref()
+                .is_some_and(|start| !screen.has_history_start(start))
+        {
+            return false;
+        }
+        if self.history.is_none() {
+            self.history = screen.history_start();
+        }
+        self.revision = screen.row_revision();
+        true
+    }
+}
+
 pub struct GridSelection {
+    kind: GridKind,
+    source: Option<GridSource>,
     range: Option<(CellPos, CellPos)>,
-    pub dragging: bool,
-    /// Long-press selection shows draggable handles.
-    pub touch: bool,
-    pub show_actions: bool,
+    drag: TextSelectionController<CellPos>,
+    touch_uid: Option<u64>,
+    show_actions: bool,
     action_anchor: Option<Rect>,
     handles: TextSelectionHandles,
 }
 
 impl GridSelection {
-    pub fn new(cx: &mut Cx) -> Self {
+    pub fn new(cx: &mut Cx, kind: GridKind) -> Self {
         Self {
+            kind,
+            source: None,
             range: None,
-            dragging: false,
-            touch: false,
+            drag: TextSelectionController::default(),
+            touch_uid: None,
             show_actions: false,
             action_anchor: None,
             handles: TextSelectionHandles::new(cx),
@@ -435,8 +625,35 @@ impl GridSelection {
         self.range
     }
 
-    pub fn set(&mut self, anchor: CellPos, cursor: CellPos) {
-        self.range = Some((anchor, cursor));
+    pub fn can_pan(&self) -> bool {
+        self.touch_uid.is_some() && !self.drag.is_active()
+    }
+
+    pub fn select_all(&mut self, cx: &mut Cx, owner: Area, session: Option<&mut Stream>) {
+        let Some(session) = session else { return };
+        let screen = &mut session.screen;
+        let Some(row) = self.kind.rows(screen).checked_sub(1) else {
+            return;
+        };
+        let end = CellPos {
+            row,
+            col: screen.read(row, 1)[0].cell_count(),
+        };
+        self.clear(cx, owner);
+        self.source = Some(GridSource::new(screen));
+        self.range = Some((CellPos::default(), end));
+        self.show_actions = TextInteraction::is_mobile() && self.has_text();
+        cx.claim_text_selection(owner);
+        owner.redraw(cx);
+    }
+
+    fn capabilities(&self) -> TextActionCapabilities {
+        TextActionCapabilities {
+            copy: self.has_text(),
+            select_all: true,
+            paste: self.kind == GridKind::Terminal,
+            ..Default::default()
+        }
     }
 
     /// Start and end in reading order.
@@ -467,44 +684,237 @@ impl GridSelection {
 
     pub fn clear(&mut self, cx: &mut Cx, owner: Area) {
         self.handles.cancel(cx);
-        self.touch = false;
+        self.drag.finish(cx);
+        self.touch_uid = None;
+        self.source = None;
         cx.clear_text_selection(owner);
-        self.dragging = false;
         self.show_actions = false;
         self.action_anchor = None;
         self.range = None;
     }
 
-    /// Routes handle drags; returns the action for the owner to scroll and resolve the
-    /// dragged endpoint with [`GridSelection::move_endpoint`].
+    fn validate(&mut self, cx: &mut Cx, owner: Area, session: Option<&Stream>) {
+        if let Some(source) = &mut self.source
+            && !session.is_some_and(|s| source.current(&s.screen))
+        {
+            self.clear(cx, owner);
+            owner.redraw(cx);
+        }
+    }
+
+    fn begin(
+        &mut self,
+        cx: &mut Cx,
+        input: &mut GridInput,
+        abs: DVec2,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) {
+        let Some((screen, rows, hit)) = input.hit(cx, abs, self.kind, unit) else {
+            return;
+        };
+        let mut seed = cell_span(screen, rows, hit, unit);
+        if shift
+            && let Some((anchor, _)) = self.range
+        {
+            seed.0 = anchor;
+        }
+        self.source = Some(GridSource::new(screen));
+        let touch = self.touch_uid.is_some();
+        input.scroll.cancel_touch_scroll();
+        self.handles.cancel(cx);
+        cx.clear_text_selection(input.owner);
+        self.drag.begin(abs, touch, unit, seed);
+        self.range = Some(seed);
+        if self.has_text() {
+            *input.follow = false;
+        }
+        self.show_actions = touch && TextInteraction::is_mobile();
+        cx.claim_text_selection(input.owner);
+        input.owner.redraw(cx);
+    }
+
+    fn extend(
+        &mut self,
+        cx: &mut Cx,
+        input: &mut GridInput,
+        point: DVec2,
+        endpoint: Option<TextHandleEndpoint>,
+    ) {
+        let Some((screen, rows, hit)) = input.hit(cx, point, self.kind, self.drag.unit()) else {
+            return;
+        };
+        let range = if let Some(endpoint) = endpoint {
+            self.range
+                .map(|range| TextSelectionController::handle_range(range, endpoint, hit))
+        } else {
+            self.drag
+                .extend(hit, |unit| cell_span(screen, rows, hit, unit))
+        };
+        *input.follow = false;
+        self.show_actions = false;
+        if self.range != range {
+            self.range = range;
+            input.owner.redraw(cx);
+        }
+    }
+
+    /// Called after scrollbar hit testing. Only unconsumed taps, swipes, focus
+    /// and keyboard events continue to the terminal or log owner.
     pub fn handle_event(
         &mut self,
         cx: &mut Cx,
         event: &Event,
-        owner: Area,
-    ) -> Option<TextHandleAction> {
-        let action = self.handles.handle_event(cx, event, owner)?;
-        self.dragging = false;
-        self.show_actions = false;
-        Some(action)
-    }
-
-    pub fn move_endpoint(&mut self, action: &TextHandleAction, point: Option<CellPos>) {
-        if action.phase != TextHandlePhase::Cancel
-            && let (Some(point), Some((anchor, cursor))) = (point, self.range)
+        scope: &mut Scope,
+        mut input: GridInput,
+    ) -> Hit {
+        let owner = input.owner;
+        self.validate(cx, owner, input.session.as_deref());
+        if matches!(
+            event,
+            Event::Pause | Event::Background | Event::Shutdown | Event::AppLostFocus
+        ) || matches!(event, Event::TouchUpdate(update) if update.cancelled && self.touch_uid.is_some())
         {
-            self.range = Some(match action.endpoint {
-                TextHandleEndpoint::Anchor => (point, cursor),
-                TextHandleEndpoint::Cursor | TextHandleEndpoint::Caret => (anchor, point),
-            });
+            self.clear(cx, owner);
+            input.scroll.cancel_touch_scroll();
+            owner.redraw(cx);
+            return Hit::Nothing;
         }
-        if action.phase == TextHandlePhase::End {
-            self.show_actions = self.has_text();
+        if let Some(action) = self.handles.handle_event(cx, event, owner) {
+            input.scroll.cancel_touch_scroll();
+            self.drag.finish(cx);
+            self.touch_uid = None;
+            self.show_actions = false;
+            if action.phase != TextHandlePhase::Cancel {
+                if action.scroll != DVec2::default() {
+                    input.scroll_by(cx, action.scroll);
+                }
+                self.extend(cx, &mut input, action.abs, Some(action.endpoint));
+                self.show_actions = action.phase == TextHandlePhase::End && self.has_text();
+            }
+            owner.redraw(cx);
+            return Hit::Nothing;
         }
+        if self.drag.is_active() && matches!(event, Event::NextFrame(_)) {
+            let viewport = owner.clipped_rect(cx);
+            if !owner.is_attached(cx)
+                || !cx.fingers.is_area_captured(owner)
+                || viewport.size.x <= 0.0
+                || viewport.size.y <= 0.0
+            {
+                self.clear(cx, owner);
+                owner.redraw(cx);
+            } else if let Some((point, delta)) = self.drag.frame(cx, event, viewport) {
+                if input.scroll_by(cx, delta) {
+                    self.extend(cx, &mut input, point, None);
+                    owner.redraw(cx);
+                } else {
+                    self.drag.stop_scroll();
+                }
+            }
+        }
+        let hit = event.hits(cx, owner);
+        let open_link = |scope: &mut Scope, url| {
+            if let Some(ui) = scope.data.get_mut::<UiContext>() {
+                ui.push(UiEffect::OpenExternal { url });
+            }
+        };
+        match &hit {
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
+                if TextInteraction::shortcut(e.modifiers) && input.link(cx, e.abs).is_some() {
+                    cx.set_cursor(MouseCursor::Hand);
+                }
+            }
+            Hit::FingerDown(e) => {
+                if self.touch_uid.is_some() || self.drag.is_active() {
+                    return Hit::Nothing;
+                }
+                self.touch_uid = e.device.touch_uid();
+                if self.touch_uid.is_some() {
+                    if self.source.is_none()
+                        && let Some(session) = input.session.as_deref()
+                    {
+                        self.source = Some(GridSource::new(&session.screen));
+                    }
+                    return hit;
+                }
+                cx.set_key_focus(owner);
+                if e.device.is_primary_hit() {
+                    if TextInteraction::shortcut(e.modifiers)
+                        && let Some(url) = input.link(cx, e.abs)
+                    {
+                        open_link(scope, url);
+                    } else {
+                        let unit = if e.modifiers.shift {
+                            TextSelectionUnit::Character
+                        } else {
+                            TextSelectionUnit::from_taps(e.tap_count)
+                        };
+                        self.begin(cx, &mut input, e.abs, unit, e.modifiers.shift);
+                    }
+                } else if !TextInteraction::is_mobile()
+                    && e.mouse_button().is_some_and(|button| button.is_secondary())
+                    && let Some(session) = input.session.as_deref()
+                    && self.kind.rows(&session.screen) > 0
+                {
+                    self.source = Some(GridSource::new(&session.screen));
+                    cx.claim_text_selection(owner);
+                    cx.show_text_context_menu(owner, e.abs, self.capabilities());
+                }
+            }
+            Hit::FingerLongPress(e) => {
+                if let Some(uid) = self.touch_uid
+                    && e.device.touch_uid() == Some(uid)
+                    && !self.drag.is_active()
+                    && owner.clipped_rect(cx).contains(e.abs)
+                {
+                    self.begin(cx, &mut input, e.abs, TextSelectionUnit::Word, false);
+                }
+            }
+            Hit::FingerMove(e) => {
+                if e.device.touch_uid() != self.touch_uid {
+                    return Hit::Nothing;
+                }
+                if !self.drag.is_active() {
+                    return hit;
+                }
+                if let (Some(uid), Event::TouchUpdate(update)) = (self.touch_uid, event)
+                    && let Some(touch) = update.touches.iter().find(|touch| touch.uid == uid)
+                {
+                    touch.handled.set(owner);
+                }
+                let viewport = owner.clipped_rect(cx);
+                if let Some(point) = self.drag.pointer(cx, e.abs, viewport) {
+                    self.extend(cx, &mut input, point, None);
+                }
+            }
+            Hit::FingerUp(e) => {
+                if e.device.touch_uid() != self.touch_uid {
+                    return Hit::Nothing;
+                }
+                self.touch_uid = None;
+                if self.drag.is_active() {
+                    self.show_actions = self.drag.is_touch() && TextInteraction::is_mobile();
+                    self.drag.finish(cx);
+                    owner.redraw(cx);
+                } else if e.device.is_touch() && e.is_over && e.was_tap() {
+                    self.clear(cx, owner);
+                    owner.redraw(cx);
+                    if let Some(url) = input.link(cx, e.abs) {
+                        open_link(scope, url);
+                    } else {
+                        return hit;
+                    }
+                }
+            }
+            _ => return hit,
+        }
+        Hit::Nothing
     }
 
     /// Call before painting rows.
-    pub fn begin_frame(&mut self) {
+    pub fn begin_frame(&mut self, cx: &mut Cx, owner: Area, session: Option<&Stream>) {
+        self.validate(cx, owner, session);
         self.action_anchor = None;
     }
 
@@ -523,17 +933,21 @@ impl GridSelection {
         owner: Area,
         origin: DVec2,
         cell: (f64, f64),
-        paste: bool,
     ) {
+        if !TextInteraction::is_mobile() {
+            return;
+        }
         let (width, height) = cell;
         let viewport = owner.rect(cx);
-        if self.touch
-            && let Some((anchor, cursor)) = self.range
-        {
+        if let Some((anchor, cursor)) = self.range {
             let caret = |point: CellPos| Rect {
                 pos: origin + dvec2(point.col as f64 * width, point.row as f64 * height),
                 size: dvec2(1.0, height),
             };
+            if anchor == cursor {
+                // Long-pressing an empty prompt still offers Paste and Select All.
+                self.painted(caret(cursor), viewport);
+            }
             self.handles.draw(
                 cx,
                 owner,
@@ -547,16 +961,7 @@ impl GridSelection {
         if !self.handles.is_dragging() && (self.show_actions || cx.text_actions_active(owner)) {
             self.show_actions = false;
             if let Some(anchor) = self.action_anchor {
-                cx.show_text_actions(
-                    owner,
-                    anchor,
-                    TextActionCapabilities {
-                        copy: true,
-                        select_all: true,
-                        paste,
-                        ..Default::default()
-                    },
-                );
+                cx.show_text_actions(owner, anchor, self.capabilities());
             } else {
                 cx.clear_text_selection(owner);
                 cx.claim_text_selection(owner);
@@ -615,6 +1020,192 @@ mod tests {
             CellPos { row: 2, col: 1 },
         );
         assert_eq!(text, "cdef\ng");
+    }
+
+    #[test]
+    fn wrapped_words_map_combining_marks_and_wide_glyphs_to_whole_cells() {
+        let mut first = line("x e\u{301}c", &[0, 1, 2, 2, 3], 4);
+        first.wraps_next = true;
+        let last = line("lair 🙂", &[0, 1, 2, 3, 4, 5], 7);
+        let lines = [&first, &last];
+        for hit in [CellPos { row: 5, col: 2 }, CellPos { row: 6, col: 1 }] {
+            let (start, end) = word_span(&lines, 5, hit);
+            assert_eq!(selected_text(&lines, start, end), "e\u{301}clair");
+        }
+        let (start, end) = word_span(&lines, 5, CellPos { row: 6, col: 6 });
+        assert_eq!(selected_text(&[&last], start, end), "🙂");
+        assert_eq!((start.col, end.col), (5, 7));
+    }
+
+    #[test]
+    fn grid_drags_reverse_over_wraps_and_rehit_after_scrolling() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        let mut session = crate::features::logs::session::open("h", "t", 100).unwrap();
+        session
+            .screen
+            .replace("\x1b[?7hfirst\r\nabc defgh ij\r\nlast", Some((6, 8)), None)
+            .unwrap();
+        let mut selection = GridSelection::new(&mut cx, GridKind::Log);
+        let mut input = GridInput {
+            owner: Area::Empty,
+            cell: Some((10.0, 20.0)),
+            session: Some(&mut session),
+            scroll: &mut ScrollBars::new(&mut cx),
+            follow: &mut true,
+        };
+        let copy = |selection: &GridSelection, input: &mut GridInput| {
+            let (a, b) = selection.ordered().unwrap();
+            let lines = input
+                .session
+                .as_deref_mut()
+                .unwrap()
+                .read(a.row, b.row - a.row + 1);
+            selected_text(&lines, a, b)
+        };
+        // The final pixel of the first visual row still belongs to "defgh".
+        selection.begin(
+            &mut cx,
+            &mut input,
+            dvec2(79.0, 30.0),
+            TextSelectionUnit::Word,
+            false,
+        );
+        assert_eq!(copy(&selection, &mut input), "defgh");
+        let point = dvec2(2.0, 10.0);
+        selection.extend(&mut cx, &mut input, point, None);
+        assert_eq!(copy(&selection, &mut input), "first\nabc defgh");
+        input.scroll.set_scroll_y(&mut cx, 60.0);
+        selection.extend(&mut cx, &mut input, point, None);
+        assert_eq!(copy(&selection, &mut input), "defgh ij\nlast");
+        selection.drag.finish(&mut cx);
+
+        input.scroll.set_scroll_y(&mut cx, 40.0);
+        selection.begin(
+            &mut cx,
+            &mut input,
+            point,
+            TextSelectionUnit::Paragraph,
+            false,
+        );
+        assert_eq!(copy(&selection, &mut input), "abc defgh ij\n");
+        input.scroll.set_scroll_y(&mut cx, 0.0);
+        selection.extend(&mut cx, &mut input, point, None);
+        assert_eq!(copy(&selection, &mut input), "first\nabc defgh ij\n");
+        selection.drag.finish(&mut cx);
+
+        // A reversed range keeps its original anchor for Shift+click.
+        selection.begin(
+            &mut cx,
+            &mut input,
+            dvec2(20.0, 70.0),
+            TextSelectionUnit::Character,
+            true,
+        );
+        assert_eq!(copy(&selection, &mut input), "la");
+        input
+            .session
+            .as_deref_mut()
+            .unwrap()
+            .screen
+            .replace("new", None, None)
+            .unwrap();
+        selection.begin_frame(&mut cx, input.owner, input.session.as_deref());
+        assert!(!selection.has_text());
+        assert!(!selection.drag.is_active());
+    }
+
+    #[test]
+    fn held_word_owns_sub_slop_moves_and_cancellation_never_becomes_a_tap() {
+        use makepad_widgets::{
+            CxRectArea, RectArea,
+            event::{LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent},
+        };
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::app::App::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        let list = cx.draw_lists.alloc();
+        let rect = Rect {
+            pos: DVec2::default(),
+            size: dvec2(120.0, 80.0),
+        };
+        cx.draw_lists[list.id()].rect_areas.push(CxRectArea {
+            rect,
+            draw_clip: (rect.pos, rect.size),
+        });
+        let owner = Area::Rect(RectArea {
+            draw_list_id: list.id(),
+            rect_id: 0,
+            redraw_id: cx.draw_lists[list.id()].redraw_id,
+        });
+        let mut session = crate::features::logs::session::open("h", "t", 100).unwrap();
+        session.screen.write(b"one two");
+        session.publish();
+        let mut scroll = ScrollBars::new(&mut cx);
+        let mut selection = GridSelection::new(&mut cx, GridKind::Terminal);
+        let mut follow = true;
+        let mut route = |selection: &mut GridSelection, event: &Event| {
+            selection.handle_event(
+                &mut cx,
+                event,
+                &mut Scope::empty(),
+                GridInput {
+                    owner,
+                    cell: Some((10.0, 20.0)),
+                    session: Some(&mut session),
+                    scroll: &mut scroll,
+                    follow: &mut follow,
+                },
+            )
+        };
+        let touch = |state, x, time, cancelled| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                window_id: WindowId(0, 0),
+                time,
+                cancelled,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs: dvec2(x, 10.0),
+                    uid: 7,
+                    time,
+                    rotation_angle: 0.0,
+                    force: 0.0,
+                    radius: DVec2::default(),
+                    handled: Default::default(),
+                    sweep_lock: Default::default(),
+                }],
+            })
+        };
+        route(&mut selection, &touch(TouchState::Start, 29.0, 0.0, false));
+        let hold = |uid| {
+            Event::LongPress(LongPressEvent {
+                window_id: WindowId(0, 0),
+                abs: dvec2(29.0, 10.0),
+                uid,
+                time: 0.5,
+            })
+        };
+        route(&mut selection, &hold(0));
+        assert!(selection.can_pan());
+        assert!(!selection.has_text());
+        route(&mut selection, &hold(7));
+        assert_eq!(selection.span(0, 7), Some((0, 3)));
+        let moved = touch(TouchState::Move, 31.0, 0.6, false);
+        route(&mut selection, &moved);
+        let Event::TouchUpdate(update) = moved else {
+            unreachable!()
+        };
+        assert_eq!(update.touches[0].handled.get(), owner);
+        assert_eq!(selection.span(0, 7), Some((0, 3)));
+        let release = route(&mut selection, &touch(TouchState::Stop, 31.0, 0.7, true));
+        assert!(!matches!(release, Hit::FingerUp(_)));
+        assert!(!selection.has_text());
+        assert!(!selection.drag.is_active());
     }
 
     #[test]

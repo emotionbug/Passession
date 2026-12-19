@@ -20,6 +20,10 @@ unsuffixed values can otherwise select `f64` during macro expansion.
 clip. Layout, hit testing, IME, touch handles and copy still use the whole
 draft. Unresolved alignment keeps the conservative full paint path.
 
+Filtered IME replacements remap selection and composing ranges into the accepted
+text. A rejected insertion does not delete a selected range. Wrapped trailing
+space uses the visible row edge for the caret, including touch and IME anchors.
+
 ## Window input ownership
 
 `TextInput::insert_text` gives picker and drop results the same selection replacement
@@ -186,12 +190,22 @@ background. Upstream passed the caret offset inside the text rect against the
 background area (off by the padding) and no height. Windows uses both to draw the
 composition at the caret at the text's size.
 
-## Shared touch selection handles
+## Shared text selection
+
+`src/text_selection.rs` provides `TextSelectionController` for `TextInput` and
+manual text surfaces. Character, word and paragraph drags keep the original
+source range on direction changes. Owners map the current hit to their own
+source coordinates and apply bounded scrolling. A Fit-height `TextInput`
+can delegate vertical selection scrolling to its clipping parent.
+Desktop presses inside editable selections defer caret placement until release.
+Dragging moves the selected text or copies it with Ctrl, in one undo step.
+`TextEditShortcut` shares select-all, undo and redo with manual editors.
 
 `src/text_selection_handles.rs` paints insertion/range handles and delegates
 gesture ownership to the platform registry. `TextInput` uses the same helper as
-PSESS's manual source, Markdown, chat and log owners. It preserves endpoint
-identity through crossing, publishes IME selection through existing edit history,
+PSESS's manual source, Markdown, chat, Git and grid owners. Mobile range handles
+cannot collapse or cross; elsewhere endpoint identity survives crossing.
+The editor publishes IME selection through existing edit history
 and suppresses native actions during a handle drag. The Live shader requires an
 explicit reachable import and `new_local`, not bare Rust-field initialization.
 

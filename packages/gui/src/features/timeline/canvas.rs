@@ -6,6 +6,7 @@
 //! regions. Positions are stored relative to the widget rect so they stay
 //! valid after PortalList shifts its items.
 
+use crate::common::paint::{draw_fixed_layout, fit_line, intersect};
 use crate::features::files::kit::DrawFilesImage;
 use crate::theme::DrawBox;
 use makepad_widgets::makepad_draw::cx_draw::CxDraw;
@@ -409,23 +410,18 @@ impl ChatKit {
         if self.dry {
             return;
         }
-        let size = laidout_size(laidout);
         let viewport = self.viewport;
         let dt = self.text(font);
         dt.color = color;
         if let Some(viewport) = viewport {
-            dt.draw_abs_laidout_viewport(cx, pos, laidout, viewport);
+            // A scrollable tool result or code block can be much smaller
+            // than the final PortalList viewport.
+            let clip = cx
+                .turtle_paint_clip()
+                .map_or(viewport, |inner| intersect(viewport, inner));
+            dt.draw_abs_laidout_viewport(cx, pos, laidout, clip);
         } else {
-            dt.draw_walk_laidout(
-                cx,
-                Walk {
-                    abs_pos: Some(pos),
-                    margin: Margin::default(),
-                    width: Size::Fixed(size.x.max(1.0)),
-                    height: Size::Fixed(size.y.max(1.0)),
-                },
-                laidout,
-            );
+            draw_fixed_layout(cx, dt, pos, laidout);
         }
     }
 
@@ -483,24 +479,14 @@ impl ChatKit {
         max_width: f64,
         lines: usize,
     ) -> Rc<LaidoutText> {
-        let line = (lines == 1).then(|| crate::common::paint::single_line_text(text));
-        let text = line.as_deref().unwrap_or(text);
-        let wrap = lines > 1;
+        if lines == 1 {
+            let line = crate::common::paint::single_line_text(text);
+            let mut layout = |s: &str| self.layout(cx, font, size_px, height, s, None, 0.0);
+            return fit_line(layout(&line), max_width + 0.5, layout);
+        }
         let fits = |kit: &mut Self, cx: &mut Cx, candidate: &str| {
-            let laid = kit.layout(
-                cx,
-                font,
-                size_px,
-                height,
-                candidate,
-                wrap.then_some(max_width),
-                0.0,
-            );
-            let ok = if wrap {
-                laid.rows.len() <= lines
-            } else {
-                laidout_size(&laid).x <= max_width + 0.5
-            };
+            let laid = kit.layout(cx, font, size_px, height, candidate, Some(max_width), 0.0);
+            let ok = laid.rows.len() <= lines;
             (ok, laid)
         };
         let (ok, laid) = fits(self, cx, text);
@@ -1049,6 +1035,40 @@ impl Canvas {
         })
     }
 
+    /// Constrain only scrollable axes; a horizontal code pane must still
+    /// allow selection into the next logical block.
+    pub(crate) fn selection_viewport(
+        &self,
+        mut owner: Rect,
+        endpoint: Option<TextHandleEndpoint>,
+    ) -> Rect {
+        let Some((anchor, cursor)) = self.selection else {
+            return owner;
+        };
+        let active = if endpoint == Some(TextHandleEndpoint::Anchor) {
+            anchor
+        } else {
+            cursor
+        };
+        let index = self
+            .runs
+            .partition_point(|run| run.offset + run.len < active);
+        if let Some(clip) = self.runs.get(index).and_then(|run| run.clip) {
+            let inner = clip
+                .translate(self.origin)
+                .clip((owner.pos, owner.pos + owner.size));
+            if self.scroll_region_at(clip.center(), false).is_some() {
+                owner.pos.x = inner.pos.x;
+                owner.size.x = inner.size.x;
+            }
+            if self.scroll_region_at(clip.center(), true).is_some() {
+                owner.pos.y = inner.pos.y;
+                owner.size.y = inner.size.y;
+            }
+        }
+        owner
+    }
+
     /// Text offset nearest to `rel`.
     pub fn offset_at(&self, rel: DVec2) -> Option<usize> {
         self.offset_at_impl(rel, false)
@@ -1165,8 +1185,9 @@ impl Canvas {
     /// Detect replacements before the selected endpoint, while allowing a streamed
     /// suffix and geometry-only reflow to keep their source-indexed selection.
     pub fn selection_source_hash(&self) -> Option<u64> {
-        let (_, end) = self.selected_range()?;
-        let end = self.source_boundary(end);
+        // A mouse press already has a source anchor before it has a visible range.
+        let (anchor, cursor) = self.selection?;
+        let end = self.source_boundary(anchor.max(cursor));
         let mut hash = 0u64;
         for run in &self.runs {
             if let Some(sep) = run.separator
@@ -1196,6 +1217,43 @@ impl Canvas {
         Some(hash)
     }
 
+    pub(crate) fn selection_span(&self, unit: TextSelectionUnit, offset: usize) -> (usize, usize) {
+        match unit {
+            TextSelectionUnit::Character => (offset, offset),
+            TextSelectionUnit::Word => self.word_at(offset),
+            TextSelectionUnit::Paragraph => self.paragraph_at(offset),
+        }
+    }
+
+    /// A hard break can live in a layout or between layouts. Search outwards
+    /// from the hit, including the terminating newline in the copied range.
+    fn paragraph_at(&self, offset: usize) -> (usize, usize) {
+        let offset = self.source_boundary(offset);
+        let split = self.runs.partition_point(|run| run.offset <= offset);
+        let mut start = 0;
+        for run in self.runs[..split].iter().rev() {
+            let before = (offset - run.offset).min(run.len);
+            if let Some(index) = run.laidout.text[..before].rfind('\n') {
+                start = run.offset + index + 1;
+                break;
+            }
+            if run.separator == Some('\n') {
+                start = run.offset;
+                break;
+            }
+        }
+        for run in &self.runs[split.saturating_sub(1)..] {
+            if run.offset > offset && run.separator == Some('\n') {
+                return (start, run.offset);
+            }
+            let after = offset.saturating_sub(run.offset).min(run.len);
+            if let Some(index) = run.laidout.text[after..].find('\n') {
+                return (start, run.offset + after + index + 1);
+            }
+        }
+        (start, self.source_len)
+    }
+
     /// Word around `offset` (double-tap / long-press selection).
     pub fn word_at(&self, offset: usize) -> (usize, usize) {
         let offset = self.source_boundary(offset);
@@ -1216,20 +1274,32 @@ impl Canvas {
             .get(index + 1)
             .is_some_and(|next| next.separator.is_none());
         if !joined_before && !joined_after {
-            let (a, b) = run.laidout.word_at(offset - run.offset);
+            let local = offset - run.offset;
+            let (a, b) = run.laidout.word_at(local);
+            if matches!(run.laidout.text.as_bytes().get(a), Some(b'\r' | b'\n')) {
+                let (a, b) = TextSelectionUnit::Word.span(&run.laidout.text, local);
+                return (run.offset + a, run.offset + b);
+            }
             return (run.offset + a, run.offset + b);
         }
-        use unicode_segmentation::UnicodeSegmentation;
-        let text = self.source_slice(0, self.source_len);
-        text.split_word_bound_indices()
-            .find(|(start, word)| offset >= *start && offset < *start + word.len())
-            .or_else(|| {
-                text.split_word_bound_indices()
-                    .next_back()
-                    .filter(|_| offset == text.len())
-            })
-            .map(|(start, word)| (start, start + word.len()))
-            .unwrap_or((offset, offset))
+
+        let (mut first, mut last) = (index, index);
+        while first > 0 && self.runs[first].separator.is_none() {
+            first -= 1;
+        }
+        while self
+            .runs
+            .get(last + 1)
+            .is_some_and(|next| next.separator.is_none())
+        {
+            last += 1;
+        }
+        let (start, end) = self.paragraph_at(offset);
+        let start = start.max(self.runs[first].offset);
+        let end = end.min(self.runs[last].offset + self.runs[last].len);
+        let text = self.source_slice(start, end);
+        let (a, b) = TextSelectionUnit::Word.span(&text, offset - start);
+        (start + a, start + b)
     }
 
     /// Selection highlight rects (absolute, from the current canvas origin).
@@ -1250,17 +1320,20 @@ impl Canvas {
             if a >= b {
                 continue;
             }
-            for r in range_rects_visible(
-                &run.laidout,
-                a - run.offset,
-                b - run.offset,
-                self.origin + run.origin,
-                self.viewport,
-            ) {
-                let mut rect = r.translate(self.origin + run.origin);
-                if let Some(clip) = run.clip {
-                    let abs = clip.translate(self.origin);
-                    rect = rect.clip((abs.pos, abs.pos + abs.size));
+            let pos = self.origin + run.origin;
+            let viewport = match (self.viewport, run.clip) {
+                (Some(outer), Some(inner)) => Some(intersect(outer, inner.translate(self.origin))),
+                (outer, inner) => outer.or_else(|| inner.map(|r| r.translate(self.origin))),
+            };
+            if viewport.is_some_and(|v| v.size.x <= 0.0 || v.size.y <= 0.0) {
+                continue;
+            }
+            for r in
+                range_rects_visible(&run.laidout, a - run.offset, b - run.offset, pos, viewport)
+            {
+                let mut rect = r.translate(pos);
+                if let Some(clip) = viewport {
+                    rect = intersect(rect, clip);
                 }
                 if rect.size.x > 0.0 && rect.size.y > 0.0 {
                     out.push(rect);
@@ -1325,6 +1398,55 @@ mod selection_handle_tests {
         canvas.begin(DVec2::default());
         append(&mut canvas, "다글\n  code\t🙂\nstreamed suffix", None);
         assert_ne!(canvas.selection_source_hash(), hash);
+    }
+
+    #[test]
+    fn a_pressed_anchor_survives_append_but_not_replacement_before_it() {
+        let mut canvas = source("one");
+        canvas.selection = Some((3, 3));
+        let source = canvas.selection_source_hash();
+        append(&mut canvas, "two", Some('\n'));
+        assert_eq!(canvas.selection_source_hash(), source);
+        canvas.begin(DVec2::default());
+        append(&mut canvas, "ONE\ntwo", None);
+        assert_ne!(canvas.selection_source_hash(), source);
+    }
+
+    #[test]
+    fn paragraph_joins_inline_runs_and_stops_at_source_or_inserted_breaks() {
+        let mut canvas = source("first\n한");
+        append(&mut canvas, "글", None);
+        append(&mut canvas, "code", Some('\t'));
+        append(&mut canvas, "next\r\nlast", Some('\n'));
+        let paragraph = |offset| {
+            let (a, b) = canvas.selection_span(TextSelectionUnit::Paragraph, offset);
+            canvas.source_slice(a, b)
+        };
+        for at in [
+            "first\n".len(),
+            "first\n한".len(),
+            "first\n한글\tcode".len(),
+        ] {
+            assert_eq!(paragraph(at), "한글\tcode\n");
+        }
+        assert_eq!(paragraph("first\n한글\tcode\n".len()), "next\r\n");
+        assert_eq!(paragraph(canvas.source_len()), "last");
+    }
+
+    #[test]
+    fn reverse_word_drag_keeps_the_original_word_across_blocks() {
+        let mut canvas = source("one first");
+        append(&mut canvas, "한글 here", Some('\n'));
+        let mut drag = TextSelectionController::default();
+        let word = TextSelectionUnit::Word;
+        drag.begin(
+            DVec2::default(),
+            false,
+            word,
+            canvas.selection_span(word, "one first\n".len()),
+        );
+        canvas.selection = drag.extend(5, |unit| canvas.selection_span(unit, 5));
+        assert_eq!(canvas.selected_text().as_deref(), Some("first\n한글"));
     }
 
     #[test]
@@ -1431,6 +1553,40 @@ mod range_rect_tests {
         assert_eq!(rects[0].pos.y, after.pos.y);
         canvas.selection = Some((newline, canvas.source_len()));
         assert_eq!(canvas.selected_text().as_deref(), Some("\nbelow"));
+    }
+
+    #[test]
+    fn nested_scroll_clips_long_selection_without_truncating_copy() {
+        let mut layouter = Layouter::new(Settings::default());
+        let mut canvas = Canvas::default();
+        canvas.begin(dvec2(10.0, 25.0));
+        canvas.viewport = Some(rect_xywh(60.0, 25.0, 100.0, 100.0));
+        canvas.push_clip(rect_xywh(40.0, 25.0, 80.0, 50.0));
+        let text = "code\t한글 ".repeat(512);
+        let laid = layout(&mut layouter, &text, None);
+        let origin = dvec2(-1000.0, 28.0);
+        canvas.add_run(laid.clone(), origin, None);
+        canvas.pop_clip();
+        canvas.selection = Some((0, text.len()));
+        let selected = canvas.selection_rects();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].pos.x, 60.0);
+        assert_eq!(selected[0].size.x, 60.0);
+        assert_eq!(canvas.selected_text().as_deref(), Some(text.as_str()));
+        let hit = canvas.offset_at(dvec2(80.0, 8.0)).unwrap();
+        assert_eq!(hit, laid.rows[0].x_in_lpxs_to_index(1090.0));
+    }
+
+    #[test]
+    fn fitting_a_long_label_preserves_the_visible_utf8_prefix() {
+        let mut layouter = Layouter::new(Settings::default());
+        let prefix = "한글abc";
+        let expected = format!("{prefix}…");
+        let width = layout(&mut layouter, &expected, None).size_in_lpxs.width;
+        let text = format!("{prefix}{}", "가나다".repeat(1024));
+        let laid = layout(&mut layouter, &text, None);
+        let fitted = fit_line(laid, width as f64 + 0.5, |s| layout(&mut layouter, s, None));
+        assert_eq!(fitted.text.as_str(), expected);
     }
 
     /// An inline-code chip pads every rect of its range, so a row the range

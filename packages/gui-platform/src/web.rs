@@ -82,7 +82,8 @@ unsupported_requests! {
     save_file(&Path, &str, &str) => "Download the file's bytes instead of saving a local path.";
     save_image(&Path, &str, &str) => "Saving to a photo library is not available in the browser.";
     share_file(&Path, &str, &str) => "Native file sharing is not available in the browser.";
-    read_clipboard(&Arc<Shared>, bool) => "Reading the clipboard through the platform layer is not available in the browser.";
+    read_clipboard_text(&Arc<Shared>) => "Reading the clipboard through the platform layer is not available in the browser.";
+    read_clipboard_images(&Arc<Shared>) => "Reading the clipboard through the platform layer is not available in the browser.";
     copy_image(Vec<u8>, &str) => "Copying images to the clipboard is not available in the browser.";
     notify(&Arc<Shared>, NotificationRequest) => NOTIFICATIONS_UNAVAILABLE;
     request_notification_permission(&Arc<Shared>) => NOTIFICATIONS_UNAVAILABLE;

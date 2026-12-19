@@ -6,7 +6,7 @@ use {
         cursor::MouseCursor,
         cx::{Cx, CxRef, OsType, XrCapabilities},
         draw_list::DrawListId,
-        event::{DragItem, HttpRequest, NextFrame, TextActionCapabilities, Timer, Trigger, VideoSource},
+        event::{DragItem, HttpRequest, NextFrame, TextActionCapabilities, TextInteraction, Timer, Trigger, VideoSource},
         gpu_info::GpuInfo,
         macos_menu::MacosMenu,
         makepad_futures::executor::Spawner,
@@ -410,7 +410,10 @@ impl Cx {
     }
 
     pub(crate) fn hide_text_actions(&mut self, area: Area) {
+        if !self.text_actions_active(area) { return; }
         self.keyboard.hide_text_actions(area);
+        #[cfg(not(target_os = "android"))]
+        if area.is_valid(self) { area.redraw(self); }
         #[cfg(target_os = "android")]
         self.android_sync_text_actions();
     }
@@ -423,27 +426,17 @@ impl Cx {
     pub fn show_text_actions(&mut self, area: Area, rect: Rect, capabilities: TextActionCapabilities) {
         if self.keyboard.text_handle_drag.is_some_and(|drag| drag.owner == area) { return; }
         self.claim_text_selection(area);
-        #[cfg(target_os = "android")]
-        {
-            if area == Area::Empty || !area.is_valid(self) || self.keyboard.next_key_focus != area { return; }
-            let relative = Rect { pos: rect.pos - area.rect(self).pos, ..rect };
-            self.keyboard.show_text_actions(area, crate::event::TextActionsAnchor::Rect(relative), capabilities);
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = (rect, capabilities);
+        if !TextInteraction::is_mobile() || !area.is_valid(self) || self.keyboard.next_key_focus != area { return; }
+        let relative = Rect { pos: rect.pos - area.rect(self).pos, ..rect };
+        self.keyboard.show_text_actions(area, crate::event::TextActionsAnchor::Rect(relative), capabilities);
     }
 
     /// Resolve painted selection/caret geometry only after parent layout is complete.
     pub fn show_text_actions_for_area(&mut self, owner: Area, anchor: Area, capabilities: TextActionCapabilities) {
         if self.keyboard.text_handle_drag.is_some_and(|drag| drag.owner == owner) { return; }
         self.claim_text_selection(owner);
-        #[cfg(target_os = "android")]
-        {
-            if owner == Area::Empty || !owner.is_valid(self) || self.keyboard.next_key_focus != owner { return; }
-            self.keyboard.show_text_actions(owner, crate::event::TextActionsAnchor::Area(anchor), capabilities);
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = (anchor, capabilities);
+        if !TextInteraction::is_mobile() || !owner.is_valid(self) || self.keyboard.next_key_focus != owner { return; }
+        self.keyboard.show_text_actions(owner, crate::event::TextActionsAnchor::Area(anchor), capabilities);
     }
 
     /// Copies the given string to the clipboard.

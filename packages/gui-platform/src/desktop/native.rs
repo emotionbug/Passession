@@ -307,28 +307,18 @@ fn clipboard_text() -> Result<Option<String>, PlatformError> {
     })
 }
 
-pub(crate) fn read_clipboard(shared: &Arc<Shared>, images_only: bool, done: Completion) {
-    shared.complete_blocking(done, move || {
-        if let Some(bytes) = clipboard_png()? {
-            return Ok(PlatformValue::Clipboard(ClipboardContent {
-                images: vec![ClipboardImage {
-                    bytes: Arc::new(bytes),
-                    mime_type: "image/png".to_owned(),
-                }],
-                text: None,
-            }));
-        }
-        if images_only {
-            return Err(PlatformError::new(
-                "no_image",
-                "No image in the current clipboard.",
-            ));
-        }
-        let text = clipboard_text()?;
-        Ok(PlatformValue::Clipboard(ClipboardContent {
-            images: Vec::new(),
-            text,
-        }))
+pub(crate) fn read_clipboard_text(shared: &Arc<Shared>, done: Completion) {
+    shared.complete_blocking(done, || clipboard_text().map(PlatformValue::Text));
+}
+
+pub(crate) fn read_clipboard_images(shared: &Arc<Shared>, done: Completion) {
+    shared.complete_blocking(done, || {
+        let bytes = clipboard_png()?
+            .ok_or_else(|| PlatformError::new("no_image", "No image in the current clipboard."))?;
+        Ok(PlatformValue::ClipboardImages(vec![ClipboardImage {
+            bytes: Arc::new(bytes),
+            mime_type: "image/png".to_owned(),
+        }]))
     });
 }
 

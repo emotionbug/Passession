@@ -133,14 +133,17 @@ fn character(code: KeyCode) -> Option<Key> {
 }
 
 /// The terminal meaning of a `KeyDown` on a platform (`apple`: Cmd is the command key;
-/// `android`: Ctrl+A is the text toolbar's synthetic Select all).
+/// `select_all`: the native toolbar action, not a physical Ctrl+A).
 pub fn key_command(
     code: KeyCode,
     m: KeyModifiers,
     has_selection: bool,
     apple: bool,
-    android: bool,
+    select_all: bool,
 ) -> KeyCommand {
+    if select_all {
+        return KeyCommand::SelectAll;
+    }
     if matches!(
         code,
         KeyCode::Control
@@ -174,7 +177,7 @@ pub fn key_command(
         match code {
             KeyCode::KeyC if m.shift || has_selection => return KeyCommand::Copy,
             KeyCode::KeyF if m.shift => return KeyCommand::Find,
-            KeyCode::KeyA if m.shift || android => return KeyCommand::SelectAll,
+            KeyCode::KeyA if m.shift => return KeyCommand::SelectAll,
             _ => {}
         }
     }
@@ -285,7 +288,7 @@ pub struct ImeEdit<'a> {
     /// Characters to rub out with DEL.
     pub removed: usize,
     pub inserted: String,
-    /// Publish [`IME_SENTINEL`] again in a new input session.
+    /// Publish [`IME_SENTINEL`] again once composition is idle.
     pub reset: bool,
 }
 
@@ -329,11 +332,11 @@ impl ImeBridge {
         inserted.push_str(&after[prefix.saturating_sub(before.len())..]);
         self.base.truncate(prefix);
         self.base.push_str(&inserted);
-        let reset = composing.is_none()
-            && (text.is_empty()
-                || inserted.contains('\n')
-                || (self.base.len() > IME_RESET_AFTER
-                    && self.base.chars().count() > IME_RESET_AFTER));
+        let reset = text.is_empty()
+            || inserted.contains(['\r', '\n'])
+            || (composing.is_none()
+                && self.base.len() > IME_RESET_AFTER
+                && self.base.chars().count() > IME_RESET_AFTER);
         ImeEdit {
             preedit,
             removed,
@@ -343,36 +346,47 @@ impl ImeBridge {
     }
 }
 
-/// The graphemes of composing text with the terminal cells each takes (wide CJK is two).
-pub fn preedit_cells(text: &str) -> Vec<(&str, usize)> {
-    text.graphemes(true)
-        .map(|grapheme| (grapheme, grapheme.width().clamp(1, 2)))
-        .collect()
+/// Keep the composing caret in the row without splitting a wide glyph or
+/// laying out an arbitrarily long, invisible prefix on every redraw.
+pub fn preedit_cells(
+    text: &str,
+    cols: usize,
+) -> (usize, impl Iterator<Item = (&str, usize)>) {
+    let width = |grapheme: &str| grapheme.width().clamp(1, 2);
+    let mut cells = 0;
+    let mut start = text.len();
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        let next = cells + width(grapheme);
+        if next > cols {
+            break;
+        }
+        cells = next;
+        start = index;
+    }
+    let visible = text[start..]
+        .graphemes(true)
+        .map(move |grapheme| (grapheme, width(grapheme)));
+    (cells, visible)
 }
 
 /// Incremental `TextInput` can also replace the previous input without a document
 /// snapshot; rub out the tracked text and send the replacement.
 #[derive(Default)]
 pub struct ReplaceTracker {
-    last: String,
+    last: usize,
 }
 
 impl ReplaceTracker {
     /// The DEL count and the text for one `TextInput`.
     pub fn apply(&mut self, input: &str, replace_last: bool) -> usize {
-        let removed = if replace_last {
-            self.last.chars().count()
-        } else {
-            0
-        };
-        self.last.clear();
-        self.last.push_str(input);
+        let removed = if replace_last { self.last } else { 0 };
+        self.last = input.chars().count();
         removed
     }
 
     /// A key or paste ended the replaceable input.
     pub fn clear(&mut self) {
-        self.last.clear();
+        self.last = 0;
     }
 }
 
@@ -541,6 +555,10 @@ mod tests {
             key_command(KeyCode::KeyA, ctrl, false, false, true),
             KeyCommand::SelectAll
         );
+        assert!(matches!(
+            key_command(KeyCode::KeyA, ctrl, false, false, false),
+            KeyCommand::Send(Key::Char('a'), _)
+        ));
     }
 
     #[test]
@@ -650,8 +668,12 @@ mod tests {
         assert_eq!(ime.apply(&format!("{s}😀한"), Some((3, 4))).preedit, "한");
         assert_eq!(ime.apply(&format!("{s}한"), None).preedit, "");
         assert_eq!(ime.apply(&format!("{s}한"), Some((2, 2))).preedit, "");
-        assert_eq!(preedit_cells("한a"), vec![("한", 2), ("a", 1)]);
-        assert_eq!(preedit_cells("ㄱ"), vec![("ㄱ", 2)]);
+        let (cells, visible) = preedit_cells("ㄱ한a", 4);
+        assert_eq!(cells, 3);
+        assert_eq!(visible.collect::<Vec<_>>(), [("한", 2), ("a", 1)]);
+        let (cells, visible) = preedit_cells("한ㄱ", 2);
+        assert_eq!(cells, 2);
+        assert_eq!(visible.collect::<Vec<_>>(), [("ㄱ", 2)]);
     }
 
     #[test]

@@ -64,6 +64,18 @@ pub struct FindMatch {
     position: usize,
 }
 
+impl FindMatch {
+    /// Resolve only the match being revealed, not every hit in scrollback.
+    pub fn start_column(&self, stream: &mut Stream) -> usize {
+        stream
+            .read(self.start_row, 1)
+            .first()
+            .and_then(|line| line.columns.get(self.start_offset))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 /// One word per physical row. A hard break belongs to the following row at
 /// offset zero, just like its first character.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -768,6 +780,14 @@ mod tests {
             vec![(0, 3, false), (5, 7, true)]
         );
         assert!(row_highlights(&matches, None, 2, 10).is_empty());
+    }
+
+    #[test]
+    fn reveal_uses_the_matched_cell_after_wide_glyphs() {
+        let mut terminal = stream("한글needle");
+        let mut hits = FindHits::default();
+        let found = hits.search(&terminal, "needle", RESET).unwrap();
+        assert_eq!(found.start_column(&mut terminal), 4);
     }
 
     #[test]

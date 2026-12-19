@@ -2395,8 +2395,8 @@ impl WaNewTabView {
                         files.iter().cloned().map(ops::UploadFile::from).collect(),
                     );
                 }
-                (PlatformReq::Paste, Ok(PlatformValue::Clipboard(content))) => {
-                    self.paste_images(ctx, &content.images);
+                (PlatformReq::Paste, Ok(PlatformValue::ClipboardImages(images))) => {
+                    self.paste_images(ctx, images);
                 }
                 (PlatformReq::Paste, Err(_)) => {
                     ctx.effects.push(UiEffect::Toast {
@@ -3035,7 +3035,10 @@ impl WaNewTabView {
                         title: Some(t("composer.attachments.addImage")),
                     })
                 }),
-                "paste" => self.platform_call(PlatformReq::Paste, |p| p.read_clipboard(true)),
+                "paste" => self.platform_call(
+                    PlatformReq::Paste,
+                    psess_gui_platform::PlatformHandle::read_clipboard_images,
+                ),
                 "file" => {
                     let title = attachments::file_action(ctx, &self.target.host_id);
                     self.platform_call(PlatformReq::PickFiles, |p| {
@@ -3213,8 +3216,10 @@ impl WaNewTabView {
                     .apply_over(cx, live! { spacing: (gap) });
                 view.widget(id!(scroll))
                     .apply_over(cx, live! { padding: { bottom: (scroll_bottom) } });
-                view.widget(id!(prompt.input))
-                    .apply_over(cx, live! { return_key_submits: (!self.compact) });
+                view.widget(id!(prompt.input)).apply_over(
+                    cx,
+                    live! { return_key_submits: (!TextInteraction::is_mobile()) },
+                );
             }
         }
         if !self.synced {

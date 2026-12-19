@@ -15,12 +15,16 @@ use {
         },
         motion::{CaretStyle, Motion, StyleFamily},
         scroll_bars::TouchScroll,
+        text_selection::{TextDrop, TextSelectionController, TextSelectionUnit},
         widget::*,
     },
     std::rc::Rc,
     unicode_segmentation::{GraphemeCursor, UnicodeSegmentation},
 };
-use crate::makepad_draw::event::{DigitId, TouchState};
+use crate::makepad_draw::event::{DigitId, TextImeEvent, TouchState};
+
+mod edit;
+pub use edit::{normalize_input_lines, EditKind, InputMode};
 
 
 live_design! {
@@ -787,6 +791,7 @@ struct TextInputLayoutMetrics {
     font_scale: f32,
     max_width: Option<f32>,
     wrap: bool,
+    password: bool,
     align_x: f64,
     align_y: f64,
 }
@@ -830,7 +835,7 @@ pub struct TextInput {
     #[rust] blink_amount: f32,
     #[rust] blink_suspended: bool,
     #[rust] ime_composing: bool,
-    #[rust] touch_selection: Option<DVec2>,
+    #[rust] selection_drag: TextSelectionController,
     #[rust] touch_focus: Option<DigitId>,
     #[rust] selection_handles: Option<crate::TextSelectionHandles>,
     #[rust] touch_handles: bool,
@@ -871,6 +876,23 @@ pub enum TextInputKeyCommand {
     Delete(TextInputMotion),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEditShortcut { SelectAll, Undo, Redo }
+
+impl TextEditShortcut {
+    pub fn resolve(key: KeyCode, modifiers: KeyModifiers) -> Option<Self> {
+        if modifiers.alt || modifiers.control == modifiers.logo || !TextInteraction::shortcut(modifiers) {
+            return None;
+        }
+        match (key, modifiers.shift) {
+            (KeyCode::KeyA, false) => Some(Self::SelectAll),
+            (KeyCode::KeyZ, false) => Some(Self::Undo),
+            (KeyCode::KeyZ, true) | (KeyCode::KeyY, false) => Some(Self::Redo),
+            _ => None,
+        }
+    }
+}
+
 impl TextInputKeyCommand {
     pub fn resolve(key: KeyCode, modifiers: KeyModifiers, apple: bool) -> Option<Self> {
         use TextInputMotion::*;
@@ -878,23 +900,24 @@ impl TextInputKeyCommand {
         // Exact modifiers leave AltGr, window-manager shortcuts and unimplemented
         // paragraph/scroll commands with their owner instead of editing the draft.
         let plain = !control && !alt && !logo;
-        let word = if apple { alt && !control && !logo } else { control && !alt && !logo };
+        let ctrl = control && !alt && !logo;
+        let word = ctrl || (apple && alt && !control && !logo);
         let command = apple && logo && !control && !alt;
         let motion = match key {
             KeyCode::ArrowLeft if plain => Left,
             KeyCode::ArrowRight if plain => Right,
             KeyCode::ArrowLeft if word => WordLeft,
-            KeyCode::ArrowRight if word => if apple { WordRight } else { NextWord },
+            KeyCode::ArrowRight if word => if ctrl { NextWord } else { WordRight },
             KeyCode::ArrowLeft if command => LineStart,
             KeyCode::ArrowRight if command => LineEnd,
             KeyCode::ArrowUp if command => DocumentStart,
             KeyCode::ArrowDown if command => DocumentEnd,
             KeyCode::ArrowUp if plain => Up,
             KeyCode::ArrowDown if plain => Down,
-            KeyCode::Home if plain => if apple { DocumentStart } else { LineStart },
-            KeyCode::End if plain => if apple { DocumentEnd } else { LineEnd },
-            KeyCode::Home if !apple && word => DocumentStart,
-            KeyCode::End if !apple && word => DocumentEnd,
+            KeyCode::Home if plain => LineStart,
+            KeyCode::End if plain => LineEnd,
+            KeyCode::Home if ctrl => DocumentStart,
+            KeyCode::End if ctrl => DocumentEnd,
             KeyCode::Backspace if plain => return Some(Self::Delete(Left)),
             KeyCode::Delete if plain && !shift => return Some(Self::Delete(Right)),
             KeyCode::Backspace if word && !shift => return Some(Self::Delete(WordLeft)),
@@ -938,7 +961,9 @@ impl TextInput {
     }
 
     pub fn set_is_password(&mut self, cx: &mut Cx, is_password: bool) {
+        if self.is_password == is_password { return; }
         self.is_password = is_password;
+        self.reveal_cursor = true;
         self.laidout_text = None;
         self.previous_layout = None;
         self.draw_bg.redraw(cx);
@@ -956,9 +981,11 @@ impl TextInput {
         if self.is_read_only != is_read_only {
             self.is_read_only = is_read_only;
             self.stop_blink(cx);
-            self.reveal_cursor = true;
-            self.laidout_text = None;
-            self.previous_layout = None;
+            if is_read_only {
+                self.ime_composing = false;
+                self.history.force_new_edit_group();
+                cx.clear_text_input(self.draw_bg.area());
+            }
             self.draw_bg.redraw(cx);
         }
     }
@@ -992,9 +1019,11 @@ impl TextInput {
     }
 
     fn handle_return(&mut self, cx: &mut Cx, modifiers: KeyModifiers, mobile: bool, scope: &Scope) {
+        if self.is_read_only { return; }
         let uid = self.widget_uid();
         if self.is_multiline && (modifiers.shift || mobile || !self.return_key_submits) {
-            if self.is_read_only {
+            if self.selected_text() == "\n" {
+                self.set_cursor(cx, self.selection.end(), false);
                 return;
             }
             self.create_or_extend_edit_group(EditKind::Other);
@@ -1031,6 +1060,7 @@ impl TextInput {
     }
 
     pub fn set_selection(&mut self, cx: &mut Cx, selection: Selection) {
+        self.selection_drag.finish(cx);
         self.touch_focus = None;
         self.selection = selection;
         self.reveal_cursor = true;
@@ -1082,7 +1112,7 @@ impl TextInput {
     }
 
     fn open_text_actions(&mut self, cx: &mut Cx) {
-        if !cfg!(target_os = "android") { return; }
+        if !TextInteraction::is_mobile() { return; }
         let area = self.draw_bg.area();
         // Keep the source area until parent layout finalizes its clip and alignment.
         cx.show_text_actions_for_area(area, area, self.text_action_capabilities());
@@ -1212,7 +1242,7 @@ impl TextInput {
         self.touch_handles = false;
         if let Some(handles) = &mut self.selection_handles { handles.cancel(cx); }
         self.ime_composing = false;
-        self.touch_selection = None;
+        self.selection_drag.finish(cx);
         self.touch_focus = None;
         self.selection.anchor = self.selection.cursor;
         cx.clear_text_selection(self.draw_bg.area());
@@ -1307,13 +1337,8 @@ impl TextInput {
         }
     }
 
-    // Selectable read-only paragraphs share TextInput but have no Return key.
-    fn single_line_field(&self) -> bool {
-        !self.is_multiline && !self.is_read_only
-    }
-
     fn wrap_text(&self) -> bool {
-        self.layout.flow == Flow::RightWrap && !self.single_line_field()
+        self.is_multiline && self.layout.flow == Flow::RightWrap
     }
 
     // Preserve programmatic source and byte offsets if a multiline value is
@@ -1347,10 +1372,12 @@ impl TextInput {
             font_scale: self.draw_text.font_scale,
             max_width: max_width_in_lpxs,
             wrap,
+            password: self.is_password,
             align_x: self.label_align.x,
             align_y: self.label_align.y,
         };
         if self.layout_metrics.as_ref() != Some(&metrics) {
+            self.reveal_cursor = true;
             self.previous_layout = None;
         } else if self.laidout_text.is_some() {
             return;
@@ -1370,7 +1397,7 @@ impl TextInput {
     /// Measures with the editor's font, alignment and wrapping. Width is in
     /// viewport logical pixels; returned layout coordinates precede font_scale.
     pub fn text_layout(&self, cx: &mut Cx, text: &str, width: Option<f32>) -> Rc<LaidoutText> {
-        let display = Self::display_lines(text, self.single_line_field());
+        let display = Self::display_lines(text, !self.is_multiline);
         self.layout_display_text(cx, &display, width, self.wrap_text())
     }
 
@@ -1408,7 +1435,7 @@ impl TextInput {
         } else {
             &self.text
         };
-        let display = Self::display_lines(text, self.single_line_field());
+        let display = Self::display_lines(text, !self.is_multiline);
         self.laidout_text = Some(self.draw_text.layout_editor(
             cx, &display, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
         ));
@@ -1477,7 +1504,7 @@ impl TextInput {
         let end = content.x + self.draw_text.font_scale as f64;
         self.text_scroll_max = dvec2(
             if wrap { 0.0 } else { (end - viewport.x).max(0.0) },
-            if self.single_line_field() { 0.0 } else { (content.y - viewport.y).max(0.0) },
+            if self.is_multiline { (content.y - viewport.y).max(0.0) } else { 0.0 },
         );
         self.text_scroll.x = self.text_scroll.x.clamp(0.0, self.text_scroll_max.x);
         self.text_scroll.y = self.text_scroll.y.clamp(0.0, self.text_scroll_max.y);
@@ -1499,15 +1526,29 @@ impl TextInput {
         let Some(layout) = self.laidout_text.as_ref() else { return Rect::default(); };
         let Ok(position) = self.cursor_to_position(cursor) else { return Rect::default(); };
         let row = &layout.rows[position.row_index];
+        let scale = self.draw_text.font_scale;
+        let width = (2.0 * scale) as f64;
+        let mut x = (position.x_in_lpxs - scale) as f64;
+        // Hanging spaces retain their real advances for editing and selection.
+        // Project only the painted endpoint (also used by IME and handles) onto
+        // the editor's own wrap edge, never onto a parent clip or another row.
+        if let Some(metrics) = self.layout_metrics.as_ref().filter(|metrics| metrics.wrap) {
+            if let Some(limit) = metrics.max_width {
+                x = x.min((limit as f64 - width).max(0.0));
+            }
+        }
         Rect {
-            pos: origin + dvec2((position.x_in_lpxs - self.draw_text.font_scale) as f64, ((row.origin_in_lpxs.y - row.ascender_in_lpxs) * self.draw_text.font_scale) as f64),
-            size: dvec2((2.0 * self.draw_text.font_scale) as f64, ((row.ascender_in_lpxs - row.descender_in_lpxs) * self.draw_text.font_scale) as f64),
+            pos: origin + dvec2(x, ((row.origin_in_lpxs.y - row.ascender_in_lpxs) * scale) as f64),
+            size: dvec2(width, ((row.ascender_in_lpxs - row.descender_in_lpxs) * scale) as f64),
         }
     }
 
     /// Draws the caret and returns its absolute rect.
     fn draw_cursor(&mut self, cx: &mut Cx2d, text_rect: Rect) -> Rect {
-        let caret = self.caret_rect(self.selection.cursor, text_rect.pos);
+        let cursor = self.selection_drag.drop_at()
+            .map(|index| Cursor { index, prefer_next_row: true })
+            .unwrap_or(self.selection.cursor);
+        let caret = self.caret_rect(cursor, text_rect.pos);
         // Whole device pixels, at least one wide.
         let dpi = cx.current_dpi_factor();
         let snap = |v: f64| (v * dpi).round() / dpi;
@@ -1700,43 +1741,33 @@ impl TextInput {
         );
     }
 
-    pub fn select_word(&mut self, cx: &mut Cx) {
-        if self.selection.cursor.index < self.selection.anchor.index { 
-            self.set_cursor(
-                cx, 
-                Cursor {
-                    index: self.ceil_word_boundary(self.selection.cursor.index),
-                    prefer_next_row: true,
-                },
-                true,
-            );
-        } else if self.selection.cursor.index > self.selection.anchor.index {
-            self.set_cursor(
-                cx,
-                Cursor {
-                    index: self.floor_word_boundary(self.selection.cursor.index),
-                    prefer_next_row: false,
-                },
-                true,
-            );
-        } else {
-            let anchor = self.ceil_word_boundary(self.selection.cursor.index);
-            let cursor = self.floor_word_boundary(self.selection.cursor.index);
-            // A press on the empty line after a trailing line break finds no word: the
-            // segment before the end of the text is the break itself. Selecting that
-            // invisible range leaves the text actions nothing to anchor to (no Paste on
-            // the last line), so keep the caret there instead, like a platform editor.
-            if self.text[anchor..cursor].chars().all(|c| c == '\n' || c == '\r') {
-                return;
-            }
-            self.set_selection(
-                cx,
-                Selection {
-                    anchor: Cursor { index: anchor, prefer_next_row: true },
-                    cursor: Cursor { index: cursor, prefer_next_row: false },
-                },
-            );
+    fn selection_span(&self, unit: TextSelectionUnit, index: usize) -> (usize, usize) {
+        // Reuse the layout's word index while dragging over long text. Its
+        // offsets are display bytes for passwords, not source bytes.
+        if unit == TextSelectionUnit::Word && !self.is_password
+            && !matches!(self.text.as_bytes().get(index), None | Some(b'\r' | b'\n'))
+        {
+            if let Some(layout) = &self.laidout_text { return layout.word_at(index); }
         }
+        unit.span(&self.text, index)
+    }
+
+    fn range_selection((anchor, cursor): (usize, usize)) -> Selection {
+        Selection {
+            anchor: Cursor { index: anchor, prefer_next_row: anchor < cursor },
+            cursor: Cursor { index: cursor, prefer_next_row: cursor < anchor },
+        }
+    }
+
+    pub fn select_word(&mut self, cx: &mut Cx) {
+        let anchor = self.selection.anchor.index;
+        let head = self.selection.cursor.index;
+        let hit = if head > anchor { prev_grapheme_boundary(&self.text, head) } else { head };
+        let (start, end) = self.selection_span(TextSelectionUnit::Word, hit);
+        let range = if head < anchor { (anchor, start) }
+            else if head > anchor { (anchor, end) }
+            else { (start, end) };
+        self.set_selection(cx, Self::range_selection(range));
     }
 
     pub fn force_new_edit_group(&mut self) {
@@ -1749,75 +1780,50 @@ impl TextInput {
         if self.is_read_only {
             return false;
         }
-        if self.is_numeric_only {
-            input = self.filter_input(&input, false);
-        } else if self.single_line_field() && input.contains(['\r', '\n']) {
-            // Clipboard CRLF is one separator, unlike a native IME edit
-            // whose selection still indexes the original replacement.
-            if input.contains("\r\n") {
-                input = input.replace("\r\n", "\n");
-            }
-            input = input.replace(['\r', '\n'], " ");
+        let start = self.selection.start().index;
+        let end = self.selection.end().index;
+        if let std::borrow::Cow::Owned(filtered) = self.input_mode().filter(&input, &self.text, start..end, &mut (0, 0)) {
+            input = filtered;
         }
         if input.is_empty() {
             return false;
         }
+        self.ime_composing = false;
+        if self.text[start..end] == input {
+            self.set_cursor(cx, self.selection.end(), false);
+            return false;
+        }
         self.create_or_extend_edit_group(if paste { EditKind::Other } else { EditKind::Insert });
-        self.apply_edit(cx, Edit {
-            start: self.selection.start().index,
-            end: self.selection.end().index,
-            replace_with: input,
-        });
-        self.animator_play(cx, id!(empty.off));
+        self.apply_edit(cx, Edit { start, end, replace_with: input });
         self.draw_bg.redraw(cx);
         true
     }
 
-    fn ceil_word_boundary(&self, index: usize) -> usize {
-        let mut prev_word_boundary_index = 0;
-        for (word_boundary_index, _) in self.text.split_word_bound_indices() {
-            if word_boundary_index > index {
-                return prev_word_boundary_index;
-            }
-            prev_word_boundary_index = word_boundary_index;
-        }
-        prev_word_boundary_index
+    fn input_mode(&self) -> InputMode {
+        if self.is_numeric_only { InputMode::Numeric } else { InputMode::lines(!self.is_multiline) }
     }
 
-    fn floor_word_boundary(&self, index: usize) -> usize {
-        let mut prev_word_boundary_index = self.text.len();
-        for (word_boundary_index, _) in self.text.split_word_bound_indices().rev() {
-            if word_boundary_index < index {
-                return prev_word_boundary_index;
-            }
-            prev_word_boundary_index = word_boundary_index;
+    fn apply_ime(&mut self, cx: &mut Cx, event: &TextImeEvent) -> bool {
+        let before = (self.selection.anchor.index, self.selection.cursor.index);
+        let edit = self.input_mode().ime_edit(event, &self.text, before, self.ime_composing);
+        let changed = edit.kind.is_some();
+        if let Some(kind) = edit.kind {
+            self.create_or_extend_edit_group(kind);
+            self.apply_edit(cx, Edit {
+                start: edit.range.start,
+                end: edit.range.end,
+                replace_with: edit.replacement.into_owned(),
+            });
         }
-        prev_word_boundary_index
-    }
-
-    fn filter_input(&self, input: &str, is_set_text: bool) -> String {
-        if self.is_numeric_only {
-            let mut contains_dot = if is_set_text {
-                false   
-            } else {
-                self.text[..self.selection.start().index].contains('.')
-                    || self.text[self.selection.end().index..].contains('.')
-            };
-            input.chars().filter(|char| {
-                match char {
-                    '.' | ',' if !contains_dot => {
-                        contains_dot = true;
-                        true
-                    },
-                    char => char.is_ascii_digit(),
-                }
-            }).collect()
-        } else if !is_set_text && self.single_line_field() {
-            // IME selection offsets refer to the unfiltered replacement.
-            input.replace(['\n', '\r'], " ")
-        } else {
-            input.to_string()
+        self.ime_composing = edit.composing;
+        if edit.close_group { self.history.force_new_edit_group(); }
+        if changed || before != edit.selection {
+            (self.selection.anchor.index, self.selection.cursor.index) = edit.selection;
+            self.reveal_cursor = true;
+            if !changed { self.reset_blink_timer(cx); }
+            self.draw_bg.redraw(cx);
         }
+        changed
     }
 
     fn create_or_extend_edit_group(&mut self, edit_kind: EditKind) {
@@ -1825,6 +1831,7 @@ impl TextInput {
     }
 
     fn apply_edit(&mut self, cx: &mut Cx, edit: Edit) {
+        self.selection_drag.finish(cx);
         self.reveal_cursor = true;
         self.selection.cursor.index = edit.start + edit.replace_with.len();
         self.selection.anchor.index = self.selection.cursor.index;
@@ -1836,6 +1843,7 @@ impl TextInput {
 
     fn undo(&mut self, cx: &mut Cx) -> bool {
         if let Some(new_selection) = self.history.undo(self.selection, &mut self.text) {
+            self.ime_composing = false;
             self.invalidate_edited_layout();
             self.selection = new_selection;
             self.reveal_cursor = true;
@@ -1849,6 +1857,7 @@ impl TextInput {
 
     fn redo(&mut self, cx: &mut Cx) -> bool {
         if let Some(new_selection) = self.history.redo(self.selection, &mut self.text) {
+            self.ime_composing = false;
             self.invalidate_edited_layout();
             self.selection = new_selection;
             self.reveal_cursor = true;
@@ -1924,21 +1933,103 @@ impl TextInput {
         false
     }
 
-    fn place_pointer_cursor(&mut self, cx: &mut Cx, abs: DVec2, tap_count: u32, keep_selection: bool) {
-        if self.ensure_text_layout(cx).is_err() {
-            return;
-        }
-        let rel = abs - self.draw_text.area().rect(cx).pos;
-        let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) else {
-            warning!("can't move cursor because layout was invalidated by earlier event");
-            return;
+    fn selection_viewport(&self, cx: &Cx) -> (DVec2, Rect) {
+        let area = self.draw_bg.area();
+        let bounds = area.rect(cx);
+        let viewport = Rect {
+            pos: bounds.pos + self.layout.padding.left_top(),
+            size: bounds.size - self.layout.padding.size(),
         };
-        self.set_cursor(cx, cursor, keep_selection);
-        match tap_count {
-            2 => self.select_word(cx),
-            3 => self.select_all(cx),
-            _ => {}
+        cx.text_selection_viewport(area, bounds.pos, viewport)
+    }
+
+    fn pointer_cursor(&mut self, cx: &mut Cx, point: DVec2) -> Option<Cursor> {
+        self.ensure_text_layout(cx).ok()?;
+        let rel = point - self.draw_text.area().rect(cx).pos;
+        self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)).ok()
+    }
+
+    fn place_pointer_cursor(&mut self, cx: &mut Cx, abs: DVec2, unit: TextSelectionUnit, shift: bool, touch: bool) {
+        let (translation, _) = self.selection_viewport(cx);
+        let Some(cursor) = self.pointer_cursor(cx, abs - translation) else { return; };
+        let unit = if shift { TextSelectionUnit::Character } else { unit };
+        if !touch && !shift && unit == TextSelectionUnit::Character && self.can_move_text()
+            && self.selection_drag.begin_move(abs, (self.selection.anchor.index, self.selection.cursor.index), cursor.index)
+        {
+            self.reveal_cursor = false;
+            self.stop_blink(cx);
+            return;
         }
+        let selection = if unit == TextSelectionUnit::Character {
+            Selection { anchor: if shift { self.selection.anchor } else { cursor }, cursor }
+        } else {
+            Self::range_selection(self.selection_span(unit, cursor.index))
+        };
+        self.set_selection(cx, selection);
+        self.selection_drag.begin(abs, touch, unit, (selection.anchor.index, selection.cursor.index));
+    }
+
+    fn can_move_text(&self) -> bool {
+        !self.is_password && !self.is_read_only && !self.ime_composing
+    }
+
+    fn finish_move(&mut self, cx: &mut Cx, copy: bool) -> bool {
+        let mut changed = false;
+        if self.can_move_text() {
+            match self.selection_drag.drop_text(cx, &self.text, copy) {
+                Some(TextDrop::Caret(index)) => self.set_selection(cx, Self::range_selection((index, index))),
+                // A numeric copy must not introduce a second decimal point.
+                Some(TextDrop::Edit { start, end, text, selected })
+                    if !self.is_numeric_only || !copy || !text.contains('.') => {
+                    self.create_or_extend_edit_group(EditKind::Other);
+                    self.apply_edit(cx, Edit { start, end, replace_with: text });
+                    self.selection = Self::range_selection(selected);
+                    changed = true;
+                }
+                _ => {}
+            }
+        } else {
+            self.selection_drag.finish(cx);
+        }
+        self.draw_bg.redraw(cx);
+        changed
+    }
+
+    fn scroll_selection(&mut self, delta: DVec2, scroll_parent: &mut dyn FnMut(f64) -> f64) -> DVec2 {
+        let before = self.text_scroll;
+        self.text_scroll.x = (before.x + delta.x).clamp(0.0, self.text_scroll_max.x);
+        self.text_scroll.y = (before.y + delta.y).clamp(0.0, self.text_scroll_max.y);
+        let mut applied = self.text_scroll - before;
+        if self.is_multiline && self.text_scroll_max.y == 0.0 && delta.y != 0.0 {
+            applied.y = scroll_parent(delta.y);
+        }
+        applied
+    }
+
+    fn extend_pointer_selection(&mut self, cx: &mut Cx, point: DVec2, scrolled: DVec2) {
+        // Areas still describe the previous paint until this frame is drawn.
+        let Some(cursor) = self.pointer_cursor(cx, point + scrolled) else { return; };
+        if self.selection_drag.is_moving_text() {
+            self.selection_drag.update_drop(cursor.index);
+            self.draw_bg.redraw(cx);
+            return;
+        }
+        let Some(range) = self.selection_drag.extend(cursor.index, |unit| self.selection_span(unit, cursor.index)) else { return; };
+        let selection = if self.selection_drag.unit() == TextSelectionUnit::Character {
+            Selection { anchor: self.selection.anchor, cursor }
+        } else {
+            Self::range_selection(range)
+        };
+        if scrolled != DVec2::default() || selection.anchor != self.selection.anchor || selection.cursor != self.selection.cursor {
+            self.selection = selection;
+            self.reveal_cursor = false;
+            self.reset_blink_timer(cx);
+            self.draw_bg.redraw(cx);
+        }
+    }
+
+    pub fn is_dragging_selection(&self) -> bool {
+        self.selection_drag.is_active() || self.selection_handles.as_ref().is_some_and(|h| h.is_dragging())
     }
 
     fn check_text_is_empty(&mut self, cx: &mut Cx) {
@@ -1958,12 +2049,15 @@ impl Widget for TextInput {
     }
     
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
-        self.touch_focus = None;
-        self.touch_selection = None;
         self.touch_handles = false;
         if let Some(handles) = &mut self.selection_handles { handles.cancel(cx); }
         cx.clear_text_selection(self.draw_bg.area());
-        self.text = self.filter_input(text, true);
+        self.ime_composing = false;
+        self.text = if self.is_numeric_only {
+            InputMode::Numeric.filter(text, "", 0..0, &mut (0, 0)).into_owned()
+        } else {
+            text.to_owned()
+        };
         self.set_selection(
             cx,
             Selection {
@@ -2069,29 +2163,59 @@ impl Widget for TextInput {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.handle_event_with_scroll_parent(cx, event, scope, &mut |_| 0.0);
+    }
+}
+
+impl TextInput {
+    /// Fit-height editors delegate vertical edge scrolling to their clip owner.
+    /// The callback returns the actual signed distance after clamping.
+    pub fn handle_event_with_scroll_parent(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope,
+        scroll_parent: &mut dyn FnMut(f64) -> f64) {
         self.handle_blink(cx, event);
         let area = self.draw_bg.area();
+        if self.selection_drag.is_active() {
+            let cancel_key = matches!(event, Event::KeyDown(key)
+                if !matches!(key.key_code, KeyCode::Control | KeyCode::Logo | KeyCode::Shift | KeyCode::Alt));
+            if !area.is_valid(cx) || cancel_key || matches!(event, Event::AppLostFocus | Event::Pause | Event::Background)
+                || matches!(event, Event::TouchUpdate(update) if update.cancelled && self.selection_drag.is_touch())
+            {
+                let moving = self.selection_drag.is_moving_text();
+                self.selection_drag.finish(cx);
+                if moving {
+                    self.draw_bg.redraw(cx);
+                    if matches!(event, Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, .. })) { return; }
+                }
+            } else {
+                let (shift, view) = self.selection_viewport(cx);
+                if let Some((point, delta)) = self.selection_drag.frame(cx, event, view) {
+                    let applied = self.scroll_selection(delta, scroll_parent);
+                    if applied == DVec2::default() {
+                        self.selection_drag.stop_scroll();
+                    } else {
+                        self.extend_pointer_selection(cx, point - shift, applied);
+                    }
+                }
+            }
+        }
         let handle_action = self.selection_handles.as_mut().and_then(|handles| handles.handle_event(cx, event, area));
         if let Some(action) = handle_action {
             self.touch_scroll.reset();
             self.reveal_cursor = false;
             self.touch_focus = None;
-            self.touch_selection = None;
+            self.selection_drag.finish(cx);
             if action.phase != TextHandlePhase::Cancel {
                 if action.phase == TextHandlePhase::Start {
                     self.ime_composing = false;
                     self.history.force_new_edit_group();
                 }
-                let before = self.text_scroll;
-                self.text_scroll.x = (before.x + action.scroll.x).clamp(0.0, self.text_scroll_max.x);
-                self.text_scroll.y = (before.y + action.scroll.y).clamp(0.0, self.text_scroll_max.y);
-                let rel = action.abs - self.draw_text.area().rect(cx).pos + self.text_scroll - before;
-                if let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) {
-                    match action.endpoint {
-                        TextHandleEndpoint::Caret => self.selection = Selection { anchor: cursor, cursor },
-                        TextHandleEndpoint::Anchor => self.selection.anchor = cursor,
-                        TextHandleEndpoint::Cursor => self.selection.cursor = cursor,
-                    }
+                let applied = self.scroll_selection(action.scroll, scroll_parent);
+                let (shift, _) = self.selection_viewport(cx);
+                if let Some(hit) = self.pointer_cursor(cx, action.abs - shift + applied) {
+                    let current = (self.selection.anchor.index, self.selection.cursor.index);
+                    let (anchor, cursor) = TextSelectionController::handle_range(current, action.endpoint, hit.index);
+                    if anchor != current.0 { self.selection.anchor = hit; }
+                    if cursor != current.1 { self.selection.cursor = hit; }
                 }
                 self.reset_blink_timer(cx);
                 if !self.is_read_only {
@@ -2108,7 +2232,6 @@ impl Widget for TextInput {
         }
         if matches!(event, Event::TouchUpdate(update) if update.cancelled) {
             self.touch_focus = None;
-            self.touch_selection = None;
         }
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.redraw(cx);
@@ -2118,6 +2241,14 @@ impl Widget for TextInput {
         let hit = event.hits(cx, self.draw_bg.area());
         self.handle_text_scroll(cx, event, &hit);
         let touch_focus = self.touch_focus_hit(&hit);
+        if self.selection_drag.is_moving_text() && matches!(&hit, Hit::TextIme(_) | Hit::TextInput(_) | Hit::TextCut(_)) {
+            self.selection_drag.finish(cx);
+            self.draw_bg.redraw(cx);
+        }
+        let shortcut = match &hit {
+            Hit::KeyDown(event) if !self.ime_composing => TextEditShortcut::resolve(event.key_code, event.modifiers),
+            _ => None,
+        };
         let edit_command = match &hit {
             Hit::KeyDown(event) if !self.ime_composing => TextInputKeyCommand::resolve(
                 event.key_code, event.modifiers, cfg!(target_vendor = "apple"),
@@ -2147,13 +2278,34 @@ impl Widget for TextInput {
             Hit::KeyDown(event) if edit_command.is_some() => {
                 self.handle_edit_key(cx, edit_command.unwrap(), event.modifiers.shift, scope);
             }
-            Hit::KeyDown(KeyEvent {
-                key_code: KeyCode::KeyA,
-                modifiers,
-                ..
-            }) if modifiers.is_primary() => self.select_all(cx),
+            Hit::KeyDown(_) if shortcut.is_some() => {
+                let changed = match shortcut.unwrap() {
+                    TextEditShortcut::SelectAll => { self.select_all(cx); false }
+                    TextEditShortcut::Undo => !self.is_read_only && self.undo(cx),
+                    TextEditShortcut::Redo => !self.is_read_only && self.redo(cx),
+                };
+                if changed {
+                    self.draw_bg.redraw(cx);
+                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                }
+            }
+            Hit::FingerDown(fe) if fe.mouse_button().is_some_and(|b| b.is_secondary())
+                && !TextInteraction::is_mobile() =>
+            {
+                self.selection_drag.finish(cx);
+                self.touch_handles = false;
+                self.set_key_focus(cx);
+                let (translation, _) = self.selection_viewport(cx);
+                if let Some(cursor) = self.pointer_cursor(cx, fe.abs - translation) {
+                    let selected = self.selection.start().index..=self.selection.end().index;
+                    if !selected.contains(&cursor.index) {
+                        self.set_cursor(cx, cursor, false);
+                    }
+                }
+                cx.show_text_context_menu(self.draw_bg.area(), fe.abs, self.text_action_capabilities());
+            }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                self.touch_selection = None;
+                self.selection_drag.finish(cx);
                 // Touch owns neither focus nor the caret until release. In particular,
                 // a pan through another input must leave the current IME untouched.
                 if fe.device.is_touch() {
@@ -2162,7 +2314,7 @@ impl Widget for TextInput {
                 self.touch_handles = false;
                 if let Some(handles) = &mut self.selection_handles { handles.cancel(cx); }
                 self.set_key_focus(cx);
-                self.place_pointer_cursor(cx, fe.abs, fe.tap_count, false);
+                self.place_pointer_cursor(cx, fe.abs, TextSelectionUnit::from_taps(fe.tap_count), fe.modifiers.shift, false);
                 if self.selection.anchor.index != self.selection.cursor.index {
                     cx.claim_text_selection(self.draw_bg.area());
                 }
@@ -2172,20 +2324,34 @@ impl Widget for TextInput {
             Hit::FingerLongPress(fe) if touch_focus => {
                 // Selection is a distinct gesture, not a delayed ordinary tap.
                 self.touch_handles = true;
-                self.touch_selection = Some(fe.abs);
                 self.set_key_focus(cx);
-                self.place_pointer_cursor(cx, fe.abs, 2, false);
+                self.place_pointer_cursor(cx, fe.abs, TextSelectionUnit::Word, false, true);
                 cx.claim_text_selection(self.draw_bg.area());
                 self.open_text_actions(cx);
             }
-            Hit::FingerUp(fe) => {
+            Hit::FingerUp(fe) if fe.device.is_primary_hit() => {
+                if self.selection_drag.is_moving_text() {
+                    if fe.is_over && !fe.is_sweep {
+                        let (shift, viewport) = self.selection_viewport(cx);
+                        if let Some(point) = self.selection_drag.pointer(cx, fe.abs, viewport) {
+                            self.extend_pointer_selection(cx, point - shift, DVec2::default());
+                        }
+                        if self.finish_move(cx, TextInteraction::shortcut(fe.modifiers)) {
+                            cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                        }
+                    } else {
+                        self.selection_drag.finish(cx);
+                        self.draw_bg.redraw(cx);
+                    }
+                }
                 if touch_focus {
                     self.touch_handles = true;
                     self.set_key_focus(cx);
-                    self.place_pointer_cursor(cx, fe.abs, fe.tap_count, false);
+                    self.place_pointer_cursor(cx, fe.abs, TextSelectionUnit::from_taps(fe.tap_count), false, true);
                 }
-                let selected_by_touch = self.touch_selection.take().is_some()
-                    || (touch_focus && self.selection.anchor.index != self.selection.cursor.index);
+                let selected_by_touch = self.selection_drag.is_touch()
+                    && (!touch_focus || self.selection.anchor.index != self.selection.cursor.index);
+                self.selection_drag.finish(cx);
                 if selected_by_touch {
                     self.open_text_actions(cx);
                 }
@@ -2199,25 +2365,18 @@ impl Widget for TextInput {
                     self.animator_play(cx, id!(hover.off));
                 }
             }
-            Hit::FingerMove(fe) if fe.device.is_primary_hit() => {
-                if fe.device.is_touch() {
-                    let Some(previous) = self.touch_selection.as_mut() else { return; };
-                    // IME reflow must not turn a stationary hold into a new selection.
-                    if *previous == fe.abs { return; }
-                    *previous = fe.abs;
+            Hit::FingerMove(fe) if fe.device.is_primary_hit() && self.selection_drag.is_active() => {
+                let (shift, viewport) = self.selection_viewport(cx);
+                if let Some(point) = self.selection_drag.pointer(cx, fe.abs, viewport) {
+                    self.extend_pointer_selection(cx, point - shift, DVec2::default());
                 }
-                if !fe.device.is_touch() {
-                    self.set_key_focus(cx);
-                }
-                self.place_pointer_cursor(cx, fe.abs, fe.tap_count, true);
             }
             Hit::KeyDown(KeyEvent {
                 key_code: KeyCode::ReturnKey | KeyCode::NumpadEnter,
                 modifiers,
                 ..
             }) => {
-                let mobile = matches!(cx.os_type(), OsType::Android(_) | OsType::Ios);
-                self.handle_return(cx, modifiers, mobile, scope);
+                self.handle_return(cx, modifiers, TextInteraction::is_mobile(), scope);
             }
 
             Hit::KeyDown(KeyEvent {
@@ -2226,66 +2385,8 @@ impl Widget for TextInput {
             }) => {
                 cx.widget_action(uid, &scope.path, TextInputAction::Escaped);
             }
-            Hit::KeyDown(KeyEvent {
-                key_code: KeyCode::KeyZ,
-                modifiers: modifiers @ KeyModifiers {
-                    shift: false,
-                    ..
-                },
-                ..
-            }) if modifiers.is_primary() && !self.is_read_only => {
-                if !self.undo(cx) {
-                    return;
-                }
-                self.draw_bg.redraw(cx);
-                cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
-            }
-            Hit::KeyDown(KeyEvent {
-                key_code: KeyCode::KeyZ,
-                modifiers: modifiers @ KeyModifiers {
-                    shift: true,
-                    ..
-                },
-                ..
-            }) if modifiers.is_primary() && !self.is_read_only => {
-                if !self.redo(cx) {
-                    return;
-                }
-                self.draw_bg.redraw(cx);
-                cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
-            }
             Hit::TextIme(edit) if !self.is_read_only => {
-                let changed = self.text != edit.text;
-                let composition = self.ime_composing || edit.composing.is_some();
-                if changed {
-                    if !self.ime_composing && composition { self.history.force_new_edit_group(); }
-                    let (start, end, replacement) = edit.replacement(&self.text);
-                    let kind = if composition {
-                        EditKind::Ime
-                    } else if start == end && replacement.chars().count() == 1 {
-                        EditKind::Insert
-                    } else if replacement.is_empty() && self.selection.anchor.index == self.selection.cursor.index {
-                        if end == self.selection.cursor.index { EditKind::Backspace } else { EditKind::Delete }
-                    } else {
-                        EditKind::Other
-                    };
-                    self.create_or_extend_edit_group(kind);
-                    self.selection.anchor.index = start;
-                    self.selection.cursor.index = end;
-                    let input = self.filter_input(replacement, false);
-                    self.apply_edit(cx, Edit { start, end, replace_with: input });
-                }
-                let (anchor, cursor) = edit.selection_utf8();
-                self.selection.anchor.index = floor_char_boundary(&self.text, anchor);
-                self.selection.cursor.index = floor_char_boundary(&self.text, cursor);
-                self.ime_composing = edit.composing.is_some();
-                self.reveal_cursor = true;
-                if !self.ime_composing && (composition || !changed) { self.history.force_new_edit_group(); }
-                if !changed {
-                    self.reset_blink_timer(cx);
-                }
-                self.draw_bg.redraw(cx);
-                if changed {
+                if self.apply_ime(cx, &edit) {
                     cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
                 }
             }
@@ -2615,15 +2716,6 @@ impl History {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EditKind {
-    Insert,
-    Backspace,
-    Delete,
-    Ime,
-    Other,
-}
-
 impl EditKind {
     fn can_merge_with(self, other: EditKind) -> bool {
         if self == Self::Other {
@@ -2842,7 +2934,7 @@ mod clipping_tests {
         assert!((ime.size.y - ((row.ascender_in_lpxs - row.descender_in_lpxs) * scale) as f64).abs() <= 0.5);
         let center = ime.pos + ime.size * 0.5;
         assert!(viewport.contains(center));
-        input.place_pointer_cursor(&mut cx, center, 1, false);
+        input.place_pointer_cursor(&mut cx, center, TextSelectionUnit::Character, false, false);
         assert_eq!(input.cursor().index, 128 * 6 + 3);
 
         input.set_selection(&mut cx, Selection { anchor: cursor(0), cursor: cursor(3) });
@@ -2853,6 +2945,17 @@ mod clipping_tests {
         // A pending alignment makes the outer clip unsafe for this Fit child.
         paint(&mut cx, &mut input, Layout::flow_down().with_align_y(1.0), Walk::fill_fit());
         assert_eq!(glyphs(&input), 256 * 5);
+
+        let hanging = "word                  next";
+        input.set_text(&mut cx, hanging);
+        input.set_cursor(&mut cx, cursor(hanging.find("next").unwrap()), false);
+        input.touch_handles = true;
+        paint(&mut cx, &mut input, Layout::flow_down(), Walk::fixed(80.0, 48.0));
+        let caret = cx.get_ime_area_rect();
+        assert_eq!(caret, input.draw_cursor.area().rect(&cx));
+        assert!((caret.pos.x + caret.size.x - (viewport.pos.x + 80.0)).abs() <= 0.5);
+        assert_eq!(input.text_scroll.x, 0.0);
+        assert_eq!(input.text_ref(), hanging);
 
         input.set_is_multiline(&mut cx, false);
         input.draw_text.font_scale = 0.75;
@@ -2869,6 +2972,100 @@ mod clipping_tests {
         paint(&mut cx, &mut input, Layout::flow_down(), Walk::fixed(80.0, 32.0));
         assert_eq!(input.text_scroll.x, 0.0);
         assert!(cx.get_ime_area_rect().pos.x < viewport.pos.x + 1.0);
+    }
+
+    #[test]
+    fn pointer_drag_reverses_by_word_or_paragraph_and_cancels_on_replacement() {
+        let (mut cx, mut input) = editor();
+        input.set_is_multiline(&mut cx, true);
+        input.set_text(&mut cx, "first\none two three\nlast");
+        input.retained_text_layout(&mut cx, Some(300.0));
+        let point = |index| {
+            let rect = input.caret_rect(Cursor { index, prefer_next_row: true }, DVec2::default());
+            rect.pos + rect.size * 0.5
+        };
+        let (one, two, three, last) = (point(7), point(11), point(15), point(21));
+        let still = DVec2::default();
+        input.place_pointer_cursor(&mut cx, two, TextSelectionUnit::Word, false, true);
+        assert_eq!(input.selected_text(), "two");
+        input.extend_pointer_selection(&mut cx, three, still);
+        assert_eq!(input.selected_text(), "two three");
+        input.extend_pointer_selection(&mut cx, one, still);
+        assert_eq!(input.selected_text(), "one two");
+        assert_eq!(input.cursor().index, 6);
+        input.place_pointer_cursor(&mut cx, two, TextSelectionUnit::Paragraph, false, false);
+        assert_eq!(input.selected_text(), "one two three\n");
+        input.extend_pointer_selection(&mut cx, last, still);
+        assert_eq!(input.selected_text(), "one two three\nlast");
+        input.set_text(&mut cx, "x");
+        input.extend_pointer_selection(&mut cx, one, still);
+        assert_eq!(input.selected_text(), "");
+    }
+
+    #[test]
+    fn selected_drag_moves_or_copies_in_one_undo_and_never_drops_into_protected_fields() {
+        for copy in [false, true] {
+            let (mut cx, mut input) = editor();
+            input.set_text(&mut cx, "one two");
+            input.retained_text_layout(&mut cx, Some(300.0));
+            input.set_selection(&mut cx, TextInput::range_selection((3, 0)));
+            let origin = DVec2::default();
+            let point = |index| {
+                let r = input.caret_rect(Cursor { index, prefer_next_row: true }, origin);
+                r.pos + r.size * 0.5
+            };
+            let (from, to) = (point(1), point(7));
+            input.place_pointer_cursor(&mut cx, from, TextSelectionUnit::Character, false, false);
+            assert_eq!(input.selected_text(), "one");
+            let view = Rect { pos: origin, size: dvec2(300.0, 60.0) };
+            input.selection_drag.pointer(&mut cx, to, view).unwrap();
+            input.extend_pointer_selection(&mut cx, to, origin);
+            assert_eq!(input.selection_drag.drop_at(), Some(7));
+            assert!(input.finish_move(&mut cx, copy));
+            let result = if copy { "one twoone" } else { " twoone" };
+            assert_eq!(input.text, result);
+            assert_eq!(input.selected_text(), "one");
+            assert!(input.undo(&mut cx));
+            assert_eq!(input.text, "one two");
+            assert_eq!(input.selection.cursor.index, 0);
+            assert_eq!(input.selected_text(), "one");
+            assert!(input.redo(&mut cx));
+            assert_eq!(input.text, result);
+            assert_eq!(input.selected_text(), "one");
+        }
+        for (password, read_only, composing) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let (mut cx, mut input) = editor();
+            input.set_text(&mut cx, "one two");
+            input.selection_drag.begin_move(dvec2(20.0, 10.0), (0, 3), 1);
+            input.selection_drag.pointer(&mut cx, dvec2(60.0, 10.0), Rect { pos: DVec2::default(), size: dvec2(300.0, 60.0) });
+            input.selection_drag.update_drop(7);
+            (input.is_password, input.is_read_only, input.ime_composing) = (password, read_only, composing);
+            assert!(!input.finish_move(&mut cx, false));
+            assert_eq!(input.text, "one two");
+            assert!(!input.selection_drag.is_active());
+        }
+    }
+
+    #[test]
+    fn edge_scroll_respects_internal_limits_and_only_delegates_fit_height() {
+        let (mut cx, mut input) = editor();
+        let view = dvec2(80.0, 24.0);
+        input.update_text_scroll(view, dvec2(99.0, 28.0), false);
+        input.text_scroll = dvec2(19.0, 0.0);
+        let delta = dvec2(8.0, 6.0);
+        assert_eq!(input.scroll_selection(delta, &mut |_| unreachable!()), dvec2(1.0, 0.0));
+        input.set_is_multiline(&mut cx, true);
+        input.update_text_scroll(view, dvec2(50.0, 28.0), false);
+        assert_eq!(input.scroll_selection(delta, &mut |_| unreachable!()), dvec2(0.0, 4.0));
+        input.update_text_scroll(view, dvec2(50.0, 24.0), false);
+        let mut parent = 18.0;
+        let applied = input.scroll_selection(delta, &mut |dy| {
+            let before = parent;
+            parent = (before + dy).clamp(0.0, 20.0);
+            parent - before
+        });
+        assert_eq!(parent, 20.0);
+        assert_eq!(applied, dvec2(0.0, 2.0));
     }
 
     #[test]
@@ -2908,7 +3105,10 @@ mod clipping_tests {
             assert!(input.undo(&mut cx));
             assert_eq!(input.text_ref(), text);
             input.set_is_read_only(&mut cx, true);
+            assert_eq!(input.retained_text_layout(&mut cx, Some(width)).rows.len(), 1);
+            input.set_is_multiline(&mut cx, true);
             assert!(input.retained_text_layout(&mut cx, Some(width)).rows.len() > 1);
+            input.set_is_multiline(&mut cx, false);
             input.set_is_read_only(&mut cx, false);
             native_key(&mut cx, &mut input, KeyCode::Home, KeyModifiers::default(), false);
             assert_eq!(input.cursor().index, 0);
@@ -2952,8 +3152,12 @@ mod clipping_tests {
         input.update_text_scroll(viewport, content(&input), true);
         assert_eq!(input.text_scroll.x, 0.0);
         assert_eq!(input.text_scroll_max.x, 0.0);
+        let caret = input.caret_rect(input.cursor(), DVec2::default());
+        assert_eq!(caret.pos.x + caret.size.x, viewport.x);
+        assert!(input.cursor_to_position(input.cursor()).unwrap().x_in_lpxs > width);
         input.set_cursor(&mut cx, Cursor { index: 0, prefer_next_row: true }, true);
         assert_eq!(input.selected_text(), "word   ");
+        assert_eq!(input.caret_rect(input.selection.anchor, DVec2::default()), caret);
 
         // Vertical caret reveal remains active in a height-constrained editor.
         input.set_cursor(&mut cx, Cursor { index: text.len(), prefer_next_row: false }, false);
@@ -3095,7 +3299,7 @@ mod keyboard_edit_tests {
             font_revision: cx.get_global::<Rc<RefCell<Fonts>>>().borrow().revision(),
             font_family: input.draw_text.text_style.font_family.clone(),
             font_size: 12.0, line_spacing: input.draw_text.text_style.line_spacing,
-            font_scale: 1.0, max_width: None, wrap: false, align_x: 0.0, align_y: 0.0,
+            font_scale: 1.0, max_width: None, wrap: false, password: false, align_x: 0.0, align_y: 0.0,
         });
         (cx, input)
     }
@@ -3105,6 +3309,89 @@ mod keyboard_edit_tests {
         cx.capture_actions(|cx| input.handle_return(
             cx, KeyModifiers { shift, ..Default::default() }, mobile, &Scope::empty(),
         )).filter_widget_actions_cast::<TextInputAction>(uid).collect()
+    }
+
+    #[test]
+    fn numeric_ime_maps_both_endpoints_and_rejects_invalid_replacements_without_history() {
+        let (mut cx, mut input) = editor();
+        input.set_is_numeric_only(&mut cx, true);
+        input.set_text(&mut cx, "1,2");
+        input.set_cursor(&mut cx, Cursor { index: 1, prefer_next_row: false }, false);
+        let edit = TextImeEvent::new(1, 1, "1한3.4,2".into(), (6, 3), Some((1, 5)));
+        assert!(input.apply_ime(&mut cx, &edit));
+        assert_eq!(input.text_ref(), "134,2");
+        assert_eq!((input.selection.anchor.index, input.cursor().index), (4, 2));
+        assert!(!input.ime_composing);
+        let rejected = TextImeEvent::new(1, 2, "13한2".into(), (3, 3), Some((2, 3)));
+        assert!(!input.apply_ime(&mut cx, &rejected));
+        assert_eq!(input.selected_text(), "4,");
+        assert!(!input.ime_composing);
+        assert!(input.undo(&mut cx));
+        assert_eq!(input.text_ref(), "1,2");
+        assert_eq!(input.cursor().index, 1);
+        assert!(!input.undo(&mut cx));
+        assert!(input.redo(&mut cx));
+        assert_eq!(input.selected_text(), "4,");
+    }
+
+    #[test]
+    fn rejected_ime_keeps_the_typing_group_and_redo() {
+        let (mut cx, mut input) = editor();
+        input.set_is_numeric_only(&mut cx, true);
+        input.set_text(&mut cx, "9");
+        for (text, caret, changed) in [("19", 1, true), ("1x9", 2, false), ("129", 2, true)] {
+            let edit = TextImeEvent::new(1, 1, text.into(), (caret, caret), None);
+            assert_eq!(input.apply_ime(&mut cx, &edit), changed);
+        }
+        assert!(input.undo(&mut cx));
+        assert_eq!(input.text_ref(), "9");
+        let rejected = TextImeEvent::new(1, 2, "한9".into(), (1, 1), Some((0, 1)));
+        assert!(!input.apply_ime(&mut cx, &rejected));
+        assert!(!input.ime_composing);
+        assert!(input.redo(&mut cx));
+        assert_eq!((input.text_ref(), input.cursor().index), ("129", 2));
+    }
+
+    #[test]
+    fn single_line_ime_and_clipboard_preserve_whitespace_and_undo_boundaries() {
+        let (mut cx, mut input) = editor();
+        input.set_text(&mut cx, "a한");
+        input.set_cursor(&mut cx, Cursor { index: 1, prefer_next_row: false }, false);
+        assert!(input.insert_text(&mut cx, " \r\n\t".into(), true));
+        assert_eq!(input.text_ref(), "a  \t한");
+        assert!(input.undo(&mut cx));
+        assert!(input.apply_ime(&mut cx, &TextImeEvent::new(
+            1, 1, "a \r\n\t한".into(), (6, 3), Some((1, 5)),
+        )));
+        assert_eq!(input.text_ref(), "a  \t한");
+        assert_eq!((input.selection.anchor.index, input.cursor().index), ("a  \t한".len(), 3));
+        assert!(!input.ime_composing);
+        assert!(input.undo(&mut cx));
+        assert_eq!(input.text_ref(), "a한");
+        assert!(!input.undo(&mut cx));
+    }
+
+    #[test]
+    fn unchanged_viewport_reveals_caret_when_password_or_font_metrics_change() {
+        let (mut cx, mut input) = editor();
+        let text = "i\t".repeat(16);
+        input.set_text(&mut cx, &text);
+        input.set_cursor(&mut cx, Cursor { index: text.len(), prefer_next_row: false }, false);
+        let refresh = |cx: &mut Cx, input: &mut TextInput| {
+            let size = input.retained_text_layout(cx, Some(80.0)).size_in_lpxs * input.text_scale();
+            input.update_text_scroll(dvec2(80.0, 48.0), dvec2(size.width as f64, size.height as f64), true);
+            let caret = input.caret_rect(input.cursor(), DVec2::default());
+            let x = caret.pos.x + caret.size.x - input.text_scroll.x;
+            assert!((0.0..=80.01).contains(&x));
+        };
+        refresh(&mut cx, &mut input);
+        input.draw_text.font_scale = 1.5;
+        refresh(&mut cx, &mut input);
+        input.set_is_password(&mut cx, true);
+        refresh(&mut cx, &mut input);
+        input.set_is_password(&mut cx, false);
+        refresh(&mut cx, &mut input);
+        assert_eq!(input.text_ref(), text);
     }
 
     #[test]
@@ -3416,6 +3703,33 @@ mod keyboard_edit_tests {
             native_key(&mut cx, &mut input, KeyCode::Delete, word, apple);
             assert_eq!(input.text, "한글 ");
         }
+    }
+
+    #[test]
+    fn desktop_windows_keys_work_with_and_without_apple_aliases() {
+        let ctrl = KeyModifiers { control: true, ..Default::default() };
+        let shifted = KeyModifiers { shift: true, ..ctrl };
+        for apple in [false, true] {
+            let (mut cx, mut input) = editor();
+            input.set_is_multiline(&mut cx, true);
+            input.set_text(&mut cx, "a\none two\nz");
+            input.set_cursor(&mut cx, Cursor { index: 5, prefer_next_row: false }, false);
+            native_key(&mut cx, &mut input, KeyCode::Home, KeyModifiers::default(), apple);
+            assert_eq!(input.cursor().index, 2);
+            native_key(&mut cx, &mut input, KeyCode::ArrowRight, shifted, apple);
+            assert_eq!(input.selected_text(), "one ");
+            native_key(&mut cx, &mut input, KeyCode::End, KeyModifiers::default(), apple);
+            assert_eq!(input.cursor().index, 9);
+            native_key(&mut cx, &mut input, KeyCode::Backspace, ctrl, apple);
+            assert_eq!(input.text, "a\none \nz");
+            native_key(&mut cx, &mut input, KeyCode::Home, ctrl, apple);
+            native_key(&mut cx, &mut input, KeyCode::End, shifted, apple);
+            assert_eq!(input.selected_text(), input.text);
+        }
+        assert_eq!(TextEditShortcut::resolve(KeyCode::KeyZ, ctrl), Some(TextEditShortcut::Undo));
+        assert_eq!(TextEditShortcut::resolve(KeyCode::KeyY, ctrl), Some(TextEditShortcut::Redo));
+        assert_eq!(TextEditShortcut::resolve(KeyCode::KeyZ, shifted), Some(TextEditShortcut::Redo));
+        assert_eq!(TextEditShortcut::resolve(KeyCode::KeyZ, KeyModifiers { alt: true, ..ctrl }), None);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::common::overlay::tooltip_at;
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect};
 use crate::theme::DrawBox;
 use makepad_widgets::Hit as Pointer;
+use makepad_widgets::makepad_draw::event::TAP_COUNT_DISTANCE;
 use makepad_widgets::*;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -56,6 +57,7 @@ pub struct ChangesView {
     hits: Hits<Hit>,
     hovered: Option<Hit>,
     pressed: Option<Hit>,
+    touch_uid: Option<u64>,
     /// A material file icon was still decoding at the last draw.
     pub icons_pending: bool,
     touch_scroll: makepad_widgets::scroll_bars::TouchScroll,
@@ -102,6 +104,7 @@ impl ChangesView {
             hits: Hits::default(),
             hovered: None,
             pressed: None,
+            touch_uid: None,
             icons_pending: false,
             touch_scroll: crate::common::widgets::touch_scroll(),
             horizontal_scroll: crate::common::widgets::touch_scroll(),
@@ -129,10 +132,16 @@ impl ChangesView {
 
     pub fn close_overlay(&mut self, cx: &mut Cx) {
         self.overlay.close(cx);
+        self.reset_pointer();
+        self.doc.hide(cx);
+    }
+
+    fn reset_pointer(&mut self) {
         self.touch_scroll.reset();
         self.horizontal_scroll.reset();
         self.pressed = None;
-        self.doc.hide();
+        self.touch_uid = None;
+        self.doc.end_bar_drag();
     }
 
     /// Original `canUseSplitLayout`.
@@ -569,17 +578,52 @@ impl ChangesView {
         store: &mut GitStore,
         compact: bool,
     ) -> bool {
-        let wrap = pref_flag(&preferences(ui), "wrapLines");
-        let hit = event.hits(cx, area);
-        if !area.is_valid(cx) {
-            self.touch_scroll.reset();
-            self.horizontal_scroll.reset();
+        let cancelled = matches!(event, Event::TouchUpdate(update) if update.cancelled);
+        if !area.is_valid(cx)
+            || matches!(
+                event,
+                Event::AppLostFocus | Event::Pause | Event::Background | Event::Shutdown
+            )
+        {
+            self.reset_pointer();
+            return self.doc.clear_selection(cx);
         }
+        if cancelled {
+            self.reset_pointer();
+            return self.doc.selecting() && self.doc.clear_selection(cx);
+        }
+        if self.doc.selection_event(cx, event) {
+            if !self.doc.selecting() {
+                self.reset_pointer();
+            }
+            return true;
+        }
+        let hit = event.hits(cx, area);
+        match &hit {
+            Pointer::FingerDown(e)
+                if self.touch_uid.is_some() && self.touch_uid != e.device.touch_uid() =>
+            {
+                return false;
+            }
+            Pointer::FingerMove(e) if self.touch_uid != e.device.touch_uid() => return false,
+            Pointer::FingerUp(e) if self.touch_uid != e.device.touch_uid() => return false,
+            Pointer::FingerLongPress(e)
+                if !self.touch_scroll.is_dragging()
+                    || self.touch_scroll.is_panning()
+                    || self.horizontal_scroll.is_panning()
+                    || self.touch_uid.is_none()
+                    || e.device.touch_uid() != self.touch_uid =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        let (shift, _) = self.doc.selection_viewport(cx);
         let dy = self.touch_scroll.handle_event(cx, event, &hit);
         let dx = self
             .horizontal_scroll
             .handle_axis_event(cx, event, &hit, Vec2Index::X);
-        let origin = self.touch_scroll.origin();
+        let origin = self.touch_scroll.origin() - shift;
         if !self.doc.contains(origin) {
             self.horizontal_scroll.reset();
         }
@@ -588,14 +632,14 @@ impl ChangesView {
             if self.doc.contains(origin) {
                 let mut changed = false;
                 if let Some(delta) = dy {
-                    let moved = self.doc.scroll_by(dvec2(0.0, delta), wrap);
+                    let moved = self.doc.scroll_by(dvec2(0.0, delta));
                     if !moved {
                         self.touch_scroll.stop_at_edge();
                     }
                     changed |= moved;
                 }
                 if let Some(delta) = dx {
-                    let moved = self.doc.scroll_by(dvec2(delta, 0.0), wrap);
+                    let moved = self.doc.scroll_by(dvec2(delta, 0.0));
                     if !moved {
                         self.horizontal_scroll.stop_at_edge();
                     }
@@ -609,7 +653,7 @@ impl ChangesView {
         match hit {
             Pointer::FingerHoverIn(e) | Pointer::FingerHoverOver(e) => {
                 // The document's scrollbars sit over its edges.
-                let bar = self.doc.bar_at(e.abs);
+                let bar = self.doc.bar_at(e.abs - shift);
                 if bar.is_some() {
                     cx.set_cursor(MouseCursor::Default);
                 }
@@ -626,8 +670,8 @@ impl ChangesView {
                 }
                 let (anchor, hovered) = self
                     .hits
-                    .find(e.abs)
-                    .map(|(anchor, hit)| (anchor, Some(hit)))
+                    .find(e.abs - shift)
+                    .map(|(anchor, hit)| (anchor.translate(shift), Some(hit)))
                     .unwrap_or_default();
                 let doc_hovered = match &hovered {
                     Some(Hit::Doc(doc)) => Some(doc.clone()),
@@ -636,7 +680,7 @@ impl ChangesView {
                 // Inside the document's `SelectionArea` text shows the text cursor.
                 cx.set_cursor(if hovered.is_some() {
                     MouseCursor::Hand
-                } else if self.doc.contains(e.abs) {
+                } else if self.doc.contains(e.abs - shift) {
                     MouseCursor::Text
                 } else {
                     MouseCursor::Default
@@ -665,96 +709,126 @@ impl ChangesView {
             Pointer::FingerScroll(e) => {
                 // The platform already turns Shift+wheel into horizontal scroll.
                 let delta = e.scroll;
-                if self.doc.contains(e.abs) {
-                    return self.doc.scroll_by(delta, wrap);
+                if self.doc.contains(e.abs - shift) {
+                    return self.doc.scroll_by(delta);
                 }
             }
             Pointer::FingerDown(e) => {
                 // Original Tooltip hides when its control is pressed.
                 tooltip_at(ui, None, Rect::default(), 0.3);
-                // A mouse press on a scrollbar drags its thumb or pages its track.
-                if !e.device.is_touch() && e.is_primary_hit() && self.doc.press_bar(e.abs) {
+                let point = e.abs - shift;
+                self.touch_uid = e.device.touch_uid();
+                if !e.device.is_touch() && e.is_primary_hit() && self.doc.press_bar(point) {
                     self.pressed = None;
                     return true;
                 }
-                self.pressed = self.hits.find(e.abs).map(|(_, hit)| hit);
-                // The document is one `SelectionArea`: a mouse press starts a
-                // selection (double click a word, triple click the whole text).
-                let had_selection = self.doc.selection.take().is_some();
-                if !e.device.is_touch() && e.is_primary_hit() && self.doc.contains(e.abs) {
-                    cx.set_key_focus(area);
-                    if let Some(pos) = self.doc.pos_at(e.abs) {
-                        self.doc.selection = Some(match e.tap_count {
-                            1 => (pos, pos),
-                            2 => self.doc.word_at(pos),
-                            _ => self.doc.paragraph_at(pos),
-                        });
-                        self.doc.drag_pointer = Some(e.abs);
-                    }
-                    return true;
+                self.pressed = self.hits.find(point).map(|(_, hit)| hit);
+                if e.device.is_touch() {
+                    return false;
                 }
-                return had_selection;
+                if !self.doc.contains(point) || !e.is_primary_hit() {
+                    return self.pressed.is_some() && self.doc.clear_selection(cx);
+                }
+                if matches!(
+                    self.pressed,
+                    Some(Hit::Doc(DocHit::LineMenu { .. } | DocHit::Retry(_)))
+                ) {
+                    return self.doc.clear_selection(cx);
+                }
+                let unit = TextSelectionUnit::from_taps(e.tap_count);
+                if e.modifiers.shift || unit != TextSelectionUnit::Character {
+                    self.pressed = None;
+                }
+                return self
+                    .doc
+                    .begin_selection(cx, e.abs, false, unit, e.modifiers.shift);
             }
             Pointer::FingerLongPress(e) => {
-                // Touch long-press opens the context menu.
-                if let Some((rect, hit)) = self.hits.find(e.abs)
-                    && matches!(hit, Hit::Doc(DocHit::Header(_)))
-                {
-                    self.pressed = None;
-                    self.activate(cx, ui, parts, store, hit, rect, true, compact);
+                let point = e.abs - shift;
+                self.pressed = None;
+                if let Some((rect, hit @ Hit::Doc(DocHit::Header(_)))) = self.hits.find(point) {
+                    self.reset_pointer();
+                    self.doc.clear_selection(cx);
+                    self.activate(
+                        cx,
+                        ui,
+                        parts,
+                        store,
+                        hit,
+                        rect.translate(shift),
+                        true,
+                        compact,
+                    );
                     return true;
                 }
-                // Touch selection in the document: the word under the finger.
-                if self.doc.contains(e.abs)
-                    && let Some(pos) = self.doc.pos_at(e.abs)
-                {
-                    self.pressed = None;
-                    self.doc.selection = Some(self.doc.word_at(pos));
-                    cx.set_key_focus(area);
-                    return true;
+                if self.doc.contains(point) {
+                    return self.doc.begin_selection(
+                        cx,
+                        e.abs,
+                        true,
+                        TextSelectionUnit::Word,
+                        false,
+                    );
                 }
             }
-            Pointer::FingerMove(e) if self.doc.drag_bar(e.abs) => return true,
-            Pointer::FingerMove(e) if self.doc.drag_pointer.is_some() => {
-                // A drag extends the selection; leaving the viewport auto-scrolls.
-                if e.move_distance() > 4.0 {
+            Pointer::FingerMove(e) if self.doc.drag_bar(e.abs - shift) => return true,
+            Pointer::FingerMove(e) if self.doc.selecting() => {
+                if let (Some(uid), Event::TouchUpdate(update)) = (self.touch_uid, event)
+                    && let Some(touch) = update.touches.iter().find(|touch| touch.uid == uid)
+                {
+                    touch.handled.set(area);
+                }
+                if self.pressed.is_some() {
+                    if e.move_distance() < TAP_COUNT_DISTANCE {
+                        return false;
+                    }
                     self.pressed = None;
                 }
-                self.doc.drag_pointer = Some(e.abs);
-                let viewport = self.doc.viewport();
-                let inside = dvec2(
-                    e.abs
-                        .x
-                        .clamp(viewport.pos.x, viewport.pos.x + viewport.size.x),
-                    e.abs
-                        .y
-                        .clamp(viewport.pos.y + 1.0, viewport.pos.y + viewport.size.y - 1.0),
-                );
-                if let (Some(pos), Some((anchor, _))) =
-                    (self.doc.pos_at(inside), self.doc.selection)
-                {
-                    self.doc.selection = Some((anchor, pos));
-                }
+                self.doc.drag_selection(cx, e.abs);
                 return true;
             }
             Pointer::FingerUp(e) => {
+                self.touch_uid = None;
                 if self.doc.end_bar_drag() {
                     return true;
                 }
-                self.doc.drag_pointer = None;
                 let pressed = self.pressed.take();
+                if self.doc.selecting() && self.doc.finish_selection(cx) {
+                    return true;
+                }
                 if !e.is_over || e.has_long_press_occurred || (e.device.is_touch() && !e.was_tap())
                 {
                     return false;
                 }
+                let point = e.abs - shift;
                 let secondary = e.mouse_button().is_some_and(|b| b.is_secondary());
-                let Some((rect, hit)) = self.hits.find(e.abs) else {
-                    return false;
+                let cleared = e.device.is_touch() && self.doc.clear_selection(cx);
+                let Some((rect, hit)) = self.hits.find(point) else {
+                    if secondary
+                        && !TextInteraction::is_mobile()
+                        && pressed.is_none()
+                        && self.doc.contains(point)
+                        && self.doc.contains(e.abs_start - shift)
+                    {
+                        self.doc.context_menu(cx, e.abs);
+                        return true;
+                    }
+                    return cleared;
                 };
                 if pressed.as_ref() != Some(&hit) {
-                    return false;
+                    return cleared;
                 }
-                self.activate(cx, ui, parts, store, hit, rect, secondary, compact);
+                self.doc.clear_selection(cx);
+                self.activate(
+                    cx,
+                    ui,
+                    parts,
+                    store,
+                    hit,
+                    rect.translate(shift),
+                    secondary,
+                    compact,
+                );
                 return true;
             }
             Pointer::TextCopy(ce) => {
@@ -763,13 +837,19 @@ impl ChangesView {
                 }
             }
             Pointer::KeyDown(ke)
-                if ke.key_code == KeyCode::KeyA && (ke.modifiers.control || ke.modifiers.logo) =>
+                if ke.key_code == KeyCode::KeyA && TextInteraction::shortcut(ke.modifiers) =>
             {
-                self.doc.select_all();
+                self.reset_pointer();
+                self.doc.select_all(cx);
                 return true;
             }
+            Pointer::KeyDown(ke) if ke.key_code == KeyCode::Escape => {
+                self.reset_pointer();
+                return self.doc.clear_selection(cx);
+            }
             Pointer::KeyFocusLost(_) => {
-                return self.doc.selection.take().is_some();
+                self.reset_pointer();
+                return self.doc.clear_selection(cx);
             }
             _ => {}
         }
@@ -930,7 +1010,8 @@ impl ChangesView {
         spinner: bool,
         error: bool,
     ) {
-        self.doc.hide();
+        self.reset_pointer();
+        self.doc.hide(cx);
         let colors = palette();
         let mut y = body.pos.y + 64.0;
         let inner = body.size.x - 48.0;
@@ -964,12 +1045,13 @@ impl ChangesView {
         &mut self,
         cx: &mut Cx2d,
         ui: &mut UiContext,
-        _store: &GitStore,
+        owner: Area,
         paint: &mut GitPaint,
         parts: &mut OverlayParts<'_>,
         area: Rect,
         compact: bool,
     ) {
+        self.doc.set_owner(owner, area.pos);
         if let Some(path) = self.pending_focus.take() {
             self.focus(ui, &path);
         }
@@ -1130,7 +1212,9 @@ impl ChangesView {
             wrap,
             syntax_theme: &syntax,
         };
-        self.doc.draw(cx, paint, area, &input);
+        if self.doc.draw(cx, paint, area, &input) {
+            self.reset_pointer();
+        }
         for (rect_area, clip, hit) in self.doc.hits.entries() {
             self.hits
                 .push_clipped(*rect_area, clip.unwrap_or(area), Hit::Doc(hit.clone()));

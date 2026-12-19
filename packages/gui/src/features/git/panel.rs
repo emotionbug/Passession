@@ -80,7 +80,9 @@ pub struct GitPanel {
 
 impl Drop for GitPanel {
     fn drop(&mut self) {
-        if self.attached && let Some(view) = self.view.as_mut() {
+        if self.attached
+            && let Some(view) = self.view.as_mut()
+        {
             with_store(|store| view.dispose(store));
         }
     }
@@ -120,7 +122,9 @@ impl GitPanel {
     }
 
     fn detach(&mut self, cx: &mut Cx) {
-        if std::mem::take(&mut self.attached) && let Some(view) = self.view.as_mut() {
+        if std::mem::take(&mut self.attached)
+            && let Some(view) = self.view.as_mut()
+        {
             match view {
                 View::Changes(changes) => {
                     changes.close_overlay(cx);
@@ -295,10 +299,10 @@ impl Widget for GitPanel {
         paint.begin_clip(cx, rect);
         with_store(|store| match view {
             View::Changes(changes) => {
-                changes.draw(cx, ui, store, paint, &mut parts, rect, compact);
+                changes.draw(cx, ui, self.area, paint, &mut parts, rect, compact);
             }
             View::Pr(pr) => {
-                pr.draw(cx, ui, store, paint, rect, chat_kit);
+                pr.draw(cx, ui, store, paint, rect, chat_kit, self.area);
             }
             View::Log(log) => {
                 let mut inputs = LogInputs {

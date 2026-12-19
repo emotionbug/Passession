@@ -9,9 +9,10 @@ use super::json::{int, text};
 use super::model::{DiffLine, LineKind, change_kind, compare_diff_paths, number_diff};
 use super::paint::{Font, GitPaint, Hits, Retained, hex, rect, rect_key, with_alpha};
 use super::text::t;
-use crate::common::paint::intersect;
-use crate::features::timeline::canvas::{floor_char_boundary, range_rects};
+use crate::common::paint::{TextSpec, intersect, single_line_text};
+use crate::features::timeline::canvas::{floor_char_boundary, range_rects_visible};
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
+use makepad_widgets::makepad_draw::text::selection::Cursor as TextCursor;
 use makepad_widgets::makepad_draw::text::shaper::TAB_STOP_IN_SPACES;
 use makepad_widgets::*;
 use psess_highlight::{
@@ -33,6 +34,29 @@ pub type PieceKey = (usize, usize, u8);
 pub struct TextPos {
     pub piece: PieceKey,
     pub offset: usize,
+}
+
+impl TextPos {
+    fn span(self, text: &str, unit: TextSelectionUnit) -> (Self, Self) {
+        let (start, end) = unit.span(text, self.offset);
+        (
+            Self {
+                offset: start,
+                ..self
+            },
+            Self {
+                offset: end,
+                ..self
+            },
+        )
+    }
+}
+
+/// Virtualized rows reached by scrolling are not laid out until the next draw.
+struct SelectionRehit {
+    point: DVec2,
+    endpoint: Option<TextHandleEndpoint>,
+    released: bool,
 }
 
 /// A piece drawn this frame with the layout it was drawn from.
@@ -166,7 +190,7 @@ impl FileModel {
 
     /// Highlights each hunk's old and new sides as whole sequences so
     /// multi-line comments and strings keep their state, then splits per line.
-    fn runs(&mut self, path: &str) -> &HashMap<usize, Vec<Run>> {
+    fn ensure_runs(&mut self, path: &str) {
         if self.runs.is_none() {
             let mut result = HashMap::new();
             if self.lines.len() <= HIGHLIGHT_LINE_LIMIT && self.max_columns <= HIGHLIGHT_WIDTH_LIMIT
@@ -219,7 +243,6 @@ impl FileModel {
             }
             self.runs = Some(result);
         }
-        self.runs.as_ref().unwrap()
     }
 }
 
@@ -320,11 +343,14 @@ pub struct DiffDoc {
     order: Vec<String>,
     /// Split layout at the last draw (piece rows).
     split: bool,
-    /// `(anchor, focus)` of the `SelectionArea` selection.
-    pub selection: Option<(TextPos, TextPos)>,
-    /// A mouse drag is extending the selection; the pointer drives
-    /// edge auto-scroll while it is outside the viewport.
-    pub drag_pointer: Option<DVec2>,
+    owner: Area,
+    owner_pos: DVec2,
+    selection: Option<(TextPos, TextPos)>,
+    drag: TextSelectionController<TextPos>,
+    rehit: Option<SelectionRehit>,
+    handles: Option<TextSelectionHandles>,
+    touch_selection: bool,
+    show_actions: bool,
     /// Scrollbar tracks (pointer zones) and thumbs of the last draw; empty
     /// while that axis does not scroll.
     bars: [ScrollBar; 2],
@@ -410,8 +436,14 @@ impl Default for DiffDoc {
             pieces: Vec::new(),
             order: Vec::new(),
             split: false,
+            owner: Area::Empty,
+            owner_pos: DVec2::default(),
             selection: None,
-            drag_pointer: None,
+            drag: TextSelectionController::default(),
+            rehit: None,
+            handles: None,
+            touch_selection: false,
+            show_actions: false,
             bars: [ScrollBar::default(); 2],
             bar_drag: None,
             bar_hovered: None,
@@ -468,30 +500,16 @@ impl DiffDoc {
             self.bar_drag.map(|(axis, _, _)| axis),
             &self.reveal,
             self.expansion_revision,
-            self.drag_pointer
-                .map(|point| (point.x.to_bits(), point.y.to_bits())),
+            self.viewport.size.y > 0.0,
+            (
+                self.touch_selection,
+                self.show_actions,
+                self.rehit.is_some(),
+            ),
+            self.handles
+                .as_ref()
+                .is_some_and(TextSelectionHandles::is_dragging),
         ))
-    }
-
-    fn row_selection(&self, file: usize, row: usize) -> Option<(TextPos, TextPos)> {
-        let (mut start, mut end) = self.ordered_selection()?;
-        if (file, row) < (start.piece.0, start.piece.1) || (file, row) > (end.piece.0, end.piece.1)
-        {
-            return None;
-        }
-        if (start.piece.0, start.piece.1) < (file, row) {
-            start = TextPos {
-                piece: (file, row, 0),
-                offset: 0,
-            };
-        }
-        if (end.piece.0, end.piece.1) > (file, row) {
-            end = TextPos {
-                piece: (file, row, u8::MAX),
-                offset: usize::MAX,
-            };
-        }
-        Some((start, end))
     }
 }
 
@@ -539,44 +557,42 @@ fn gutter_number(line: &DiffLine, side: &str) -> Option<i64> {
     }
 }
 
-/// Word bounds around byte `offset` of `text`.
-fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let offset = floor_char_boundary(text, offset.min(text.len()));
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| is_word(*c))
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(offset);
-    let end = text[offset..]
-        .char_indices()
-        .find(|(_, c)| !is_word(*c))
-        .map(|(i, _)| offset + i)
-        .unwrap_or(text.len());
-    (start, end)
-}
-
 impl DiffDoc {
     /// Scrolls so `path`'s header sits at the top on the next draw.
     pub fn reveal(&mut self, path: &str) {
         self.reveal = Some(path.to_owned());
     }
 
-    pub fn viewport(&self) -> Rect {
-        self.viewport
+    pub(super) fn set_owner(&mut self, owner: Area, pos: DVec2) {
+        self.owner = owner;
+        self.owner_pos = pos;
+    }
+
+    pub(super) fn selection_viewport(&self, cx: &Cx) -> (DVec2, Rect) {
+        cx.text_selection_viewport(self.owner, self.owner_pos, self.viewport)
+    }
+
+    pub(super) fn clear_selection(&mut self, cx: &mut Cx) -> bool {
+        self.drag.finish(cx);
+        self.rehit = None;
+        if let Some(handles) = &mut self.handles {
+            handles.cancel(cx);
+        }
+        self.touch_selection = false;
+        self.show_actions = false;
+        cx.clear_text_selection(self.owner);
+        self.selection.take().is_some()
     }
 
     /// Hidden documents must not retain pointer targets over a replacement state.
-    pub fn hide(&mut self) {
+    pub fn hide(&mut self, cx: &mut Cx) {
+        self.clear_selection(cx);
+        cx.clear_key_focus_if(self.owner);
         self.viewport = Rect::default();
         self.bars = [ScrollBar::default(); 2];
         self.bar_drag = None;
         self.bar_hovered = None;
-        self.drag_pointer = None;
         self.hovered = None;
-        self.selection = None;
         self.pieces.clear();
         self.hits.clear();
     }
@@ -613,13 +629,13 @@ impl DiffDoc {
 
     /// The text position nearest to `abs` among this frame's pieces; inside a
     /// sticky header only that header's texts count.
-    pub fn pos_at(&self, abs: DVec2) -> Option<TextPos> {
+    fn pos_at(&self, abs: DVec2) -> Option<(TextPos, &str)> {
         let in_header = self
             .pieces
             .iter()
             .find(|p| p.header && p.clip.contains(abs))
             .map(|p| p.key.0);
-        let mut best: Option<(f64, TextPos)> = None;
+        let mut best: Option<(f64, &Piece)> = None;
         for piece in &self.pieces {
             match in_header {
                 Some(file) if !(piece.header && piece.key.0 == file) => continue,
@@ -646,75 +662,190 @@ impl DiffDoc {
                 0.0
             };
             let distance = dy * 1000.0 + dx;
-            if best.is_some_and(|(d, _)| d <= distance) {
-                continue;
+            if best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, piece));
             }
-            let point = makepad_widgets::makepad_draw::text::geom::Point::new(
-                local.x.clamp(0.0, size.x) as f32,
-                local.y.clamp(0.0, size.y) as f32,
-            );
-            let offset = piece
-                .laid
-                .point_in_lpxs_to_cursor(point)
-                .index
-                .min(piece.laid.text.len());
-            best = Some((
-                distance,
-                TextPos {
-                    piece: piece.key,
-                    offset,
-                },
-            ));
         }
-        best.map(|(_, pos)| pos)
+        let (_, piece) = best?;
+        let local = abs - piece.origin;
+        let size = &piece.laid.size_in_lpxs;
+        let point = makepad_widgets::makepad_draw::text::geom::Point::new(
+            (local.x as f32).clamp(0.0, size.width),
+            (local.y as f32).clamp(0.0, size.height),
+        );
+        let offset = piece.laid.point_in_lpxs_to_cursor(point).index;
+        Some((
+            TextPos {
+                piece: piece.key,
+                offset,
+            },
+            piece.laid.text.as_str(),
+        ))
     }
 
-    fn drawn_text(&self, key: PieceKey) -> Option<&str> {
-        self.pieces
-            .iter()
-            .find(|p| p.key == key)
-            .map(|p| p.laid.text.as_str())
+    pub(super) fn begin_selection(
+        &mut self,
+        cx: &mut Cx,
+        abs: DVec2,
+        touch: bool,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) -> bool {
+        let (translation, _) = self.selection_viewport(cx);
+        let Some((pos, text)) = self.pos_at(abs - translation) else {
+            return self.clear_selection(cx);
+        };
+        let range = if shift
+            && unit == TextSelectionUnit::Character
+            && let Some((anchor, _)) = self.selection
+        {
+            (anchor, pos)
+        } else {
+            pos.span(text, unit)
+        };
+        self.clear_selection(cx);
+        self.drag.begin(abs, touch, unit, range);
+        self.selection = Some(range);
+        self.touch_selection = touch;
+        self.show_actions = touch && TextInteraction::is_mobile() && range.0 != range.1;
+        cx.claim_text_selection(self.owner);
+        true
     }
 
-    /// The word around `pos` (double click / long press).
-    pub fn word_at(&self, pos: TextPos) -> (TextPos, TextPos) {
-        let (a, b) = self
-            .drawn_text(pos.piece)
-            .map(|text| word_bounds(text, pos.offset))
-            .unwrap_or((pos.offset, pos.offset));
-        (
-            TextPos {
-                piece: pos.piece,
-                offset: a,
-            },
-            TextPos {
-                piece: pos.piece,
-                offset: b,
-            },
-        )
+    pub(super) fn selecting(&self) -> bool {
+        self.drag.is_active()
     }
 
-    /// The whole text under `pos` (triple click selects the paragraph).
-    pub fn paragraph_at(&self, pos: TextPos) -> (TextPos, TextPos) {
-        let len = self
-            .drawn_text(pos.piece)
-            .map(str::len)
-            .unwrap_or(pos.offset);
-        (
-            TextPos {
-                piece: pos.piece,
-                offset: 0,
-            },
-            TextPos {
-                piece: pos.piece,
-                offset: len,
-            },
-        )
+    fn extend_selection(&mut self, mut point: DVec2, endpoint: Option<TextHandleEndpoint>) {
+        // A pinned header is not the first row of a partially scrolled patch.
+        // Dragging up to the edge must not jump directly to the start of that file.
+        if self
+            .anchor
+            .is_some_and(|(_, offset)| offset >= HEADER_HEIGHT)
+        {
+            point.y = point.y.max(self.viewport.pos.y + HEADER_HEIGHT + 0.5);
+        }
+        let Some((pos, text)) = self.pos_at(point) else {
+            return;
+        };
+        self.selection = if let Some(endpoint) = endpoint {
+            self.selection
+                .map(|range| TextSelectionController::handle_range(range, endpoint, pos))
+        } else {
+            self.drag.extend(pos, |unit| pos.span(text, unit))
+        };
     }
 
-    /// Selects every text of the document (Ctrl/Cmd+A).
-    pub fn select_all(&mut self) {
-        let last = self.order.len().saturating_sub(1);
+    fn move_selection(
+        &mut self,
+        point: DVec2,
+        endpoint: Option<TextHandleEndpoint>,
+        scroll: DVec2,
+    ) {
+        self.show_actions = false;
+        let scrolling = scroll != DVec2::default();
+        let moved = scrolling && self.scroll_by(scroll);
+        if scrolling && !moved {
+            self.drag.stop_scroll();
+        }
+        if moved || self.rehit.is_some() {
+            self.rehit = Some(SelectionRehit {
+                point,
+                endpoint,
+                released: false,
+            });
+        } else {
+            self.extend_selection(point, endpoint);
+        }
+    }
+
+    pub(super) fn drag_selection(&mut self, cx: &mut Cx, abs: DVec2) {
+        let (shift, viewport) = self.selection_viewport(cx);
+        if let Some(point) = self.drag.pointer(cx, abs, viewport) {
+            self.move_selection(point - shift, None, DVec2::default());
+        }
+    }
+
+    pub(super) fn finish_selection(&mut self, cx: &mut Cx) -> bool {
+        let held = self.drag.is_touch();
+        if let Some(hit) = &mut self.rehit {
+            hit.released = true;
+            self.drag.stop_scroll();
+        } else {
+            self.drag.finish(cx);
+        }
+        self.show_actions = held && TextInteraction::is_mobile();
+        held
+    }
+
+    pub(super) fn selection_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if self.drag.is_active() && matches!(event, Event::NextFrame(_)) {
+            let (shift, viewport) = self.selection_viewport(cx);
+            if viewport.size.x <= 0.0
+                || viewport.size.y <= 0.0
+                || !self.owner.is_attached(cx)
+                || (!cx.fingers.is_area_captured(self.owner) && self.rehit.is_none())
+            {
+                return self.clear_selection(cx);
+            }
+            if let Some((point, delta)) = self.drag.frame(cx, event, viewport) {
+                self.move_selection(point - shift, None, delta);
+                return true;
+            }
+        }
+        let Some(action) = self
+            .handles
+            .as_mut()
+            .and_then(|h| h.handle_event(cx, event, self.owner))
+        else {
+            return false;
+        };
+        self.drag.finish(cx);
+        self.show_actions = false;
+        if action.phase == TextHandlePhase::Cancel {
+            self.rehit = None;
+        } else if action.phase != TextHandlePhase::Start {
+            let (shift, _) = self.selection_viewport(cx);
+            self.move_selection(action.abs - shift, Some(action.endpoint), action.scroll);
+            self.show_actions =
+                action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
+        }
+        true
+    }
+
+    fn capabilities(&self) -> TextActionCapabilities {
+        TextActionCapabilities {
+            copy: self.ordered_selection().is_some(),
+            select_all: !self.order.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn context_menu(&mut self, cx: &mut Cx, abs: DVec2) {
+        let (shift, _) = self.selection_viewport(cx);
+        let inside = self.ordered_selection().is_some_and(|(start, end)| {
+            self.pos_at(abs - shift)
+                .is_some_and(|(hit, _)| start <= hit && hit <= end)
+        });
+        if !inside {
+            self.clear_selection(cx);
+        }
+        cx.claim_text_selection(self.owner);
+        cx.show_text_context_menu(self.owner, abs, self.capabilities());
+    }
+
+    /// The sentinel includes patches that are loaded after Select All.
+    pub fn select_all(&mut self, cx: &mut Cx) {
+        let Some(last) = self.order.len().checked_sub(1) else {
+            return;
+        };
+        if self.viewport.size.y <= 0.0 {
+            return;
+        }
+        self.clear_selection(cx);
+        self.touch_selection = TextInteraction::is_mobile();
+        self.show_actions = self.touch_selection;
+        cx.claim_text_selection(self.owner);
         self.selection = Some((
             TextPos {
                 piece: (0, 0, 0),
@@ -803,37 +934,106 @@ impl DiffDoc {
         (!out.is_empty()).then_some(out)
     }
 
-    /// Highlights the selected parts of this frame's pieces of one layer
-    /// (Material's default selection colour: `colorScheme.primary` at 40%).
-    fn draw_selection(&self, cx: &mut Cx2d, paint: &mut GitPaint, header: bool, from: usize) {
-        let Some(selection) = self.ordered_selection() else {
+    fn piece_clip(&self, piece: &Piece) -> Rect {
+        if piece.header {
+            return piece.clip;
+        }
+        let mut body = self.viewport;
+        body.pos.y += HEADER_HEIGHT;
+        body.size.y -= HEADER_HEIGHT;
+        intersect(piece.clip, body)
+    }
+
+    fn caret(&self, pos: TextPos, prefer_next_row: bool) -> Option<Rect> {
+        let piece = if pos.piece.1 == usize::MAX {
+            if self.blocks.last()?.bottom - self.scroll_y > self.viewport.size.y {
+                return None;
+            }
+            self.pieces
+                .iter()
+                .filter(|p| p.key.0 == pos.piece.0)
+                .max_by_key(|p| p.key)?
+        } else {
+            self.pieces.iter().find(|p| p.key == pos.piece)?
+        };
+        if piece.laid.rows.is_empty() {
+            return None;
+        }
+        let cursor = piece.laid.cursor_to_position(TextCursor {
+            index: pos.offset.min(piece.laid.text.len()),
+            prefer_next_row,
+        });
+        let row = &piece.laid.rows[cursor.row_index];
+        let caret = Rect {
+            pos: piece.origin
+                + dvec2(
+                    cursor.x_in_lpxs as f64,
+                    (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64,
+                ),
+            size: dvec2(1.0, (row.ascender_in_lpxs - row.descender_in_lpxs) as f64),
+        };
+        self.piece_clip(piece)
+            .contains(caret.center())
+            .then_some(caret)
+    }
+
+    // Paint once above retained rows. A scroll can change both endpoints after
+    // the new pieces are known, including rows whose content was reused.
+    fn draw_selection(&mut self, cx: &mut Cx2d, paint: &mut GitPaint) {
+        if let Some(hit) = self.rehit.take() {
+            self.extend_selection(hit.point, hit.endpoint);
+            if hit.released {
+                self.drag.finish(cx);
+            }
+        }
+        let Some((anchor, cursor)) = self.selection else {
             return;
         };
-        let color = with_alpha(palette().primary, 0.4);
-        for piece in self.pieces[from..].iter().filter(|p| p.header == header) {
-            let Some((a, b)) = Self::piece_span(selection, piece.key, piece.laid.text.len()) else {
-                continue;
-            };
-            for r in range_rects(&piece.laid, a, b) {
-                let r = r
-                    .translate(piece.origin)
-                    .clip((piece.clip.pos, piece.clip.pos + piece.clip.size));
-                paint.fill(cx, r, color);
+        let mut action_anchor = None;
+        if let Some(selection) = self.ordered_selection() {
+            paint.new_layer(cx);
+            let color = with_alpha(palette().primary, 0.4);
+            for piece in &self.pieces {
+                let Some((a, b)) = Self::piece_span(selection, piece.key, piece.laid.text.len())
+                else {
+                    continue;
+                };
+                let clip = self.piece_clip(piece);
+                for r in range_rects_visible(&piece.laid, a, b, piece.origin, Some(clip)) {
+                    let r = intersect(r.translate(piece.origin), clip);
+                    if r.size.x > 0.0 && r.size.y > 0.0 {
+                        paint.fill(cx, r, color);
+                        action_anchor.get_or_insert(r);
+                    }
+                }
+            }
+        }
+        if !self.touch_selection {
+            return;
+        }
+        let a = self.caret(anchor, anchor <= cursor).unwrap_or_default();
+        let b = self.caret(cursor, cursor < anchor).unwrap_or_default();
+        let handles = self
+            .handles
+            .get_or_insert_with(|| TextSelectionHandles::new(cx));
+        handles.draw(cx, self.owner, self.viewport, a, b, anchor == cursor, false);
+        if !handles.is_dragging()
+            && (std::mem::take(&mut self.show_actions) || cx.text_actions_active(self.owner))
+        {
+            if let Some(rect) = action_anchor {
+                cx.show_text_actions(self.owner, rect, self.capabilities());
+            } else {
+                cx.clear_text_selection(self.owner);
+                cx.claim_text_selection(self.owner);
             }
         }
     }
 
-    /// Scrolls by a wheel delta; returns true when the offset changed.
-    pub fn scroll_by(&mut self, delta: DVec2, wrap: bool) -> bool {
+    /// Wrapped geometry has the viewport's width, hence no horizontal travel.
+    pub fn scroll_by(&mut self, delta: DVec2) -> bool {
         let before = (self.scroll_x, self.scroll_y);
-        let max_y = (self.content_height - self.viewport.size.y).max(0.0);
-        self.scroll_y = (self.scroll_y + delta.y).clamp(0.0, max_y);
-        if !wrap {
-            let max_x = (self.content_width - self.viewport.size.x).max(0.0);
-            self.scroll_x = (self.scroll_x + delta.x).clamp(0.0, max_x);
-        } else {
-            self.scroll_x = 0.0;
-        }
+        self.scroll_y = (self.scroll_y + delta.y).clamp(0.0, self.max_scroll(Axis::Vertical));
+        self.scroll_x = (self.scroll_x + delta.x).clamp(0.0, self.max_scroll(Axis::Horizontal));
         before != (self.scroll_x, self.scroll_y)
     }
 
@@ -1121,8 +1321,6 @@ impl DiffDoc {
             self.anchor = self.anchor.and_then(|(i, offset)| {
                 Self::order_index(&order, &self.order[i]).map(|i| (i, offset))
             });
-            // Piece keys index files by order; another file list drops the selection.
-            self.selection = None;
             self.order = order;
         }
     }
@@ -1133,7 +1331,7 @@ impl DiffDoc {
         paint: &mut GitPaint,
         input: &DocInput<'_>,
         width: f64,
-    ) {
+    ) -> bool {
         let key = GeometryKey {
             files_revision: input.files_revision,
             patch_generation: input.patch_generation,
@@ -1147,7 +1345,7 @@ impl DiffDoc {
         };
         let previous = self.geometry_key;
         if previous == Some(key) {
-            return;
+            return false;
         }
         #[cfg(test)]
         {
@@ -1188,10 +1386,19 @@ impl DiffDoc {
                 self.widest.1 = self.widest.1.max(max_columns);
             }
         }
-        if self.split != input.split {
-            self.selection = None;
-            self.split = input.split;
+        // Piece keys survive reflow and lazy loads, not a replacement or row remap.
+        let remapped = files_changed
+            || patches_replaced
+            || previous.is_some_and(|old| {
+                old.split != key.split
+                    || old.expansion_revision != key.expansion_revision
+                    || old.collapse_revision != key.collapse_revision
+            });
+        if remapped {
+            self.clear_selection(cx);
+            self.end_bar_drag();
         }
+        self.split = input.split;
         let column = gutter_width(self.widest.0) + self.widest.1 as f64 * char_width() + 48.0;
         self.content_width = if input.wrap {
             width
@@ -1224,6 +1431,7 @@ impl DiffDoc {
         }
         self.content_height = top + 24.0;
         self.geometry_key = Some(key);
+        remapped
     }
 
     fn column_width(&self) -> f64 {
@@ -1235,8 +1443,14 @@ impl DiffDoc {
     }
 
     /// Draws the document into `area`. Fills [`wanted`](Self::wanted) with
-    /// files whose patches should load.
-    pub fn draw(&mut self, cx: &mut Cx2d, paint: &mut GitPaint, area: Rect, input: &DocInput<'_>) {
+    /// files whose patches should load. Returns true if old pointer targets were remapped.
+    pub fn draw(
+        &mut self,
+        cx: &mut Cx2d,
+        paint: &mut GitPaint,
+        area: Rect,
+        input: &DocInput<'_>,
+    ) -> bool {
         let colors = palette();
         self.hits.clear();
         self.wanted.clear();
@@ -1248,27 +1462,11 @@ impl DiffDoc {
             paint.fill(cx, area, colors.surface0);
             self.background.end(cx, &self.hits);
         }
-        self.ensure_geometry(cx, paint, input, area.size.x);
+        let remapped = self.ensure_geometry(cx, paint, input, area.size.x);
         // Selection context of this frame: pieces register as they are drawn.
         self.pieces.clear();
         let content_width = self.content_width;
         let column_width = self.column_width();
-        // Original `SelectionArea` edge auto-scroll while a selection drag is
-        // held beyond the viewport: faster the farther out, frames only while it runs.
-        let mut autoscroll = false;
-        if let Some(pointer) = self.drag_pointer {
-            let overshoot = if pointer.y < area.pos.y {
-                pointer.y - area.pos.y
-            } else if pointer.y > area.pos.y + area.size.y {
-                pointer.y - (area.pos.y + area.size.y)
-            } else {
-                0.0
-            };
-            if overshoot != 0.0 {
-                self.scroll_y += overshoot.clamp(-120.0, 120.0) * 0.25;
-                autoscroll = true;
-            }
-        }
         if let Some(file) = self
             .reveal
             .take()
@@ -1378,17 +1576,16 @@ impl DiffDoc {
                 matches!(self.hovered.as_ref(), Some(DocHit::Header(hovered)) if hovered == path),
                 rect_key(area),
                 crate::theme::epoch(),
-                self.row_selection(file_index, 0),
             ));
             let id = (file_index, 0, 0);
             let mut presentation = self.presentations.remove(&id).unwrap_or_default();
             if presentation.begin(cx, paint, header, key, &mut self.hits, &mut self.pieces) {
                 self.draw_header(cx, paint, file_index, file, path, header, area);
-                self.draw_selection(cx, paint, true, presentation.piece_mark);
                 presentation.end(cx, &self.hits, &self.pieces);
             }
             self.presentations.insert(id, presentation);
         }
+        self.draw_selection(cx, paint);
         let bars_key = crate::common::layer::inputs((
             self.scroll_x.to_bits(),
             self.scroll_y.to_bits(),
@@ -1408,23 +1605,7 @@ impl DiffDoc {
         self.presentations
             .retain(|_, presentation| presentation.visited);
         paint.end_clip(cx);
-        if autoscroll {
-            // The held pointer keeps extending the selection over newly scrolled text.
-            if let Some(pointer) = self.drag_pointer {
-                let inside = dvec2(
-                    pointer.x.clamp(area.pos.x, area.pos.x + area.size.x),
-                    pointer
-                        .y
-                        .clamp(area.pos.y + 1.0, area.pos.y + area.size.y - 1.0),
-                );
-                if let (Some(pos), Some((anchor, _))) = (self.pos_at(inside), self.selection) {
-                    self.selection = Some((anchor, pos));
-                }
-            }
-            let mut redraw = Area::Empty;
-            cx.add_rect_area(&mut redraw, area);
-            crate::common::clock::register_every(cx, redraw, crate::common::clock::MOTION_PERIOD);
-        }
+        remapped
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1483,27 +1664,14 @@ impl DiffDoc {
             None => ("", path),
         };
         let piece_clip = intersect(header, clip);
-        let drawn = paint.text_centered(
+        let mut drawn = 0.0;
+        if let Some((laid, origin)) = paint.selectable_line(
             cx,
-            Font::Regular,
-            size,
-            colors.foreground,
-            name_left,
-            header.pos.y,
-            HEADER_HEIGHT - 1.0,
+            TextSpec::new(Font::Regular, size, colors.foreground),
+            rect(name_left, header.pos.y, available, HEADER_HEIGHT - 1.0),
             name,
-            available,
-        );
-        if let Some((laid, origin)) = paint.line_layout(
-            cx,
-            Font::Regular,
-            size,
-            name_left,
-            header.pos.y,
-            HEADER_HEIGHT - 1.0,
-            name,
-            available,
         ) {
+            drawn = laid.size_in_lpxs.width as f64;
             self.pieces.push(Piece {
                 key: (file_index, 0, 0),
                 laid,
@@ -1514,26 +1682,16 @@ impl DiffDoc {
         }
         if !directory.is_empty() && drawn + 4.0 < available {
             let x = name_left + drawn + 4.0;
-            paint.text_centered(
+            if let Some((laid, origin)) = paint.selectable_line(
                 cx,
-                Font::Regular,
-                size,
-                colors.muted,
-                x,
-                header.pos.y,
-                HEADER_HEIGHT - 1.0,
+                TextSpec::new(Font::Regular, size, colors.muted),
+                rect(
+                    x,
+                    header.pos.y,
+                    available - drawn - 4.0,
+                    HEADER_HEIGHT - 1.0,
+                ),
                 directory,
-                available - drawn - 4.0,
-            );
-            if let Some((laid, origin)) = paint.line_layout(
-                cx,
-                Font::Regular,
-                size,
-                x,
-                header.pos.y,
-                HEADER_HEIGHT - 1.0,
-                directory,
-                available - drawn - 4.0,
             ) {
                 self.pieces.push(Piece {
                     key: (file_index, 0, 1),
@@ -1769,7 +1927,6 @@ impl DiffDoc {
                 hovered.then_some(&self.hovered),
                 rect_key(clip),
                 crate::theme::epoch(),
-                self.row_selection(file_index, row_key),
             ));
             let mut presentation = self.presentations.remove(&id).unwrap_or_default();
             let band = rect(origin.x, top, width, bottom - top);
@@ -1777,6 +1934,19 @@ impl DiffDoc {
                 self.presentations.insert(id, presentation);
                 continue;
             }
+            let needs_syntax = !input.wrap
+                && match row {
+                    Row::Line(i) => model.lines[i].kind != LineKind::Header,
+                    Row::Pair(_, _) => true,
+                    Row::Hidden { .. } => false,
+                };
+            let highlighted = if needs_syntax {
+                model.ensure_runs(path);
+                model.runs.as_ref()
+            } else {
+                None
+            };
+            let runs = |i: usize| highlighted?.get(&i).map(Vec::as_slice);
             match row {
                 Row::Hidden { start, end } => {
                     let band = rect(origin.x, top, width, lh);
@@ -1797,26 +1967,11 @@ impl DiffDoc {
                     );
                     let label = hidden_label(start, end);
                     let code = typography().code_font_size;
-                    paint.text_centered(
+                    if let Some((laid, origin)) = paint.selectable_line(
                         cx,
-                        Font::Mono,
-                        code,
-                        colors.muted,
-                        x + 14.0 + 8.0,
-                        top,
-                        lh,
+                        TextSpec::new(Font::Mono, code, colors.muted),
+                        rect(x + 14.0 + 8.0, top, width, lh),
                         &label,
-                        width,
-                    );
-                    if let Some((laid, origin)) = paint.line_layout(
-                        cx,
-                        Font::Mono,
-                        code,
-                        x + 14.0 + 8.0,
-                        top,
-                        lh,
-                        &label,
-                        width,
                     ) {
                         self.pieces.push(Piece {
                             key: (file_index, row_key, 0),
@@ -1829,7 +1984,6 @@ impl DiffDoc {
                     self.hits.push_clipped(band, clip, hit);
                 }
                 Row::Line(index) => {
-                    let runs = Self::cell_runs(&mut model, path, index, input.wrap);
                     let line = &model.lines[index];
                     let side = if line.kind == LineKind::Remove {
                         "old"
@@ -1844,7 +1998,7 @@ impl DiffDoc {
                         path,
                         (file_index, row_key, 0),
                         Some((index, line)),
-                        runs,
+                        runs(index),
                         side,
                         cell,
                         gutter,
@@ -1853,10 +2007,8 @@ impl DiffDoc {
                     );
                 }
                 Row::Pair(left, right) => {
-                    let left_runs =
-                        left.and_then(|i| Self::cell_runs(&mut model, path, i, input.wrap));
-                    let right_runs =
-                        right.and_then(|i| Self::cell_runs(&mut model, path, i, input.wrap));
+                    let left_runs = left.and_then(runs);
+                    let right_runs = right.and_then(runs);
                     let left_cell = rect(origin.x, top, column_width, bottom - top);
                     let right_cell = rect(
                         origin.x + column_width + 1.0,
@@ -1896,19 +2048,10 @@ impl DiffDoc {
                     );
                 }
             }
-            self.draw_selection(cx, paint, false, presentation.piece_mark);
             presentation.end(cx, &self.hits, &self.pieces);
             self.presentations.insert(id, presentation);
         }
         self.models.insert(model_path, model);
-    }
-
-    /// Syntax runs of a line (none for headers and wrapped lines).
-    fn cell_runs(model: &mut FileModel, path: &str, index: usize, wrap: bool) -> Option<Vec<Run>> {
-        if wrap || model.lines[index].kind == LineKind::Header {
-            return None;
-        }
-        model.runs(path).get(&index).cloned()
     }
 
     /// Original `_cell`: gutter sized to the widest number, a 1px rule, then
@@ -1922,7 +2065,7 @@ impl DiffDoc {
         path: &str,
         piece: (usize, usize, u8),
         line: Option<(usize, &DiffLine)>,
-        runs: Option<Vec<Run>>,
+        runs: Option<&[Run]>,
         side: &'static str,
         cell: Rect,
         gutter: f64,
@@ -1957,26 +2100,11 @@ impl DiffDoc {
             let label = number.to_string();
             let label_width = paint.measure(cx, Font::Mono, code_size, &label).x;
             let x = gutter_rect.pos.x + gutter - 7.0 - label_width;
-            paint.text_centered(
+            if let Some((laid, origin)) = paint.selectable_line(
                 cx,
-                Font::Mono,
-                code_size,
-                number_color,
-                x,
-                cell.pos.y,
-                lh,
+                TextSpec::new(Font::Mono, code_size, number_color),
+                rect(x, cell.pos.y, label_width + 1.0, lh),
                 &label,
-                label_width + 1.0,
-            );
-            if let Some((laid, origin)) = paint.line_layout(
-                cx,
-                Font::Mono,
-                code_size,
-                x,
-                cell.pos.y,
-                lh,
-                &label,
-                label_width + 1.0,
             ) {
                 self.pieces.push(Piece {
                     key: (file_index, row_key, side_index * 2),
@@ -2009,93 +2137,65 @@ impl DiffDoc {
             colors.foreground
         };
         let code_key = (file_index, row_key, side_index * 2 + 1);
-        if input.wrap && !header {
+        let spec = TextSpec::new(Font::Mono, code_size, foreground);
+        let drawn = if line.content.is_empty() {
+            None
+        } else if input.wrap && !header {
             let origin = dvec2(text_x, cell.pos.y + (lh - code_size * 1.2) / 2.0);
-            paint.text_wrapped(
-                cx,
-                Font::Mono,
-                code_size,
-                foreground,
-                origin,
-                &line.content,
-                text_width,
+            let laid =
+                paint
+                    .painter
+                    .draw_paragraph(cx, origin, text_width.max(1.0), spec, &line.content);
+            Some((laid, origin))
+        } else if let Some(runs) = runs {
+            // Syntax runs keep the whole line's tab stops and selection geometry.
+            let text = single_line_text(&line.content);
+            let laid = paint.painter.layout(cx, spec, &text, None);
+            let origin = dvec2(
+                text_x,
+                cell.pos.y + (lh - laid.size_in_lpxs.height as f64) * 0.5,
             );
-            if !line.content.is_empty() {
-                let laid =
-                    paint.wrapped_layout(cx, Font::Mono, code_size, &line.content, text_width);
-                self.pieces.push(Piece {
-                    key: code_key,
-                    laid,
-                    origin,
-                    clip: piece_clip,
-                    header: false,
-                });
+            let mut x = text_x;
+            for (run, style) in runs {
+                if x > clip.pos.x + clip.size.x {
+                    break;
+                }
+                let color = style.map(|s| hex(syntax.color(s))).unwrap_or(foreground);
+                x = paint.line_run(
+                    cx,
+                    Font::Mono,
+                    code_size,
+                    color,
+                    text_x,
+                    x,
+                    cell.pos.y,
+                    lh,
+                    run,
+                    clip.pos.x,
+                );
             }
+            Some((laid, origin))
         } else {
-            // One layout of the whole line gives the run geometry (monospace).
             let max_width = if input.wrap {
                 text_width
             } else {
-                f64::MAX / 4.0
+                f64::INFINITY
             };
-            if let Some((laid, origin)) = paint.line_layout(
+            paint.selectable_line(
                 cx,
-                Font::Mono,
-                code_size,
-                text_x,
-                cell.pos.y,
-                lh,
+                spec,
+                rect(text_x, cell.pos.y, max_width, lh),
                 &line.content,
-                max_width,
-            ) {
-                self.pieces.push(Piece {
-                    key: code_key,
-                    laid,
-                    origin,
-                    clip: piece_clip,
-                    header: false,
-                });
-            }
-            match runs {
-                Some(runs) => {
-                    let mut x = text_x;
-                    for (run, style) in runs {
-                        if x > clip.pos.x + clip.size.x {
-                            break;
-                        }
-                        let color = style.map(|s| hex(syntax.color(s))).unwrap_or(foreground);
-                        x = paint.line_run(
-                            cx,
-                            Font::Mono,
-                            code_size,
-                            color,
-                            text_x,
-                            x,
-                            cell.pos.y,
-                            lh,
-                            &run,
-                            clip.pos.x,
-                        );
-                    }
-                }
-                None => {
-                    paint.text_centered(
-                        cx,
-                        Font::Mono,
-                        code_size,
-                        foreground,
-                        text_x,
-                        cell.pos.y,
-                        lh,
-                        &line.content,
-                        if input.wrap {
-                            text_width
-                        } else {
-                            f64::MAX / 4.0
-                        },
-                    );
-                }
-            }
+            )
+        };
+        if let Some((laid, origin)) = drawn {
+            self.pieces.push(Piece {
+                key: code_key,
+                laid,
+                origin,
+                clip: piece_clip,
+                header: false,
+            });
         }
         if !header && piece_clip.size.x > 0.0 {
             // Anchored to the visible end of the cell: with long unwrapped lines the cell
@@ -2143,8 +2243,7 @@ mod tests {
     use makepad_widgets::makepad_draw::CxDraw;
     use serde_json::json;
 
-    #[test]
-    fn draw_reuses_diff_geometry_until_layout_inputs_change() {
+    fn renderer() -> impl FnMut(&mut DiffDoc, &DocInput<'_>, f64) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         makepad_widgets::live_design(&mut cx);
         crate::theme::live_design(&mut cx);
@@ -2161,7 +2260,7 @@ mod tests {
         let mut root = DrawList2d::new(&mut cx);
         let event = DrawEvent::default();
         let height = HEADER_HEIGHT + 4.0 * line_height();
-        let mut draw = |doc: &mut DiffDoc, input: &DocInput<'_>, width| {
+        move |doc: &mut DiffDoc, input: &DocInput<'_>, width| {
             let mut draw = CxDraw::new(&mut cx, &event);
             draw.begin_pass(&pass, Some(1.0));
             root.begin_always(&mut draw);
@@ -2171,8 +2270,13 @@ mod tests {
             draw.end_pass_sized_turtle();
             root.end(&mut draw);
             draw.end_pass(&pass);
-        };
+        }
+    }
 
+    #[test]
+    fn draw_reuses_diff_geometry_until_layout_inputs_change() {
+        let mut draw = renderer();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
         let files = [
             json!({"path": "c.rs", "additions": 40}),
             json!({"path": "b.rs", "additions": 4}),
@@ -2251,7 +2355,7 @@ mod tests {
         draw(&mut doc, &input, 240.0);
         assert_eq!(doc.layout_builds, (1, 6));
         assert_eq!(doc.scroll_y, doc.blocks[1].top);
-        doc.select_all();
+        doc.select_all(&mut cx);
         let updated_files = [
             files[0].clone(),
             json!({"path": "aaa/new.rs"}),
@@ -2283,14 +2387,146 @@ mod tests {
             ],
             ..DiffDoc::default()
         };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        doc.order.push("file".into());
         assert!(doc.contains(point));
         assert!(doc.press_bar(point));
-        doc.select_all();
-        doc.hide();
+        doc.select_all(&mut cx);
+        doc.hide(&mut cx);
         assert!(!doc.contains(point));
         assert_eq!(doc.bar_at(point), None);
         assert!(!doc.drag_bar(point));
         assert!(doc.selection.is_none());
+    }
+
+    #[test]
+    fn reverse_word_and_paragraph_drags_copy_source_in_piece_order() {
+        let mut draw = renderer();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let files = [json!({"path":"src/code.rs"})];
+        let patches = HashMap::from([(
+            "src/code.rs".to_owned(),
+            json!({
+                "hunks":[{"oldStart":7, "newStart":7, "lines":[
+                    {"type":"context", "content":"first \tline"},
+                    {"type":"add", "content":"한글 can’t stop"},
+                    {"type":"add", "content":"last line"}
+                ]}]
+            }),
+        )]);
+        let mut input = DocInput {
+            files: &files,
+            files_revision: 0,
+            patches: &patches,
+            patch_generation: 0,
+            patch_errors: &HashMap::new(),
+            patch_revision: 0,
+            collapsed: &HashSet::new(),
+            collapse_revision: 0,
+            split: false,
+            wrap: false,
+            syntax_theme: "one",
+        };
+        let mut doc = DiffDoc::default();
+        draw(&mut doc, &input, 390.0);
+        let at = |row, offset| {
+            doc.caret(
+                TextPos {
+                    piece: (0, row, 1),
+                    offset,
+                },
+                true,
+            )
+            .unwrap()
+            .center()
+        };
+        let first = at(2, 1);
+        let middle = at(3, "한글 c".len());
+        let last = at(4, 1);
+        doc.begin_selection(&mut cx, middle, false, TextSelectionUnit::Word, false);
+        assert_eq!(doc.selected_text().as_deref(), Some("can’t"));
+        doc.extend_selection(first, None);
+        assert_eq!(
+            doc.selected_text().as_deref(),
+            Some("first \tline8한글 can’t")
+        );
+        doc.extend_selection(last, None);
+        assert_eq!(doc.selected_text().as_deref(), Some("can’t stop9last"));
+        doc.finish_selection(&mut cx);
+        doc.begin_selection(&mut cx, first, false, TextSelectionUnit::Character, true);
+        assert_eq!(doc.selected_text().as_deref(), Some("irst \tline8한글 "));
+        doc.begin_selection(&mut cx, middle, false, TextSelectionUnit::Paragraph, false);
+        doc.extend_selection(first, None);
+        assert_eq!(
+            doc.selected_text().as_deref(),
+            Some("first \tline8한글 can’t stop")
+        );
+        input.patch_generation += 1;
+        draw(&mut doc, &input, 390.0);
+        assert!(!doc.selecting());
+        assert!(doc.selected_text().is_none());
+    }
+
+    #[test]
+    fn edge_scroll_rehits_newly_visible_rows_and_stops_at_both_limits() {
+        let mut draw = renderer();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let files = [json!({"path":"code.rs"})];
+        let lines = (0..12)
+            .map(|n| json!({"type":"add","content":format!("line{n} {}", "x".repeat(80))}))
+            .collect::<Vec<_>>();
+        let patches = HashMap::from([(
+            "code.rs".to_owned(),
+            json!({
+                "hunks":[{"oldStart":1, "newStart":1, "lines":lines}]
+            }),
+        )]);
+        let input = DocInput {
+            files: &files,
+            files_revision: 0,
+            patches: &patches,
+            patch_generation: 0,
+            patch_errors: &HashMap::new(),
+            patch_revision: 0,
+            collapsed: &HashSet::new(),
+            collapse_revision: 0,
+            split: false,
+            wrap: false,
+            syntax_theme: "one",
+        };
+        let mut doc = DiffDoc::default();
+        draw(&mut doc, &input, 220.0);
+        let point = doc
+            .caret(
+                TextPos {
+                    piece: (0, 2, 1),
+                    offset: 1,
+                },
+                true,
+            )
+            .unwrap()
+            .center();
+        doc.begin_selection(&mut cx, point, false, TextSelectionUnit::Word, false);
+        let edge = doc.viewport.pos + doc.viewport.size;
+        let delta = dvec2(10000.0, 10000.0);
+        doc.move_selection(edge, None, delta);
+        doc.finish_selection(&mut cx);
+        draw(&mut doc, &input, 220.0);
+        assert!(!doc.selecting());
+        assert_eq!(doc.selection.unwrap().1.piece, (0, 13, 1));
+        assert!(
+            doc.selected_text()
+                .unwrap()
+                .ends_with(&format!("line11 {}", "x".repeat(80)))
+        );
+        assert!(!doc.scroll_by(delta));
+        let cursor = doc.selection.unwrap().1;
+        doc.move_selection(point, Some(TextHandleEndpoint::Anchor), -delta);
+        draw(&mut doc, &input, 220.0);
+        assert_eq!(doc.selection.unwrap().1, cursor);
+        assert!(doc.selected_text().unwrap().starts_with("ine0 "));
+        assert!(!doc.scroll_by(-delta));
+        assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
     }
 
     #[test]

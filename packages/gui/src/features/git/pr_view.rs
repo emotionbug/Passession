@@ -24,11 +24,12 @@ use crate::common::paint::TextSpec;
 use crate::common::widgets::RowMetrics;
 use crate::common::{PanelTarget, UiContext, UiEffect};
 use crate::features::timeline::canvas::{Canvas, ChatKit, HitTarget};
-use crate::features::timeline::chat_row::hover_key;
+use crate::features::timeline::chat_row::{hover_key, row_scroll_delta};
 use crate::features::timeline::images::{self, ImageState};
 use crate::features::timeline::markdown::{self as md, MdOpts};
 use crate::features::timeline::paint::{Draw, Look, MOBILE, RowState, now_seconds};
 use crate::features::timeline::scrollbar::BarDrag;
+use makepad_widgets::makepad_draw::event::TAP_COUNT_DISTANCE;
 use makepad_widgets::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,154 @@ use std::collections::{HashMap, HashSet};
 struct MdBody {
     canvas: Canvas,
     state: RowState,
+    revision: Option<(i64, u64)>,
+    source: u64,
+}
+
+impl MdBody {
+    fn scroll(&mut self, relative: DVec2, delta: DVec2) -> bool {
+        let mut changed = false;
+        for (vertical, delta) in [(false, delta.x), (true, delta.y)] {
+            if delta == 0.0 {
+                continue;
+            }
+            let (offsets, extents) = if vertical {
+                (&mut self.state.scroll_y, &self.state.extent_y)
+            } else {
+                (&mut self.state.scroll_x, &self.state.extent_x)
+            };
+            for key in self.canvas.scroll_regions_at(relative, vertical) {
+                let maximum = extents.get(key).copied().unwrap_or(0.0);
+                let old = offsets.get(key).copied().unwrap_or(0.0);
+                let next = (old + delta).clamp(0.0, maximum);
+                if next != old {
+                    offsets.insert(key.to_owned(), next);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    // A comment can be edited under the same id. Fetching or repainting an
+    // unchanged comment must not invalidate an in-progress selection.
+    fn replace_source(&mut self, revision: Option<(i64, u64)>, body: &str) -> bool {
+        if self.revision == revision {
+            return false;
+        }
+        let source = crate::common::layer::inputs(body);
+        let changed = self
+            .revision
+            .is_some_and(|old| revision.is_none_or(|new| new.0 != old.0) || source != self.source);
+        self.revision = revision;
+        self.source = source;
+        changed
+    }
+}
+
+struct BodyPress {
+    key: String,
+    uid: Option<u64>,
+    target: Option<HitTarget>,
+    // A mouse press on a link is still a possible text drag. Keep its source
+    // anchor even if the pointer leaves the link before crossing the threshold.
+    link_offset: Option<usize>,
+}
+
+impl BodyPress {
+    fn track(&mut self, inside: bool, hit: Option<&HitTarget>, distance: f64) -> bool {
+        if !inside || self.target.as_ref() != hit || distance >= TAP_COUNT_DISTANCE {
+            self.target = None;
+            return self.link_offset.is_some();
+        }
+        true
+    }
+}
+
+/// Only one Markdown body can own the panel's focus and action request.
+#[derive(Default)]
+struct BodySelection {
+    key: String,
+    drag: TextSelectionController,
+    uid: Option<u64>,
+    rehit: Option<(DVec2, Option<TextHandleEndpoint>)>,
+    handle: Option<TextHandleEndpoint>,
+    highlight: Area,
+    show_actions: bool,
+}
+
+impl BodySelection {
+    fn begin(
+        &mut self,
+        canvas: &mut Canvas,
+        abs: DVec2,
+        offset: usize,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) {
+        let mut range = canvas.selection_span(unit, offset);
+        if shift
+            && unit == TextSelectionUnit::Character
+            && let Some((anchor, _)) = canvas.selection
+        {
+            range.0 = anchor;
+        }
+        canvas.selection = Some(range);
+        self.drag.begin(abs, self.uid.is_some(), unit, range);
+        self.show_actions = self.uid.is_some() && range.0 != range.1;
+    }
+
+    fn extend_to(
+        &self,
+        canvas: &mut Canvas,
+        hit: usize,
+        endpoint: Option<TextHandleEndpoint>,
+    ) -> bool {
+        let range = match endpoint {
+            Some(endpoint) => canvas
+                .selection
+                .map(|range| TextSelectionController::handle_range(range, endpoint, hit)),
+            None => self
+                .drag
+                .extend(hit, |unit| canvas.selection_span(unit, hit)),
+        };
+        if range.is_none() || canvas.selection == range {
+            return false;
+        }
+        canvas.selection = range;
+        true
+    }
+
+    fn extend(
+        &self,
+        canvas: &mut Canvas,
+        point: DVec2,
+        endpoint: Option<TextHandleEndpoint>,
+    ) -> bool {
+        let rel = point - canvas.origin;
+        let offset = if endpoint.is_some() {
+            canvas.offset_at_handle(rel)
+        } else {
+            canvas.offset_at(rel)
+        };
+        offset.is_some_and(|hit| self.extend_to(canvas, hit, endpoint))
+    }
+
+    fn release(&mut self, cx: &mut Cx, canvas: &Canvas) {
+        self.show_actions = self.drag.is_touch() && canvas.selected_range().is_some();
+        self.drag.finish(cx);
+        self.uid = None;
+        self.rehit = None;
+    }
+
+    fn capabilities(canvas: &Canvas) -> TextActionCapabilities {
+        TextActionCapabilities {
+            copy: canvas.selected_range().is_some(),
+            select_all: canvas.source_len() != 0,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -102,10 +251,10 @@ pub struct PrView {
     /// Bodies drawn this frame (key, rect), topmost last.
     body_rects: Vec<(String, Rect)>,
     body_hovered: Option<String>,
-    /// A link / copy glyph pressed inside a body.
-    body_pressed: Option<(String, HitTarget)>,
-    /// The body whose text is being drag-selected.
-    body_selecting: Option<String>,
+    body_pressed: Option<BodyPress>,
+    owner: Area,
+    selection: Option<BodySelection>,
+    handles: Option<TextSelectionHandles>,
     body_bar_drag: Option<(String, BarDrag)>,
     /// The Markdown look of the frame being drawn.
     look: Option<Look>,
@@ -323,7 +472,9 @@ impl PrView {
             body_rects: Vec::new(),
             body_hovered: None,
             body_pressed: None,
-            body_selecting: None,
+            owner: Area::Empty,
+            selection: None,
+            handles: None,
             body_bar_drag: None,
             look: None,
             heights: HashMap::new(),
@@ -355,11 +506,9 @@ impl PrView {
     pub fn close_overlay(&mut self, cx: &mut Cx) {
         self.pane.stop_timers(cx);
         self.overlay.close(cx);
-        self.touch_scroll.reset();
-        self.pressed = None;
-        self.body_pressed = None;
-        self.body_selecting = None;
-        self.body_bar_drag = None;
+        self.cancel_gesture(cx);
+        cx.clear_key_focus_if(self.owner);
+        self.invalidate(cx);
     }
 
     fn refreshing(&self, store: &GitStore) -> bool {
@@ -439,6 +588,11 @@ impl PrView {
         !self.dirty_parts.is_empty()
     }
 
+    fn draw_point(&self, cx: &Cx, abs: DVec2) -> DVec2 {
+        let (shift, _) = cx.text_selection_viewport(self.owner, self.viewport.pos, self.viewport);
+        abs - shift
+    }
+
     /// The body under `abs` among those drawn this frame.
     fn body_at(&self, abs: DVec2) -> Option<String> {
         self.body_rects
@@ -455,32 +609,156 @@ impl PrView {
         let Some(body) = self.bodies.get_mut(&key) else {
             return false;
         };
-        let relative = position - body.canvas.origin;
-        let mut changed = false;
-        for (vertical, delta) in [(false, delta.x), (true, delta.y)] {
-            if delta == 0.0 {
-                continue;
-            }
-            let (offsets, extents) = if vertical {
-                (&mut body.state.scroll_y, &body.state.extent_y)
-            } else {
-                (&mut body.state.scroll_x, &body.state.extent_x)
-            };
-            for key in body.canvas.scroll_regions_at(relative, vertical) {
-                let maximum = extents.get(key).copied().unwrap_or(0.0);
-                let old = offsets.get(key).copied().unwrap_or(0.0);
-                let next = (old + delta).clamp(0.0, maximum);
-                if next != old {
-                    offsets.insert(key.to_owned(), next);
-                    changed = true;
-                    break;
-                }
-            }
-        }
+        let changed = body.scroll(position - body.canvas.origin, delta);
         if changed {
             self.dirty(&format!("body:{key}"));
         }
         changed
+    }
+
+    fn clear_selection(&mut self, cx: &mut Cx) {
+        let Some(mut selection) = self.selection.take() else {
+            return;
+        };
+        selection.drag.finish(cx);
+        if let Some(handles) = &mut self.handles {
+            handles.cancel(cx);
+        }
+        cx.clear_text_selection(self.owner);
+        if let Some(body) = self.bodies.get_mut(&selection.key) {
+            body.canvas.selection = None;
+            self.dirty_parts.insert(format!("body:{}", selection.key));
+        }
+    }
+
+    fn cancel_gesture(&mut self, cx: &mut Cx) {
+        self.clear_selection(cx);
+        self.touch_scroll.reset();
+        self.pressed = None;
+        self.body_pressed = None;
+        if let Some((key, _)) = self.body_bar_drag.take()
+            && let Some(body) = self.bodies.get_mut(&key)
+        {
+            body.state.dragging_bar = None;
+            self.dirty_parts.insert(format!("body:{key}"));
+        }
+    }
+
+    fn begin_selection(
+        &mut self,
+        cx: &mut Cx,
+        mut selection: BodySelection,
+        abs: DVec2,
+        offset: usize,
+        unit: TextSelectionUnit,
+        shift: bool,
+    ) {
+        let previous = self.bodies[&selection.key].canvas.selection;
+        self.clear_selection(cx);
+        self.touch_scroll.reset();
+        self.body_pressed = None;
+        self.pressed = None;
+        let canvas = &mut self.bodies.get_mut(&selection.key).unwrap().canvas;
+        canvas.selection = previous;
+        selection.begin(canvas, abs, offset, unit, shift);
+        cx.claim_text_selection(self.owner);
+        self.dirty_parts.insert(format!("body:{}", selection.key));
+        self.selection = Some(selection);
+    }
+
+    /// Use the same clipped viewport for pointer motion, held edge frames
+    /// and handle drags. Re-hit the stationary point after Markdown relayout.
+    fn move_selection(
+        &mut self,
+        cx: &mut Cx,
+        event: &Event,
+        pointer: Option<DVec2>,
+        handle: Option<TextHandleAction>,
+    ) -> bool {
+        let Some(selection) = &mut self.selection else {
+            return false;
+        };
+        let Some(body) = self.bodies.get_mut(&selection.key) else {
+            return false;
+        };
+        let endpoint = handle.map(|action| action.endpoint);
+        let viewport = body.canvas.selection_viewport(self.viewport, endpoint);
+        let (shift, viewport) = cx.text_selection_viewport(self.owner, self.viewport.pos, viewport);
+        let (point, delta) = if let Some(action) = handle {
+            let end = viewport.pos + viewport.size;
+            (
+                dvec2(
+                    action.abs.x.max(viewport.pos.x).min(end.x),
+                    action.abs.y.max(viewport.pos.y).min(end.y),
+                ),
+                action.scroll,
+            )
+        } else if let Some(abs) = pointer {
+            let Some(point) = selection.drag.pointer(cx, abs, viewport) else {
+                return false;
+            };
+            (point, DVec2::default())
+        } else {
+            let Some(frame) = selection.drag.frame(cx, event, viewport) else {
+                return false;
+            };
+            frame
+        };
+        let point = point - shift;
+        selection.show_actions = false;
+        let changed = selection.extend(&mut body.canvas, point, endpoint);
+        let mut moved = false;
+        if delta != DVec2::default() {
+            let rel = point - body.canvas.origin;
+            if (delta.x != 0.0 && body.canvas.scroll_region_at(rel, false).is_some())
+                || (delta.y != 0.0 && body.canvas.scroll_region_at(rel, true).is_some())
+            {
+                moved = body.scroll(rel, delta);
+            } else if let Some((_, row)) = self
+                .body_rects
+                .iter()
+                .find(|(key, _)| key == &selection.key)
+            {
+                let dy = row_scroll_delta(row.translate(shift), viewport, delta.y);
+                let max = (self.content - self.viewport.size.y).max(0.0);
+                moved = self.touch_scroll.apply_delta(&mut self.scroll, dy, max);
+            }
+            if !moved {
+                selection.drag.stop_scroll();
+            }
+        }
+        if moved || selection.rehit.is_some() {
+            selection.rehit = Some((point, endpoint));
+        }
+        if moved || changed {
+            self.dirty_parts.insert(format!("body:{}", selection.key));
+        }
+        moved || changed
+    }
+
+    fn handle_selection(&mut self, cx: &mut Cx, event: &Event, action: TextHandleAction) {
+        self.touch_scroll.reset();
+        self.pressed = None;
+        self.body_pressed = None;
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        selection.drag.finish(cx);
+        selection.uid = None;
+        selection.handle = matches!(action.phase, TextHandlePhase::Start | TextHandlePhase::Move)
+            .then_some(action.endpoint);
+        selection.show_actions = false;
+        self.dirty_parts.insert(format!("body:{}", selection.key));
+        if action.phase == TextHandlePhase::Cancel {
+            selection.rehit = None;
+            return;
+        }
+        self.move_selection(cx, event, None, Some(action));
+        if action.phase == TextHandlePhase::End
+            && let Some(selection) = &mut self.selection
+        {
+            selection.show_actions = true;
+        }
     }
 
     /// Pointer input over Markdown bodies (original `PsessMarkdown` inside a
@@ -489,13 +767,14 @@ impl PrView {
     fn body_event(
         &mut self,
         cx: &mut Cx,
+        event: &Event,
         hit: &Hit,
-        area: Area,
         ui: &mut UiContext,
     ) -> Option<bool> {
         match hit {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
-                let key = self.body_at(e.abs);
+                let point = self.draw_point(cx, e.abs);
+                let key = self.body_at(point);
                 let mut changed = key != self.body_hovered;
                 if let Some(previous) = self.body_hovered.take()
                     && key.as_ref() != Some(&previous)
@@ -509,7 +788,7 @@ impl PrView {
                 self.body_hovered = key.clone();
                 let key = key?;
                 let body = self.bodies.get_mut(&key)?;
-                let (hover_hit, hover_link) = match body.canvas.hit_at(e.abs - body.canvas.origin) {
+                let (hover_hit, hover_link) = match body.canvas.hit_at(point - body.canvas.origin) {
                     Some(HitTarget::Link { href, .. }) => (None, Some(href.clone())),
                     Some(target) => (Some(hover_key(target)), None),
                     None => (None, None),
@@ -535,7 +814,7 @@ impl PrView {
                     .regions
                     .iter()
                     .rev()
-                    .find(|(r, _)| r.contains(e.abs))
+                    .find(|(r, _)| r.contains(point))
                     .map(|(_, id)| id.clone());
                 changed |= region != self.hovered_region || self.hovered.is_some();
                 if self.hovered.is_some() {
@@ -557,134 +836,224 @@ impl PrView {
                 None
             }
             Hit::FingerDown(e) => {
-                let key = self.body_at(e.abs);
-                // A press elsewhere ends every body selection (one region at a time).
-                let mut changed = false;
-                for (other, body) in self.bodies.iter_mut() {
-                    if Some(other) != key.as_ref() && body.canvas.selection.take().is_some() {
-                        changed = true;
-                        self.dirty_parts.insert(format!("body:{other}"));
-                    }
-                }
-                let key = key?;
-                let body = self.bodies.get_mut(&key)?;
-                let rel = e.abs - body.canvas.origin;
-                if let Some(target) = body.canvas.hit_at(rel).cloned() {
-                    self.body_pressed = Some((key, target));
-                    // Still arm the outer pan when a touch starts on a link/copy.
-                    return if e.device.is_touch() {
-                        None
-                    } else {
-                        Some(changed)
-                    };
-                }
-                // Touch drags scroll; touch selection starts with a long press.
-                if e.device.is_touch() {
+                self.pressed = None;
+                self.body_pressed = None;
+                let point = self.draw_point(cx, e.abs);
+                let Some(key) = self.body_at(point) else {
+                    self.clear_selection(cx);
                     return None;
-                }
-                cx.set_key_focus(area);
-                body.canvas.selection = body.canvas.offset_at(rel).map(|offset| {
-                    if e.tap_count >= 3 {
-                        (0, body.canvas.source_len())
-                    } else if e.tap_count == 2 {
-                        body.canvas.word_at(offset)
-                    } else {
-                        (offset, offset)
+                };
+                let body = self.bodies.get_mut(&key)?;
+                let canvas = &body.canvas;
+                let rel = point - canvas.origin;
+                let target = canvas.hit_at(rel);
+                if !e.device.is_primary_hit() {
+                    if !TextInteraction::is_mobile()
+                        && e.mouse_button().is_some_and(|b| b.is_secondary())
+                        && let Some(offset) = canvas.offset_at(rel)
+                    {
+                        let keep = canvas.selection_rects().iter().any(|r| r.contains(point));
+                        if !keep {
+                            self.clear_selection(cx);
+                            self.bodies.get_mut(&key)?.canvas.selection = Some((offset, offset));
+                            self.selection = Some(BodySelection {
+                                key: key.clone(),
+                                ..Default::default()
+                            });
+                        }
+                        cx.claim_text_selection(self.owner);
+                        cx.show_text_context_menu(
+                            self.owner,
+                            e.abs,
+                            BodySelection::capabilities(&self.bodies[&key].canvas),
+                        );
+                        self.dirty_parts.insert(format!("body:{key}"));
+                        return Some(true);
                     }
-                });
-                self.dirty_parts.insert(format!("body:{key}"));
-                self.body_selecting = Some(key);
+                    return Some(false);
+                }
+                if let Some(target) = target
+                    && let Some(drag) = BarDrag::press(target, rel, &mut body.state)
+                {
+                    self.dirty_parts.insert(format!("body:{key}"));
+                    self.body_bar_drag = Some((key, drag));
+                    self.clear_selection(cx);
+                    self.touch_scroll.reset();
+                    return Some(true);
+                }
+                let unit = TextSelectionUnit::from_taps(e.tap_count);
+                let link = target.is_some_and(HitTarget::is_link);
+                if e.device.is_touch()
+                    || target.is_some()
+                        && (!link || (!e.modifiers.shift && unit == TextSelectionUnit::Character))
+                {
+                    self.body_pressed = Some(BodyPress {
+                        key,
+                        uid: e.device.touch_uid(),
+                        target: target.cloned(),
+                        link_offset: if link && !e.device.is_touch() {
+                            canvas.offset_at(rel)
+                        } else {
+                            None
+                        },
+                    });
+                    if !e.device.is_touch() {
+                        self.clear_selection(cx);
+                    }
+                    return Some(false);
+                }
+                let offset = canvas.offset_at(rel)?;
+                self.begin_selection(
+                    cx,
+                    BodySelection {
+                        key,
+                        ..Default::default()
+                    },
+                    e.abs,
+                    offset,
+                    unit,
+                    e.modifiers.shift,
+                );
                 Some(true)
             }
             Hit::FingerLongPress(e) => {
-                let key = self.body_at(e.abs)?;
-                let body = self.bodies.get_mut(&key)?;
-                let offset = body.canvas.offset_at(e.abs - body.canvas.origin)?;
-                self.body_pressed = None;
-                body.canvas.selection = Some(body.canvas.word_at(offset));
-                self.dirty_parts.insert(format!("body:{key}"));
-                self.body_selecting = Some(key);
+                let press = self.body_pressed.as_ref()?;
+                let uid = press.uid?;
+                let point = self.draw_point(cx, e.abs);
+                if e.device.touch_uid() != Some(uid)
+                    || self.body_at(point).as_ref() != Some(&press.key)
+                    || press
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| !target.is_link())
+                {
+                    return Some(false);
+                }
+                let canvas = &self.bodies.get(&press.key)?.canvas;
+                let offset = canvas.offset_at(point - canvas.origin)?;
+                let key = self.body_pressed.take()?.key;
+                self.begin_selection(
+                    cx,
+                    BodySelection {
+                        key,
+                        uid: Some(uid),
+                        ..Default::default()
+                    },
+                    e.abs,
+                    offset,
+                    TextSelectionUnit::Word,
+                    false,
+                );
                 Some(true)
             }
             Hit::FingerMove(e) => {
-                let key = self.body_selecting.clone()?;
-                let body = self.bodies.get_mut(&key)?;
-                let mut changed = false;
-                if let (Some(offset), Some((anchor, end))) = (
-                    body.canvas.offset_at(e.abs - body.canvas.origin),
-                    body.canvas.selection,
-                ) && offset != end
-                {
-                    body.canvas.selection = Some((anchor, offset));
-                    self.dirty_parts.insert(format!("body:{key}"));
-                    changed = true;
+                if self.body_pressed.is_some() {
+                    let point = self.draw_point(cx, e.abs);
+                    let press = self.body_pressed.as_mut()?;
+                    let canvas = &self.bodies.get(&press.key)?.canvas;
+                    let inside = e.is_over
+                        && self
+                            .body_rects
+                            .iter()
+                            .any(|(key, r)| key == &press.key && r.contains(point));
+                    let distance = e.move_distance();
+                    if !press.track(inside, canvas.hit_at(point - canvas.origin), distance) {
+                        self.body_pressed = None;
+                        return Some(false);
+                    }
+                    let Some(offset) = press.link_offset.filter(|_| distance >= TAP_COUNT_DISTANCE)
+                    else {
+                        return Some(false);
+                    };
+                    let key = self.body_pressed.take()?.key;
+                    self.begin_selection(
+                        cx,
+                        BodySelection {
+                            key,
+                            ..Default::default()
+                        },
+                        e.abs_start,
+                        offset,
+                        TextSelectionUnit::Character,
+                        false,
+                    );
                 }
-                Some(changed)
+                let selection = self
+                    .selection
+                    .as_ref()
+                    .filter(|selection| selection.drag.is_active())?;
+                if let (Some(uid), Event::TouchUpdate(update)) = (selection.uid, event)
+                    && let Some(touch) = update.touches.iter().find(|touch| touch.uid == uid)
+                {
+                    touch.handled.set(self.owner);
+                }
+                Some(self.move_selection(cx, event, Some(e.abs), None))
             }
             Hit::FingerUp(e) => {
-                if let Some((key, target)) = self.body_pressed.take() {
-                    let body = self.bodies.get_mut(&key)?;
-                    if e.is_over
-                        && (!e.device.is_touch() || e.was_tap())
-                        && body.canvas.hit_at(e.abs - body.canvas.origin) == Some(&target)
-                    {
-                        self.dirty_parts.insert(format!("body:{key}"));
-                        if crate::features::timeline::mermaid::tap(&mut body.state, &target) {
-                            return Some(true);
-                        }
-                        match target {
-                            HitTarget::Link { href, .. } => launch(ui, &href),
-                            HitTarget::Toggle(key) => body.state.toggle(&key),
-                            HitTarget::Copy { key, text } => {
-                                cx.copy_to_clipboard(&text);
-                                body.state.copied.insert(key, std::time::Instant::now());
-                            }
-                            _ => {}
-                        }
-                    }
-                    return Some(true);
-                }
-                let key = self.body_selecting.take()?;
-                // Touch has no copy shortcut: a finished selection is copied.
-                if e.device.is_touch()
-                    && let Some(text) = self.bodies.get(&key).and_then(|b| b.canvas.selected_text())
+                if let Some(selection) = &mut self.selection
+                    && selection.drag.is_active()
                 {
-                    ui.push(UiEffect::CopyText {
-                        text,
-                        toast: Some(t("common.actions.copied")),
-                    });
+                    selection.release(cx, &self.bodies[&selection.key].canvas);
+                    if selection.show_actions {
+                        self.dirty_parts.insert(format!("body:{}", selection.key));
+                    }
+                    return Some(selection.show_actions);
                 }
-                Some(false)
+                let press = self.body_pressed.take()?;
+                let point = self.draw_point(cx, e.abs);
+                if !e.is_over
+                    || !e.device.is_primary_hit()
+                    || e.has_long_press_occurred
+                    || e.tap_cancelled
+                    || (e.abs - e.abs_start).length() >= TAP_COUNT_DISTANCE
+                    || (e.device.is_touch() && !e.was_tap())
+                    || self.body_at(point).as_ref() != Some(&press.key)
+                {
+                    return Some(false);
+                }
+                self.clear_selection(cx);
+                if let Some(target) = press.target
+                    && let Some(body) = self.bodies.get_mut(&press.key)
+                    && body.canvas.hit_at(point - body.canvas.origin) == Some(&target)
+                {
+                    self.dirty_parts.insert(format!("body:{}", press.key));
+                    if crate::features::timeline::mermaid::tap(&mut body.state, &target) {
+                        return Some(true);
+                    }
+                    match target {
+                        HitTarget::Link { href, .. } => launch(ui, &href),
+                        HitTarget::Toggle(key) => body.state.toggle(&key),
+                        HitTarget::Copy { key, text } => {
+                            cx.copy_to_clipboard(&text);
+                            body.state.copied.insert(key, std::time::Instant::now());
+                        }
+                        _ => {}
+                    }
+                }
+                Some(true)
             }
-            Hit::FingerScroll(e) => self.scroll_body(e.abs, e.scroll).then_some(true),
+            Hit::FingerScroll(e) => self
+                .scroll_body(self.draw_point(cx, e.abs), e.scroll)
+                .then_some(true),
             Hit::TextCopy(ce) => {
-                let text = self
-                    .bodies
-                    .values()
-                    .find_map(|b| b.canvas.selected_text())?;
+                let selection = self.selection.as_ref()?;
+                let text = self.bodies.get(&selection.key)?.canvas.selected_text()?;
                 *ce.response.borrow_mut() = Some(text);
                 Some(false)
             }
             Hit::KeyDown(ke)
-                if ke.key_code == KeyCode::KeyA && (ke.modifiers.control || ke.modifiers.logo) =>
+                if ke.key_code == KeyCode::KeyA && TextInteraction::shortcut(ke.modifiers) =>
             {
-                let (key, body) = self
-                    .bodies
-                    .iter_mut()
-                    .find(|(_, body)| body.canvas.selection.is_some())?;
-                body.canvas.selection = Some((0, body.canvas.source_len()));
-                self.dirty_parts.insert(format!("body:{key}"));
+                let selection = self.selection.as_mut()?;
+                selection.drag.finish(cx);
+                selection.uid = None;
+                selection.rehit = None;
+                let canvas = &mut self.bodies.get_mut(&selection.key)?.canvas;
+                canvas.selection = Some((0, canvas.source_len()));
+                selection.show_actions = TextInteraction::is_mobile();
+                cx.claim_text_selection(self.owner);
+                self.dirty_parts.insert(format!("body:{}", selection.key));
                 Some(true)
-            }
-            Hit::KeyFocusLost(_) => {
-                let mut changed = false;
-                for (key, body) in &mut self.bodies {
-                    if body.canvas.selection.take().is_some() {
-                        self.dirty_parts.insert(format!("body:{key}"));
-                        changed = true;
-                    }
-                }
-                Some(changed)
             }
             _ => None,
         }
@@ -763,38 +1132,64 @@ impl PrView {
         ui: &mut UiContext,
         store: &mut GitStore,
     ) -> bool {
-        if !area.is_valid(cx) {
-            self.touch_scroll.reset();
-            self.body_bar_drag = None;
-        }
-        if matches!(
-            event,
-            Event::Pause | Event::AppLostFocus | Event::TextHandle(_)
-        ) || matches!(event, Event::TouchUpdate(update) if update.cancelled)
+        if !area.is_valid(cx)
+            || area != self.owner
+            || matches!(hit, Hit::KeyFocusLost(_))
+            || matches!(
+                event,
+                Event::Pause | Event::AppLostFocus | Event::Background | Event::Shutdown
+            )
+            || matches!(event, Event::TouchUpdate(update) if update.cancelled)
         {
-            self.touch_scroll.reset();
-            self.body_bar_drag = None;
-            for (key, body) in &mut self.bodies {
-                if body.state.dragging_bar.take().is_some() {
-                    self.dirty_parts.insert(format!("body:{key}"));
-                }
-            }
+            self.cancel_gesture(cx);
+            return !self.dirty_parts.is_empty();
         }
-        if let Hit::FingerDown(e) = &hit
-            && let Some(key) = self.body_at(e.abs)
-            && let Some(body) = self.bodies.get_mut(&key)
+        if let Some(action) = self
+            .handles
+            .as_mut()
+            .and_then(|handles| handles.handle_event(cx, event, area))
         {
-            let relative = e.abs - body.canvas.origin;
-            if let Some(target) = body.canvas.hit_at(relative)
-                && let Some(drag) = BarDrag::press(target, relative, &mut body.state)
+            self.handle_selection(cx, event, action);
+            return true;
+        }
+        if matches!(event, Event::MouseLeave(_))
+            && let Some(press) = &mut self.body_pressed
+            && press.uid.is_none()
+            && !press.track(false, None, 0.0)
+        {
+            self.body_pressed = None;
+        }
+        let drag = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.drag.is_active());
+        let uid = drag
+            .and_then(|selection| selection.uid)
+            .or_else(|| self.body_pressed.as_ref()?.uid);
+        match &hit {
+            Hit::FingerDown(_)
+                if drag.is_some()
+                    || self.body_pressed.is_some()
+                    || self.body_bar_drag.is_some() =>
             {
-                self.dirty_parts.insert(format!("body:{key}"));
-                self.body_bar_drag = Some((key, drag));
-                self.body_pressed = None;
-                self.body_selecting = None;
-                self.touch_scroll.reset();
-                return true;
+                return false;
             }
+            Hit::FingerMove(e)
+                if (drag.is_some() || self.body_pressed.is_some())
+                    && e.device.touch_uid() != uid =>
+            {
+                return false;
+            }
+            Hit::FingerUp(e)
+                if (drag.is_some() || self.body_pressed.is_some())
+                    && e.device.touch_uid() != uid =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        if drag.is_some() && matches!(event, Event::NextFrame(_)) {
+            return self.move_selection(cx, event, None, None);
         }
         if let Some((key, drag)) = self.body_bar_drag.clone() {
             match &hit {
@@ -805,8 +1200,9 @@ impl PrView {
                     {
                         touch.handled.set(area);
                     }
+                    let point = self.draw_point(cx, e.abs);
                     if let Some(body) = self.bodies.get_mut(&key) {
-                        drag.drag_to(e.abs - body.canvas.origin, &mut body.state);
+                        drag.drag_to(point - body.canvas.origin, &mut body.state);
                     }
                     self.dirty(&format!("body:{key}"));
                     return true;
@@ -826,10 +1222,10 @@ impl PrView {
         if let Some(dy) = pan {
             self.pressed = None;
             self.body_pressed = None;
-            let origin = self.touch_scroll.origin();
+            let origin = self.draw_point(cx, self.touch_scroll.origin());
             return self.scroll_body(origin, dvec2(0.0, dy)) || self.scroll_at(origin, dy, false);
         }
-        if let Some(redraw) = self.body_event(cx, &hit, area, ui) {
+        if let Some(redraw) = self.body_event(cx, event, &hit, ui) {
             return redraw;
         }
         match hit {
@@ -878,7 +1274,7 @@ impl PrView {
                 return self.hovered_region.take().is_some() || hovered;
             }
             Hit::FingerScroll(e) => return self.scroll_at(e.abs, e.scroll.y, true),
-            Hit::FingerDown(e) => {
+            Hit::FingerDown(e) if e.device.is_primary_hit() => {
                 tooltip_at(ui, None, Rect::default(), 0.3);
                 self.pressed = self.hits.find(e.abs).map(|(_, hit)| hit);
             }
@@ -1023,8 +1419,14 @@ impl PrView {
         paint: &mut GitPaint,
         area: Rect,
         kit: &mut ChatKit,
+        owner: Area,
     ) {
         let colors = palette();
+        self.owner = owner;
+        if self.selection.is_some() && !cx.has_key_focus(owner) {
+            self.cancel_gesture(cx);
+            self.invalidate(cx);
+        }
         self.hits.clear();
         self.visible_parts.clear();
         self.regions.clear();
@@ -1186,6 +1588,63 @@ impl PrView {
             });
         }
         self.parts.retain(|key, _| self.visible_parts.contains(key));
+        let missing = |key: &str| !self.visible_parts.contains(&format!("body:{key}"));
+        if self.selection.as_ref().is_some_and(|s| missing(&s.key))
+            || self
+                .body_pressed
+                .as_ref()
+                .is_some_and(|press| missing(&press.key))
+            || self
+                .body_bar_drag
+                .as_ref()
+                .is_some_and(|(key, _)| missing(key))
+        {
+            self.cancel_gesture(cx);
+        }
+        self.draw_selection(cx);
+    }
+
+    fn draw_selection(&mut self, cx: &mut Cx2d) {
+        if !TextInteraction::is_mobile() {
+            return;
+        }
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let canvas = &self.bodies[&selection.key].canvas;
+        let Some((anchor, cursor)) = canvas.selection else {
+            return;
+        };
+        let visible = self.body_rects.iter().any(|(key, _)| key == &selection.key);
+        let handles = self
+            .handles
+            .get_or_insert_with(|| TextSelectionHandles::new(cx));
+        if visible {
+            let a = canvas
+                .caret_rect(anchor, anchor <= cursor)
+                .unwrap_or_default();
+            let b = canvas
+                .caret_rect(cursor, cursor < anchor)
+                .unwrap_or_default();
+            let viewport = canvas.selection_viewport(self.viewport, selection.handle);
+            handles.draw(cx, self.owner, viewport, a, b, anchor == cursor, false);
+        } else {
+            handles.cancel(cx);
+        }
+        if !handles.is_dragging() && (selection.show_actions || cx.text_actions_active(self.owner))
+        {
+            selection.show_actions = false;
+            let highlight = if visible {
+                selection.highlight
+            } else {
+                Area::Empty
+            };
+            cx.show_text_actions_for_area(
+                self.owner,
+                highlight,
+                BodySelection::capabilities(canvas),
+            );
+        }
     }
 
     /// Original `_PaneSkeleton`.
@@ -2501,7 +2960,7 @@ impl PrView {
         let part = format!("body:{key}");
         let height = self.heights.get(key).copied().unwrap_or(40.0);
         let inputs = crate::common::layer::inputs((
-            self.activity_revision,
+            self.timeline_entries_key,
             self.look.map(|look| look.syntax.as_str()),
         ));
         self.retain(
@@ -2525,6 +2984,24 @@ impl PrView {
         width: f64,
         clip: Rect,
     ) -> f64 {
+        let replaced = self
+            .bodies
+            .entry(key.to_owned())
+            .or_default()
+            .replace_source(self.timeline_entries_key, body);
+        if replaced
+            && (self.selection.as_ref().is_some_and(|s| s.key == key)
+                || self
+                    .body_pressed
+                    .as_ref()
+                    .is_some_and(|press| press.key == key)
+                || self
+                    .body_bar_drag
+                    .as_ref()
+                    .is_some_and(|(name, _)| name == key))
+        {
+            self.cancel_gesture(cx);
+        }
         let cached = self.heights.get(key).copied();
         let estimate = cached.unwrap_or(40.0);
         let visible = pos.y + estimate >= clip.pos.y && pos.y <= clip.pos.y + clip.size.y;
@@ -2535,8 +3012,9 @@ impl PrView {
             return estimate;
         };
         let width = width.max(1.0);
-        let entry = self.bodies.entry(key.to_owned()).or_default();
+        let entry = self.bodies.get_mut(key).unwrap();
         entry.canvas.begin(pos);
+        entry.canvas.viewport = Some(clip);
         kit.begin_layer(cx);
         let mut opts = MdOpts {
             font_size: look.ui(14.0),
@@ -2564,10 +3042,24 @@ impl PrView {
         let height = md::draw(
             cx, &mut d, &mut opts, body, pos.x, pos.y, width, false, false,
         );
-        // Material's default selection colour: colorScheme.primary at 40%.
-        let selection = with_alpha(look.palette.primary, 0.4);
-        for r in entry.canvas.selection_rects() {
-            kit.rect(cx, r, selection, 0.0);
+        if let Some(selection) = self.selection.as_mut().filter(|s| s.key == key) {
+            if let Some((point, endpoint)) = selection.rehit.take() {
+                selection.extend(&mut entry.canvas, point, endpoint);
+            }
+            // Keep the painted area, not a provisional rectangle: the panel
+            // and its retained body can be aligned or clipped independently.
+            let rects = entry.canvas.selection_rects();
+            selection.highlight = if rects.is_empty() {
+                Area::Empty
+            } else {
+                let color = with_alpha(look.palette.primary, 0.4);
+                kit.rect.begin_many_instances(cx);
+                for r in rects {
+                    kit.rect(cx, r, color, 0.0);
+                }
+                kit.rect.end_many_instances(cx);
+                kit.rect.area()
+            };
         }
         self.body_rects
             .push((key.to_owned(), rect(pos.x, pos.y, width, height)));
@@ -3007,5 +3499,144 @@ impl PrView {
         y += 8.0;
         self.heights.insert(format!("{id}:comment"), y - top);
         y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
+    use std::rc::Rc;
+
+    fn comment() -> Canvas {
+        let mut canvas = Canvas::default();
+        for paragraph in ["first line", "한글 middle", "last line"] {
+            let layout = LaidoutText::from_rows(paragraph.into(), Vec::new());
+            canvas.add_run(Rc::new(layout), DVec2::default(), Some('\n'));
+        }
+        canvas
+    }
+
+    #[test]
+    fn triple_click_drag_reverses_by_comment_paragraph_not_whole_body() {
+        let mut canvas = comment();
+        let mut selection = BodySelection::default();
+        selection.begin(
+            &mut canvas,
+            DVec2::default(),
+            "first line\n한".len(),
+            TextSelectionUnit::from_taps(3),
+            false,
+        );
+        assert_eq!(canvas.selected_text().as_deref(), Some("한글 middle\n"));
+        selection.extend_to(&mut canvas, 2, None);
+        assert_eq!(
+            canvas.selected_text().as_deref(),
+            Some("first line\n한글 middle\n")
+        );
+        let last = canvas.source_len() - 1;
+        selection.extend_to(&mut canvas, last, None);
+        assert_eq!(
+            canvas.selected_text().as_deref(),
+            Some("한글 middle\nlast line")
+        );
+    }
+
+    #[test]
+    fn shift_after_reversed_word_drag_keeps_the_original_far_anchor() {
+        let mut canvas = comment();
+        let mut selection = BodySelection::default();
+        selection.begin(
+            &mut canvas,
+            DVec2::default(),
+            "first line\n한".len(),
+            TextSelectionUnit::Word,
+            false,
+        );
+        selection.extend_to(&mut canvas, 8, None);
+        assert_eq!(canvas.selected_text().as_deref(), Some("line\n한글"));
+        selection.begin(
+            &mut canvas,
+            DVec2::default(),
+            0,
+            TextSelectionUnit::Character,
+            true,
+        );
+        assert_eq!(canvas.selected_text().as_deref(), Some("first line\n한글"));
+        let last = canvas.source_len();
+        selection.extend_to(&mut canvas, last, None);
+        assert_eq!(
+            canvas.selected_text().as_deref(),
+            Some(" middle\nlast line")
+        );
+    }
+
+    #[test]
+    fn release_leaves_the_held_word_available_for_copy_and_handle_adjustment() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut canvas = comment();
+        let mut selection = BodySelection {
+            uid: Some(12),
+            ..Default::default()
+        };
+        selection.begin(
+            &mut canvas,
+            DVec2::default(),
+            "first line\n".len(),
+            TextSelectionUnit::Word,
+            false,
+        );
+        selection.release(&mut cx, &canvas);
+        assert!(selection.show_actions);
+        assert_eq!(canvas.selected_text().as_deref(), Some("한글"));
+        selection.extend_to(&mut canvas, 6, Some(TextHandleEndpoint::Anchor));
+        assert_eq!(canvas.selected_text().as_deref(), Some("line\n한글"));
+        let actions = BodySelection::capabilities(&canvas);
+        assert!(actions.copy && actions.select_all && !actions.cut && !actions.paste);
+    }
+
+    #[test]
+    fn leaving_a_link_cancels_activation_even_after_return_but_preserves_drag_start() {
+        let link = HitTarget::OpenFile("src/main.rs".into());
+        let mut press = BodyPress {
+            key: "review:body".into(),
+            uid: None,
+            target: Some(link.clone()),
+            link_offset: Some(7),
+        };
+        assert!(press.track(true, Some(&link), 1.0));
+        assert_eq!(press.target.as_ref(), Some(&link));
+        assert!(press.track(true, None, 1.0));
+        assert!(press.track(true, Some(&link), 0.0));
+        assert!(press.target.is_none());
+        assert_eq!(press.link_offset, Some(7));
+        press.target = Some(link.clone());
+        assert!(press.track(true, Some(&link), TAP_COUNT_DISTANCE));
+        assert!(press.target.is_none());
+    }
+
+    #[test]
+    fn comment_refresh_distinguishes_edits_and_pr_changes_from_repeated_fetches() {
+        let mut body = MdBody::default();
+        body.replace_source(Some((12, 1)), "keep");
+        assert!(!body.replace_source(Some((12, 2)), "keep"));
+        assert!(body.replace_source(Some((12, 3)), "keep edited"));
+        assert!(body.replace_source(Some((13, 4)), "keep edited"));
+    }
+
+    #[test]
+    fn code_selection_scroll_stops_at_the_inner_bound_and_can_reverse() {
+        let mut body = MdBody::default();
+        body.canvas.add_hit(
+            rect(0.0, 0.0, 80.0, 30.0),
+            HitTarget::ScrollX("code".into()),
+        );
+        body.state.extent_x.insert("code".into(), 10.0);
+        let point = dvec2(79.0, 12.0);
+        assert!(body.scroll(point, dvec2(15.0, 0.0)));
+        assert_eq!(body.state.scroll_x["code"], 10.0);
+        assert!(!body.scroll(point, dvec2(4.0, 0.0)));
+        assert!(body.scroll(point, dvec2(-5.0, 0.0)));
+        assert_eq!(body.state.scroll_x["code"], 5.0);
     }
 }

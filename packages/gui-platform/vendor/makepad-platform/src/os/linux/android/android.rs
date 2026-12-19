@@ -1288,22 +1288,7 @@ impl Cx {
         }
         let dpi = self.windows[CxWindowPool::id_zero()].dpi_override.unwrap_or(self.os.dpi_factor);
         let request = self.keyboard.text_actions.and_then(|request| {
-            let clip = request.area.clipped_rect(self);
-            let rect = match request.anchor {
-                crate::event::TextActionsAnchor::Rect(relative) => {
-                    let mut origin = request.area.rect(self).pos;
-                    if let Some(id) = request.area.draw_list_id() {
-                        let list = &self.draw_lists[id];
-                        if list.draw_list_has_clip {
-                            origin += dvec2(list.draw_list_uniforms.view_shift.x as f64, list.draw_list_uniforms.view_shift.y as f64);
-                        }
-                    }
-                    Some(relative.translate(origin))
-                }
-                crate::event::TextActionsAnchor::Area(area) => self.android_visible_text_action_rect(area),
-            }?.clip((clip.pos, clip.pos + clip.size));
-            (rect.size.x > 0.0 && rect.size.y > 0.0)
-                .then_some((request.token, rect, request.capabilities, dpi))
+            self.text_action_rect(request).map(|rect| (request.token, rect, request.capabilities, dpi))
         });
         if request.is_none() {
             if let Some(stale) = self.keyboard.text_actions {
@@ -1318,28 +1303,6 @@ impl Cx {
             unsafe { android_jni::to_java_text_actions(token, flags, rect, dpi); }
         } else {
             unsafe { android_jni::to_java_hide_text_actions(); }
-        }
-    }
-
-    fn android_visible_text_action_rect(&self, area: crate::area::Area) -> Option<crate::makepad_math::Rect> {
-        if !area.is_valid(self) { return None; }
-        if let crate::area::Area::Instance(instance) = area {
-            let item = &self.draw_lists[instance.draw_list_id].draw_items[instance.draw_item_id];
-            let shader = item.draw_call()?.draw_shader;
-            let stride = self.draw_shaders[shader.draw_shader_id].mapping.instances.total_slots;
-            for index in 0..instance.instance_count {
-                let part = crate::area::Area::Instance(crate::area::InstanceArea {
-                    instance_offset: instance.instance_offset + index * stride,
-                    instance_count: 1,
-                    ..instance
-                });
-                let rect = part.clipped_rect(self);
-                if rect.size.x > 0.0 && rect.size.y > 0.0 { return Some(rect); }
-            }
-            None
-        } else {
-            let rect = area.clipped_rect(self);
-            (rect.size.x > 0.0 && rect.size.y > 0.0).then_some(rect)
         }
     }
 

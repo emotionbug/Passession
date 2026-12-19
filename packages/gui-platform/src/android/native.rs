@@ -297,38 +297,37 @@ pub(crate) fn copy_text(shared: &Arc<Shared>, text: String, done: Completion) {
     });
 }
 
-pub(crate) fn read_clipboard(shared: &Arc<Shared>, images_only: bool, done: Completion) {
-    shared.complete_blocking(done, move || {
+pub(crate) fn read_clipboard_text(shared: &Arc<Shared>, done: Completion) {
+    shared.complete_blocking(done, || {
+        let text = match call("readClipboardText", json!({}))? {
+            Value::String(text) => Some(text),
+            Value::Null => None,
+            _ => return Err(PlatformError::invalid("Expected clipboard text.")),
+        };
+        Ok(PlatformValue::Text(text))
+    });
+}
+
+pub(crate) fn read_clipboard_images(shared: &Arc<Shared>, done: Completion) {
+    shared.complete_blocking(done, || {
         let directory = crate::paths::transfer_staging_file("clipboard")?;
-        let reply = object(call(
-            "readClipboard",
-            json!({"imagesOnly": images_only, "target": directory}),
-        )?);
+        let reply = object(call("readClipboardImage", json!({"target": directory}))?);
         if let Some(path) = reply.get("imagePath").and_then(Value::as_str) {
             let bytes = std::fs::read(path)?;
             let _ = crate::paths::remove_transfer_staging(std::path::Path::new(path));
             let hint = reply.get("mimeType").and_then(Value::as_str);
             let mime = crate::image::sniff_image_mime_with_hint(&bytes, hint)
                 .ok_or_else(|| PlatformError::invalid("Unsupported or invalid clipboard image."))?;
-            return Ok(PlatformValue::Clipboard(ClipboardContent {
-                images: vec![ClipboardImage {
-                    bytes: Arc::new(bytes),
-                    mime_type: mime.to_owned(),
-                }],
-                text: None,
-            }));
+            return Ok(PlatformValue::ClipboardImages(vec![ClipboardImage {
+                bytes: Arc::new(bytes),
+                mime_type: mime.to_owned(),
+            }]));
         }
         let _ = crate::paths::remove_transfer_staging(&directory);
-        if images_only {
-            return Err(PlatformError::new(
-                "no_image",
-                "No image in the current clipboard.",
-            ));
-        }
-        Ok(PlatformValue::Clipboard(ClipboardContent {
-            images: Vec::new(),
-            text: reply.get("text").and_then(Value::as_str).map(str::to_owned),
-        }))
+        Err(PlatformError::new(
+            "no_image",
+            "No image in the current clipboard.",
+        ))
     });
 }
 

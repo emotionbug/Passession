@@ -1215,10 +1215,52 @@ pub fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, window: Re
     new_layer(shell, cx);
     draw_toast(shell, cx, window);
     draw_tooltip(shell, cx, window);
+    draw_text_menu(shell, cx, window, insets.top, insets.bottom);
     cx.end_turtle();
     shell.overlay_list.end(cx);
     shell.data.overlays.locked = shell.data.overlays.is_modal()
         || (shell.data.compact && shell.data.chrome.explorer_visible());
+}
+
+fn draw_text_menu(shell: &mut PsessShell, cx: &mut Cx2d, window: Rect, top: f64, bottom: f64) {
+    let Some(id) = shell.data.os_window else {
+        return;
+    };
+    let viewport = rect(
+        window.pos.x + 4.0,
+        window.pos.y + top + 4.0,
+        window.size.x - 8.0,
+        window.size.y - top - bottom - 8.0,
+    );
+    let Some(menu) = cx.text_menu_for_window(id, viewport) else {
+        return;
+    };
+    let mut ui = overlay_ui(shell);
+    let p = ui.p;
+    ui.painter
+        .outline(cx, menu.bounds, p.surface0, p.border, 1.0, 8.0);
+    let spec = ui.spec(Font::Medium, 13.0, p.foreground);
+    let hint = ui.spec(Font::Regular, 12.0, p.muted);
+    for (command, row) in menu.items() {
+        let (key, shortcut) = match command {
+            TextMenuCommand::Cut => ("common.actions.cut", "Ctrl+X"),
+            TextMenuCommand::Copy => ("common.actions.copy", "Ctrl+C"),
+            TextMenuCommand::Paste => ("common.actions.paste", "Ctrl+V"),
+            TextMenuCommand::SelectAll => ("common.actions.selectAll", "Ctrl+A"),
+        };
+        if menu.active == Some(command) {
+            ui.painter
+                .draw_box
+                .paint(cx, inset(row, 3.0, 2.0), with_alpha(p.accent, 0.16), 5.0);
+        }
+        if TextInteraction::is_mobile() {
+            ui.text_centered(cx, row, spec, &tr(key));
+        } else {
+            let inner = inset(row, 12.0, 0.0);
+            ui.text(cx, inner, spec, &tr(key));
+            ui.text_right(cx, inner, hint, shortcut);
+        }
+    }
 }
 
 fn argb_scrim(compact: bool) -> Vec4 {

@@ -337,7 +337,7 @@ impl Drop for ComposerPanel {
 }
 
 fn ctrl_key(ke: &KeyEvent) -> bool {
-    ke.modifiers.is_primary() || ke.modifiers.control || ke.modifiers.logo
+    TextInteraction::shortcut(ke.modifiers)
 }
 
 impl Widget for ComposerPanel {
@@ -532,8 +532,22 @@ impl Widget for ComposerPanel {
                 swallow = self.key_down(cx, ke, ui, &path, uid);
             }
             if !swallow && input_allowed {
-                let actions = cx
-                    .capture_actions(|cx| self.input.handle_event(cx, event, &mut Scope::empty()));
+                let actions = cx.capture_actions(|cx| {
+                    self.input.handle_event_with_scroll_parent(
+                        cx,
+                        event,
+                        &mut Scope::empty(),
+                        &mut |delta| {
+                            let max = (self.st.input_natural - self.st.input_clip.size.y).max(0.0);
+                            let before = self.st.input_scroll;
+                            self.st.input_scroll = (before + delta).clamp(0.0, max);
+                            if self.st.input_scroll != before {
+                                self.st.input_manual_scroll = true;
+                            }
+                            self.st.input_scroll - before
+                        },
+                    );
+                });
                 self.input_actions(cx, ui, &path, uid, &actions);
                 cx.extend_actions(actions);
             }
@@ -883,7 +897,9 @@ impl ComposerPanel {
             let out = self.ctl().editor_changed(&text, cursor);
             self.apply(cx, ui, path, uid, out);
         } else if cursor != self.st.last_cursor {
-            self.st.input_manual_scroll = false;
+            if !self.input.is_dragging_selection() {
+                self.st.input_manual_scroll = false;
+            }
             self.st.last_cursor = cursor;
             let out = self.ctl().cursor_moved(cursor);
             self.apply(cx, ui, path, uid, out);
@@ -1002,15 +1018,13 @@ impl ComposerPanel {
         }
         if ke.key_code == KeyCode::KeyV && ctrl_key(ke) && !ke.modifiers.shift {
             // Clipboard images become image pills; the platform pastes text natively.
-            self.ctl().paste(false, true);
+            self.ctl().paste_image(true);
             return false;
         }
         if !matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::NumpadEnter) || ke.modifiers.shift {
             return false;
         }
-        let look_native = matches!(cx.os_type(), OsType::Ios | OsType::Android(_));
-        let submit_on_enter = !look_native && !ui.compact;
-        if !submit_on_enter {
+        if TextInteraction::is_mobile() {
             return false;
         }
         if ke.is_repeat
@@ -1230,7 +1244,7 @@ impl ComposerPanel {
             Menu::Attach => {
                 match value.as_str() {
                     "image" => self.ctl().pick_files(true),
-                    "paste" => self.ctl().paste(true, false),
+                    "paste" => self.ctl().paste_image(false),
                     "forge" => self.open_forge(cx, ui),
                     "file" => self.ctl().pick_files(false),
                     _ => {}

@@ -18,6 +18,8 @@ pub mod popup_menu;
 pub mod check_box;
 pub mod radio_button;
 pub mod text_input;
+pub mod text_selection;
+pub use text_selection::{TextDrop, TextSelectionController, TextSelectionUnit};
 pub mod text_selection_handles;
 pub use text_selection_handles::TextSelectionHandles;
 pub mod motion;

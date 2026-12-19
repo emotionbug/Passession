@@ -108,9 +108,6 @@ enum PlatformPending {
     /// Native save reads the staging copy until its completion, including cancellation.
     #[cfg(not(target_arch = "wasm32"))]
     SaveCopy(PathBuf),
-    Clipboard {
-        owner: String,
-    },
     DaemonStatus {
         owner: String,
         cwd: String,
@@ -131,8 +128,6 @@ enum PlatformPending {
 /// What an owner hears back from asynchronous work (consumed by its widget).
 #[derive(Clone, Debug)]
 pub enum OwnerEvent {
-    /// Clipboard text for an editor paste.
-    Clipboard(String),
     /// `Open with` targets for the local editor menu.
     EditorTargets {
         targets: Vec<(String, String)>,
@@ -1007,19 +1002,6 @@ impl Store {
     // -----------------------------------------------------------------------------------------
     // Platform requests
 
-    /// Pastes the clipboard text into the owner's editor (answer via [`take_owner_events`]).
-    pub fn read_clipboard(&mut self, owner: &str) {
-        if let Some(platform) = host::platform() {
-            let request = platform.read_clipboard(false);
-            self.platform_pending.insert(
-                request,
-                PlatformPending::Clipboard {
-                    owner: owner.to_owned(),
-                },
-            );
-        }
-    }
-
     /// Flutter `_openLocalEditor`: checks the file's host is the desktop's own daemon, then
     /// lists editor targets for the owner's `Open with` menu.
     pub fn open_local_editor(
@@ -1127,24 +1109,6 @@ impl Store {
                     _ => {}
                 }
             }
-            PlatformPending::Clipboard { owner } => match result {
-                Ok(PlatformValue::Clipboard(content)) => {
-                    if let Some(text) = content.text {
-                        self.owner_events
-                            .entry(owner)
-                            .or_default()
-                            .push(OwnerEvent::Clipboard(text));
-                    }
-                }
-                Ok(PlatformValue::Text(Some(text))) => {
-                    self.owner_events
-                        .entry(owner)
-                        .or_default()
-                        .push(OwnerEvent::Clipboard(text));
-                }
-                Ok(_) => {}
-                Err(error) => host::toast(ui, error.message, true),
-            },
             PlatformPending::DaemonStatus {
                 owner,
                 cwd,

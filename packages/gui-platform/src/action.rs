@@ -99,7 +99,7 @@ pub enum PlatformValue {
     Directory(Option<PathBuf>),
     SaveLocation(Option<PathBuf>),
     PhotoLibrarySaved,
-    Clipboard(ClipboardContent),
+    ClipboardImages(Vec<ClipboardImage>),
     EditorTargets(Vec<EditorTarget>),
     Permission(PermissionState),
     IdleMilliseconds(u64),
@@ -193,12 +193,6 @@ pub enum ImageShareError {
     Limits,
     Unreadable,
     Busy,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ClipboardContent {
-    pub images: Vec<ClipboardImage>,
-    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone)]

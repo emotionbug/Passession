@@ -295,6 +295,8 @@
       "close": "Close",
       "copy": "Copy",
       "copyLine": "Copy line",
+      "cut": "Cut",
+      "paste": "Paste",
       "dismiss": "Dismiss",
       "reload": "Reload",
       "retry": "Retry",

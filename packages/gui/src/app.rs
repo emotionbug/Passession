@@ -131,6 +131,8 @@ pub struct App {
     #[rust]
     runtime: Option<Runtime>,
     #[rust]
+    text_menu_paste: Option<(psess_gui_platform::PlatformRequestId, u64)>,
+    #[rust]
     startup_error: Option<String>,
     #[rust]
     layout_retirement_timer: Timer,
@@ -542,6 +544,9 @@ impl AppMain for App {
                 }
             } else {
                 self.dispatch_event(cx, event);
+                if let Event::Actions(actions) = event {
+                    self.handle_text_menu_paste(cx, actions);
+                }
             }
         });
         // Commands this event sent reach the core now, not at the next tick.
@@ -565,6 +570,32 @@ impl App {
 }
 
 impl App {
+    fn handle_text_menu_paste(&mut self, cx: &mut Cx, actions: &Actions) {
+        use psess_gui_platform::{PlatformAction, PlatformValue};
+        for action in actions {
+            if let Some(&TextMenuPaste(token)) = action.downcast_ref::<TextMenuPaste>() {
+                if let Some(platform) = psess_gui_platform::platform() {
+                    self.text_menu_paste = Some((platform.read_clipboard_text(), token));
+                } else {
+                    cx.complete_text_menu_paste(token, None);
+                }
+            } else if let Some((id, token)) = self.text_menu_paste
+                && let Some(PlatformAction::Completed { request, result }) =
+                    action.downcast_ref::<PlatformAction>()
+                && id == *request
+            {
+                self.text_menu_paste = None;
+                let text = match result {
+                    Ok(PlatformValue::Text(text)) => text.as_deref(),
+                    _ => None,
+                };
+                if let Some(paste) = cx.complete_text_menu_paste(token, text) {
+                    self.dispatch_event(cx, &paste);
+                }
+            }
+        }
+    }
+
     fn dispatch_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         let timer = match event {
             Event::Timer(e) => cx.take_timer_owner(e.timer_id),

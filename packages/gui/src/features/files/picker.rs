@@ -1151,9 +1151,11 @@ impl PickerView {
         if !self.field.handle_selection_handles(cx, kit, event) {
             return false;
         }
-        self.touch_scroll.reset();
-        self.thumb_drag = None;
-        self.pressed = None;
+        if !matches!(event, Event::NextFrame(_)) {
+            self.touch_scroll.reset();
+            self.thumb_drag = None;
+            self.pressed = None;
+        }
         true
     }
 
@@ -1386,12 +1388,13 @@ impl PickerView {
 
     fn handle_key(&mut self, cx: &mut Cx, ke: &KeyEvent, state: &mut ExplorerState) -> PickerEvent {
         let m = ke.modifiers;
+        let shortcut = TextInteraction::shortcut(m) && !m.alt && !m.shift && m.control != m.logo;
         let count = state.rows().len();
         match ke.key_code {
             KeyCode::Escape if self.more_open => self.more_open = false,
             KeyCode::Escape if self.editing => self.end_edit(cx),
             KeyCode::Escape => return PickerEvent::Cancelled,
-            KeyCode::KeyL if m.control || m.logo => self.begin_edit(state),
+            KeyCode::KeyL if shortcut => self.begin_edit(state),
             KeyCode::ArrowUp if m.alt => state.parent(),
             KeyCode::ArrowLeft if m.alt => state.back(),
             KeyCode::ArrowRight if m.alt => state.forward(),
@@ -1408,7 +1411,7 @@ impl PickerView {
                 self.highlight = Some(next);
                 self.scroll_to(next);
             }
-            KeyCode::ReturnKey | KeyCode::NumpadEnter if m.control || m.logo => {
+            KeyCode::ReturnKey | KeyCode::NumpadEnter if shortcut => {
                 return PickerEvent::Selected(state.current_directory());
             }
             KeyCode::ReturnKey | KeyCode::NumpadEnter => {
@@ -1594,6 +1597,7 @@ impl Widget for RemoteFolderPicker {
                 }
                 if std::mem::take(&mut self.view.focus_requested) {
                     cx.set_key_focus(self.area);
+                    cx.claim_text_selection(self.area);
                 }
             }
             store::with(|s| s.pump(cx, ui));

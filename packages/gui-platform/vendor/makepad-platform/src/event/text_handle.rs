@@ -1,5 +1,21 @@
 use crate::{area::Area, cx::Cx, event::{Event, NextFrame, TouchState}, makepad_math::{dvec2, DVec2, Rect}};
 
+/// Editing behavior is a platform decision, never a window-width breakpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInteraction { Desktop, Mobile }
+
+impl TextInteraction {
+    pub const fn current() -> Self {
+        if cfg!(any(target_os = "android", target_os = "ios")) { Self::Mobile } else { Self::Desktop }
+    }
+
+    pub const fn is_mobile() -> bool { matches!(Self::current(), Self::Mobile) }
+
+    pub fn shortcut(modifiers: super::KeyModifiers) -> bool {
+        modifiers.control || (cfg!(target_vendor = "apple") && modifiers.logo)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextHandleEndpoint { Caret, Anchor, Cursor }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,21 +54,15 @@ pub(crate) struct TextHandleDrag {
     pub owner: Area,
     pub uid: u64,
     pub endpoint: TextHandleEndpoint,
-    pub abs: DVec2,
     pub offset: DVec2,
-    pub start: DVec2,
-    pub moved: bool,
-    pub last_time: Option<f64>,
-    pub frame: NextFrame,
+    pub motion: TextDragMotion,
 }
 
 impl TextHandleDrag {
     fn touch(&mut self, update: &super::TouchUpdateEvent) -> Option<TextHandlePhase> {
         if update.cancelled { return Some(TextHandlePhase::Cancel); }
         let touch = update.touches.iter().find(|touch| touch.uid == self.uid)?;
-        let delta = touch.abs - self.start;
-        self.moved |= delta.x * delta.x + delta.y * delta.y >= 9.0;
-        if self.moved { self.abs = touch.abs + self.offset; }
+        self.motion.update(touch.abs + self.offset);
         touch.handled.set(self.owner);
         touch.sweep_lock.set(self.owner);
         Some(if matches!(touch.state, TouchState::Stop) { TextHandlePhase::End } else { TextHandlePhase::Move })
@@ -69,6 +79,74 @@ fn edge_speed(point: f64, start: f64, size: f64) -> f64 {
 fn frame_scroll(point: DVec2, viewport: Rect, elapsed: f64) -> DVec2 {
     let dt = if elapsed.is_finite() { elapsed.clamp(0.0, 0.05) } else { 0.0 };
     dvec2(edge_speed(point.x, viewport.pos.x, viewport.size.x), edge_speed(point.y, viewport.pos.y, viewport.size.y)) * dt
+}
+
+/// Logical pixels in the owner's hit-test space. A drag can start on a
+/// painted knob or in the text itself; only the knob adds a grab offset.
+#[derive(Clone, Copy, Debug)]
+pub struct TextDragMotion {
+    point: DVec2,
+    touch: bool,
+    moved: bool,
+    frame: Option<NextFrame>,
+    last_time: Option<f64>,
+}
+
+impl TextDragMotion {
+    pub fn new(point: DVec2, touch: bool) -> Self {
+        Self { point, touch, moved: false, frame: None, last_time: None }
+    }
+
+    pub fn is_touch(&self) -> bool { self.touch }
+    pub fn moved(&self) -> bool { self.moved }
+
+    pub fn within_drag_threshold(&self, point: DVec2) -> bool {
+        !self.moved && (point - self.point).length() < super::TAP_COUNT_DISTANCE
+    }
+
+    pub fn update(&mut self, mut point: DVec2) -> bool {
+        if self.touch {
+            let delta = point - self.point;
+            if !self.moved && delta.x * delta.x + delta.y * delta.y < 9.0 { return false; }
+            // A small vertical dead band prevents toggling adjacent rows
+            // on horizontal strokes. Never quantize the mouse or the x axis.
+            point.y = self.point.y.clamp(point.y - 3.0, point.y + 3.0);
+        }
+        if point == self.point { return false; }
+        self.point = point;
+        self.moved = true;
+        true
+    }
+
+    pub fn clipped_point(&self, viewport: Rect) -> DVec2 {
+        let end = viewport.pos + viewport.size;
+        dvec2(self.point.x.max(viewport.pos.x).min(end.x), self.point.y.max(viewport.pos.y).min(end.y))
+    }
+
+    pub fn stop_scroll(&mut self) {
+        self.frame = None;
+        self.last_time = None;
+    }
+
+    pub fn schedule(&mut self, cx: &mut Cx, viewport: Rect) {
+        if !self.moved || frame_scroll(self.point, viewport, 0.05) == DVec2::default() {
+            self.stop_scroll();
+        } else if self.frame.is_none() {
+            self.frame = Some(cx.new_next_frame());
+        }
+    }
+
+    /// Integrate against the frame clock, including while the finger is still.
+    pub fn frame(&mut self, cx: &mut Cx, event: &Event, viewport: Rect) -> Option<DVec2> {
+        let Event::NextFrame(frame) = event else { return None; };
+        if !frame.set.contains(&self.frame?) { return None; }
+        self.frame = None;
+        self.schedule(cx, viewport);
+        self.frame?;
+        let previous = self.last_time.replace(frame.time)?;
+        let scroll = frame_scroll(self.point, viewport, frame.time - previous);
+        (scroll != DVec2::default()).then_some(scroll)
+    }
 }
 
 impl Cx {
@@ -98,18 +176,27 @@ impl Cx {
     }
 
     pub(crate) fn text_handle_magnifier(&mut self, point: Option<DVec2>) {
+        let source = point.and_then(|point| self.keyboard.text_handles
+            .map(|registration| (point, self.text_handle_viewport(registration))));
+        self.text_selection_magnifier(source);
+    }
+
+    /// A held word can move before its handles have even been painted.
+    pub fn text_selection_magnifier(&mut self, source: Option<(DVec2, Rect)>) {
+        if source.is_some() {
+            let owner = self.keyboard.text_selection;
+            if self.text_actions_active(owner) { self.hide_text_actions(owner); }
+        }
+        #[cfg(target_os = "ios")]
+        self.ios_text_magnifier(source);
         #[cfg(target_os = "android")]
         {
             let dpi = self.windows[crate::window::CxWindowPool::id_zero()].dpi_override.unwrap_or(self.os.dpi_factor);
-            let source = point.and_then(|point| self.keyboard.text_handles
-                .map(|registration| (point, self.text_handle_viewport(registration))));
             unsafe { crate::os::linux::android::android_jni::to_java_text_magnifier(source, dpi); }
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = point;
     }
 
-    fn text_handle_screen_rect(&self, area: Area) -> Rect {
+    pub(crate) fn text_handle_screen_rect(&self, area: Area) -> Rect {
         let mut rect = area.rect(self);
         if let Some(id) = area.draw_list_id() {
             let list = &self.draw_lists[id];
@@ -120,16 +207,16 @@ impl Cx {
         rect
     }
 
+    /// Resolve the draw-time viewport after parent alignment and draw-list
+    /// translation. Subtract the returned shift for local source hit testing.
+    pub fn text_selection_viewport(&self, owner: Area, owner_draw_pos: DVec2, viewport: Rect) -> (DVec2, Rect) {
+        let shift = self.text_handle_screen_rect(owner).pos - owner_draw_pos;
+        let clip = owner.clipped_rect(self);
+        (shift, viewport.translate(shift).clip((clip.pos, clip.pos + clip.size)))
+    }
+
     fn text_handle_viewport(&self, registration: TextHandleRegistration) -> Rect {
-        let mut origin = registration.owner.rect(self).pos;
-        if let Some(id) = registration.owner.draw_list_id() {
-            let list = &self.draw_lists[id];
-            if list.draw_list_has_clip {
-                origin += dvec2(list.draw_list_uniforms.view_shift.x as f64, list.draw_list_uniforms.view_shift.y as f64);
-            }
-        }
-        let clip = registration.owner.clipped_rect(self);
-        registration.viewport.translate(origin).clip((clip.pos, clip.pos + clip.size))
+        self.text_selection_viewport(registration.owner, DVec2::default(), registration.viewport).1
     }
 
     /// Runs before ordinary pointer dispatch, including outside-owner dismissal.
@@ -143,7 +230,7 @@ impl Cx {
             if let Some(drag) = self.keyboard.text_handle_drag.take() {
                 self.text_handle_magnifier(None);
                 self.inner_call_event_handler(&Event::TextHandle(TextHandleEvent { owner: drag.owner, id: drag.id,
-                    action: TextHandleAction { endpoint: drag.endpoint, phase: TextHandlePhase::Cancel, abs: drag.abs, scroll: DVec2::default() } }));
+                    action: TextHandleAction { endpoint: drag.endpoint, phase: TextHandlePhase::Cancel, abs: drag.motion.point, scroll: DVec2::default() } }));
             }
             self.keyboard.text_handles = None;
             return false;
@@ -157,14 +244,16 @@ impl Cx {
                 Event::TouchUpdate(update) => {
                     let Some(next_phase) = drag.touch(update) else { return true; };
                     phase = next_phase;
+                    if phase == TextHandlePhase::Move {
+                        drag.motion.schedule(self, viewport);
+                    }
                     true
                 }
-                Event::NextFrame(frame) if frame.set.contains(&drag.frame) => {
-                    if drag.moved {
-                        if let Some(previous) = drag.last_time { scroll = frame_scroll(drag.abs, viewport, frame.time - previous); }
-                    }
-                    drag.last_time = Some(frame.time);
-                    drag.frame = self.new_next_frame();
+                Event::NextFrame(_) => {
+                    let delta = drag.motion.frame(self, event, viewport);
+                    self.keyboard.text_handle_drag = Some(drag);
+                    let Some(delta) = delta else { return false; };
+                    scroll = delta;
                     false
                 }
                 Event::LongPress(long) if long.uid == drag.uid => return true,
@@ -175,10 +264,10 @@ impl Cx {
                 self.text_handle_magnifier(None);
             } else {
                 self.keyboard.text_handle_drag = Some(drag);
-                self.text_handle_magnifier(Some(dvec2(drag.abs.x.clamp(viewport.pos.x, viewport.pos.x + viewport.size.x), drag.abs.y.clamp(viewport.pos.y, viewport.pos.y + viewport.size.y))));
+                self.text_handle_magnifier(Some(drag.motion.clipped_point(viewport)));
             }
             self.inner_call_event_handler(&Event::TextHandle(TextHandleEvent { owner: drag.owner, id: drag.id,
-                action: TextHandleAction { endpoint: drag.endpoint, phase, abs: drag.abs, scroll } }));
+                action: TextHandleAction { endpoint: drag.endpoint, phase, abs: drag.motion.clipped_point(viewport), scroll } }));
             return consume;
         }
         let Event::TouchUpdate(update) = event else { return false; };
@@ -200,9 +289,8 @@ impl Cx {
                 let rect = self.text_handle_screen_rect(target.area);
                 let caret = rect.pos + target.caret_offset;
                 let drag = TextHandleDrag { id: registration.id, owner: registration.owner, uid: touch.uid,
-                    endpoint: target.endpoint, abs: caret, offset: caret - touch.abs,
-                    start: touch.abs, moved: false,
-                    last_time: None, frame: self.new_next_frame() };
+                    endpoint: target.endpoint, offset: caret - touch.abs,
+                    motion: TextDragMotion::new(caret, true) };
                 self.keyboard.text_handle_drag = Some(drag);
                 touch.handled.set(drag.owner);
                 touch.sweep_lock.set(drag.owner);
@@ -232,27 +320,53 @@ mod tests {
     }
 
     #[test]
+    fn stationary_edge_keeps_scrolling_until_reentry_or_content_bound() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let viewport = Rect { pos: DVec2::default(), size: dvec2(100.0, 100.0) };
+        let mut drag = TextDragMotion::new(dvec2(50.0, 50.0), false);
+        let tick = |drag: &mut TextDragMotion, cx: &mut Cx, time| {
+            let event = Event::NextFrame(crate::event::NextFrameEvent {
+                time, set: [drag.frame.unwrap()].into_iter().collect(), ..Default::default()
+            });
+            drag.frame(cx, &event, viewport)
+        };
+        drag.update(dvec2(50.0, 140.0));
+        drag.schedule(&mut cx, viewport);
+        assert_eq!(drag.clipped_point(viewport), dvec2(50.0, 100.0));
+        assert_eq!(tick(&mut drag, &mut cx, 0.0), None);
+        assert_eq!(tick(&mut drag, &mut cx, 0.016), Some(dvec2(0.0, 7.68)));
+        assert_eq!(tick(&mut drag, &mut cx, 0.032), Some(dvec2(0.0, 7.68)));
+        drag.update(dvec2(50.0, 50.0));
+        drag.schedule(&mut cx, viewport);
+        assert_eq!(drag.frame, None);
+        drag.update(dvec2(-5.0, 50.0));
+        drag.schedule(&mut cx, viewport);
+        assert_eq!(tick(&mut drag, &mut cx, 1.0), None);
+        drag.stop_scroll();
+        assert_eq!(drag.frame, None);
+    }
+
+    #[test]
     fn drag_keeps_touch_and_endpoint_identity_through_crossing_and_cancel() {
         use crate::event::{TouchPoint, TouchUpdateEvent, KeyModifiers};
         use std::cell::Cell;
         let mut drag = TextHandleDrag { id: 7, owner: Area::Empty, uid: 4,
-            endpoint: TextHandleEndpoint::Anchor, abs: dvec2(10.0, 10.0),
-            offset: dvec2(0.0, -10.0), start: dvec2(10.0, 20.0), moved: false,
-            last_time: None, frame: NextFrame(1) };
+            endpoint: TextHandleEndpoint::Anchor, offset: dvec2(0.0, -10.0),
+            motion: TextDragMotion::new(dvec2(10.0, 10.0), true) };
         let mut event = TouchUpdateEvent { time: 0.0, cancelled: false,
             window_id: crate::window::CxWindowPool::id_zero(), modifiers: KeyModifiers::default(),
             touches: vec![TouchPoint { state: TouchState::Move, abs: dvec2(200.0, 20.0), time: 0.0, uid: 5,
                 rotation_angle: 0.0, force: 0.0, radius: DVec2::default(),
                 handled: Cell::new(Area::Empty), sweep_lock: Cell::new(Area::Empty) }] };
         assert_eq!(drag.touch(&event), None);
-        assert_eq!(drag.abs, dvec2(10.0, 10.0));
+        assert_eq!(drag.motion.point, dvec2(10.0, 10.0));
         event.touches[0].uid = 4;
         event.touches[0].abs = dvec2(11.0, 21.0);
         assert_eq!(drag.touch(&event), Some(TextHandlePhase::Move));
-        assert_eq!(drag.abs, dvec2(10.0, 10.0));
+        assert_eq!(drag.motion.point, dvec2(10.0, 10.0));
         event.touches[0].abs = dvec2(200.0, 20.0);
         drag.touch(&event);
-        assert_eq!(drag.abs, dvec2(200.0, 10.0));
+        assert_eq!(drag.motion.point, dvec2(200.0, 10.0));
         assert_eq!(drag.endpoint, TextHandleEndpoint::Anchor);
         event.touches[0].state = TouchState::Stop;
         assert_eq!(drag.touch(&event), Some(TextHandlePhase::End));

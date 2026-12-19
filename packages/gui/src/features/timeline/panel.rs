@@ -6154,6 +6154,18 @@ impl Widget for ChatPanel {
                     };
                     list.set_item_range(cx, 0, self.items.len());
                     list.begin_measurement();
+                    // An unmounted row won't receive the next frame or release.
+                    // Keep its captured owner until we know which rows survive.
+                    let captured = if cx.fingers.any_areas_captured() {
+                        self.presentations.mounted.iter().find_map(|&index| {
+                            let (_, widget) = list.get_item(index)?;
+                            cx.fingers
+                                .is_area_captured(widget.area())
+                                .then_some((index, widget))
+                        })
+                    } else {
+                        None
+                    };
                     self.presentations.mounted.clear();
                     while let Some(index) = list.next_visible_item(cx) {
                         let Some(item) = self.items.get(index).cloned() else {
@@ -6182,6 +6194,12 @@ impl Widget for ChatPanel {
                             width: Size::Fill,
                             height: Size::Fixed(height),
                         });
+                    }
+                    if let Some((index, widget)) = captured
+                        && !self.presentations.mounted.contains(&index)
+                        && let Some(mut row) = widget.as_chat_row().borrow_mut()
+                    {
+                        row.release_model(cx);
                     }
                     while let Some((index, walk, viewport)) = list.next_final_item(cx) {
                         if let Some((_, widget)) = list.get_item(index) {
@@ -9065,10 +9083,12 @@ mod reading_hold_tests {
                 .unwrap();
             let (_, widget) = panel.list.as_portal_list().get_item(index).unwrap();
             let abs = widget.as_chat_row().text_point(3).unwrap();
+            let other = widget.as_chat_row().text_point(10).unwrap();
+            let state = panel.row_states[&panel.items[index].id].clone();
             assert!(widget.area().clipped_rect(&cx).contains(abs));
             let entry = panel.entry_of(&panel.items[index].id);
             let window_id = WindowId(0, 0);
-            let touch = |state, time| {
+            let touch = |state, time, abs| {
                 Event::TouchUpdate(TouchUpdateEvent {
                     window_id,
                     time,
@@ -9093,6 +9113,11 @@ mod reading_hold_tests {
                 if !actions.is_empty() {
                     panel.handle_event(&mut cx, &Event::Actions(actions), &mut scope);
                 }
+                if let Event::TouchUpdate(update) = &event
+                    && matches!(update.touches[0].state, TouchState::Move)
+                {
+                    assert_eq!(update.touches[0].handled.get(), widget.area());
+                }
                 // Direct widget dispatch bypasses the platform's end-of-touch
                 // release. The next tap needs its own capture and start time.
                 if matches!(&event, Event::TouchUpdate(update) if matches!(update.touches[0].state, TouchState::Stop))
@@ -9100,17 +9125,23 @@ mod reading_hold_tests {
                     cx.fingers = Default::default();
                 }
             };
-            dispatch(touch(TouchState::Start, 1.0));
+            dispatch(touch(TouchState::Start, 1.0, abs));
             dispatch(Event::LongPress(LongPressEvent {
                 window_id,
                 abs,
                 uid: 1,
                 time: 1.6,
             }));
-            dispatch(touch(TouchState::Stop, 1.7));
+            // Moving away and back must retain the whole held word, even if
+            // the recognizer also reports stationary touch updates.
+            dispatch(touch(TouchState::Move, 1.61, abs));
+            dispatch(touch(TouchState::Move, 1.63, other));
+            assert_eq!(state.borrow().selection, Some((0, "explain this".len())));
+            dispatch(touch(TouchState::Move, 1.65, abs));
+            dispatch(touch(TouchState::Stop, 1.7, abs));
             assert!(overlay::take_requests("selection-window").is_empty());
-            dispatch(touch(TouchState::Start, 2.0));
-            dispatch(touch(TouchState::Stop, 2.1));
+            dispatch(touch(TouchState::Start, 2.0, abs));
+            dispatch(touch(TouchState::Stop, 2.1, abs));
             let request = overlay::take_requests(&ui.window_id)
                 .pop()
                 .expect("selection menu");
@@ -9146,12 +9177,90 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_mouse_drag_out_of_a_link_and_back_selects_without_following_it() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "link-drag".into(),
+                tab_key: "link-drag".into(),
+                ..Default::default()
+            };
+            ui.tab_key = Some(target.tab_key.clone());
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            let url = "https://example.org/guide";
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.timeline = Rc::new(vec![Rc::new(json!({
+                    "seqStart":1, "seqEnd":1, "turnId":"t",
+                    "item":{"type":"user_message","text":format!("see {url}")}
+                }))]);
+                session.touch();
+            });
+            painter(&mut cx)(&mut cx, &mut panel, &mut ui);
+            let index = panel
+                .items
+                .iter()
+                .position(|row| row.seq() == Some(1))
+                .unwrap();
+            let (_, widget) = panel.list.as_portal_list().get_item(index).unwrap();
+            let state = panel.row_states[&panel.items[index].id].clone();
+            let link = widget.as_chat_row().link_point(&cx, url).unwrap();
+            let start = widget.as_chat_row().text_point(1).unwrap();
+            let window_id = WindowId(0, 0);
+            let button = MouseButton::PRIMARY;
+            cx.fingers.first_mouse_button = Some((button, window_id));
+            ui.effects.clear();
+            let mut dispatch = |event: Event| {
+                let mut scope = Scope::with_data(&mut ui);
+                let actions = cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut scope));
+                if !actions.is_empty() {
+                    panel.handle_event(&mut cx, &Event::Actions(actions), &mut scope);
+                }
+            };
+            dispatch(Event::MouseDown(MouseDownEvent {
+                abs: link,
+                button,
+                window_id,
+                modifiers: Default::default(),
+                handled: Cell::default(),
+                time: 1.0,
+            }));
+            dispatch(Event::MouseMove(MouseMoveEvent {
+                abs: start,
+                window_id,
+                modifiers: Default::default(),
+                handled: Cell::default(),
+                time: 1.1,
+            }));
+            let (anchor, head) = state.borrow().selection.expect("reverse selection");
+            assert!(anchor > "see ".len());
+            assert_eq!(head, 1);
+            dispatch(Event::MouseUp(MouseUpEvent {
+                abs: link,
+                button,
+                window_id,
+                modifiers: Default::default(),
+                time: 1.2,
+            }));
+            assert!(!ui.effects.iter().any(|effect| matches!(
+                effect,
+                UiEffect::OpenExternal { .. } | UiEffect::OpenFileLink { .. }
+            )));
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn holding_a_link_opens_its_menu_once_and_never_follows_on_release() {
         use makepad_widgets::makepad_draw::event::{
             LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent,
         };
-        // Android supplies the original ID, iOS reports zero. A cancelled
-        // touch has no recognizer event and must not become a short tap.
+        // Zero is a real finger ID, not a wildcard. A cancelled touch has
+        // no recognizer event and must not become a short tap.
         for gesture_id in [Some(1), Some(0), None] {
             with_native_panel(|mut cx, mut panel, mut ui| {
                 let chat = ChatTarget {
@@ -9194,7 +9303,7 @@ mod reading_hold_tests {
                         cancelled: gesture_id.is_none() && matches!(state, TouchState::Stop),
                         modifiers: Default::default(),
                         touches: vec![TouchPoint {
-                            uid: 1,
+                            uid: gesture_id.unwrap_or(1),
                             state,
                             time,
                             abs,
