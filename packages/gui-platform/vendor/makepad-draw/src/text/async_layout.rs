@@ -39,8 +39,12 @@ pub(super) fn retire_rows(rows: &mut Vec<LaidoutRow>) {
     if rows.is_empty() { return; }
     // Workers have no Fonts/UI and destroy their own local Rc values directly.
     if DEFER_LAYOUT_DROP.try_with(Cell::get).unwrap_or(false) {
-        let _ = RETIRED_ROWS.try_with(|retired| retired.borrow_mut().push_back(std::mem::take(rows)));
-        SignalToUI::set_ui_signal();
+        let _ = RETIRED_ROWS.try_with(|retired| {
+            let mut pending = retired.borrow_mut();
+            let wake = pending.is_empty();
+            pending.push_back(std::mem::take(rows));
+            if wake { SignalToUI::set_ui_signal(); }
+        });
     }
 }
 
