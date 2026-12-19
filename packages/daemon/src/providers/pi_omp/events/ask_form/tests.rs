@@ -982,7 +982,7 @@ line</textarea>
 #[test]
 fn completed_form_lists_each_answer() {
     let item = tool_item(
-        "omp",
+        &Mapper::new("omp", "omp"),
         "ask-1",
         "ask",
         &json!({"html":"<form></form>"}),
@@ -1009,7 +1009,15 @@ fn record_shows_what_was_asked_with_or_without_an_answer() {
         } else {
             Value::Null
         };
-        let item = tool_item("omp", "ask-1", "ask", &args, status, &result, &error);
+        let item = tool_item(
+            &Mapper::new("omp", "omp"),
+            "ask-1",
+            "ask",
+            &args,
+            status,
+            &result,
+            &error,
+        );
         assert_eq!(item["error"], error);
         (
             item["detail"]["label"].as_str().unwrap().to_owned(),
@@ -1076,7 +1084,7 @@ fn omp_option_notes_preserve_multiline_text_without_turning_comments_into_choice
         "<form></form>",
     ] {
         let item = tool_item(
-            "omp",
+            &Mapper::new("omp", "omp"),
             "ask",
             "ask",
             &json!({"html":html}),

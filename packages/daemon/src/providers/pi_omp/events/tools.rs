@@ -1,4 +1,4 @@
-use super::{array, first, put, string};
+use super::{Mapper, array, first, put, string};
 use serde_json::{Value, json};
 
 pub fn text(value: &Value) -> Option<String> {
@@ -77,8 +77,8 @@ pub(super) fn failure(name: &str, result: &Value) -> String {
     }
     "Tool call failed".into()
 }
-pub fn tool_item(
-    family: &str,
+pub(super) fn tool_item(
+    mapper: &Mapper,
     call_id: &str,
     name: &str,
     args: &Value,
@@ -86,6 +86,7 @@ pub fn tool_item(
     result: &Value,
     error: &Value,
 ) -> Value {
+    let family = mapper.family.as_str();
     if family == "omp" && name == "todo" {
         return Value::Null;
     }
@@ -127,7 +128,7 @@ pub fn tool_item(
     }
     let mut metadata = Value::Null;
     let detail = detail(
-        family,
+        mapper,
         name,
         &display_name,
         args,
@@ -288,7 +289,7 @@ fn wait_detail(details: &Value, output: Option<&str>, metadata: &mut Value) -> V
 
 /// `failed`: the result's text is the row's error, which the client shows beside the detail.
 fn detail(
-    family: &str,
+    mapper: &Mapper,
     name: &str,
     display_name: &str,
     args: &Value,
@@ -296,7 +297,7 @@ fn detail(
     failed: bool,
     metadata: &mut Value,
 ) -> Value {
-    let omp = family == "omp";
+    let omp = mapper.family == "omp";
     let details = &result["details"];
     if name == "edit"
         && let Some(edit) = edit_detail(omp, args, details, metadata)
@@ -308,31 +309,13 @@ fn detail(
     }
     if omp && name == "eval" {
         let mut d = json!({"type":"unknown","input":args});
-        // Preserve every other result field without copying the previews into
-        // the JSON output a second time.
-        if !metadata["ompFileChanges"].is_null()
-            && array(&metadata["ompFileChanges"]).len() == array(&details["changes"]).len()
-        {
-            let mut output = Value::Object(serde_json::Map::new());
-            for (key, value) in result.as_object().expect("result has details") {
-                if key != "details" {
-                    output[key] = value.clone();
-                    continue;
-                }
-                output[key] = Value::Object(
-                    value
-                        .as_object()
-                        .expect("details has changes")
-                        .iter()
-                        .filter(|(key, _)| !matches!(key.as_str(), "changes" | "changesOmitted"))
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                );
-            }
-            d["output"] = output;
-        } else {
-            d["output"] = result.clone();
-        }
+        let changes_projected = !metadata["ompFileChanges"].is_null()
+            && array(&metadata["ompFileChanges"]).len() == array(&details["changes"]).len();
+        d["output"] = super::super::eval_images::output(
+            result,
+            mapper.eval_images.as_ref(),
+            changes_projected,
+        );
         return d;
     }
     let output = text(result);
@@ -344,7 +327,7 @@ fn detail(
             let decoded =
                 serde_json::from_str::<Value>(string(&args["content"])).unwrap_or(Value::Null);
             return detail(
-                family,
+                mapper,
                 display_name,
                 display_name,
                 &decoded,

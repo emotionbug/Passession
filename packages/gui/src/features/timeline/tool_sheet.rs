@@ -757,6 +757,7 @@ pub fn draw_tool_call_sheets(cx: &mut Cx2d, window_id: &str, window: Rect) {
                     draw_details(
                         cx,
                         d,
+                        None,
                         &blocks,
                         detail_is_full_bleed(&detail),
                         skeleton,

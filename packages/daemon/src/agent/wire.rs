@@ -61,6 +61,16 @@ pub(super) async fn handle(
     {
         return Ok(true);
     }
+    handle_action(manager, context, message).await
+}
+
+// Keep action futures off the creation/import poll stack: a first import
+// also resolves the workspace and reads Git facts on the same worker.
+async fn handle_action(
+    manager: &AgentManager,
+    context: &RequestContext,
+    message: &Value,
+) -> Result<bool> {
     let kind = text(message, "type");
     let id = text(message, "agentId");
     match kind {

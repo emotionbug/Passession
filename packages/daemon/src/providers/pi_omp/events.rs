@@ -18,7 +18,7 @@ pub use notices::custom_item;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-pub use tools::tool_item;
+use tools::tool_item;
 use uuid::Uuid;
 
 pub(crate) const OMP_USER_PREFIX: &str = "omp:user:";
@@ -95,7 +95,7 @@ struct ToolCall<'a> {
     args: &'a Value,
 }
 
-fn array(v: &Value) -> &[Value] {
+pub(super) fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 fn string(v: &Value) -> &str {
@@ -204,14 +204,14 @@ impl BackgroundTool {
         frame["toolCallId"] == self.call_id && frame["toolName"] == self.name
     }
 
-    fn event(&self, provider: &str, result: &Value, status: &str) -> Value {
+    fn event(&self, mapper: &Mapper, result: &Value, status: &str) -> Value {
         let error = if status == "failed" {
             Value::String(tools::failure(&self.name, result))
         } else {
             Value::Null
         };
         let item = tool_item(
-            "omp",
+            mapper,
             &self.call_id,
             &self.name,
             &self.args,
@@ -219,7 +219,7 @@ impl BackgroundTool {
             result,
             &error,
         );
-        let mut event = json!({"type":"timeline","provider":provider});
+        let mut event = json!({"type":"timeline","provider":mapper.provider});
         event["item"] = item;
         put(&mut event, "turnId", self.turn.as_deref());
         event
@@ -275,6 +275,7 @@ pub struct Mapper {
     clients: VecDeque<(String, Option<String>)>,
     awaiting_prompt_echo: bool,
     child_mappers: HashMap<String, Box<Mapper>>,
+    pub(super) eval_images: Option<super::eval_images::Images>,
     bridged: HashMap<String, Value>,
     /// Output of a prompt that has not started the agent, held until that is
     /// certain: the text shown as the command's reply, and for an extension
@@ -321,6 +322,7 @@ impl Mapper {
             clients: VecDeque::new(),
             awaiting_prompt_echo: false,
             child_mappers: HashMap::new(),
+            eval_images: None,
             bridged: HashMap::new(),
             no_turn_output: Vec::new(),
             stream_text: String::new(),
@@ -727,7 +729,7 @@ impl Mapper {
             if !tool.matches(frame) {
                 return None;
             }
-            let event = tool.event(&self.provider, result, status);
+            let event = tool.event(self, result, status);
             if status != "running" {
                 self.background_tools.remove(job_id);
             }
@@ -768,7 +770,7 @@ impl Mapper {
             if let Some((status, final_result)) = early
                 && final_result["details"]["async"]["jobId"] == job_id
             {
-                return vec![tool.event(&self.provider, &final_result, status)];
+                return vec![tool.event(self, &final_result, status)];
             }
             // Returning control to the model isn't a job exit. A historical
             // handoff, on the other hand, cannot establish a live job.
@@ -808,10 +810,11 @@ impl Mapper {
         replay: bool,
     ) -> Vec<Value> {
         let ToolCall { id, name, args } = call;
-        let mut item = tool_item(&self.family, id, name, args, status, result, error);
-        if let Some(identity) = self.bridged.get(name) {
-            item = json!({"type":"tool_call","callId":id,"name":format!("{} / {}",string(&identity["server"]),string(&identity["tool"])),"status":status,"error":if status=="failed"{error.clone()}else{Value::Null},"detail":{"type":"unknown","input":args,"output":result}});
-        }
+        let mut item = if let Some(identity) = self.bridged.get(name) {
+            json!({"type":"tool_call","callId":id,"name":format!("{} / {}",string(&identity["server"]),string(&identity["tool"])),"status":status,"error":if status=="failed"{error.clone()}else{Value::Null},"detail":{"type":"unknown","input":args,"output":result}})
+        } else {
+            tool_item(self, id, name, args, status, result, error)
+        };
         let mut extension_events = Vec::new();
         if self.family == "omp" && name == "task" && !replay {
             extension_events = self.extensions.omp_task(id, result);
@@ -1171,8 +1174,11 @@ impl Mapper {
                 if p["event"]["type"] == "message_end" && !self.extensions.omp_stopped(id)
                     && p["parentToolCallId"].as_str().zip(self.omp_owner(id)).is_none_or(|(source, current)| source == current)
                 {
-                    let child = self.child_mappers.entry(id.into())
-                        .or_insert_with(|| Box::new(Mapper::new("omp",&self.provider).native_ids()));
+                    let child = self.child_mappers.entry(id.into()).or_insert_with(|| {
+                        let mut child = Mapper::new("omp",&self.provider).native_ids();
+                        child.eval_images = self.eval_images.clone();
+                        Box::new(child)
+                    });
                     for e in child.replay_message(&p["event"]["message"],None) {
                         if e["type"] == "timeline" {
                             let mut event=json!({"type":"timeline","id":id,"item":e["item"]});
@@ -1307,9 +1313,10 @@ impl Mapper {
         let mut out = self.cancel_work();
         if self.family == "omp" {
             self.permissions.withdraw_all();
-            for (_, tool) in self.background_tools.drain() {
-                out.push(tool.event(&self.provider, &Value::Null, "canceled"));
+            for tool in self.background_tools.values() {
+                out.push(tool.event(self, &Value::Null, "canceled"));
             }
+            self.background_tools.clear();
             let events = self.extensions.cancel();
             out.extend(self.subagents(events));
         } else {
@@ -1403,24 +1410,35 @@ impl Mapper {
                     .tools
                     .remove(id)
                     .unwrap_or_else(|| (string(&message["toolName"]).into(), Value::Null));
-                let mut result = json!({"content":message["content"]});
-                if let Some(d) = message.get("details") {
-                    result["details"] = d.clone();
-                }
+                // Eval projects image blocks directly from the journal. Don't
+                // clone potentially large inline payloads into a second envelope.
+                let mut envelope;
+                let result = if self.family == "omp"
+                    && name == "eval"
+                    && !self.bridged.contains_key(&name)
+                {
+                    message
+                } else {
+                    envelope = json!({"content":message["content"]});
+                    if let Some(d) = message.get("details") {
+                        envelope["details"] = d.clone();
+                    }
+                    &envelope
+                };
                 let failed = message["isError"] == true
                     || (self.family == "omp"
                         && name == "web_search"
                         && result["details"]["error"].is_string());
                 let error = if failed {
                     json!(if self.family == "omp" {
-                        tools::failure(&name, &result)
+                        tools::failure(&name, result)
                     } else {
-                        tools::text(&result).unwrap_or_else(|| "Tool call failed".into())
+                        tools::text(result).unwrap_or_else(|| "Tool call failed".into())
                     })
                 } else {
                     Value::Null
                 };
-                out.extend(self.returned_tool(id, (name, args), &result, failed, &error, true));
+                out.extend(self.returned_tool(id, (name, args), result, failed, &error, true));
             }
             "custom" => {
                 if self.family != "omp" {
@@ -1530,7 +1548,7 @@ mod tests {
             "resultText":"test output","errorText":"test failed"});
         let wait = |details| {
             tool_item(
-                "omp",
+                &Mapper::new("omp", "omp"),
                 "w",
                 "wait",
                 &json!({}),
@@ -1576,7 +1594,15 @@ mod tests {
             ("bash", json!({"command":"run"})),
             ("eval", json!({"code":"run()"})),
         ] {
-            let item = tool_item("omp", "c", name, &args, "failed", &result, &json!("failed"));
+            let item = tool_item(
+                &Mapper::new("omp", "omp"),
+                "c",
+                name,
+                &args,
+                "failed",
+                &result,
+                &json!("failed"),
+            );
             let changes = &item["metadata"]["ompFileChanges"];
             assert_eq!(item["error"], "failed");
             assert_eq!(changes[0]["metadata"]["ompSourcePath"], "/w/a");
@@ -1596,7 +1622,7 @@ mod tests {
             }
         }
         let pi = tool_item(
-            "pi",
+            &Mapper::new("pi", "pi"),
             "c",
             "bash",
             &json!({"command":"run"}),
@@ -1614,7 +1640,7 @@ mod tests {
             {"path":"broken","isError":true,"errorText":"internal","displayErrorText":"no match"}
         ]}});
         let item = tool_item(
-            "omp",
+            &Mapper::new("omp", "omp"),
             "m",
             "edit",
             &json!({}),
@@ -1639,7 +1665,7 @@ mod tests {
             json!({"path":"a","rename":"b"}),
         ] {
             let pending = tool_item(
-                "omp",
+                &Mapper::new("omp", "omp"),
                 "m",
                 "edit",
                 &args,
@@ -1653,7 +1679,7 @@ mod tests {
             let result =
                 json!({"details":{"path":"/w/b","sourcePath":"/w/a","move":"/w/b","diff":""}});
             let done = tool_item(
-                "omp",
+                &Mapper::new("omp", "omp"),
                 "m",
                 "edit",
                 &args,
@@ -1951,7 +1977,7 @@ mod tests {
     #[test]
     fn omp_edit_counts_applied_files_without_losing_a_failed_files_reason() {
         let item = tool_item(
-            "omp",
+            &Mapper::new("omp", "omp"),
             "partial",
             "edit",
             &json!({"input":"@@:open a\n@@:open b"}),
@@ -1973,7 +1999,7 @@ mod tests {
     fn omp_read_preserves_the_git_revision_and_content_returned_by_omp() {
         let args = json!({"path":"a.txt","rev":"HEAD"});
         let started = tool_item(
-            "omp",
+            &Mapper::new("omp", "omp"),
             "r",
             "read",
             &args,
@@ -1985,7 +2011,7 @@ mod tests {
         let result = json!({"content":[{"type":"text","text":"raw reply"}],
             "details":{"rev":"HEAD","displayContent":{"text":"committed version"}}});
         let finished = tool_item(
-            "omp",
+            &Mapper::new("omp", "omp"),
             "r",
             "read",
             &json!({"path":"a.txt"}),

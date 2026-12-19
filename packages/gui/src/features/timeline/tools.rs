@@ -1110,7 +1110,7 @@ impl ToolCallPresentation<'_> {
     }
 
     /// Only expanded rows and detail sheets materialize source and diff text.
-    pub fn blocks(&self) -> Vec<DetailBlock> {
+    pub fn blocks(&self) -> Vec<DetailBlock<'_>> {
         let mut blocks = detail_blocks(&self.detail, Some(&self.tool_name), None, &t);
         if self.detail["type"] == "edit"
             && (self.metadata["ompSourcePath"].is_string()
@@ -1478,9 +1478,194 @@ pub fn build_line_diff(original: &str, updated: &str) -> Vec<(DiffKind, String)>
     out
 }
 
-/// One section of ToolCallDetailsContent, rendered by `rows::draw_details`.
+/// Eval publishes images separately during execution and in `content` on
+/// completion. The final sequence is authoritative, including repeated images.
+#[derive(Clone, Copy)]
+pub(super) struct EvalOutput<'a> {
+    content: &'a [Value],
+    live: &'a [Value],
+}
+
+impl<'a> EvalOutput<'a> {
+    pub fn from_detail(name: &str, detail: &'a Value) -> Option<Self> {
+        if !name.trim().eq_ignore_ascii_case("eval") || detail["type"] != "unknown" {
+            return None;
+        }
+        let output = &detail["output"];
+        let content = list(&output["content"]);
+        let mut live = list(&output["details"]["images"]);
+        if !live.is_empty() && content.iter().any(|part| part["type"] == "image") {
+            live = &[];
+        }
+        (!content.is_empty() || !live.is_empty()).then_some(Self { content, live })
+    }
+
+    pub fn images(self) -> impl Iterator<Item = &'a Value> + Clone {
+        self.content
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .chain(self.live)
+    }
+
+    // JS print sends one stdout block with a marker at each print site,
+    // followed by the images. Only substitute an exact, ordered match.
+    fn printed_images(self, blocks: &mut Vec<DetailBlock<'a>>) -> bool {
+        let [stdout, images @ ..] = self.content else {
+            return false;
+        };
+        if images.is_empty()
+            || stdout["type"] != "text"
+            || images.iter().any(|p| p["type"] != "image")
+        {
+            return false;
+        }
+        let text = str_of(&stdout["text"]);
+        let mut offset = 0;
+        let markers = text.split_inclusive('\n').filter_map(move |line| {
+            let start = offset;
+            offset += line.len();
+            let mime = line
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix("<image ")?
+                .strip_suffix('>')?;
+            Some((start, offset, mime))
+        });
+        if !markers
+            .clone()
+            .map(|(_, _, mime)| Some(mime))
+            .eq(images.iter().map(|p| p["mimeType"].as_str()))
+        {
+            return false;
+        }
+        let mut pos = 0;
+        for ((start, end, _), image) in markers.zip(images) {
+            let before = text[pos..start].trim_end_matches(['\r', '\n']);
+            if !before.is_empty() {
+                blocks.push(DetailBlock::Code(before.to_owned()));
+            }
+            blocks.push(DetailBlock::Image(image));
+            pos = end;
+        }
+        if pos < text.len() {
+            blocks.push(DetailBlock::Code(text[pos..].to_owned()));
+        }
+        true
+    }
+
+    fn append_content(self, detail: &Value, blocks: &mut Vec<DetailBlock<'a>>) {
+        if (detail["input"]["language"] == "js" || detail["output"]["details"]["language"] == "js")
+            && self.printed_images(blocks)
+        {
+            return;
+        }
+        for part in self.content {
+            match str_of(&part["type"]) {
+                "image" => blocks.push(DetailBlock::Image(part)),
+                "text" if part["text"].is_string() => {
+                    let text = str_of(&part["text"]);
+                    if !text.is_empty() {
+                        blocks.push(DetailBlock::Code(text.to_owned()));
+                    }
+                }
+                _ => blocks.push(DetailBlock::JsonBox(serialize(part))),
+            }
+        }
+        blocks.extend(self.live.iter().map(DetailBlock::Image));
+    }
+
+    fn append(self, detail: &Value, blocks: &mut Vec<DetailBlock<'a>>) {
+        self.append_content(detail, blocks);
+        // Keep execution facts and unfamiliar provider fields, but never
+        // format a second copy of the image payload for display or clipboard.
+        let output = &detail["output"];
+        let mut rest: BTreeMap<_, _> = map(output)
+            .iter()
+            .filter(|(key, _)| *key != "content")
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        let facts;
+        if let Some(details) = output["details"].as_object()
+            && (details.contains_key("images") || details.contains_key("cells"))
+        {
+            let mut filtered = JsonMap::new();
+            for (key, value) in details {
+                let value = match (key.as_str(), value) {
+                    ("images", _) => continue,
+                    ("cells", Value::Array(cells)) => Value::Array(
+                        cells
+                            .iter()
+                            .map(|cell| self.cell_facts(cell, &detail["input"]))
+                            .collect(),
+                    ),
+                    _ => value.clone(),
+                };
+                filtered.insert(key.clone(), value);
+            }
+            if filtered.is_empty() {
+                rest.remove("details");
+            } else {
+                facts = Value::Object(filtered);
+                rest.insert("details", &facts);
+            }
+        }
+        if !rest.is_empty() {
+            blocks.push(DetailBlock::JsonBox(
+                serde_json::to_string_pretty(&rest).unwrap_or_default(),
+            ));
+        }
+    }
+
+    // Don't repeat the request and stdout in the cell diagnostics. A truncated
+    // result can still have distinct cell output that the reader needs.
+    fn cell_facts(self, cell: &Value, input: &Value) -> Value {
+        let Some(fields) = cell.as_object() else {
+            return cell.clone();
+        };
+        let mut facts = JsonMap::new();
+        for (key, value) in fields {
+            match key.as_str() {
+                "code" if value == &input["code"] => continue,
+                "output"
+                    if self
+                        .content
+                        .iter()
+                        .any(|p| p["type"] == "text" && &p["text"] == value) =>
+                {
+                    continue;
+                }
+                _ => {
+                    facts.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Value::Object(facts)
+    }
+}
+
+/// Prefer the bytes Eval returned, never a provider's optional remote URL.
+/// Older timeline entries may still carry the inline base64 instead of a file.
+pub(super) fn eval_image_source(part: &Value) -> Option<Cow<'_, str>> {
+    if let Some(data) = non_empty_str(&part["data"]) {
+        if data.starts_with("blob:") {
+            return None;
+        }
+        if data.starts_with("data:image/") {
+            return Some(Cow::Borrowed(data));
+        }
+        let mime = part["mimeType"].as_str().unwrap_or("image/png");
+        if !mime.starts_with("image/") || mime.contains([';', ',']) {
+            return None;
+        }
+        return Some(Cow::Owned(format!("data:{mime};base64,{data}")));
+    }
+    non_empty_str(&part["url"])
+        .filter(|url| url.starts_with("file:///") || url.starts_with("data:image/"))
+        .map(Cow::Borrowed)
+}
+
+/// One section of ToolCallDetailsContent, rendered by `details::draw_details`.
 #[derive(Clone, Debug)]
-pub enum DetailBlock {
+pub enum DetailBlock<'a> {
     /// Full-bleed surface1 mono block (shell: `$ ` muted prefix).
     Shell {
         command: String,
@@ -1506,6 +1691,7 @@ pub enum DetailBlock {
     PlainText(String),
     GroupHeader(String),
     JsonBox(String),
+    Image(&'a Value),
     Psess(PsessDetailSection),
     Error(String),
 }
@@ -1540,12 +1726,12 @@ fn tool_name_label(name: &str) -> String {
 
 /// `ToolCallDetailsContent._sections` (+ the trailing error section).
 /// `i18n` maps catalog keys (toolCallDetails.input/output/subAgentActivity).
-pub fn detail_blocks(
-    detail: &Value,
+pub fn detail_blocks<'a>(
+    detail: &'a Value,
     tool_name: Option<&str>,
     error_text: Option<&str>,
     i18n: &dyn Fn(&str) -> String,
-) -> Vec<DetailBlock> {
+) -> Vec<DetailBlock<'a>> {
     let d = |k: &str| get(detail, k);
     let mut blocks = Vec::new();
     match str_of(d("type")) {
@@ -1687,19 +1873,19 @@ pub fn detail_blocks(
             } else if input.is_string() && output.is_null() {
                 blocks.push(DetailBlock::PlainText(str_of(input).to_owned()));
             } else {
-                for (key, value) in [
-                    ("toolCallDetails.input", input),
-                    ("toolCallDetails.output", output),
-                ] {
-                    if !meaningful_value(value) {
-                        continue;
+                if meaningful_value(input) {
+                    blocks.push(DetailBlock::GroupHeader(i18n("toolCallDetails.input")));
+                    blocks.push(DetailBlock::JsonBox(serialize(input)));
+                }
+                if meaningful_value(output) {
+                    blocks.push(DetailBlock::GroupHeader(i18n("toolCallDetails.output")));
+                    if let Some(eval) =
+                        tool_name.and_then(|name| EvalOutput::from_detail(name, detail))
+                    {
+                        eval.append(detail, &mut blocks);
+                    } else {
+                        blocks.push(DetailBlock::JsonBox(serialize(output)));
                     }
-                    let text = serialize(value);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    blocks.push(DetailBlock::GroupHeader(i18n(key)));
-                    blocks.push(DetailBlock::JsonBox(text));
                 }
             }
         }
@@ -1717,7 +1903,7 @@ pub fn detail_is_full_bleed(detail: &Value) -> bool {
 }
 
 /// The detail blocks as the text they show, for the sheet's copy action.
-pub fn detail_copy_text(blocks: &[DetailBlock]) -> Option<String> {
+pub fn detail_copy_text(blocks: &[DetailBlock<'_>]) -> Option<String> {
     let mut parts = Vec::new();
     for block in blocks {
         let text = match block {
@@ -1752,6 +1938,7 @@ pub fn detail_copy_text(blocks: &[DetailBlock]) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("\n"),
             DetailBlock::Source { content, .. } => content.clone(),
+            DetailBlock::Image(_) => format!("[{}]", t("toolCallDetails.image")),
             DetailBlock::Code(text)
             | DetailBlock::BareCode(text)
             | DetailBlock::PlainText(text)
@@ -1867,6 +2054,153 @@ mod eval_tests {
     }
 
     #[test]
+    fn eval_images_follow_output_order_and_never_copy_payloads() {
+        let file = json!({"type":"image","url":"file:///tmp/preview%20one.png"});
+        let inline = json!({"type":"image","mimeType":"image/png","data":"AQIDBA==",
+            "url":"https://example.invalid/original"});
+        let item = json!({"name":"eval","status":"failed","error":"exit 1",
+            "detail":{"type":"unknown","output":{
+                "content":[{"type":"text","text":"before"}, file, {"type":"text","text":"between"},
+                    inline, file, {"type":"text","text":"after"}],
+                "details":{"images":[inline],"exitCode":1}}}});
+        let view = build_tool_call_presentation(&item, None, None);
+        let blocks = view.blocks();
+        let [
+            DetailBlock::GroupHeader(_),
+            DetailBlock::Code(before),
+            DetailBlock::Image(first),
+            DetailBlock::Code(between),
+            DetailBlock::Image(second),
+            DetailBlock::Image(third),
+            DetailBlock::Code(after),
+            DetailBlock::JsonBox(facts),
+            DetailBlock::Error(error),
+        ] = &blocks[..]
+        else {
+            panic!("expected text interleaved with three images")
+        };
+        assert_eq!(
+            [before, between, after].map(String::as_str),
+            ["before", "between", "after"]
+        );
+        assert_eq!(
+            eval_image_source(first).as_deref(),
+            Some("file:///tmp/preview%20one.png")
+        );
+        assert_eq!(
+            eval_image_source(second).as_deref(),
+            Some("data:image/png;base64,AQIDBA==")
+        );
+        assert_eq!(third, first);
+        assert_eq!(error, "exit 1");
+        assert_eq!(
+            serde_json::from_str::<Value>(facts).unwrap(),
+            json!({"details":{"exitCode":1}})
+        );
+        let previews: Vec<_> = EvalOutput::from_detail(&view.tool_name, &view.detail)
+            .unwrap()
+            .images()
+            .collect();
+        assert_eq!(previews, [&file, &inline, &file]);
+        let copy = detail_copy_text(&blocks).unwrap();
+        assert!(copy.find("before").unwrap() < copy.find("between").unwrap());
+        assert!(copy.find("between").unwrap() < copy.find("after").unwrap());
+        for private in ["AQIDBA==", "preview%20one.png", "example.invalid"] {
+            assert!(!copy.contains(private));
+        }
+    }
+
+    #[test]
+    fn js_print_images_replace_matching_markers_without_reordering_stdout() {
+        let stdout = "start\n<image image/png>\nnext\n<image image/jpeg>\nend";
+        let mut detail = json!({"type":"unknown", "input":{"language":"js"}, "output":{"content":[
+            {"type":"text","text":stdout},
+            {"type":"image","mimeType":"image/png","url":"file:///tmp/a.png"},
+            {"type":"image","mimeType":"image/jpeg","url":"file:///tmp/b.jpg"}]}});
+        let mut blocks = Vec::new();
+        EvalOutput::from_detail("eval", &detail)
+            .unwrap()
+            .append_content(&detail, &mut blocks);
+        let [
+            DetailBlock::Code(start),
+            DetailBlock::Image(a),
+            DetailBlock::Code(next),
+            DetailBlock::Image(b),
+            DetailBlock::Code(end),
+        ] = &blocks[..]
+        else {
+            panic!("expected each print site to display its own image")
+        };
+        assert_eq!(
+            [start, next, end].map(String::as_str),
+            ["start", "next", "end"]
+        );
+        assert_eq!(a["url"], "file:///tmp/a.png");
+        assert_eq!(b["url"], "file:///tmp/b.jpg");
+        detail["output"]["content"][2]["mimeType"] = json!("image/png");
+        let mut blocks = Vec::new();
+        EvalOutput::from_detail("eval", &detail)
+            .unwrap()
+            .append_content(&detail, &mut blocks);
+        assert!(
+            matches!(&blocks[..], [DetailBlock::Code(text), DetailBlock::Image(_), DetailBlock::Image(_)] if text == stdout)
+        );
+    }
+
+    #[test]
+    fn eval_live_images_do_not_duplicate_code_or_hide_cell_diagnostics() {
+        let detail = json!({"type":"unknown","input":{"code":"make_plot()"},"output":{
+            "content":[{"type":"text","text":"progress"}],
+            "details":{"images":[{"type":"image","data":"AQID"}],
+                "cells":[{"code":"make_plot()","output":"progress","exitCode":0},
+                    {"output":"last line","exitCode":3}]}}});
+        let blocks = detail_blocks(&detail, Some("eval"), None, &str::to_owned);
+        let text = detail_copy_text(&blocks).unwrap();
+        assert_eq!(text.matches("make_plot()").count(), 1);
+        assert_eq!(text.matches("progress").count(), 1);
+        assert!(text.contains("last line") && text.contains("\"exitCode\": 3"));
+        assert!(!text.contains("AQID"));
+    }
+
+    #[test]
+    fn eval_image_only_live_and_unavailable_parts_keep_their_place() {
+        let image = json!({"type":"image","mimeType":"image/jpeg","data":"AA=="});
+        for output in [
+            json!({"details":{"images":[image]}}),
+            json!({"content":[image]}),
+        ] {
+            let detail = json!({"type":"unknown","output":output});
+            let blocks = detail_blocks(&detail, Some("Eval"), None, &str::to_owned);
+            let [DetailBlock::GroupHeader(_), DetailBlock::Image(part)] = &blocks[..] else {
+                panic!("expected a single image")
+            };
+            assert_eq!(
+                eval_image_source(part).as_deref(),
+                Some("data:image/jpeg;base64,AA==")
+            );
+        }
+        let detail = json!({"type":"unknown","output":{"content":[
+            {"type":"image","data":"blob:sha256:missing"},
+            {"type":"image","url":"https://example.invalid/private"},
+            {"type":"text","text":"still visible"}, image]}});
+        let blocks = detail_blocks(&detail, Some("eval"), None, &str::to_owned);
+        let [
+            _,
+            DetailBlock::Image(missing),
+            DetailBlock::Image(remote),
+            DetailBlock::Code(text),
+            DetailBlock::Image(last),
+        ] = &blocks[..]
+        else {
+            panic!("lost an output part")
+        };
+        assert!(eval_image_source(missing).is_none() && eval_image_source(remote).is_none());
+        assert_eq!(text, "still visible");
+        assert_eq!(**last, image);
+        assert!(!detail_copy_text(&blocks).unwrap().contains("blob:"));
+    }
+
+    #[test]
     fn eval_request_title_and_sections_survive_running_completion_and_failure() {
         let request = json!({"title":"  오류 상태\n집계  ","language":"py",
             "code":"print('결과')","timeout":30});
@@ -1908,8 +2242,14 @@ mod eval_tests {
                 if status == "running" {
                     vec![request.clone()]
                 } else {
-                    vec![request.clone(), result.clone()]
+                    vec![request.clone(), json!({"details":result["details"]})]
                 }
+            );
+            assert_eq!(
+                blocks
+                    .iter()
+                    .any(|b| matches!(b, DetailBlock::Code(text) if text == "결과")),
+                status != "running"
             );
             let errors: Vec<&str> = blocks
                 .iter()

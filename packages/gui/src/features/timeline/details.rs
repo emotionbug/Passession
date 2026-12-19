@@ -8,11 +8,14 @@
 use super::canvas::*;
 use super::highlight;
 use super::i18n::t;
+use super::images::{self, ImageState};
 use super::markdown::view::code_rich;
 use super::paint::Draw;
+use super::rows::RowContext;
 use super::scrollbar;
-use super::tools::{DetailBlock, DiffKind};
+use super::tools::{DetailBlock, DiffKind, eval_image_source};
 use makepad_widgets::*;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 fn code_height(d: &Draw) -> f64 {
@@ -128,13 +131,90 @@ fn pad(l: f64, t: f64, r: f64, b: f64) -> Padding {
     }
 }
 
+/// The occurrence must stay the same from the thumbnail to the lightbox.
+/// A sheet is its own paint owner, not the chat area behind it.
+#[derive(Clone, Copy)]
+pub struct ImageContext<'a> {
+    pub ctx: &'a RowContext,
+    pub row: &'a str,
+}
+
+impl ImageContext<'_> {
+    pub(super) fn preview(
+        self,
+        cx: &mut Cx2d,
+        d: &mut Draw,
+        source: Option<Cow<'_, str>>,
+        bounds: Rect,
+        read_file: bool,
+    ) -> f64 {
+        let Some(source) = source else {
+            return unavailable(cx, d, bounds);
+        };
+        let state = images::fitted_image(
+            cx,
+            Some(&self.ctx.core),
+            &self.ctx.host_id,
+            self.ctx.cwd.as_deref(),
+            &source,
+            self.row,
+            d.owner,
+            bounds.size.x,
+        );
+        let p = d.look.palette;
+        match state {
+            ImageState::Ready {
+                texture,
+                width,
+                height,
+            } => {
+                let ratio = width as f64 / height.max(1) as f64;
+                let h = bounds.size.y.min(bounds.size.x / ratio);
+                let r = rect_xywh(bounds.pos.x, bounds.pos.y, h * ratio, h);
+                d.kit.texture(cx, r, &texture, 6.0);
+                if !d.dry() {
+                    d.canvas.add_hit(
+                        r,
+                        HitTarget::Image {
+                            key: source.into_owned(),
+                        },
+                    );
+                }
+                h
+            }
+            ImageState::Loading => {
+                d.kit.rect(cx, bounds, p.surface2, 6.0);
+                bounds.size.y
+            }
+            _ if read_file => 0.0, // The row still opens the file.
+            _ => unavailable(cx, d, bounds),
+        }
+    }
+}
+
+fn unavailable(cx: &mut Cx2d, d: &mut Draw, bounds: Rect) -> f64 {
+    let text = t("message.attachments.imageUnavailable");
+    let size = d.kit.label(
+        cx,
+        Font::Italic,
+        d.look.ui(13.0),
+        1.4,
+        d.look.palette.muted,
+        bounds.pos,
+        &text,
+        Some(bounds.size.x),
+    );
+    size.y
+}
+
 /// Draws the detail blocks; returns the height. `fill` stretches the first
 /// shell/edit/write/read/sub_agent block to the sheet height.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_details(
     cx: &mut Cx2d,
     d: &mut Draw,
-    blocks: &[DetailBlock],
+    images: Option<ImageContext<'_>>,
+    blocks: &[DetailBlock<'_>],
     full_bleed: bool,
     skeleton: bool,
     key: &str,
@@ -177,7 +257,7 @@ pub fn draw_details(
         }
         let block_key = format!("{key}:{index}");
         let min_h = if index == 0 { fill } else { None };
-        cy += draw_block(cx, d, block, &block_key, x, cy, w, max_h, min_h);
+        cy += draw_block(cx, d, images, block, &block_key, x, cy, w, max_h, min_h);
     }
     cy - y
 }
@@ -186,7 +266,8 @@ pub fn draw_details(
 fn draw_block(
     cx: &mut Cx2d,
     d: &mut Draw,
-    block: &DetailBlock,
+    images: Option<ImageContext<'_>>,
+    block: &DetailBlock<'_>,
     key: &str,
     x: f64,
     y: f64,
@@ -197,6 +278,13 @@ fn draw_block(
     let p = d.look.palette;
     let base = d.look.ui(14.0);
     match block {
+        DetailBlock::Image(part) => {
+            let rect = rect_xywh(x + 12.0, y, (w - 24.0).max(1.0), 320.0);
+            match images {
+                Some(images) => images.preview(cx, d, eval_image_source(part), rect, false),
+                None => unavailable(cx, d, rect),
+            }
+        }
         DetailBlock::Shell { command, output } => {
             let text = if output.is_empty() {
                 format!("$ {command}")

@@ -4952,6 +4952,7 @@
     }
   },
   "toolCallDetails": {
+    "image": "이미지",
     "moveFile": "이동",
     "deleteFile": "삭제",
     "createFile": "생성",

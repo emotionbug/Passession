@@ -775,6 +775,7 @@ fn permission_card(
             cy += draw_details(
                 cx,
                 d,
+                None,
                 &blocks,
                 detail_is_full_bleed(&detail),
                 false,

@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
     fs::{self, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -305,7 +305,7 @@ fn image_directory() -> Result<Arc<PathBuf>> {
     Ok(path)
 }
 
-fn image_data<'a>(data: &'a str, mime: Option<&'a str>) -> (&'a str, &'a str) {
+pub(super) fn image_data<'a>(data: &'a str, mime: Option<&'a str>) -> (&'a str, &'a str) {
     if let Some(rest) = data.strip_prefix("data:")
         && let Some((mime, data)) = rest.split_once(";base64,")
         && !mime.is_empty()
@@ -355,14 +355,9 @@ fn decode_image(data: &str) -> Vec<u8> {
     bytes
 }
 
-fn write_image(path: &Path, bytes: &[u8], unique: bool) -> Result<()> {
+fn write_image(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
-    options.write(true);
-    if unique {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -378,12 +373,56 @@ fn write_image(path: &Path, bytes: &[u8], unique: bool) -> Result<()> {
 pub fn materialize_image(data: &str, mime_type: Option<&str>) -> Result<PathBuf> {
     let (data, mime) = image_data(data, mime_type);
     let bytes = decode_image(data);
-    let path = image_directory()?.join(format!(
-        "{}.{}",
-        hex::encode(Sha256::digest(&bytes)),
-        image_extension(mime)
-    ));
-    write_image(&path, &bytes, false)?;
+    cached_image(&bytes, mime, &hex::encode(Sha256::digest(&bytes)), None)
+}
+
+/// A preview may already be open when the same bytes arrive in another
+/// snapshot. Publish a complete file once, never truncate a live reader.
+pub(super) fn cached_image(
+    bytes: &[u8],
+    mime: &str,
+    hash: &str,
+    directory: Option<&Path>,
+) -> Result<PathBuf> {
+    let temporary;
+    let directory = if let Some(path) = directory {
+        fs::create_dir_all(path)?;
+        if !fs::symlink_metadata(path)?.is_dir() {
+            bail!("Invalid image directory");
+        }
+        private_mode(path, 0o700)?;
+        path
+    } else {
+        temporary = image_directory()?;
+        temporary.as_path()
+    };
+    let path = directory.join(format!("{hash}.{}", image_extension(mime)));
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            file.write_all(bytes)?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => return Ok(path),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    fs::symlink_metadata(&path)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
+        bail!("Invalid cached image");
+    }
+    let mut file = crate::files::open_no_follow(&path)?;
+    let mut buffer = [0; 8192];
+    for chunk in bytes.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            bail!("Cached image content changed");
+        }
+    }
     Ok(path)
 }
 
@@ -413,7 +452,7 @@ pub fn materialize_unique_image_in(
         other => other,
     };
     let path = directory.join(format!("{}.{}", uuid::Uuid::new_v4(), extension));
-    write_image(&path, &bytes, true)?;
+    write_image(&path, &bytes)?;
     Ok(path)
 }
 

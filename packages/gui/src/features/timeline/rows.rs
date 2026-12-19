@@ -6,10 +6,9 @@
 //! history-start slot, turn footers and permission cards.
 
 use super::canvas::*;
-use super::details::draw_details;
+use super::details::{ImageContext, draw_details};
 use super::format;
 use super::i18n::{t, ta};
-use super::images::{self, ImageState};
 use super::indicator::Indicator;
 use super::json::*;
 use super::layout::{
@@ -602,6 +601,7 @@ fn entry(
                 draw_details(
                     cx,
                     d,
+                    None,
                     blocks,
                     false,
                     skeleton,
@@ -700,10 +700,7 @@ fn entry(
                 initially_expanded: ctx.expanded_tools || aside,
                 force_inline: aside,
                 open_file: presentation.open_file_path.clone(),
-                image: presentation.read_image_path().map(|path| BadgeImage {
-                    path: path.to_owned(),
-                    row: id.to_owned(),
-                }),
+                image: Some((&presentation, id)),
                 borderless: false,
                 sheet: format!("tool:{id}"),
                 tap: None,
@@ -714,6 +711,7 @@ fn entry(
                 draw_details(
                     cx,
                     d,
+                    Some(ImageContext { ctx, row: id }),
                     &blocks,
                     detail_is_full_bleed(&presentation.detail),
                     presentation.is_loading_details,
@@ -760,6 +758,7 @@ fn entry(
             draw_details(
                 cx,
                 d,
+                None,
                 &blocks,
                 false,
                 false,
@@ -1505,98 +1504,84 @@ fn todo(
 
 // ---- ExpandableBadge ----
 
-pub struct Badge {
-    pub key: String,
-    pub glyph: ToolGlyph,
-    pub label: String,
-    pub secondary: Option<String>,
-    pub loading: bool,
-    pub error: bool,
-    pub can_open: bool,
-    pub initially_expanded: bool,
+struct Badge<'a> {
+    key: String,
+    glyph: ToolGlyph,
+    label: String,
+    secondary: Option<String>,
+    loading: bool,
+    error: bool,
+    can_open: bool,
+    initially_expanded: bool,
     /// Inline even on compact layouts (Thinking with autoExpandReasoning, tasks).
-    pub force_inline: bool,
-    pub open_file: Option<String>,
-    pub borderless: bool,
+    force_inline: bool,
+    open_file: Option<String>,
+    borderless: bool,
     /// Sheet id opened on compact layouts.
-    pub sheet: String,
+    sheet: String,
     /// What a tap on the row does instead of expanding it; the row then stays
     /// expanded as `initially_expanded` says.
-    pub tap: Option<HitTarget>,
-    /// An image the call read, shown below the row.
-    pub image: Option<BadgeImage>,
+    tap: Option<HitTarget>,
+    /// A collapsed tool can preview its images without building its details.
+    image: Option<(&'a tools::ToolCallPresentation<'a>, &'a str)>,
     /// Why the call failed, in a few words ("exit 101"), at the row's right edge.
-    pub note: Option<String>,
+    note: Option<String>,
 }
 
-/// An image file shown under a badge; `row` is the timeline row the lightbox
-/// opens it from.
-pub struct BadgeImage {
-    pub path: String,
-    pub row: String,
-}
-
-/// Most a badge's image is tall.
-const BADGE_IMAGE_MAX_HEIGHT: f64 = 200.0;
-
-/// [`BadgeImage`] fit in the badge's text column: loading reserves the full
-/// height, an image that cannot be read or decoded takes no space (the row
-/// still opens the file), and tapping one opens the lightbox.
-#[allow(clippy::too_many_arguments)]
-fn badge_image(
+/// Keep all captures visible in a compact grid. An expanded Eval already
+/// shows these images at their original positions between output blocks.
+fn badge_images(
     cx: &mut Cx2d,
     d: &mut Draw,
-    ctx: &RowContext,
-    image: &BadgeImage,
-    x: f64,
-    y: f64,
-    w: f64,
+    images: ImageContext<'_>,
+    tool: &tools::ToolCallPresentation<'_>,
+    expanded: bool,
+    bounds: Rect,
 ) -> f64 {
-    const TOP: f64 = 2.0;
-    const BOTTOM: f64 = 6.0;
-    let owner = d.result_owner(cx);
-    let state = images::fitted_image(
-        cx,
-        Some(&ctx.core),
-        &ctx.host_id,
-        ctx.cwd.as_deref(),
-        &image.path,
-        &image.row,
-        owner,
-        w,
-    );
-    match state {
-        ImageState::Loading => TOP + BADGE_IMAGE_MAX_HEIGHT + BOTTOM,
-        ImageState::Ready {
-            texture,
-            width,
-            height,
-        } => {
-            let aspect = width as f64 / height.max(1) as f64;
-            let h = BADGE_IMAGE_MAX_HEIGHT.min(w / aspect);
-            let r = rect_xywh(x, y + TOP, h * aspect, h);
-            d.kit.texture(cx, r, &texture, 6.0);
-            d.canvas.add_hit(
-                r,
-                HitTarget::Image {
-                    key: image.path.clone(),
-                },
-            );
-            TOP + h + BOTTOM
-        }
-        ImageState::Failed | ImageState::Error(_) => 0.0,
+    if let Some(path) = tool.read_image_path() {
+        let h = images.preview(cx, d, Some(path.into()), bounds, true);
+        return if h == 0.0 { 0.0 } else { h + 8.0 };
     }
+    if expanded {
+        return 0.0;
+    }
+    let Some(output) = tools::EvalOutput::from_detail(&tool.tool_name, &tool.detail) else {
+        return 0.0;
+    };
+    let parts = output.images();
+    let count = parts.clone().count();
+    if count == 0 {
+        return 0.0;
+    }
+    const GAP: f64 = 8.0;
+    let columns = count
+        .min(((bounds.size.x + GAP) / 136.0).floor() as usize)
+        .clamp(1, 4);
+    let width = ((bounds.size.x + GAP) / columns as f64 - GAP).max(1.0);
+    let height = if count == 1 { bounds.size.y } else { 144.0 };
+    let mut y = bounds.pos.y;
+    let mut line: f64 = 0.0;
+    for (index, image) in parts.enumerate() {
+        let col = index % columns;
+        if col == 0 && index > 0 {
+            y += line + GAP;
+            line = 0.0;
+        }
+        let rect = rect_xywh(bounds.pos.x + col as f64 * (width + GAP), y, width, height);
+        line = line.max(images.preview(cx, d, tools::eval_image_source(image), rect, false));
+    }
+    y - bounds.pos.y + line + 8.0
 }
 
 /// message.tsx ExpandableBadge: muted single-line row (22px rail, 12px glyph,
 /// label, ellipsized secondary) expanding into an attached bordered detail
 /// panel; compact layouts open the tool-call sheet instead.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_badge(
+fn draw_badge(
     cx: &mut Cx2d,
     d: &mut Draw,
     ctx: &RowContext,
-    badge: &Badge,
+    badge: &Badge<'_>,
     x: f64,
     y: f64,
     w: f64,
@@ -1837,16 +1822,9 @@ pub fn draw_badge(
     } else {
         header_h
     };
-    if let Some(image) = &badge.image {
-        height += badge_image(
-            cx,
-            d,
-            ctx,
-            image,
-            lx,
-            y + height,
-            (x + w - 8.0 - lx).max(1.0),
-        );
+    if let Some((tool, row)) = badge.image {
+        let bounds = rect_xywh(lx, y + height + 2.0, (x + w - 8.0 - lx).max(1.0), 200.0);
+        height += badge_images(cx, d, ImageContext { ctx, row }, tool, expanded, bounds);
     }
     height
 }
@@ -2037,10 +2015,7 @@ fn embedded_calls(
             initially_expanded: false,
             force_inline: true,
             open_file: presentation.open_file_path.clone(),
-            image: presentation.read_image_path().map(|path| BadgeImage {
-                path: path.to_owned(),
-                row: id.to_owned(),
-            }),
+            image: Some((&presentation, id)),
             borderless: false,
             sheet: String::new(),
             tap: None,
@@ -2051,6 +2026,7 @@ fn embedded_calls(
             draw_details(
                 cx,
                 d,
+                Some(ImageContext { ctx, row: id }),
                 &blocks,
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,
@@ -2599,6 +2575,7 @@ pub fn sheet_body(
             draw_details(
                 cx,
                 d,
+                None,
                 &blocks,
                 false,
                 skeleton,
@@ -2611,22 +2588,14 @@ pub fn sheet_body(
             )
         }
         "group" => {
-            8.0 + embedded_calls(
-                cx,
-                d,
-                ctx,
-                &format!("{id}:sheet"),
-                row,
-                x + 13.0,
-                y + 8.0,
-                (w - 26.0).max(1.0),
-            ) + 8.0
+            8.0 + embedded_calls(cx, d, ctx, id, row, x + 13.0, y + 8.0, (w - 26.0).max(1.0)) + 8.0
         }
         _ => {
             let presentation = build_tool_call_presentation(entry_item, ctx.cwd.as_deref(), None);
             draw_details(
                 cx,
                 d,
+                Some(ImageContext { ctx, row: id }),
                 &presentation.blocks(),
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,

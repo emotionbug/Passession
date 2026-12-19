@@ -13,6 +13,7 @@ use base64::Engine;
 use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
 use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
@@ -81,12 +82,11 @@ pub fn resolve_image_source(source: &str, workspace_root: Option<&str>) -> Optio
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_lowercase();
-    if lower.starts_with("http:")
-        || lower.starts_with("https:")
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
-    {
+    if trimmed.split_once(':').is_some_and(|(scheme, _)| {
+        ["http", "https", "data", "blob"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    }) {
         return Some(ImageSource::Direct(trimmed.to_owned()));
     }
     let path_source = trimmed.split(['?', '#']).next().unwrap_or("");
@@ -160,11 +160,19 @@ pub fn resolve_image_source(source: &str, workspace_root: Option<&str>) -> Optio
 }
 
 fn is_svg(source: &str) -> bool {
-    let lower = source.trim().to_lowercase();
-    lower.starts_with("data:image/svg+xml") || {
-        let path = lower.split(['?', '#']).next().unwrap_or("");
-        path.ends_with(".svg")
+    let source = source.trim();
+    if source
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    {
+        const SVG: &str = "data:image/svg+xml";
+        return source
+            .get(..SVG.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(SVG));
     }
+    let path = source.split(['?', '#']).next().unwrap_or("");
+    path.get(path.len().saturating_sub(4)..)
+        .is_some_and(|s| s.eq_ignore_ascii_case(".svg"))
 }
 
 /// The pixel box an acquisition decodes into.
@@ -513,8 +521,8 @@ fn acquisition(
 ) -> Result<Source, ImageState> {
     match resolved {
         ImageSource::Direct(uri) => {
-            let lower = uri.to_lowercase();
-            if lower.starts_with("data:") {
+            let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
+            if scheme.eq_ignore_ascii_case("data") {
                 let Some((head, data)) = uri.split_once(',') else {
                     return Err(ImageState::Failed);
                 };
@@ -537,7 +545,8 @@ fn acquisition(
                     .to_owned();
                 return Ok(Source::Data { bytes, mime });
             }
-            if !(lower.starts_with("http:") || lower.starts_with("https:")) || svg {
+            if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) || svg
+            {
                 // blob: URLs belong to a browser page; remote SVGs show their alt text.
                 return Err(ImageState::Failed);
             }
@@ -741,7 +750,11 @@ fn acquire(
                 IMAGES.with(|images| images.borrow().generations.get(host_id).copied().flatten());
             http_cache_key(host_id, generation, uri)
         }
-        ImageSource::Direct(uri) => format!("direct:{uri}"),
+        // Never retain a screenshot's base64 in the cache, queue, active
+        // decodes and waiter keys. The limit counts decoded pixels only.
+        ImageSource::Direct(uri) => {
+            format!("direct:{}", hex::encode(Sha256::digest(uri.as_bytes())))
+        }
         ImageSource::File { cwd, path } => {
             format!("{host_id}\u{0}{occurrence}\u{0}{cwd}\u{0}{path}")
         }
@@ -896,6 +909,27 @@ mod http_tests {
         assert_ne!(
             http_cache_key("other", Some(42), uri),
             http_cache_key("daemon", Some(42), uri)
+        );
+    }
+
+    #[test]
+    fn eval_sources_decode_host_paths_and_preserve_case_sensitive_inline_bytes() {
+        assert_eq!(
+            resolve_image_source("file:///tmp/a%20b%23c%25.png", Some("/work")),
+            Some(ImageSource::File {
+                cwd: "/".into(),
+                path: "/tmp/a b#c%.png".into()
+            })
+        );
+        assert!(is_svg("DATA:IMAGE/SVG+XML;base64,PHN2Zy8+"));
+        assert!(!is_svg("data:image/png;base64,AQIDBA=="));
+        let inline = resolve_image_source("DATA:IMAGE/PNG;BASE64,AQIDBA==", None).unwrap();
+        let Ok(Source::Data { bytes, mime }) = acquisition(inline, false, None, "") else {
+            panic!("expected an inline PNG source")
+        };
+        assert_eq!(
+            (bytes.as_slice(), mime.as_str()),
+            (&[1, 2, 3, 4][..], "image/png")
         );
     }
 

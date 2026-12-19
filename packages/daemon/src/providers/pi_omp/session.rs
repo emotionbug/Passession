@@ -39,9 +39,9 @@ const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
 const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
 const OMP_CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 
-// Reproject native task descriptions and requests forwarded from OMP asides.
+// Reproject saved Eval blocks as local image URLs, not base64 or blob IDs.
 fn omp_revision(native: Value) -> Value {
-    json!({"native":native, "projectionVersion":4})
+    json!({"native":native, "projectionVersion":5})
 }
 
 fn next_settle_retry(delay: Duration) -> Duration {
@@ -482,6 +482,7 @@ pub struct Session {
     inner: Arc<Inner>,
     capabilities: Value,
     history_only: bool,
+    eval_images: Option<super::eval_images::Images>,
     initial_history: Mutex<Option<(Vec<Value>, bool)>>,
     original_persistence: Option<Value>,
     persistence_enabled: bool,
@@ -2628,6 +2629,7 @@ impl Session {
             && before
                 .as_ref()
                 .is_some_and(|revision| options["historyCheckpoint"] == *revision);
+        let eval_images = history::eval_images(&spec, &context, &config, path.as_deref());
         let mut loaded = None;
         if let Some(path) = path
             .as_deref()
@@ -2639,10 +2641,10 @@ impl Session {
                     &spec.id,
                     Path::new(path),
                     None,
-                    &persistence
+                    persistence
                         .as_ref()
-                        .map(|p| p["metadata"].clone())
-                        .unwrap_or(Value::Null),
+                        .map_or(&Value::Null, |p| &p["metadata"]),
+                    eval_images.as_ref(),
                 )
                 .await?,
             );
@@ -2815,6 +2817,7 @@ impl Session {
         };
         let mode = omp.then(|| launch::omp_mode(&config).to_owned());
         let mut mapper = Mapper::new(&spec.family, &spec.id);
+        mapper.eval_images = eval_images.clone();
         let bridged_tools = persistence
             .as_ref()
             .map(|p| p["metadata"]["bridgedTools"].clone())
@@ -3066,6 +3069,7 @@ impl Session {
                 !history_only && persistence_enabled,
             ),
             history_only,
+            eval_images,
             // This snapshot precedes runtime startup. Reading the file again after
             // startup would replay messages also waiting in the manager's live stage.
             initial_history: Mutex::new(loaded.map(|h| (h.events, h.complete))),
@@ -3615,6 +3619,7 @@ impl AgentSession for Session {
                 path,
                 None,
                 &persistence["metadata"],
+                self.eval_images.as_ref(),
                 sink.clone(),
             )
             .await?;
@@ -3651,9 +3656,15 @@ impl AgentSession for Session {
                 )
             };
             if let Some(path) = path {
-                let history =
-                    history::load_live("omp", self.provider(), Path::new(&path), None, &metadata)
-                        .await?;
+                let history = history::load_live(
+                    "omp",
+                    self.provider(),
+                    Path::new(&path),
+                    None,
+                    &metadata,
+                    self.eval_images.as_ref(),
+                )
+                .await?;
                 if history.complete {
                     coverage = HistoryCoverage::Complete;
                     let after = self.history_revision().await;

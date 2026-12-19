@@ -4951,6 +4951,7 @@
     }
   },
   "toolCallDetails": {
+    "image": "Image",
     "moveFile": "Move",
     "deleteFile": "Delete",
     "createFile": "Create",

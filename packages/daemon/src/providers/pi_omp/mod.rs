@@ -1,4 +1,5 @@
 mod catalog;
+mod eval_images;
 mod event_queue;
 mod events;
 #[cfg(test)]
@@ -411,11 +412,17 @@ impl AgentProvider for JsonlProvider {
     async fn stream_subagent_history(
         &self,
         request: SubagentHistoryRequest,
-        _context: LaunchContext,
+        context: LaunchContext,
         sink: EventSink,
     ) -> Result<SubagentHistory> {
+        let parent = request.persistence["nativeHandle"]
+            .as_str()
+            .or(request.persistence["sessionId"].as_str());
         let read = async {
-            let events = history::child_history(&self.spec.family, &self.spec.id, &request).await?;
+            let images = history::eval_images(&self.spec, &context, &request.config, parent);
+            let events =
+                history::child_history(&self.spec.family, &self.spec.id, &request, images.as_ref())
+                    .await?;
             let read = if events.iter().all(|event| {
                 event["event"]["type"] != "timeline" || event["event"]["historyComplete"] == true
             }) {
@@ -425,9 +432,6 @@ impl AgentProvider for JsonlProvider {
             };
             Ok((events, read))
         };
-        let parent = request.persistence["nativeHandle"]
-            .as_str()
-            .or(request.persistence["sessionId"].as_str());
         let live = parent.and_then(|parent| {
             self.sessions
                 .lock()
@@ -570,7 +574,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn omp_draft_commands_share_only_successful_probes_until_extensions_change() -> Result<()> {
+    async fn omp_draft_commands_share_only_successful_probes_until_extensions_change() -> Result<()>
+    {
         let root = tempfile::tempdir()?;
         let provider = JsonlProvider::new(fixture_provider_spec(root.path()));
         let config = json!({"cwd":root.path()});

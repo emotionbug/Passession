@@ -771,6 +771,7 @@ pub(super) async fn probe_commands(
             &launch.env,
             launch.cwd.as_deref().context("OMP requires cwd")?,
             &context.home,
+            None,
         )?)
     } else {
         None

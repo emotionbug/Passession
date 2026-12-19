@@ -96,6 +96,10 @@ pub fn image_dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
                     let bits = u32le(bytes, 21)?;
                     Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
                 }
+                b"VP8X" => Some((
+                    (u32le(bytes, 24)? & 0xff_ffff) + 1,
+                    (u32le(bytes, 26)? >> 8) + 1,
+                )),
                 _ => None,
             }
         }
@@ -135,7 +139,7 @@ pub fn extract_ico_png_frame(bytes: &[u8]) -> Option<&[u8]> {
     }
     best
 }
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(PNG) {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {

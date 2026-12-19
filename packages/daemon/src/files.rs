@@ -1,6 +1,7 @@
 mod fs;
 pub(crate) use fs::{filesystem_space, open_no_follow, revision};
 mod icons;
+pub(crate) use icons::sniff as sniff_image;
 pub use icons::{extract_ico_png_frame, image_dimensions, project_icon};
 pub(crate) mod observer;
 pub(crate) mod peer;

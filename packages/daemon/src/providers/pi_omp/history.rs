@@ -15,8 +15,11 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
 };
 
+use super::eval_images::Images;
 use super::events::{Mapper, omp_task_completions, omp_task_rows, omp_task_status};
-use crate::providers::api::{EventSink, HistoryCoverage, SubagentHistoryRequest, subagent_row};
+use crate::providers::api::{
+    EventSink, HistoryCoverage, LaunchContext, ProviderSpec, SubagentHistoryRequest, subagent_row,
+};
 
 static TITLE_PREFIX: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}[-:]\d{2}[-:]\d{2}").unwrap());
@@ -562,6 +565,15 @@ pub(crate) fn session_profile_flag(
     cwd: &Path,
     home: &Path,
 ) -> Option<String> {
+    session_profile(file, env, cwd, home).map(|name| format!("--profile={name}"))
+}
+
+fn session_profile(
+    file: &str,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<String> {
     let root = config_root(env, cwd, home).join("profiles");
     let file = lexical_path(&cwd.join(file));
     let mut components = file.components();
@@ -579,9 +591,7 @@ pub(crate) fn session_profile_flag(
     }
     let name = components.next()?.as_os_str().to_str()?;
     components.next()?;
-    profile(env, Some(name))
-        .ok()?
-        .map(|name| format!("--profile={name}"))
+    profile(env, Some(name)).ok()?
 }
 
 pub(super) fn fork_profile_flag(
@@ -638,13 +648,14 @@ fn agent_dir(
 fn omp_data_dir(
     env: &BTreeMap<String, String>,
     cwd: &Path,
+    home: &Path,
+    agent: &Path,
     profile: Option<&str>,
 ) -> Option<PathBuf> {
     if !cfg!(any(target_os = "linux", target_os = "macos"))
         || (profile.is_none()
-            && env
-                .get("PI_CODING_AGENT_DIR")
-                .is_some_and(|s| !s.trim().is_empty()))
+            && env.contains_key("PI_CODING_AGENT_DIR")
+            && agent != config_root(env, cwd, home).join("agent"))
     {
         return None;
     }
@@ -661,21 +672,56 @@ pub(super) struct OmpCommandPaths {
     pub data: Option<PathBuf>,
 }
 
+impl OmpCommandPaths {
+    fn blobs(self) -> PathBuf {
+        self.data
+            .filter(|path| path.exists())
+            .unwrap_or(self.agent)
+            .join("blobs")
+    }
+}
+
 pub(super) fn omp_command_paths(
     command: &[String],
     env: &BTreeMap<String, String>,
     cwd: &Path,
     home: &Path,
+    session: Option<&str>,
 ) -> Result<OmpCommandPaths> {
-    let profile = profile(env, StorageArgs::parse(command).profile)?;
+    let profile = if let Some(name) = StorageArgs::parse(command).profile {
+        profile(env, Some(name))?
+    } else if let Some(name) = session.and_then(|file| session_profile(file, env, cwd, home)) {
+        Some(name)
+    } else {
+        profile(env, None)?
+    };
     let home = env
         .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|value| !value.is_empty())
         .map(Path::new)
         .unwrap_or(home);
-    Ok(OmpCommandPaths {
-        agent: agent_dir(env, profile.as_deref(), cwd, home, true),
-        data: omp_data_dir(env, cwd, profile.as_deref()),
+    let agent = agent_dir(env, profile.as_deref(), cwd, home, true);
+    let data = omp_data_dir(env, cwd, home, &agent, profile.as_deref());
+    Ok(OmpCommandPaths { agent, data })
+}
+
+/// OMP's blob store belongs to the launched profile, not the session
+/// directory. An XDG root applies only after that profile has migrated.
+pub(super) fn eval_images(
+    spec: &ProviderSpec,
+    context: &LaunchContext,
+    config: &Value,
+    session: Option<&str>,
+) -> Option<Images> {
+    if spec.family != "omp" {
+        return None;
+    }
+    let env = super::launch::external_env(spec, context);
+    let cwd = Path::new(config["cwd"].as_str()?);
+    let paths = omp_command_paths(&spec.command, &env, cwd, &context.home, session).ok()?;
+    Some(Images {
+        blobs: paths.blobs(),
+        cache: context.home.join("eval-images"),
     })
 }
 
@@ -765,7 +811,7 @@ pub async fn sessions_dir(
         return Ok(resolve_path(&dir, base, &home));
     }
     if family == "omp"
-        && let Some(root) = omp_data_dir(&env, base, profile.as_deref())
+        && let Some(root) = omp_data_dir(&env, base, &home, &agent, profile.as_deref())
         && fs::try_exists(&root).await.unwrap_or(false)
     {
         return Ok(root.join("sessions"));
@@ -1664,8 +1710,15 @@ struct OmpReplay {
 }
 
 impl OmpReplay {
-    fn new(provider: &str, bridged_tools: Option<&Value>, append_todo: bool, child: bool) -> Self {
+    fn new(
+        provider: &str,
+        bridged_tools: Option<&Value>,
+        append_todo: bool,
+        child: bool,
+        images: Option<&Images>,
+    ) -> Self {
         let mut mapper = Mapper::new("omp", provider);
+        mapper.eval_images = images.cloned();
         if child {
             mapper = mapper.native_ids();
         }
@@ -1788,6 +1841,7 @@ pub(super) async fn stream_omp(
     path: &Path,
     active_entry_id: Option<&str>,
     metadata: &Value,
+    images: Option<&Images>,
     sink: EventSink,
 ) -> Result<(HistoryCoverage, bool)> {
     let mut journal = match OmpJournal::open(path, active_entry_id).await {
@@ -1795,7 +1849,7 @@ pub(super) async fn stream_omp(
         Err(error) if missing_file(&error) => return Ok((HistoryCoverage::Unverified, true)),
         Err(error) => return Err(error),
     };
-    let mut replay = OmpReplay::new(provider, metadata.get("bridgedTools"), true, false);
+    let mut replay = OmpReplay::new(provider, metadata.get("bridgedTools"), true, false, images);
     let mut childless = true;
     for i in 0..journal.chain.len() {
         for event in replay.entry(provider, path, journal.entry(i).await?) {
@@ -1823,6 +1877,7 @@ pub async fn load_with_metadata(
     path: &Path,
     active_entry_id: Option<&str>,
     metadata: &Value,
+    images: Option<&Images>,
 ) -> Result<History> {
     load_inner(
         family,
@@ -1831,6 +1886,7 @@ pub async fn load_with_metadata(
         active_entry_id,
         true,
         metadata.get("bridgedTools"),
+        images,
     )
     .await
 }
@@ -1841,6 +1897,7 @@ pub async fn load_live(
     path: &Path,
     active_entry_id: Option<&str>,
     metadata: &Value,
+    images: Option<&Images>,
 ) -> Result<History> {
     load_inner(
         family,
@@ -1849,6 +1906,7 @@ pub async fn load_live(
         active_entry_id,
         false,
         metadata.get("bridgedTools"),
+        images,
     )
     .await
 }
@@ -1865,7 +1923,7 @@ pub async fn verified_pi_live(
     if !live_leaf.is_string() {
         return Ok(None);
     }
-    let history = load_live("pi", provider, path, None, &Value::Null).await?;
+    let history = load_live("pi", provider, path, None, &Value::Null, None).await?;
     Ok(
         (history.complete && history.descriptor["activeBranchEntryId"] == *live_leaf)
             .then_some(history),
@@ -1881,6 +1939,7 @@ async fn load_inner(
     active_entry_id: Option<&str>,
     append_todo: bool,
     bridged_tools: Option<&Value>,
+    images: Option<&Images>,
 ) -> Result<History> {
     if family == "omp" {
         let mut journal = match OmpJournal::open(path, active_entry_id).await {
@@ -1890,7 +1949,7 @@ async fn load_inner(
         };
         let mut history = History::default();
         let mut metadata = BranchMetadata::default();
-        let mut replay = OmpReplay::new(provider, bridged_tools, append_todo, false);
+        let mut replay = OmpReplay::new(provider, bridged_tools, append_todo, false, images);
         for i in 0..journal.chain.len() {
             let entry = journal.entry(i).await?;
             if journal.has_metadata(i) {
@@ -2041,6 +2100,7 @@ pub async fn child_history(
     family: &str,
     provider: &str,
     request: &SubagentHistoryRequest,
+    images: Option<&Images>,
 ) -> Result<Vec<Value>> {
     let source = if request.source.is_object() {
         request.source.clone()
@@ -2049,7 +2109,16 @@ pub async fn child_history(
             .as_str()
             .or(request.persistence["sessionId"].as_str())
             .ok_or_else(|| anyhow!("Subagent parent has no native session file"))?;
-        let parent = load_inner(family, provider, Path::new(parent), None, false, None).await?;
+        let parent = load_inner(
+            family,
+            provider,
+            Path::new(parent),
+            None,
+            false,
+            None,
+            images,
+        )
+        .await?;
         parent
             .subagent_events()
             .find(|event| event["id"] == request.child_id.as_str() && event["source"].is_object())
@@ -2062,7 +2131,7 @@ pub async fn child_history(
             })?
     };
     if family == "omp" {
-        omp_child_history(provider, request, &source).await
+        omp_child_history(provider, request, &source, images).await
     } else {
         pi_child_history(provider, request, &source).await
     }
@@ -2072,6 +2141,7 @@ async fn omp_child_history(
     provider: &str,
     request: &SubagentHistoryRequest,
     source: &Value,
+    images: Option<&Images>,
 ) -> Result<Vec<Value>> {
     let path =
         Path::new(source["path"].as_str().ok_or_else(|| {
@@ -2088,7 +2158,7 @@ async fn omp_child_history(
     } else {
         HistoryCoverage::Unverified
     };
-    let mut replay = OmpReplay::new(provider, None, false, true);
+    let mut replay = OmpReplay::new(provider, None, false, true, images);
     let mut model = None;
     let mut shared_context = None;
     let mut rows = Vec::new();
@@ -2601,7 +2671,7 @@ mod tests {
             json!({"type":"message","id":"other","parentId":"first","message":{"role":"user","content":text("other")}}),
         ];
         fs::write(&path, lines(&entries)).await?;
-        let history = load_live("pi", "pi", &path, Some("reply"), &Value::Null).await?;
+        let history = load_live("pi", "pi", &path, Some("reply"), &Value::Null, None).await?;
         assert!(history.complete);
         assert_eq!(history.descriptor["firstUserMessage"], "first");
         assert_eq!(history.descriptor["lastUserMessage"], "other");
@@ -2898,12 +2968,12 @@ mod tests {
         assert_eq!(descriptor["lastUserMessage"], "active branch");
         assert_eq!(descriptor["lastActivityAt"], "2026-04-03T00:00:00.000Z");
 
-        let reopened = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+        let reopened = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(reopened.complete);
         assert_eq!(reopened.descriptor, descriptor);
-        let selected = load_live("omp", "omp", &path, Some("u3"), &Value::Null)
+        let selected = load_live("omp", "omp", &path, Some("u3"), &Value::Null, None)
             .await
             .unwrap();
         assert_eq!(selected.descriptor["model"], "p/slow");
@@ -2924,7 +2994,7 @@ mod tests {
                 "forkTrigger":"rewind","title":"superseded","titleSource":"user"}),
         ])).await.unwrap();
 
-        let history = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+        let history = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(history.complete);
@@ -3080,7 +3150,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
         fs::write(&path, lines(entries)).await.unwrap();
-        let history = load_with_metadata(family, family, &path, explicit_leaf, &Value::Null)
+        let history = load_with_metadata(family, family, &path, explicit_leaf, &Value::Null, None)
             .await
             .unwrap();
         assert!(history.complete);
@@ -3105,7 +3175,7 @@ mod tests {
                 events
             };
             let (result, events) = tokio::join!(
-                stream_omp(family, &path, explicit_leaf, &Value::Null, sink),
+                stream_omp(family, &path, explicit_leaf, &Value::Null, None, sink),
                 collect,
             );
             assert_eq!(result.unwrap(), (HistoryCoverage::Complete, true));
@@ -3174,6 +3244,187 @@ mod tests {
             usage_entry("late", "old", Some(Value::Null)),
         ];
         assert_replayed_branch("omp", &entries, None, None, &[]).await;
+    }
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+
+    #[tokio::test]
+    async fn omp_eval_images_preserve_order_and_replay_profile_blobs() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let path = root.join(".custom/profiles/work/agent/sessions/test.jsonl");
+        let mut env = BTreeMap::from([
+            ("PI_CONFIG_DIR".into(), ".custom".into()),
+            ("PI_CODING_AGENT_DIR".into(), "other".into()),
+            ("OMP_PROFILE".into(), "personal".into()),
+            ("XDG_DATA_HOME".into(), "data".into()),
+        ]);
+        let xdg = root.join("data/omp/profiles/work");
+        fs::create_dir_all(xdg.parent().unwrap()).await?;
+        let resolve = |command: &[String], env: &BTreeMap<String, String>| {
+            omp_command_paths(command, env, root, root, path.to_str())
+                .unwrap()
+                .blobs()
+        };
+        let standard = root.join(".custom/profiles/work/agent/blobs");
+        assert_eq!(resolve(&[], &env), standard);
+        fs::create_dir_all(&xdg).await?;
+        let blobs = resolve(&[], &env);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(blobs, xdg.join("blobs"));
+        } else {
+            assert_eq!(blobs, standard);
+        }
+        assert_eq!(
+            resolve(&["omp".into(), "--profile=default".into()], &env),
+            root.join("other/blobs")
+        );
+        env.insert("OMP_PROFILE".into(), "".into());
+        env.insert("PI_PROFILE".into(), "work".into());
+        assert_eq!(
+            omp_command_paths(&[], &env, root, root, None)?.blobs(),
+            root.join("other/blobs")
+        );
+
+        let images = Images {
+            blobs,
+            cache: root.join("preview files"),
+        };
+        fs::create_dir_all(&images.blobs).await?;
+        let bytes = STANDARD.decode(PNG)?;
+        let hash = hex::encode(Sha256::digest(&bytes));
+        fs::write(images.blobs.join(&hash), &bytes).await?;
+        let inline = json!({"type":"image","data":PNG,"mimeType":"image/png"});
+        let mut live = Mapper::new("omp", "work");
+        live.eval_images = Some(images.clone());
+        let args = json!({"code":"print(plot)"});
+        live.map(
+            &json!({"type":"tool_execution_start","toolCallId":"c","toolName":"eval","args":args}),
+        );
+        let partial = live.map(&json!({"type":"tool_execution_update","toolCallId":"c",
+            "partialResult":{"content":[{"type":"text","text":"drawing"}],
+            "details":{"images":[inline],"language":"py"}}}));
+        let partial = &partial[0]["item"]["detail"]["output"];
+        assert_eq!(partial["details"], json!({"language":"py"}));
+        let png = &partial["content"][1];
+        let preview = url::Url::parse(png["url"].as_str().unwrap())?
+            .to_file_path()
+            .unwrap();
+        assert_eq!(fs::read(&preview).await?, bytes);
+        let old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&preview)?
+            .set_modified(old)?;
+
+        let mut content = json!([
+            {"type":"text","text":"first"},inline,{"type":"text","text":"between"},
+            {"type":"image","data":GIF,"mimeType":"image/gif"},inline,
+            {"type":"image","data":format!("blob:sha256:{}", "a".repeat(64))},
+            {"type":"text","text":"last"}
+        ]);
+        let details = json!({"images":[inline],"cells":[{"status":"error","output":"last"}],
+            "changes":[{"tool":"write","args":{"path":"chart","content":"plot"}}]});
+        let result = live.map(
+            &json!({"type":"tool_execution_end","toolCallId":"c","toolName":"eval",
+            "result":{"content":content,"details":details},"isError":true}),
+        );
+        let item = &result[0]["item"];
+        let output = &item["detail"]["output"];
+        assert_eq!(item["status"], "failed");
+        assert_eq!(item["error"], "first");
+        assert_eq!(
+            item["metadata"]["ompFileChanges"][0]["detail"]["filePath"],
+            "chart"
+        );
+        assert_eq!(output["details"], json!({"cells":details["cells"]}));
+        let gif = &output["content"][3];
+        assert_eq!(gif["mimeType"], "image/gif");
+        assert_ne!(png["url"], gif["url"]);
+        assert_eq!(
+            output["content"],
+            json!([content[0],png,content[2],gif,png,{"type":"image"},content[6]])
+        );
+        assert!(!item.to_string().contains(PNG));
+        assert!(!item.to_string().contains(GIF));
+        for i in [1, 4] {
+            content[i]["data"] = json!(format!("blob:sha256:{hash}"));
+        }
+        fs::create_dir_all(path.parent().unwrap()).await?;
+        let message = json!({"role":"toolResult","toolName":"eval","toolCallId":"c",
+            "content":content,"details":details,"isError":true});
+        fs::write(
+            &path,
+            lines(&[
+                json!({"type":"session","id":"s","cwd":root}),
+                json!({"type":"message","id":"a","parentId":null,"message":{"role":"assistant",
+                "content":[{"type":"toolCall","id":"c","name":"eval","arguments":args}]}}),
+                json!({"type":"message","id":"b","parentId":"a","message":message}),
+            ]),
+        )
+        .await?;
+        let restored =
+            load_with_metadata("omp", "work", &path, None, &Value::Null, Some(&images)).await?;
+        assert_eq!(restored.timeline().next_back(), Some(item));
+        let (sink, mut receiver) =
+            EventSink::channel(8, tokio_util::sync::CancellationToken::new());
+        stream_omp("work", &path, None, &Value::Null, Some(&images), sink).await?;
+        for event in &restored.events {
+            assert_eq!(receiver.recv().await.as_ref(), Some(event));
+        }
+        let child = child_history(
+            "omp",
+            "work",
+            &request("child", &path, json!({"path":path})),
+            Some(&images),
+        )
+        .await?;
+        assert_eq!(
+            child_rows(&child).last().unwrap()["item"]["detail"],
+            item["detail"]
+        );
+        let live_child = live.map(&json!({"type":"subagent_event","payload":{"id":"child",
+            "event":{"type":"message_end","message":message}}}));
+        assert_eq!(
+            child_rows(&live_child).next().unwrap()["item"]["detail"]["output"],
+            *output
+        );
+        assert_eq!(fs::metadata(&preview).await?.modified()?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn omp_eval_images_follow_background_completion_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = json!({"content":[],"details":{"async":{"state":"running","jobId":"j"}}});
+        let done = json!({"content":[{"type":"image","data":PNG}],
+            "details":{"async":{"state":"completed","jobId":"j"}}});
+        let update = json!({"type":"tool_execution_update","toolName":"eval","toolCallId":"c","partialResult":done});
+        let end = json!({"type":"tool_execution_end","toolName":"eval","toolCallId":"c","result":partial});
+        for early in [false, true] {
+            let mut mapper = Mapper::new("omp", "omp");
+            mapper.eval_images = Some(Images {
+                blobs: dir.path().join("blobs"),
+                cache: dir.path().join("cache"),
+            });
+            mapper.map(&json!({"type":"tool_execution_start","toolName":"eval","toolCallId":"c","args":{"code":"plot()"}}));
+            let (first, second) = if early {
+                (&update, &end)
+            } else {
+                (&end, &update)
+            };
+            mapper.map(first);
+            let result = mapper.map(second);
+            let item = &result[0]["item"];
+            assert_eq!(item["status"], "completed");
+            let content = &item["detail"]["output"]["content"];
+            assert!(content[0]["url"].as_str().unwrap().starts_with("file:///"));
+            assert!(content[0].get("data").is_none());
+        }
     }
 
     #[test]
@@ -3356,7 +3607,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let history = load_with_metadata("omp", "custom", &path, None, &Value::Null)
+        let history = load_with_metadata("omp", "custom", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert_eq!(history.timeline().count(), 4);
@@ -3498,7 +3749,7 @@ mod tests {
         ];
         // Native accepts a complete final JSON object even without its newline.
         fs::write(&path, lines(&entries).trim_end()).await.unwrap();
-        let restored = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+        let restored = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(restored.complete);
@@ -3519,7 +3770,7 @@ mod tests {
         );
 
         // An attached runtime supplies the current HUD separately; journal rows are identical.
-        let live = load_live("omp", "omp", &path, None, &Value::Null)
+        let live = load_live("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert_eq!(live.events, restored.events[..restored.events.len() - 1]);
@@ -3530,7 +3781,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let recovered = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+        let recovered = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(!recovered.complete);
@@ -3546,14 +3797,16 @@ mod tests {
             }
             events
         };
-        let (coverage, events) =
-            tokio::join!(stream_omp("omp", &path, None, &Value::Null, sink), collect);
+        let (coverage, events) = tokio::join!(
+            stream_omp("omp", &path, None, &Value::Null, None, sink),
+            collect
+        );
         assert_eq!(coverage.unwrap(), (HistoryCoverage::Unverified, true));
         assert_eq!(events, restored.events);
 
         entries.push(json!({"type":"custom","id":"clear","parentId":"hidden","customType":"user_todo_edit","data":{"phases":[]}}));
         fs::write(&path, lines(&entries)).await.unwrap();
-        let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+        let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(!cleared.timeline().any(|item| item["type"] == "todo"));
@@ -3719,7 +3972,7 @@ mod tests {
         let metadata = json!({"bridgedTools":[]});
         for (index, (bytes, branch)) in cases.into_iter().enumerate() {
             fs::write(&path, bytes).await.unwrap();
-            let expected = load_with_metadata("omp", "custom-omp", &path, branch, &metadata)
+            let expected = load_with_metadata("omp", "custom-omp", &path, branch, &metadata, None)
                 .await
                 .unwrap();
             // Capacity one exercises backpressure without retaining replay in the producer.
@@ -3733,7 +3986,7 @@ mod tests {
                 events
             };
             let (result, events) = tokio::join!(
-                stream_omp("custom-omp", &path, branch, &metadata, sink),
+                stream_omp("custom-omp", &path, branch, &metadata, None, sink),
                 collect,
             );
             let (coverage, childless) = result.unwrap();
@@ -3753,7 +4006,7 @@ mod tests {
         let (sink, mut receiver) =
             EventSink::channel(1, tokio_util::sync::CancellationToken::new());
         assert_eq!(
-            stream_omp("omp", &missing, None, &Value::Null, sink)
+            stream_omp("omp", &missing, None, &Value::Null, None, sink)
                 .await
                 .unwrap(),
             (HistoryCoverage::Unverified, true),
@@ -3817,7 +4070,7 @@ mod tests {
         ] {
             fs::create_dir_all(path).await.unwrap();
         }
-        let history = load_live("omp", "custom-omp", &parent, None, &Value::Null)
+        let history = load_live("omp", "custom-omp", &parent, None, &Value::Null, None)
             .await
             .unwrap();
         let children: Vec<_> = history.subagent_events().collect();
@@ -3875,7 +4128,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let history = load_live("omp", "omp", &parent, None, &Value::Null)
+        let history = load_live("omp", "omp", &parent, None, &Value::Null, None)
             .await
             .unwrap();
         let children: Vec<_> = history
@@ -3937,7 +4190,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let events = child_history("omp", "omp", &request("child", &parent, Value::Null))
+            let events = child_history("omp", "omp", &request("child", &parent, Value::Null), None)
                 .await
                 .unwrap();
             assert_eq!(events[0]["event"]["title"], "scout");
@@ -4037,7 +4290,7 @@ mod tests {
 
     #[test]
     fn omp_task_history_restores_generated_labels_without_reassigning_children() {
-        let mut replay = OmpReplay::new("omp", None, false, false);
+        let mut replay = OmpReplay::new("omp", None, false, false, None);
         let path = Path::new("/tmp/parent.jsonl");
         let mut message =
             |message| replay.entry("omp", path, json!({"type":"message","message":message}));
@@ -4089,7 +4342,7 @@ mod tests {
                     {"id":"c","index":2,"status":"completed"},
                     {"id":"unknown","index":3,"status":"completed"}]}}}});
         for (first, second) in [(&job, &result), (&result, &job)] {
-            let mut replay = OmpReplay::new("omp", None, false, false);
+            let mut replay = OmpReplay::new("omp", None, false, false, None);
             replay.entry("omp", path, json!({"type":"message","message":{"role":"assistant","content":[
                 {"type":"toolCall","id":"spawn","name":"task","arguments":{"task":"Review changes"}}]}}));
             replay.entry("omp", path, first.clone());
@@ -4183,7 +4436,7 @@ mod tests {
         fs::create_dir_all(children.join("child-b.jsonl"))
             .await
             .unwrap();
-        let history = load_live("omp", "omp", &parent, None, &Value::Null)
+        let history = load_live("omp", "omp", &parent, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(history.complete);
@@ -4251,11 +4504,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let history = load_live("omp", "omp", &parent, None, &Value::Null)
+        let history = load_live("omp", "omp", &parent, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(history.subagent_events().all(|e| e["type"] != "timeline"));
-        let standalone = load_live("omp", "omp", &path, None, &Value::Null)
+        let standalone = load_live("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
         assert_eq!(
@@ -4265,7 +4518,7 @@ mod tests {
         let source = history.subagent_events().next().unwrap()["source"].clone();
         let mut grand_source = Value::Null;
         for source in [source, Value::Null] {
-            let events = child_history("omp", "omp", &request("child-a", &parent, source))
+            let events = child_history("omp", "omp", &request("child-a", &parent, source), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -4324,7 +4577,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let events = child_history("omp", "omp", &request("grand", &parent, grand_source))
+        let events = child_history("omp", "omp", &request("grand", &parent, grand_source), None)
             .await
             .unwrap();
         let rows: Vec<_> = child_rows(&events).collect();
@@ -4332,17 +4585,35 @@ mod tests {
         assert_eq!(rows[0]["item"]["detail"]["text"], "grandchild context");
         assert_eq!(rows[1]["item"]["text"], "delegate");
         assert!(rows.iter().all(|row| row["id"] == "grand"));
-        let sibling = child_history("omp", "omp", &request("child-b", &parent, Value::Null)).await;
+        let sibling = child_history(
+            "omp",
+            "omp",
+            &request("child-b", &parent, Value::Null),
+            None,
+        )
+        .await;
         assert!(sibling.unwrap_err().to_string().contains("unavailable"));
         fs::remove_file(children.join("child-a.jsonl"))
             .await
             .unwrap();
-        let missing = child_history("omp", "omp", &request("child-a", &parent, Value::Null)).await;
+        let missing = child_history(
+            "omp",
+            "omp",
+            &request("child-a", &parent, Value::Null),
+            None,
+        )
+        .await;
         assert!(
             missing.unwrap_err().to_string().contains("unavailable"),
             "a missing body is never an empty replay"
         );
-        let unknown = child_history("omp", "omp", &request("stranger", &parent, Value::Null)).await;
+        let unknown = child_history(
+            "omp",
+            "omp",
+            &request("stranger", &parent, Value::Null),
+            None,
+        )
+        .await;
         assert!(unknown.is_err());
     }
 
@@ -4361,7 +4632,7 @@ mod tests {
                 "message":{"role":"user","content":text("delegate")}}),
         ];
         fs::write(&path, lines(&entries)).await.unwrap();
-        let events = child_history("omp", "omp", &request).await.unwrap();
+        let events = child_history("omp", "omp", &request, None).await.unwrap();
         let rows: Vec<_> = child_rows(&events).collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["item"]["text"], "delegate");
@@ -4369,7 +4640,7 @@ mod tests {
         entries.insert(4, omp_child_init("init", Some("empty"), Some("one brief")));
         entries[5]["parentId"] = json!("init");
         fs::write(&path, lines(&entries)).await.unwrap();
-        let events = child_history("omp", "omp", &request).await.unwrap();
+        let events = child_history("omp", "omp", &request, None).await.unwrap();
         let init = child_rows(&events).next().unwrap();
         assert_eq!(init["item"]["detail"]["text"], "one brief");
 
@@ -4381,7 +4652,7 @@ mod tests {
             omp_child_init("later-missing", Some("later-blank"), None),
         ]);
         fs::write(&path, lines(&entries)).await.unwrap();
-        let events = child_history("omp", "omp", &request).await.unwrap();
+        let events = child_history("omp", "omp", &request, None).await.unwrap();
         let rows: Vec<_> = child_rows(&events).collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -4392,7 +4663,7 @@ mod tests {
 
         entries.push(usage_entry("cleared", "later-missing", Some(Value::Null)));
         fs::write(&path, lines(&entries)).await.unwrap();
-        let events = child_history("omp", "omp", &request).await.unwrap();
+        let events = child_history("omp", "omp", &request, None).await.unwrap();
         assert!(child_rows(&events).next().is_none());
     }
 
@@ -4414,7 +4685,7 @@ mod tests {
             json!({"type":"message","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"assistant","content":text("child text")}}),
         ]);
         fs::write(&child, &body).await.unwrap();
-        let history = load_live("pi", "pi", &parent, None, &Value::Null)
+        let history = load_live("pi", "pi", &parent, None, &Value::Null, None)
             .await
             .unwrap();
         assert!(
@@ -4428,7 +4699,7 @@ mod tests {
             .clone();
         assert_eq!(source, json!({"file":child}));
         for source in [source, Value::Null] {
-            let events = child_history("pi", "pi", &request("spawn", &parent, source))
+            let events = child_history("pi", "pi", &request("spawn", &parent, source), None)
                 .await
                 .unwrap();
             assert_eq!(events.len(), 1);
@@ -4443,6 +4714,7 @@ mod tests {
             "pi",
             "pi",
             &request("spawn", &parent, json!({"file":child})),
+            None,
         )
         .await
         .unwrap();
@@ -4455,6 +4727,7 @@ mod tests {
             "pi",
             "pi",
             &request("spawn", &parent, json!({"file":child})),
+            None,
         )
         .await;
         assert!(missing.unwrap_err().to_string().contains("unavailable"));
@@ -4533,6 +4806,7 @@ mod tests {
             "omp",
             "omp",
             &request("child-a", &parent, json!({"path":path,"title":"reviewer"})),
+            None,
         )
         .await
         .unwrap();
