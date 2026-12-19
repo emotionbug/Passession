@@ -182,6 +182,8 @@ impl Cx {
     
     fn inner_key_focus_change(&mut self) {
         if let Some((prev, focus)) = self.keyboard.cycle_key_focus_changed(){
+            #[cfg(target_os = "windows")]
+            self.os.wm_char.reset();
             #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
             {
                 self.os.focus_generation = self.os.focus_generation.wrapping_add(1);

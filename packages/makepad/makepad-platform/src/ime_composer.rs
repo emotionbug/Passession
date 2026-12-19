@@ -19,7 +19,7 @@ pub struct CompositionUpdate {
     pub result: Option<String>,
     /// The new composition (`GCS_COMPSTR`); empty when it was cleared.
     pub composition: Option<String>,
-    /// Caret inside `composition` in UTF-16 units (`GCS_CURSORPOS`); its end when absent.
+    /// Caret in UTF-16 units (`GCS_CURSORPOS`), relative to the new or existing preedit.
     pub cursor: Option<usize>,
     /// The input method ended the composition (`WM_IME_ENDCOMPOSITION`).
     pub ended: bool,
@@ -153,6 +153,15 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
                 let [start, end] = self.replacement_range();
                 let selected = update.cursor.map(|pos| (pos, pos));
                 events.push(self.replace_range(start, end, &composition, true, selected));
+            }
+        } else if let (Some(cursor), Some([start, end])) = (update.cursor, self.composing) {
+            // IMM32 can move just the caret. Keep the marked run and its document
+            // intact, even when the IME reports half a surrogate or a stale offset.
+            let unit = start.unit + cursor.min(end.unit - start.unit);
+            let pos = at_unit_ceil(&self.event.text, unit, &[start, end]);
+            if !update.ended && self.selection != [pos; 2] {
+                self.selection = [pos; 2];
+                events.push(self.snapshot((0, 0, 0)));
             }
         }
         // Ending without a result discards what was still being composed.
@@ -359,6 +368,38 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].text.as_str(), events[0].composing), ("ab한글", None));
         assert_eq!(editor, "ab한글");
+    }
+
+    #[test]
+    fn windows_caret_and_attribute_updates_preserve_preedit_until_commit_or_cancel() {
+        let mut ime = composer("a한z", 4, 4);
+        let mut editor = "a한z".to_owned();
+        let cursor = |pos| CompositionUpdate { cursor: Some(pos), ..Default::default() };
+        assert!(ime.compose(cursor(1)).is_empty());
+        let first = apply(&mut editor, ime.compose(composing("ab\u{10437}c")));
+        assert!(ime.compose(CompositionUpdate::default()).is_empty());
+        let moved = apply(&mut editor, ime.compose(cursor(3)));
+        assert_eq!((moved[0].text.as_str(), moved[0].composing), ("a한ab\u{10437}cz", Some((2, 7))));
+        assert_eq!(moved[0].selection_utf8(), (10, 10));
+        assert_eq!((moved[0].selection_start, moved[0].selection_end), (6, 6));
+        assert_eq!(first[0].selection_utf8(), (11, 11));
+        assert!(ime.compose(cursor(4)).is_empty());
+        assert!(!ime.publish(1, 7, &editor, 10, 10).cancel);
+        let clamped = apply(&mut editor, ime.compose(cursor(usize::MAX)));
+        assert_eq!(clamped[0].selection_utf8(), (11, 11));
+        let start = apply(&mut editor, ime.compose(cursor(0)));
+        assert_eq!(start[0].selection_utf8(), (4, 4));
+        let commit = apply(&mut editor, ime.compose(CompositionUpdate {
+            result: Some("字".into()), cursor: Some(0), ..Default::default()
+        }));
+        assert_eq!(commit.len(), 1);
+        assert_eq!((editor.as_str(), commit[0].composing), ("a한字z", None));
+        assert!(ime.compose(cursor(1)).is_empty());
+
+        apply(&mut editor, ime.compose(composing("かな")));
+        apply(&mut editor, ime.compose(cursor(1)));
+        apply(&mut editor, ime.compose(CompositionUpdate { ended: true, ..Default::default() }));
+        assert_eq!(editor, "a한字z");
     }
 
     #[test]

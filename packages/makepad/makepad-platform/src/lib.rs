@@ -18,6 +18,9 @@ mod ime_composer;
 #[cfg(all(test, not(target_os = "ios")))]
 #[path = "os/apple/ios/ios_state.rs"]
 mod ios_state;
+#[cfg(any(target_os = "windows", test))]
+#[path = "os/windows/win32_input.rs"]
+mod win32_input;
 
 pub mod action;
 mod accessibility;

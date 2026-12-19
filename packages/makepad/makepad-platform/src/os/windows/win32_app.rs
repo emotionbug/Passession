@@ -641,6 +641,7 @@ impl Win32App {
                         WindowStateChange::Focus(window_id, true) => Win32Event::AppGotFocus(window_id),
                         WindowStateChange::Focus(window_id, false) => Win32Event::AppLostFocus(window_id),
                         WindowStateChange::Geometry(change) => Win32Event::WindowGeomChange(change),
+                        WindowStateChange::Input(input) => Win32Event::Input(input),
                     };
                 } else if take_deferred_wake() {
                     event = Win32Event::Signal;
@@ -656,6 +657,7 @@ impl Win32App {
                 Win32Event::AppGotFocus(window_id) => app.pending_events.focus(window_id, true),
                 Win32Event::AppLostFocus(window_id) => app.pending_events.focus(window_id, false),
                 Win32Event::WindowGeomChange(change) => app.pending_events.geometry(change),
+                Win32Event::Input(input) => app.pending_events.input(input),
                 _ => (),
             });
         }

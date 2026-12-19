@@ -24,7 +24,7 @@ use {
         makepad_math::*,
         pass::{CxPassParent, PassId},
         cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace},
-        window::CxWindowPool,
+        win32_input::WmChar,
         windows::Win32::Graphics::Direct3D11::ID3D11Device,
     }
 };
@@ -85,6 +85,7 @@ impl Cx {
         
         match event {
             Win32Event::AppGotFocus(window_id) => { // repaint all window passes. Metal sometimes doesnt flip buffers when hidden/no focus
+                self.os.wm_char.reset();
                 self.set_window_keyboard_focus(window_id, true);
                 for window in d3d11_windows.iter_mut() {
                     if let Some(main_pass_id) = self.windows[window.window_id].main_pass_id {
@@ -94,6 +95,7 @@ impl Cx {
                 self.call_event_handler(&Event::AppGotFocus);
             }
             Win32Event::AppLostFocus(window_id) => {
+                self.os.wm_char.reset();
                 self.set_window_keyboard_focus(window_id, false);
                 self.call_event_handler(&Event::AppLostFocus);
             }
@@ -205,25 +207,11 @@ impl Cx {
                     return self.windows_idle_flow(Some(now + delay));
                 }
             }
-            Win32Event::MouseDown(e) => {
-                self.fingers.process_tap_count(
-                    e.abs,
-                    e.time
-                );
-                self.fingers.mouse_down(e.button, e.window_id);
-                self.call_event_handler(&Event::MouseDown(e.into()))
-            }
+            Win32Event::Input(input) => self.win32_input(input),
             Win32Event::MouseMove(e) => {
                 self.call_event_handler(&Event::MouseMove(e.into()));
                 self.fingers.cycle_hover_area(live_id!(mouse).into());
                 self.fingers.switch_captures();
-            }
-            Win32Event::MouseUp(e) => {
-                
-                let button = e.button;
-                self.call_event_handler(&Event::MouseUp(e.into()));
-                self.fingers.mouse_up(button);
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
             }
             Win32Event::MouseLeave(e) => {
                 self.call_event_handler(&Event::MouseLeave(e.into()));
@@ -243,9 +231,11 @@ impl Cx {
                 self.call_window_event_handler(window_id, &Event::TextPasteShortcut(e))
             }
             Win32Event::TextInput(window_id, e) => {
+                self.os.wm_char.reset();
                 self.call_window_event_handler(window_id, &Event::TextInput(e))
             }
             Win32Event::TextComposition(window_id, update) => {
+                self.os.wm_char.reset();
                 // Snapshots are built from the published editor's mirror: only that
                 // editor, while it has key focus, may receive them.
                 if self.has_key_focus(self.os.ime.area()) {
@@ -265,18 +255,8 @@ impl Cx {
                 self.drag_drop.cycle_drag();
             },
             Win32Event::DragEnd => {
-                // send MouseUp
-                self.call_event_handler(&Event::MouseUp(MouseUpEvent {
-                    abs: dvec2(-100000.0, -100000.0),
-                    button: MouseButton::PRIMARY,
-                    window_id: CxWindowPool::id_zero(),
-                    modifiers: Default::default(),
-                    time: 0.0
-                }));
-                self.fingers.mouse_up(MouseButton::PRIMARY);
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
-
-                // PSESS: upstream never told the application that a drag ended here.
+                // The drop target can be an external drag. Only the source window's
+                // capture change or button up ends a local mouse gesture.
                 self.call_event_handler(&Event::DragEnd);
                 self.drag_drop.cycle_drag();
             }
@@ -588,6 +568,7 @@ pub struct CxOs {
     pub (crate) d3d11_device: Option<ID3D11Device>,
     unsynced_until: Option<Instant>,
     pub (crate) network_response: NetworkResponseChannel,
+    pub(crate) wm_char: WmChar,
     /// The focused editor mirrored for inline input-method composition.
     pub (crate) ime: ImeComposer,
     /// Discard the input method's composition at the next platform-op pass.

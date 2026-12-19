@@ -500,6 +500,16 @@ impl CxFingers {
         }
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn cancel_mouse(&mut self) {
+        let mouse = live_id!(mouse).into();
+        for capture in &mut self.captures {
+            if capture.digit_id == mouse {
+                capture.tap_cancelled = true;
+            }
+        }
+        self.tap = CxDigitTap::default();
+    }
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub (crate) fn cancel_touch_update(&mut self, touches: &[TouchPoint]) {
         for touch in touches {
@@ -1391,7 +1401,7 @@ impl Event {
                 let rect = area.clipped_rect(&cx);
                 
                 if let Some(capture) = cx.fingers.find_area_capture(area) {
-                    let is_over = hit_test(e.abs, &rect, &options.margin);
+                    let is_over = !capture.tap_cancelled && hit_test(e.abs, &rect, &options.margin);
                     let event = Hit::FingerUp(FingerUpEvent {
                         abs_start: capture.abs_start,
                         rect,

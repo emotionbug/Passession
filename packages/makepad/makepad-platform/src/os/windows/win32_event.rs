@@ -2,8 +2,6 @@ use {
     crate::{
         window::WindowId,
         event::{
-            MouseDownEvent,
-            MouseUpEvent,
             MouseMoveEvent,
             MouseLeaveEvent,
             ScrollEvent,
@@ -31,8 +29,7 @@ pub enum Win32Event {
     WindowClosed(WindowClosedEvent),
     Paint,
     
-    MouseDown(MouseDownEvent),
-    MouseUp(MouseUpEvent),
+    Input(crate::win32_input::Win32Input),
     MouseMove(MouseMoveEvent),
     MouseLeave(MouseLeaveEvent),
     Scroll(ScrollEvent),

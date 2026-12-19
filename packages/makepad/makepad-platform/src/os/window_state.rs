@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 pub(crate) enum WindowStateChange {
     Focus(WindowId, bool),
     Geometry(WindowGeomChangeEvent),
+    #[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
+    Input(crate::win32_input::Win32Input),
 }
 
 #[derive(Default)]
@@ -28,6 +30,11 @@ impl PendingWindowState {
             Some(queued) => queued.new_geom = change.new_geom,
             None => self.changes.push_back(WindowStateChange::Geometry(change)),
         }
+    }
+
+    #[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
+    pub(crate) fn input(&mut self, input: crate::win32_input::Win32Input) {
+        self.changes.push_back(WindowStateChange::Input(input));
     }
 
     pub(crate) fn pop_front(&mut self) -> Option<WindowStateChange> {

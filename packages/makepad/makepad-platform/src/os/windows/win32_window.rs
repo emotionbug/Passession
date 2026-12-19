@@ -108,6 +108,8 @@ use {
                         WM_KILLFOCUS,
                         WM_SETCURSOR,
                         WM_ERASEBKGND,
+                        WM_CAPTURECHANGED,
+                        WM_CANCELMODE,
                         WM_MOUSEMOVE,
                         WM_MOUSEWHEEL,
                         WM_MOUSEHWHEEL,
@@ -135,6 +137,7 @@ use {
                     Controls::WM_MOUSELEAVE,
                     Input::KeyboardAndMouse::{
                         VIRTUAL_KEY,
+                        GetCapture,
                         ReleaseCapture,
                         SetCapture,
                         TrackMouseEvent,
@@ -276,6 +279,7 @@ use {
         event::*,
         area::Area,
         ime_composer::CompositionUpdate,
+        win32_input::{MouseCapture, Win32Input},
         os::windows::{
             win32_app::{
                 Win32App,
@@ -382,7 +386,7 @@ pub struct Win32Window {
     pub window_id: WindowId,
     pub last_window_geom: WindowGeom,
     
-    pub mouse_buttons_down: usize,
+    mouse_capture: MouseCapture,
     pub last_key_mod: KeyModifiers,
     /// Caret top-left in logical client coordinates; NaN until a text input applies one.
     pub ime_spot: DVec2,
@@ -445,7 +449,7 @@ impl Win32Window {
 
         Win32Window {
             window_id,
-            mouse_buttons_down: 0,
+            mouse_capture: MouseCapture::default(),
             last_window_geom: WindowGeom::default(),
             last_key_mod: KeyModifiers::default(),
             ime_spot: dvec2(f64::NAN, f64::NAN),
@@ -544,6 +548,19 @@ impl Win32Window {
                 let delta = (wparam.0 >> 16) as u16 as i16 as f64;
                 window.send_scroll(DVec2 {x: delta, y: 0.0}, Self::get_key_modifiers(), true);
             },
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                // DefWindowProc releases capture on WM_CANCELMODE, which can send
+                // WM_CAPTURECHANGED back into this window before it returns.
+                let buttons = window.mouse_capture.cancel();
+                let lost = (!buttons.is_empty()).then(|| Win32Input::CaptureLost {
+                    window_id: window.window_id, buttons, time: window.time_now(),
+                });
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if let Some(input) = lost {
+                    Win32App::do_callback(Win32Event::Input(input));
+                }
+                return result
+            }
             WM_LBUTTONDOWN => {
                 // hack for drag/drop: save which window was last clicked on in win32_app
                 with_win32_app(|app| app.currently_clicked_window_id = Some(window.window_id));
@@ -640,18 +657,7 @@ impl Win32Window {
                 
             },
             WM_CHAR => {
-                if let Ok(utf8) = String::from_utf16(&[wparam.0 as u16]) {
-                    let char_code = utf8.chars().next().unwrap();
-                    if char_code >= ' ' {
-                        window.do_callback(
-                            Win32Event::TextInput(window.window_id, TextInputEvent {
-                                input: utf8,
-                                was_paste: false,
-                                replace_last: false
-                            })
-                        );
-                    }
-                }
+                window.do_callback(Win32Event::Input(Win32Input::Char(window.window_id, wparam.0 as u16)));
             },
             WM_ENTERSIZEMOVE => {
                 with_win32_app(|app| app.start_resize());
@@ -1054,38 +1060,35 @@ impl Win32Window {
         }
     }
 
-    /// Reads one `WM_IME_COMPOSITION` (`flags` is its lParam): the committed result, the
-    /// new composition and its caret. A message without string flags cleared the
-    /// composition.
+    /// IMM32 reports only the fields that changed. An empty flag set cancels
+    /// the preedit; attributes or a caret alone leave its text intact.
     unsafe fn read_composition(hwnd: HWND, flags: u32) -> CompositionUpdate {
-        let mut update = CompositionUpdate::default();
+        let mut update = CompositionUpdate { ended: flags == 0, ..Default::default() };
+        if flags & (GCS_RESULTSTR.0 | GCS_COMPSTR.0 | GCS_CURSORPOS.0) == 0 {
+            return update;
+        }
         let context = ImmGetContext(hwnd);
         if context.is_invalid() {
             return update;
         }
         let read = |kind: IME_COMPOSITION_STRING| {
-            let bytes = ImmGetCompositionStringW(context, kind, None, 0);
-            if bytes <= 0 {
-                return String::new();
+            let bytes = u32::try_from(ImmGetCompositionStringW(context, kind, None, 0)).ok()?;
+            if bytes == 0 {
+                return Some(String::new());
             }
             let mut units = vec![0u16; bytes as usize / 2];
-            let read = ImmGetCompositionStringW(context, kind, Some(units.as_mut_ptr().cast()), bytes as u32);
-            units.truncate(read.max(0) as usize / 2);
-            String::from_utf16_lossy(&units)
+            let read = ImmGetCompositionStringW(context, kind, Some(units.as_mut_ptr().cast()), bytes);
+            units.truncate(usize::try_from(read).ok()? / 2);
+            Some(String::from_utf16_lossy(&units))
         };
         if flags & GCS_RESULTSTR.0 != 0 {
-            update.result = Some(read(GCS_RESULTSTR));
+            update.result = read(GCS_RESULTSTR);
         }
         if flags & GCS_COMPSTR.0 != 0 {
-            update.composition = Some(read(GCS_COMPSTR));
-            if flags & GCS_CURSORPOS.0 != 0 {
-                let cursor = ImmGetCompositionStringW(context, GCS_CURSORPOS, None, 0);
-                if cursor >= 0 {
-                    update.cursor = Some(cursor as usize);
-                }
-            }
-        } else if update.result.is_none() {
-            update.composition = Some(String::new());
+            update.composition = read(GCS_COMPSTR);
+        }
+        if flags & GCS_CURSORPOS.0 != 0 {
+            update.cursor = usize::try_from(ImmGetCompositionStringW(context, GCS_CURSORPOS, None, 0)).ok();
         }
         let _ = ImmReleaseContext(hwnd, context);
         update
@@ -1205,35 +1208,36 @@ impl Win32Window {
     }
     
     pub fn send_mouse_down(&mut self, button: MouseButton, modifiers: KeyModifiers) {
-        if self.mouse_buttons_down == 0 {
-            unsafe {SetCapture(self.hwnd);}
+        if self.mouse_capture.press(button) {
+            unsafe { SetCapture(self.hwnd); }
         }
-        self.mouse_buttons_down += 1;
-        self.do_callback(Win32Event::MouseDown(MouseDownEvent {
+        self.do_callback(Win32Event::Input(Win32Input::MouseDown(MouseDownEvent {
             button,
             modifiers,
             window_id: self.window_id,
             abs: self.last_mouse_pos,
             time: self.time_now(),
             handled: Cell::new(Area::Empty),
-        }));
+        })));
     }
     
     pub fn send_mouse_up(&mut self, button: MouseButton, modifiers: KeyModifiers) {
-        if self.mouse_buttons_down > 1 {
-            self.mouse_buttons_down -= 1;
-        }
-        else {
-            unsafe { ReleaseCapture().unwrap(); }
-            self.mouse_buttons_down = 0;
-        }
-        self.do_callback(Win32Event::MouseUp(MouseUpEvent {
+        let Some(last) = self.mouse_capture.release(button) else { return };
+        let event = MouseUpEvent {
             button,
             modifiers,
             window_id: self.window_id,
             abs: self.last_mouse_pos,
-            time: self.time_now()
-        }));
+            time: self.time_now(),
+        };
+        // ReleaseCapture re-enters the window procedure. Do not borrow the
+        // window again after it returns.
+        if last && unsafe { GetCapture() } == self.hwnd {
+            if let Err(error) = unsafe { ReleaseCapture() } {
+                crate::error!("Cannot release mouse capture: {}", error);
+            }
+        }
+        Win32App::do_callback(Win32Event::Input(Win32Input::MouseUp(event)));
     }
     
     pub fn send_mouse_move(&mut self, pos: DVec2, modifiers: KeyModifiers) {
