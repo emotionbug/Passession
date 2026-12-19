@@ -10,6 +10,9 @@
 
 ### Fixed
 
+- Long search terms and other single-line inputs scroll sideways with the cursor instead of wrapping below the field. Multiline drafts and selectable settings text still wrap.
+- Editing a long draft and moving the cursor on Android no longer require sending the entire draft across the keyboard bridge on every update.
+- Text rendering allocates glyph textures as needed and reuses unchanged paragraphs while editing. Animated panels keep their position in the web client.
 - Composer buttons respond on the first click or tap after resizing a window or changing the height of a draft.
 - OMP background tasks keep their short descriptions when progress arrives late or you reopen the conversation. Requests forwarded by OMP's side assistant are labeled separately from your own messages.
 - Asking a side question no longer splits a streaming answer, moves its usage and copy controls, or changes the main conversation's title or approval mode. If the question can't be sent, your draft and quoted text stay in place.

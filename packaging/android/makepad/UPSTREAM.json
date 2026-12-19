@@ -11,9 +11,9 @@
   "files": {
     "java/dev/makepad/android/ByteArrayMediaDataSource.java": "b807383f5a981d13b1da28445f2ae7c7b6f3bf02ace53f0cd65b25ddcd75e674",
     "java/dev/makepad/android/MakepadAccessibility.java": "7ea1f46331e176a0eb58cb265eaa4dde0de053e527c9752d9bb7cbc46c6f39b3",
-    "java/dev/makepad/android/MakepadActivity.java": "4d9853124b216d45c5344fed5d951a9b99b5c40f41bb523e6c19b3537de687a1",
-    "java/dev/makepad/android/MakepadNative.java": "898a1baa7f32990dac5557da44fac345c78aba23f279f5d6d0f145cdd12dfd47",
-    "java/dev/makepad/android/MakepadInputConnection.java": "53fa3965ff96026be944aa6835c9f5604997843cb0fd0087a27fb09e0f6fa9da",
+    "java/dev/makepad/android/MakepadActivity.java": "a42f99828d0cd6cc2576fde3aa5e28867fac68dd6d4f312d32b6b2a8870280f7",
+    "java/dev/makepad/android/MakepadNative.java": "1afb9af56519382935b083560872380d80a569dda0f44e95fe5fa4809734099b",
+    "java/dev/makepad/android/MakepadInputConnection.java": "683dee114b01d812951b9ff84ed5f42f0eda873189c4c90cf5e1d303f645da4b",
     "java/dev/makepad/android/MakepadNetwork.java": "dddc5bda3038064e9785f994fa5c98b8bced26ef4609a80a12069c3fc425a973",
     "java/dev/makepad/android/MakepadWebSocket.java": "14ca2e7c786e51ef7b14352d5c8caf3a4aba27dd3b55520ac494357e9a98d7fe",
     "java/dev/makepad/android/MakepadWebSocketReader.java": "55a0dbc91b88324408141eb20e2ee7208c2110edb6d970137e9f1c77cceddd66",

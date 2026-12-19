@@ -383,8 +383,11 @@ so the next launch starts in a fresh process.
 `os/linux/android/{android,android_jni}.rs` bridge the packaged Java full-editor
 InputConnection. Ship those Rust changes and `packaging/android/makepad` together:
 the upstream key-character JNI alone cannot carry Hangul composing replacements.
-JNI strings use UTF-16, including supplementary characters; widget offsets remain
-UTF-8. Editor identities distinguish multiple fields sharing one drawn area.
+`os/linux/android_input.rs` mirrors the Java editor. After initial synchronization
+the bridge transfers changed UTF-16 ranges, or just the selection and composition.
+Revision gaps trigger a full resync. Native event snapshots share unchanged text
+and cache UTF-8 selection offsets. Editor identities distinguish multiple fields
+sharing one drawn area.
 Session changes fence stale connections; revision acknowledgements cannot replace
 newer IME text. Focused custom editors must publish via `update_text_input` after
 edits and during drawing, declare whether they are single-line, and handle
@@ -875,11 +878,16 @@ WebGL initializes a texture once, then updates dirty rectangles with
 `texSubImage2D`. Strided uploads use WebGL 2 row lengths or reusable packed
 rows on WebGL 1. Upload and release messages share the renderer's slot IDs.
 Released draw lists and inactive batch slots relinquish texture references;
-the renderer reclaims unused vector textures with a current context.
+the renderer reclaims unused vector textures and private render attachments
+with a current context. External, shared and video surfaces keep their own
+lifetime rules. WebGL rebinds color and depth on a context-owned framebuffer
+and retains the draw-list transform when replaying a layer.
 
 GL bindings are reused within a traversal, including nested lists. D3D11 and
 Metal use the mapped user uniform range rather than the entire backing array.
 Batch lookup preserves paint order and compares actual bindings before reuse.
+Replay, instance-only animation and unchanged field writes do not invalidate
+the material index. Changing a binding or user uniform still does.
 
 ## Retained window damage
 
@@ -891,6 +899,10 @@ vertex paths opt in by source, and unsupported transforms, changed unknown
 lists, time-varying or external pixels, and unclassified repaint requests fall
 back to rendering the full window. An unchanged draw with unknown bounds is
 replayed inside the repair scissor.
+
+For changed batches with known bounds, exact retained inputs separate changed
+instances from stable neighbors. Both old and new positions contribute damage;
+an appended glyph need not invalidate a whole paragraph.
 
 The history retains up to two disjoint rectangles per presentation. A second
 scissor requires a saving of at least 128×128 pixels and a quarter of the

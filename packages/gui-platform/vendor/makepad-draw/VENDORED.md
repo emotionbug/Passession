@@ -104,10 +104,10 @@ same signal a worker completion sends.
 ## Stable glyph pages and overlay depth
 
 `src/text/{font_atlas,rasterizer,fonts}.rs` retain existing glyph coordinates when
-an atlas fills. Rasterization allocates another fixed-size page rather than
-dropping a glyph and resetting UVs still referenced by retained draw lists.
-Each grayscale/color page has its own texture; only unreferenced extra pages
-can be recycled. `Texture::is_unique` is provided by the adjacent platform patch.
+an atlas fills. Grayscale and color pages are allocated on first use. New
+pages grow with demand up to the configured limit; existing pages do not
+resize under live UVs. Pages can be retired when no retained draw references
+their textures. `Texture::is_unique` is provided by the adjacent platform patch.
 The atlas tests cover overflow pixel/coordinate preservation, safe page reuse
 and oversized glyph rejection.
 
@@ -233,9 +233,10 @@ candidates, keyed by the exact face, direction, script and language. Plans
 are independent of text and do not keep a replaced font alive. Fallback runs
 share the shape budget and rebase byte offsets when used in another line.
 
-On native targets, demanded outline glyphs can produce distance fields on
-up to three workers. The drawing thread alone reserves positions and writes
-the atlas, completing outstanding work before handing pixels to the renderer.
+On native targets, bounded lookahead queues visible outline glyphs ahead of
+drawing. Shared workers and the drawing thread cooperate on distance fields.
+The drawing thread alone reserves positions and writes the atlas. Direct reads
+wait for the requested glyph; presentation synchronizes pending atlas writes.
 Bitmap glyphs cache strike metrics and preserve identical padded bounds on hits.
 
 ## Glyph-atlas dirty rectangles
