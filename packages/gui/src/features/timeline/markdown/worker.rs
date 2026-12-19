@@ -14,9 +14,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, LinkedList};
 use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{LazyLock, Mutex};
 
 const CAPTURE_BYTES: usize = 64 * 1024;
 pub(super) const INTERACTIVE_SOURCE_BYTES: usize = 16 * 1024;

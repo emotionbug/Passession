@@ -383,11 +383,14 @@ fn windows(
             shell(&win.join("include/shared"))?
         ),
     )?;
+    // rustc requests /DEBUG even with strip = "debuginfo". Release packages
+    // ship no PDB, and the CRT references PDBs only present on Microsoft's build host.
     let linker = wrapper(
         root,
         "msvc-link",
         &format!(
-            "exec {} -flavor link /libpath:{} /libpath:{} /libpath:{} \"$@\"",
+            "if [ \"${{PSESS_NATIVE_RELEASE:-}}\" = 1 ]; then set -- \"$@\" /DEBUG:NONE; fi\n\
+             exec {} -flavor link /libpath:{} /libpath:{} /libpath:{} \"$@\"",
             shell(lld)?,
             shell(&crt.join("lib/x86_64"))?,
             shell(&win.join("lib/ucrt/x86_64"))?,
