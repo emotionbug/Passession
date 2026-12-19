@@ -159,7 +159,12 @@ fn tool_identity(call_id: &Value, turn_id: &Value) -> String {
 /// projection without refolding the whole history.
 #[derive(Default)]
 pub struct TimelineFold {
+    /// Moved into the session on publication and reclaimed on the next edit.
     pub entries: Vec<Rc<Value>>,
+    spare: Option<Rc<Vec<Rc<Value>>>>,
+    revised: Vec<usize>,
+    text: TextSnapshots,
+    leading: LeadingText,
     tools: HashMap<String, usize>,
     plugins: HashMap<String, usize>,
     users: HashMap<String, usize>,
@@ -169,6 +174,71 @@ pub struct TimelineFold {
     todo: Option<usize>,
     /// How many stored rows are folded in.
     pub consumed: usize,
+}
+
+/// Only a fragment that saw no foreground predecessor can join a prefix.
+#[derive(Default)]
+enum LeadingText {
+    #[default]
+    None,
+    Fragment(usize),
+    /// A dropped separator or a history cut needs the original source rows.
+    Replay,
+}
+
+/// The panel, parser and clipboard can each outlive a publication. Keep a
+/// bounded set of retired versions of just the open response. A reader still
+/// holding any of them always sees the original immutable JSON.
+#[derive(Default)]
+struct TextSnapshots {
+    index: Option<usize>,
+    retired: Vec<Rc<Value>>,
+}
+
+impl TextSnapshots {
+    fn prepare(&mut self, index: usize, current: &mut Rc<Value>, next: &Value) {
+        if self.index != Some(index) {
+            // The first fragment is usually also a retained source row. It
+            // won't become free, unlike subsequent accumulated versions.
+            self.retired.clear();
+            self.index = Some(index);
+            return;
+        }
+        if Rc::strong_count(current) == 1 {
+            return;
+        }
+
+        if let Some(slot) = self.retired.iter().position(|v| Rc::strong_count(v) == 1) {
+            let mut spare = self.retired.swap_remove(slot);
+            let old = Rc::make_mut(&mut spare);
+            let Value::String(text) = &mut old["item"]["text"] else {
+                unreachable!("accumulated text")
+            };
+            let source = str_of(&current["item"]["text"]);
+            text.push_str(&source[text.len()..]);
+
+            // Ranges are append-only except for the last end point. The
+            // incoming chunk will overwrite seqEnd and any new timestamp.
+            let ranges = old["sourceSeqRanges"].as_array_mut().expect("range array");
+            let latest = list(&current["sourceSeqRanges"]);
+            let count = ranges.len();
+            if let Some(last) = ranges.last_mut() {
+                last["endSeq"] = latest[count - 1]["endSeq"].clone();
+            }
+            ranges.extend_from_slice(&latest[count..]);
+            if next["timestamp"].is_null() && !current["timestamp"].is_null() {
+                old["timestamp"] = current["timestamp"].clone();
+            }
+            self.retired.push(std::mem::replace(current, spare));
+        } else {
+            // A new simultaneous reader needs its own contiguous snapshot.
+            // Don't let a pinned historical selection grow the pool forever.
+            if self.retired.len() == 4 {
+                self.retired.remove(0);
+            }
+            self.retired.push(current.clone());
+        }
+    }
 }
 
 pub(super) fn out_of_band(entry: &Value) -> bool {
@@ -262,15 +332,160 @@ fn append_text(previous: &mut Rc<Value>, row: &Value, chunk: &str) {
     }
 }
 
+fn extends_text(previous: &Value, row: &Value) -> bool {
+    let old = get(previous, "item");
+    let item = get(row, "item");
+    let kind = str_of(get(item, "type"));
+    get(old, "type") == kind
+        && previous["turnId"] == row["turnId"]
+        && old.get("ompRequest").is_none()
+        && old["metadata"].get("ompStreamMessageId") == item["metadata"].get("ompStreamMessageId")
+        && (kind == "reasoning"
+            || get(item, "messageId").is_null()
+            || get(item, "messageId") == get(old, "messageId"))
+}
+
 impl TimelineFold {
+    pub(super) fn release_snapshots(&mut self) {
+        self.spare = None;
+        self.revised.clear();
+        self.text = TextSnapshots::default();
+    }
+
     pub fn reset(&mut self) {
         self.entries.clear();
+        self.release_snapshots();
+        self.leading = LeadingText::None;
         self.tools.clear();
         self.plugins.clear();
         self.users.clear();
         self.compaction_from = 0;
         self.todo = None;
         self.consumed = 0;
+    }
+
+    /// Hidden sessions usually own their vector outright. For a displayed
+    /// session, catch the last released vector up to the current publication
+    /// by replacing revised slots and appending new ones.
+    pub(super) fn resume(&mut self, current: &mut Rc<Vec<Rc<Value>>>) {
+        let spare = self.spare.take();
+        self.entries = if let Some(entries) = Rc::get_mut(current) {
+            std::mem::take(entries)
+        } else {
+            self.spare = Some(current.clone());
+            if let Some(mut entries) = spare.and_then(|v| Rc::try_unwrap(v).ok()) {
+                for &index in &self.revised {
+                    if index < entries.len() {
+                        entries[index] = current[index].clone();
+                    }
+                }
+                entries.extend_from_slice(&current[entries.len()..]);
+                entries
+            } else {
+                current.as_ref().clone()
+            }
+        };
+        self.revised.clear();
+    }
+
+    fn revise(&mut self, index: usize) {
+        if self.spare.is_some() && self.revised.last() != Some(&index) {
+            self.revised.push(index);
+        }
+    }
+
+    /// Join independently folded pages when no identity or unsettled marker
+    /// reaches across the seam. Otherwise resume the left fold after the new
+    /// prefix: tool detail/status overlays and prompt echoes aren't associative.
+    pub(super) fn prepend(&mut self, mut prefix: Self, current: &[Rc<Value>]) -> bool {
+        let shared_identity = prefix.tools.keys().any(|id| self.tools.contains_key(id))
+            || prefix
+                .plugins
+                .keys()
+                .any(|id| self.plugins.contains_key(id))
+            || prefix.users.keys().any(|id| self.users.contains_key(id));
+        let pending = prefix.entries[prefix.compaction_from..]
+            .iter()
+            .any(|row| row["item"]["type"] == "compaction" && row["item"]["status"] == "loading");
+        if shared_identity || pending {
+            *self = prefix;
+            return false;
+        }
+
+        let mut joined = None;
+        let foreground = prefix
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|row| !out_of_band(row));
+        if let Some(previous) = foreground {
+            let open = matches!(
+                previous["item"]["type"].as_str(),
+                Some("assistant_message" | "reasoning")
+            ) && previous["item"].get("ompRequest").is_none();
+            match self.leading {
+                LeadingText::Replay if open => {
+                    *self = prefix;
+                    return false;
+                }
+                LeadingText::Fragment(index) if extends_text(previous, &current[index]) => {
+                    let row = &current[index];
+                    // An anonymous leading assistant fragment could acquire
+                    // the prefix's ID and change how a later named one joins.
+                    if row["item"]["type"] == "assistant_message"
+                        && previous["item"]["messageId"] != row["item"]["messageId"]
+                    {
+                        *self = prefix;
+                        return false;
+                    }
+                    append_text(previous, row, str_of(&row["item"]["text"]));
+                    joined = Some(index);
+                }
+                _ => {}
+            }
+        } else if matches!(prefix.leading, LeadingText::None) {
+            prefix.leading = match self.leading {
+                LeadingText::Fragment(index) => LeadingText::Fragment(prefix.entries.len() + index),
+                LeadingText::Replay => LeadingText::Replay,
+                LeadingText::None => LeadingText::None,
+            };
+        }
+
+        let offset = prefix.entries.len();
+        let shifted = |index: usize| {
+            offset + index - usize::from(joined.is_some_and(|merged| merged < index))
+        };
+        for (retained, older) in [
+            (&mut self.tools, prefix.tools),
+            (&mut self.plugins, prefix.plugins),
+            (&mut self.users, prefix.users),
+        ] {
+            for index in retained.values_mut() {
+                *index = shifted(*index);
+            }
+            retained.extend(older);
+        }
+        self.compaction_from = shifted(self.compaction_from);
+        self.todo = self.todo.map(shifted).or(prefix.todo);
+        self.leading = prefix.leading;
+        self.consumed += prefix.consumed;
+        self.spare = None;
+        self.revised.clear();
+        if joined.is_some() && self.text.index == joined {
+            self.text = TextSnapshots::default();
+        } else {
+            self.text.index = self.text.index.map(shifted);
+        }
+        self.entries = prefix.entries;
+        self.entries
+            .reserve(current.len() - usize::from(joined.is_some()));
+        if let Some(index) = joined {
+            self.entries.extend_from_slice(&current[..index]);
+            self.entries.extend_from_slice(&current[index + 1..]);
+        } else {
+            self.entries.extend_from_slice(current);
+        }
+        true
     }
 
     /// The newest task list (`todo`) entry folded in.
@@ -281,8 +496,26 @@ impl TimelineFold {
     /// Forgets the oldest `count` entries. Every one of the `rows` stored rows
     /// that remain is already folded in. A later update for a forgotten tool
     /// call, plugin card or prompt starts a new entry.
-    pub(super) fn drop_front(&mut self, count: usize, rows: usize) {
-        self.entries.drain(..count);
+    pub(super) fn drop_front(
+        &mut self,
+        count: usize,
+        rows: usize,
+        published: Option<&mut Rc<Vec<Rc<Value>>>>,
+    ) {
+        if let Some(current) = published {
+            // A reader can pin thousands of older entries. Only acquire the
+            // suffix we will publish, not the entire vector just to drain it.
+            self.entries = if let Some(entries) = Rc::get_mut(current) {
+                entries.drain(..count);
+                std::mem::take(entries)
+            } else {
+                current[count..].to_vec()
+            };
+        } else {
+            self.entries.drain(..count);
+        }
+        self.release_snapshots();
+        self.leading = LeadingText::Replay;
         self.compaction_from = self.compaction_from.saturating_sub(count);
         self.entries.shrink_to(rows.saturating_mul(2));
         for indexes in [&mut self.tools, &mut self.plugins, &mut self.users] {
@@ -308,6 +541,7 @@ impl TimelineFold {
             "tool_call" => {
                 let identity = tool_identity(get(item, "callId"), get(row, "turnId"));
                 if let Some(&index) = self.tools.get(&identity) {
+                    self.revise(index);
                     let previous = &mut self.entries[index];
                     let merged = merge_tool_call_item(get(previous, "item"), item);
                     replace_item(previous, merged);
@@ -334,6 +568,7 @@ impl TimelineFold {
                     value_text(get(item, "id"))
                 );
                 if let Some(&index) = self.plugins.get(&identity) {
+                    self.revise(index);
                     update_item(&mut self.entries[index], row, item.clone());
                     return;
                 }
@@ -388,6 +623,7 @@ impl TimelineFold {
                 };
                 if !id.is_empty() {
                     if let Some(&index) = self.users.get(id) {
+                        self.revise(index);
                         // produceUserMessage "existing": the shown row keeps its text,
                         // time, images and attachments; the echo adds identity and seq.
                         let previous = self.entries[index].clone();
@@ -430,6 +666,7 @@ impl TimelineFold {
                     });
                 if let Some(offset) = pending {
                     let index = self.compaction_from + offset;
+                    self.revise(index);
                     self.compaction_from = index + 1;
                     let existing = get(&self.entries[index], "item");
                     let mut m = map(existing).clone();
@@ -465,24 +702,33 @@ impl TimelineFold {
                 }
                 // Side activity doesn't close the foreground stream. Preserve the
                 // first fragment's position and only claim its actual source ranges.
-                if !out_of_band(row)
-                    && let Some(previous) = self.entries.iter_mut().rev().find(|e| !out_of_band(e))
+                let side = out_of_band(row);
+                let foreground = if side {
+                    None
+                } else {
+                    self.entries.iter().rposition(|entry| !out_of_band(entry))
+                };
+                if let Some(index) = foreground
+                    && extends_text(&self.entries[index], row)
                 {
-                    let old = get(previous, "item");
-                    let extend = get(old, "type") == kind
-                        && previous["turnId"] == row["turnId"]
-                        && old.get("ompRequest").is_none()
-                        && old["metadata"].get("ompStreamMessageId")
-                            == item["metadata"].get("ompStreamMessageId")
-                        && (kind == "reasoning"
-                            || get(item, "messageId").is_null()
-                            || get(item, "messageId") == get(old, "messageId"));
-                    if extend {
-                        append_text(previous, row, &chunk);
-                        return;
+                    self.revise(index);
+                    let previous = &mut self.entries[index];
+                    self.text.prepare(index, previous, row);
+                    append_text(previous, row, &chunk);
+                    if closes_request {
+                        self.release_snapshots();
                     }
+                    return;
                 }
-                if chunk.trim().is_empty() && !closes_request {
+                let discard = !closes_request && chunk.trim().is_empty();
+                if !side && foreground.is_none() && matches!(self.leading, LeadingText::None) {
+                    self.leading = if discard {
+                        LeadingText::Replay
+                    } else {
+                        LeadingText::Fragment(self.entries.len())
+                    };
+                }
+                if discard {
                     return;
                 }
                 // Unchanged text is already in `row`; only rebuild the item
@@ -498,6 +744,9 @@ impl TimelineFold {
                 }
             }
             _ => {}
+        }
+        if self.text.index.is_some() && !out_of_band(row) {
+            self.release_snapshots();
         }
         if kind == "todo" {
             self.todo = Some(self.entries.len());
@@ -686,7 +935,7 @@ mod streaming_fold_tests {
             fold.add("host", "agent", &Rc::new(marker(seq, status)));
         }
         assert_eq!(fold.entries[1]["item"]["status"], "failed");
-        fold.drop_front(1, 3);
+        fold.drop_front(1, 3, None);
         fold.add("host", "agent", &Rc::new(marker(5, "completed")));
         assert_eq!(fold.entries[1]["seqStart"], 3);
         assert_eq!(fold.entries[1]["seqEnd"], 5);

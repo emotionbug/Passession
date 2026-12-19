@@ -950,38 +950,44 @@ impl Rich {
             }),
         }
     }
+}
 
-    /// Recolors bytes `start..end` (find highlight text).
-    fn recolor(&mut self, start: usize, end: usize, color: Vec4) {
-        let mut out = Vec::with_capacity(self.spans.len() + 2);
-        let mut offset = 0;
-        for span in &self.spans {
-            let (a, b) = (offset, offset + span.len);
-            offset = b;
-            let (s, e) = (start.max(a), end.min(b));
-            if s >= e {
-                out.push(*span);
-                continue;
+/// Recolors bytes `start..end` (find highlight text).
+fn recolor_spans(spans: &mut Vec<RichSpan>, start: usize, end: usize, color: Vec4) {
+    let mut offset = 0;
+    let mut i = 0;
+    while i < spans.len() && offset < end {
+        let span = spans[i];
+        let next = offset + span.len;
+        let (s, e) = (start.max(offset), end.min(next));
+        if s < e {
+            if s > offset {
+                spans.insert(
+                    i,
+                    RichSpan {
+                        len: s - offset,
+                        ..span
+                    },
+                );
+                i += 1;
             }
-            if s > a {
-                out.push(RichSpan {
-                    len: s - a,
-                    ..*span
-                });
-            }
-            out.push(RichSpan {
+            spans[i] = RichSpan {
                 len: e - s,
                 color,
-                ..*span
-            });
-            if b > e {
-                out.push(RichSpan {
-                    len: b - e,
-                    ..*span
-                });
+                ..span
+            };
+            if e < next {
+                spans.insert(
+                    i + 1,
+                    RichSpan {
+                        len: next - e,
+                        ..span
+                    },
+                );
             }
         }
-        self.spans = out;
+        offset = next;
+        i += 1;
     }
 }
 
@@ -1106,7 +1112,7 @@ fn prepare_legacy(
         .unwrap_or_default();
     let found = find_in_matches(opts, &matches);
     if let Some((s, e)) = found {
-        rich.recolor(s, e, d.look.palette.surface0);
+        recolor_spans(&mut rich.spans, s, e, d.look.palette.surface0);
     }
     let laidout = d.kit.layout_rich(
         cx,
@@ -2044,13 +2050,13 @@ fn table(
     table_h + bar_h
 }
 
-/// Code text colored by syntax ranges, as one rich text.
-pub fn code_rich(
+/// Syntax spans over the original code bytes.
+pub fn code_spans(
     code: &str,
     colors: Option<&highlight::Colored>,
     fg: Vec4,
     size: f64,
-) -> (String, Vec<RichSpan>) {
+) -> Vec<RichSpan> {
     let mut spans = Vec::new();
     match colors {
         Some(colors) => {
@@ -2090,7 +2096,7 @@ pub fn code_rich(
             color: fg,
         }),
     }
-    (code.to_owned(), spans)
+    spans
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2202,12 +2208,7 @@ fn code_source(
         let owner = d.result_owner(cx);
         let request = d.state.fence_highlights.entry(key.clone()).or_default();
         let colors = highlight::fence(request, owner, text, lang, opts.syntax_theme, d.look.dark());
-        let (code, spans) = code_rich(text, colors.as_ref(), p.foreground, code_size);
-        let mut rich = Rich {
-            text: code,
-            spans,
-            ..Default::default()
-        };
+        let mut spans = code_spans(text, colors.as_ref(), p.foreground, code_size);
         let matches: Vec<_> = opts
             .find
             .as_ref()
@@ -2220,16 +2221,17 @@ fn code_source(
             .unwrap_or_default();
         let found = find_in_matches(opts, &matches);
         if let Some((s, e)) = found {
-            rich.recolor(s, e, p.surface0);
+            recolor_spans(&mut spans, s, e, p.surface0);
         }
         let laid = d.kit.layout_rich(
             cx,
-            &rich.text,
-            &rich.spans,
+            text,
+            &spans,
             layout_width.is_finite().then_some(layout_width),
             line_height,
         );
-        (laid, found, Substr::from(text))
+        let copy = laid.text.clone();
+        (laid, found, copy)
     };
     if mobile || diff.is_some() {
         // CodeBlockContainerView: bordered header (language, copy), divider,
@@ -2579,6 +2581,61 @@ mod font_epoch_tests {
         draw.end_pass_sized_turtle();
         root.end(&mut draw);
         draw.end_pass(&pass);
+    }
+
+    #[test]
+    fn code_find_recolors_across_syntax_boundaries_without_losing_source_bytes() {
+        let fg = vec4(1.0, 0.0, 0.0, 1.0);
+        let syntax = vec4(0.0, 1.0, 0.0, 1.0);
+        let found = vec4(0.0, 0.0, 1.0, 1.0);
+        let text = "ab한글cd";
+        let colors = Rc::new(vec![(2..8, Some(syntax))]);
+        let mut spans = code_spans(text, Some(&colors), fg, 14.0);
+        recolor_spans(&mut spans, 1, 9, found);
+        let mut offset = 0;
+        let fragments: Vec<_> = spans
+            .iter()
+            .map(|span| {
+                let start = offset;
+                offset += span.len;
+                (&text[start..offset], span.color)
+            })
+            .collect();
+        assert_eq!(
+            fragments,
+            [("a", fg), ("b", found), ("한글", found), ("c", found), ("d", fg)]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scrolled_code_culls_to_inner_clip_and_preserves_scaled_layout() {
+        with_native_draw(|draw, d, _| {
+            let text = "A한".repeat(1024);
+            let laid = d.kit.layout(draw, Font::Mono, 14.0, 1.2, &text, None, 0.0);
+            let clip = rect_xywh(90.0, 42.0, 80.0, 50.0);
+            let origin = dvec2(-1500.0, clip.pos.y);
+            d.kit.text_mono.font_scale = 1.5;
+            // Detached tool sheets and final-position timeline rows.
+            for viewport in [None, Some(rect_xywh(0.0, 0.0, 720.0, 400.0))] {
+                d.kit.viewport = viewport;
+                draw.begin_turtle(Walk::abs_rect(clip), Layout::default());
+                d.kit.draw_laidout(draw, Font::Mono, d.look.palette.foreground, origin, &laid);
+                draw.end_turtle();
+                let drawer = &d.kit.text_mono;
+                let glyphs: usize = drawer
+                    .draw_areas()
+                    .map(|area| match area {
+                        Area::Instance(i) => i.instance_count,
+                        _ => 0,
+                    })
+                    .sum();
+                assert!((1..24).contains(&glyphs), "{glyphs}");
+                let bounds = drawer.area().rect(draw);
+                assert_eq!(bounds.pos, origin);
+                assert_eq!(bounds.size.x, (laid.size_in_lpxs.width * 1.5) as f64);
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]

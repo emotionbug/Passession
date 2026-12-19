@@ -203,11 +203,7 @@ fn merge_text_with(previous: &mut Value, next: &Value, before_merge: impl FnOnce
     {
         return false;
     }
-    let collapse = if ty == "reasoning" {
-        "reasoning_merge"
-    } else {
-        "assistant_merge"
-    };
+    let collapse = text_collapse(ty);
     before_merge(previous);
     let text = next["item"]["text"].as_str().unwrap_or("");
     if let Some(Value::String(previous_text)) = previous["item"].get_mut("text") {
@@ -221,6 +217,14 @@ fn merge_text_with(previous: &mut Value, next: &Value, before_merge: impl FnOnce
     previous["seq"] = next["seqEnd"].clone();
     merge_metadata(previous, next, collapse);
     true
+}
+
+fn text_collapse(ty: &str) -> &'static str {
+    if ty == "reasoning" {
+        "reasoning_merge"
+    } else {
+        "assistant_merge"
+    }
 }
 
 /// Batch projection uses identity collapse before adjacent text merges, matching the SDK curator.

@@ -11,6 +11,7 @@ use super::super::reveal::{
 use super::model::{self, Block, Inline, Style};
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, LinkedList};
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -126,6 +127,7 @@ impl ParsedSnapshot {
     }
 }
 
+#[derive(Default)]
 struct ParsedPart {
     blocks: Vec<Block>,
     codes: HashMap<usize, Arc<SemanticParagraph>>,
@@ -152,6 +154,7 @@ struct ParsedDocument {
     tail: ParsedPart,
     start: usize,
     stable_end: usize,
+    fence: Option<Fence>,
 }
 
 fn entry_text(entry: &Value) -> &str {
@@ -190,6 +193,27 @@ struct Capture {
     revision: ParseRevision,
 }
 
+impl Capture {
+    fn new(demand: Demand, revision: ParseRevision) -> Self {
+        Self {
+            demand,
+            offset: revision.start,
+            chunks: LinkedList::new(),
+            revision,
+        }
+    }
+}
+
+/// Offsets in the source and in the normalized code are deliberately separate.
+/// The previous semantic paragraph already owns the immutable rendered lines.
+struct Fence {
+    start: usize,
+    resume: usize,
+    header: Arc<str>,
+    code: Arc<str>,
+    complete: usize,
+}
+
 struct ParseRevision {
     revision: u64,
     epoch: u64,
@@ -198,55 +222,123 @@ struct ParseRevision {
     inline: InlinePreparation,
     start: usize,
     replaces_previous: bool,
+    fence: Option<Fence>,
 }
+
+// A newly revealed definition or HTML after the closer needs the omitted
+// source. Keep the same demand and epoch while recapturing that revision.
+type ParseResult = Result<ParsedDocument, ParseRevision>;
 
 struct ParseRequest {
     revision: ParseRevision,
     root: Option<String>,
     linkify: bool,
     find: Option<Regex>,
-    result: mpsc::SyncSender<ParsedDocument>,
+    result: mpsc::SyncSender<ParseResult>,
     chunks: LinkedList<String>,
     bytes: usize,
 }
 
 fn parse_document(
     text: &str,
-    revision: &ParseRevision,
+    mut revision: ParseRevision,
     options: &ParseOptions<'_>,
-) -> ParsedDocument {
+) -> ParseResult {
     let end = revealed_end(
         text,
         revision.reveal_bytes.saturating_sub(revision.start),
         revision.live,
     );
     let text = &text[..end];
-    let split = if incremental_safe(text) {
-        model::markdown_stable_split(text)
+    let previous = revision.fence.take();
+    let mut start = revision.start;
+    let mut offset = start;
+    let mut complete = 0;
+    let mut lines = None;
+    let source = if let Some(fence) = &previous {
+        // Replay the actual opener so CommonMark still owns tab expansion,
+        // indentation, language decoding and the exact closing delimiter.
+        start = fence.start;
+        offset -= fence.header.len();
+        complete = fence.complete;
+        if complete > 0 {
+            lines = Some(&fence.code[..complete - 1]);
+        }
+        let mut resumed = String::with_capacity(fence.header.len() + text.len());
+        resumed.push_str(&fence.header);
+        resumed.push_str(text);
+        Cow::Owned(resumed)
     } else {
-        None
+        Cow::Borrowed(text)
     };
-    let stable = split.map(|split| parse_part(&text[..split], options));
-    let tail = parse_part(&text[split.unwrap_or(0)..], options);
-    ParsedDocument {
+    let plan = model::stream::scan(&source);
+    if plan.is_none() && revision.start != 0 {
+        revision.start = 0;
+        return Err(revision);
+    }
+    let mut stable = None;
+    let mut stable_end = start;
+    let mut fence = None;
+    let tail = if let Some(plan) = plan {
+        let parse = |source: &str, lines: Option<&str>| {
+            if source.is_empty() {
+                return ParsedPart::default();
+            }
+            let blocks = model::parse_plain(source, options.root, options.linkify, lines);
+            index_blocks(blocks, options.find)
+        };
+        let split = plan.stable;
+        if split > 0 {
+            stable = Some(parse(&source[..split], lines.take()));
+            stable_end = offset + split;
+        }
+        let tail = parse(&source[split..], lines);
+        if let Some(open) = plan.open {
+            let header = if split == 0
+                && let Some(previous) = previous
+            {
+                previous.header
+            } else {
+                complete = 0;
+                Arc::from(&source[split..open.header_end])
+            };
+            let code = tail.codes.values().next().expect("top-level fence");
+            fence = Some(Fence {
+                start: stable_end,
+                resume: offset + open.resume,
+                header,
+                code: code.text.clone(),
+                complete: complete + open.complete,
+            });
+        }
+        tail
+    } else {
+        parse_part(&source, options)
+    };
+    Ok(ParsedDocument {
         revision: revision.revision,
         epoch: revision.epoch,
         replaces_previous: revision.replaces_previous,
         stable,
         tail,
-        start: revision.start,
-        stable_end: revision.start + split.unwrap_or(0),
+        start,
+        stable_end,
+        fence,
         inline: revision.inline,
         find_pattern: options.find.map(|pattern| pattern.as_str().to_owned()),
-    }
+    })
 }
 
 fn parse_part(text: &str, options: &ParseOptions<'_>) -> ParsedPart {
     let blocks = model::parse(text, options.root, options.linkify);
+    index_blocks(blocks, options.find)
+}
+
+fn index_blocks(blocks: Vec<Block>, find: Option<&Regex>) -> ParsedPart {
     let mut paragraphs = HashMap::new();
     let mut codes = HashMap::new();
     collect_blocks(&blocks, &mut paragraphs, &mut codes);
-    if let Some(pattern) = options.find {
+    if let Some(pattern) = find {
         for rich in paragraphs.values_mut().chain(codes.values_mut()) {
             let rich = Arc::get_mut(rich).expect("unshared paragraph");
             rich.find_matches = pattern
@@ -263,36 +355,9 @@ fn parse_part(text: &str, options: &ParseOptions<'_>) -> ParsedPart {
     }
 }
 
-/// References can retroactively resolve earlier prose. HTML normalization and
-/// open fences also require full context; never promote those documents.
-fn incremental_safe(text: &str) -> bool {
-    static CONTEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]\n]+\]:").unwrap());
-    if text.contains('<') || CONTEXT.is_match(text) {
-        return false;
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    for line in text.lines() {
-        let line = line.trim_start();
-        let byte = line.as_bytes().first().copied().unwrap_or(0);
-        let len = line.bytes().take_while(|b| *b == byte).count();
-        if matches!(byte, b'`' | b'~') && len >= 3 {
-            match fence {
-                Some((open, count))
-                    if open == byte && len >= count && line[len..].trim().is_empty() =>
-                {
-                    fence = None
-                }
-                None => fence = Some((byte, len)),
-                _ => {}
-            }
-        }
-    }
-    fence.is_none()
-}
-
 struct ParserMailbox {
-    send: mpsc::SyncSender<ParsedDocument>,
-    results: mpsc::Receiver<ParsedDocument>,
+    send: mpsc::SyncSender<ParseResult>,
+    results: mpsc::Receiver<ParseResult>,
 }
 
 impl ParserMailbox {
@@ -313,7 +378,7 @@ fn parse_request(request: ParseRequest) {
     }
     let document = parse_document(
         &text,
-        &request.revision,
+        request.revision,
         &ParseOptions {
             root: request.root.as_deref(),
             linkify: request.linkify,
@@ -405,6 +470,7 @@ pub struct MarkdownWorker {
     completed: Option<Demand>,
     candidate: Option<Rc<ParsedSnapshot>>,
     published: Option<Rc<ParsedSnapshot>>,
+    fence: Option<Fence>,
     revision: u64,
     epoch: u64,
     reveal: Reveal,
@@ -457,12 +523,7 @@ impl MarkdownWorker {
                 ..Self::default()
             };
         }
-        let text = entry
-            .get("item")
-            .and_then(|item| item.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let target = text.len();
+        let target = entry_text(&entry).len();
         let release = std::mem::take(&mut self.release);
         // A worker-bound tail already spans preparation frames. Don't queue
         // extra full parses for intermediate animation positions.
@@ -473,13 +534,17 @@ impl MarkdownWorker {
         self.latest = Some(Demand { entry, bytes, live });
 
         if let Some(parser) = &self.parser
-            && let Ok(document) = parser.results.try_recv()
+            && let Ok(result) = parser.results.try_recv()
         {
-            let finished = self.active.take();
-            if document.epoch == self.epoch {
-                let finished = finished.expect("active Markdown demand");
-                self.candidate = Some(self.snapshot(document, &finished));
-                self.completed = Some(finished);
+            let finished = self.active.take().expect("active Markdown demand");
+            match result {
+                Ok(document) if document.epoch == self.epoch => {
+                    self.accept(document, finished);
+                }
+                Err(revision) if revision.epoch == self.epoch => {
+                    self.capture = Some(Capture::new(finished, revision));
+                }
+                _ => {}
             }
         }
         if self.active.is_none() && self.capture.is_none() && self.candidate.is_none() {
@@ -494,20 +559,22 @@ impl MarkdownWorker {
                     !Rc::ptr_eq(&latest.entry, &old.source)
                         && !latest.text().starts_with(old.source_text())
                 });
-                let start = previous
-                    .filter(|old| {
-                        // An open paragraph without a prefix always starts at
-                        // zero. Leave its whole-document scan to the parser.
-                        old.stable_end != 0
-                            && !replaces_previous
-                            && latest.bytes >= old.stable_end
-                            && incremental_safe(&latest.text()[old.stable_end..])
-                    })
-                    .map_or(0, |old| old.stable_end);
+                let stable = if !replaces_previous && latest.bytes >= stable {
+                    stable
+                } else {
+                    0
+                };
+                let fence = self
+                    .fence
+                    .take()
+                    .filter(|fence| !replaces_previous && latest.bytes >= fence.resume);
+                let start = fence.as_ref().map_or(stable, |fence| fence.resume);
                 let source_bytes = latest.text().len();
                 // Short history shares the exact inline path with live text,
                 // but the caller budgets this extra work across the frame.
-                let inline = if source_bytes - start > INTERACTIVE_SOURCE_BYTES {
+                // A code block still needs contiguous text for highlighting,
+                // find and layout. Budget that work, not just the new lines.
+                let inline = if source_bytes - stable > INTERACTIVE_SOURCE_BYTES {
                     InlinePreparation::Background
                 } else if latest.live
                     || previous.is_some_and(|snapshot| snapshot.inline == InlinePreparation::Live)
@@ -519,7 +586,7 @@ impl MarkdownWorker {
                     InlinePreparation::Background
                 };
                 self.revision = self.revision.wrapping_add(1);
-                let revision = ParseRevision {
+                let mut revision = ParseRevision {
                     revision: self.revision,
                     epoch: self.epoch,
                     start,
@@ -527,26 +594,34 @@ impl MarkdownWorker {
                     reveal_bytes: latest.bytes,
                     live: latest.live,
                     inline,
+                    fence,
                 };
-                if inline != InlinePreparation::Background {
-                    let document = parse_document(
-                        &latest.text()[start..],
-                        &revision,
+                loop {
+                    if revision.inline == InlinePreparation::Background {
+                        self.capture = Some(Capture::new(latest.clone(), revision));
+                        break;
+                    }
+                    let result = parse_document(
+                        &latest.text()[revision.start..],
+                        revision,
                         &ParseOptions {
                             root: self.root.as_deref(),
                             linkify: self.linkify,
                             find: self.find.as_ref(),
                         },
                     );
-                    self.candidate = Some(self.snapshot(document, latest));
-                    self.completed = Some(latest.clone());
-                } else {
-                    self.capture = Some(Capture {
-                        demand: latest.clone(),
-                        offset: start,
-                        chunks: LinkedList::new(),
-                        revision,
-                    });
+                    match result {
+                        Ok(document) => {
+                            self.accept(document, latest.clone());
+                            break;
+                        }
+                        Err(mut full) => {
+                            if source_bytes > INTERACTIVE_SOURCE_BYTES {
+                                full.inline = InlinePreparation::Background;
+                            }
+                            revision = full;
+                        }
+                    }
                 }
             }
         }
@@ -594,7 +669,7 @@ impl MarkdownWorker {
         self.is_pending()
     }
 
-    fn snapshot(&self, document: ParsedDocument, demand: &Demand) -> Rc<ParsedSnapshot> {
+    fn accept(&mut self, document: ParsedDocument, demand: Demand) {
         let mut prefix = if document.start > 0 {
             self.published.as_ref().and_then(|old| old.prefix.clone())
         } else {
@@ -606,7 +681,8 @@ impl MarkdownWorker {
                 chunk: Rc::new(stable.into()),
             }));
         }
-        Rc::new(ParsedSnapshot {
+        self.fence = document.fence;
+        self.candidate = Some(Rc::new(ParsedSnapshot {
             revision: document.revision,
             epoch: document.epoch,
             source: demand.entry.clone(),
@@ -616,7 +692,8 @@ impl MarkdownWorker {
             prefix,
             tail: Rc::new(document.tail.into()),
             stable_end: document.stable_end,
-        })
+        }));
+        self.completed = Some(demand);
     }
 
     /// The row returns to the screen after it was hidden: text received
@@ -948,6 +1025,7 @@ mod tests {
                     inline: InlinePreparation::Background,
                     start: prefix.len(),
                     replaces_previous: false,
+                    fence: None,
                 },
                 root: None,
                 linkify: true,
@@ -956,7 +1034,9 @@ mod tests {
                 chunks: chunks.into_iter().map(str::to_owned).collect(),
                 bytes,
             });
-            let parsed = receive.try_recv().unwrap();
+            let Ok(parsed) = receive.try_recv().unwrap() else {
+                panic!("plain tail must not request a full parse")
+            };
             assert_eq!(parsed.tail.blocks, model::parse(tail, None, true));
         }
     }
@@ -1351,6 +1431,127 @@ mod tests {
             "a published document stops scheduling frames"
         );
         assert_eq!(worker.published().unwrap().source_text(), source);
+    }
+
+    fn append_inline(
+        worker: &mut MarkdownWorker,
+        source: &str,
+        options: ParseOptions<'_>,
+    ) -> Rc<ParsedSnapshot> {
+        let root = options.root;
+        let linkify = options.linkify;
+        worker.release_backlog();
+        worker.update(OWNER, message(source), true, options, 0.0, |_| false);
+        let snapshot = worker.candidate().expect("inline snapshot");
+        let rendered: Vec<_> = snapshot
+            .chunks()
+            .iter()
+            .flat_map(|chunk| chunk.blocks.iter().cloned())
+            .collect();
+        let visible = trim_incomplete_trailing_cluster(source);
+        assert_eq!(
+            rendered,
+            model::parse(visible, root, linkify),
+            "{visible:?}"
+        );
+        assert!(worker.publish(snapshot.revision));
+        snapshot
+    }
+
+    #[test]
+    fn streamed_fences_keep_split_delimiters_unicode_and_blank_lines_exact() {
+        for source in [
+            "소개\n```rust\nlet x: Vec<한> = vec![];\n\n👩🏽‍💻\n```\n끝",
+            "  ~~~~patch a.rs\r\n  +한글\r\n\t+more\r\n  ~~~\r\n  ~~~~  \r\nend",
+            "````md\n:::tip\n[x]: y\n<b>é</b>\n```\n````not closed\n\n````\n",
+            "```text\n\n\none\n``` \t\n```\n~~~rust\nfn b() {}\n~~~\n",
+            "- first\n\n  ```rust\n  let nested = 1;\n  ```\n\nnext",
+        ] {
+            let mut worker = MarkdownWorker::default();
+            for (offset, ch) in source.char_indices() {
+                append_inline(&mut worker, &source[..offset + ch.len_utf8()], OPTIONS);
+            }
+        }
+    }
+
+    #[test]
+    fn open_fence_captures_only_the_unfinished_line_and_new_bytes() {
+        let mut worker = MarkdownWorker::default();
+        let lines = "let a = b < c;\n".repeat(800);
+        let head = format!("heading\n\n```rs\n{lines}");
+        let source = format!("{head}let x = ");
+        let published = append_inline(&mut worker, &source, OPTIONS);
+        let old = published.tail.codes.values().next().unwrap();
+        let grown = format!("{source}{}", "한".repeat(CAPTURE_BYTES));
+        worker.update(OWNER, message(&grown), true, OPTIONS, 1.0, |_| false);
+        let capture = worker.capture.as_ref().expect("bounded capture");
+        let revision = &capture.revision;
+        let fence = revision.fence.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&fence.code, &old.text));
+        assert_eq!(revision.start, head.len());
+        assert_eq!(fence.complete, lines.len());
+        assert_eq!(
+            capture.chunks.front().unwrap().as_str(),
+            &grown[head.len()..capture.offset]
+        );
+    }
+
+    #[test]
+    fn resumed_fence_keeps_one_find_copy_and_language_owner_then_freezes_on_close() {
+        let mut worker = MarkdownWorker::default();
+        let pattern = model::find_pattern("첫 second").unwrap();
+        let options = || ParseOptions {
+            find: Some(&pattern),
+            ..OPTIONS
+        };
+        let prefix = "See `a < b`\n\n";
+        let start = format!("{prefix}```rust title\nlet a: Vec<u8>;\n첫\nsec");
+        let a = append_inline(&mut worker, &start, options());
+        let next = format!("{start}ond\n\n``");
+        let b = append_inline(&mut worker, &next, options());
+        assert!(Rc::ptr_eq(
+            a.prefix.as_ref().unwrap(),
+            b.prefix.as_ref().unwrap()
+        ));
+        let closed = format!("{next}`\n");
+        let c = append_inline(&mut worker, &closed, options());
+        assert_eq!(c.stable_end, closed.len());
+        let chunk = &c.prefix.as_ref().unwrap().chunk;
+        let [Block::Code { lang, text, .. }] = chunk.blocks.as_slice() else {
+            panic!("fence must remain a single block")
+        };
+        assert_eq!(lang, "rust");
+        let rich = &chunk.codes[&(text.as_ptr() as usize)];
+        assert_eq!(&rich.text[..rich.copy_end], "let a: Vec<u8>;\n첫\nsecond\n");
+        let &[(from, to)] = rich.find_matches.as_ref() else {
+            panic!("one match across the reused line boundary")
+        };
+        assert_eq!(&rich.text[from..to], "첫\nsecond");
+        let d = append_inline(&mut worker, &format!("{closed}more"), options());
+        assert!(Rc::ptr_eq(chunk, &d.prefix.as_ref().unwrap().chunk));
+    }
+
+    #[test]
+    fn outside_context_or_replacement_invalidates_a_fence_checkpoint() {
+        let source = "[see][ref] [more][two lines]\n\n```html\n[ref]: literal\n<div>\n";
+        for suffix in [
+            "```\n\n[ref]: src/main.rs",
+            "```\n\n[two\nlines]: src/main.rs",
+            "```\n\n[ref]:\n  https://example.com",
+            "```\n\n<details><summary>summary</summary>\n\nbody\n</details>",
+            "```\n\n:::tip\n\nbody\n:::",
+        ] {
+            let mut worker = MarkdownWorker::default();
+            append_inline(&mut worker, source, OPTIONS);
+            let full = append_inline(&mut worker, &format!("{source}{suffix}"), OPTIONS);
+            assert!(full.prefix.is_none());
+            assert!(worker.fence.is_none());
+        }
+        let mut worker = MarkdownWorker::default();
+        append_inline(&mut worker, source, OPTIONS);
+        let edited = source.replace("<div>", "<pre>");
+        let next = append_inline(&mut worker, &edited, OPTIONS);
+        assert!(next.replaces_previous);
     }
 
     #[test]

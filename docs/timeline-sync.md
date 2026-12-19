@@ -28,11 +28,18 @@ prefix of the incoming text. Matching identities alone cannot authorize shorteni
 live text; a stale snapshot retains the canonical projection.
 
 Per-agent projection checkpoints live in `agent-timelines/{id}.sqlite3`. A retained SQLite
-connection commits every changed projected row of a coalescer flush and its sequence metadata
-together in one WAL transaction using `synchronous=FULL`, before publishing any event of that
-flush. A failed commit restores the in-memory projection of the whole flush and publishes nothing;
-full provider replay replaces the checkpoint in one transaction. The checkpoint never replaces
-provider history as the transcript authority.
+connection commits each coalescer flush and its sequence metadata in one WAL transaction
+using `synchronous=FULL`, before publishing any event of that flush. A failed commit restores
+the in-memory projection of the whole flush and publishes nothing; full provider replay
+replaces the checkpoint in one transaction. The checkpoint never replaces provider history
+as the transcript authority.
+
+Contiguous assistant and reasoning text can have an open suffix journal. Saved reads and
+restart recovery include those committed bytes even if the provider never finished its
+answer. The next change that ends the run folds the suffixes into the indexed row atomically.
+Existing checkpoints need no history rewrite. While a suffix is open the checkpoint advertises
+version 2 so older daemons reject it instead of returning a truncated answer; sealing restores
+version 1.
 
 Saved-page selection uses a SQLite expression index for sequence metadata. A bounded
 `before` read from an indexed, read-only checkpoint fetches only the selected row bodies

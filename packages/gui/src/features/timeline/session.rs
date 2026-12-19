@@ -22,9 +22,8 @@ use std::sync::Arc;
 pub const TIMELINE_FETCH_PAGE_SIZE: i64 = 40;
 
 /// The most rows one `before` page asks for while paging back to a row to reveal
-/// (chat find, a prompt jump). Each page that arrives folds the whole window again
-/// and redraws it, so a target thousands of rows back is reached in few large pages
-/// rather than hundreds of small ones.
+/// (chat find, a prompt jump). Large pages limit network round trips for a
+/// target thousands of rows back.
 const REVEAL_PAGE_SIZE: i64 = 400;
 
 /// Projected entries a conversation keeps once its history is cut back. Rows a
@@ -372,7 +371,9 @@ pub struct ChatSession {
     pub key: SessionKey,
     // Most projected rows are already display-ready. Share them with the
     // fold until an update combines chunks or changes the displayed item.
-    rows: Vec<Rc<Value>>,
+    rows: VecDeque<Rc<Value>>,
+    /// Adjacent older pages waiting to join the retained fold at publication.
+    prepended: usize,
     fold: TimelineFold,
     projection_pending: bool,
     /// The projection (fold entries); a new Rc only when an entry changed.
@@ -454,7 +455,8 @@ impl ChatSession {
     pub fn new(key: SessionKey, connected: bool) -> Self {
         Self {
             key,
-            rows: Vec::new(),
+            rows: VecDeque::new(),
+            prepended: 0,
             fold: TimelineFold::default(),
             projection_pending: false,
             timeline: Rc::new(Vec::new()),
@@ -1744,6 +1746,7 @@ impl ChatSession {
         match mode {
             Mode::Replace => {
                 self.rows = incoming.into_iter().map(Rc::new).collect();
+                self.prepended = 0;
                 self.fold = TimelineFold::default();
                 self.tasks = None;
                 self.trim_at = TRIM_ENTRIES;
@@ -1785,7 +1788,21 @@ impl ChatSession {
                 }
             }
             Mode::Prepend => {
-                self.merge(incoming);
+                let boundary = local_start.expect("adjacent history");
+                let disjoint = incoming.is_sorted_by_key(|row| int_of(&row["seqStart"]))
+                    && incoming.iter().all(|row| {
+                        int_of(&row["seqEnd"]) < boundary
+                            && Self::ranges(row).all(|(_, end)| end < boundary)
+                    });
+                if disjoint {
+                    self.prepended += incoming.len();
+                    self.rows.reserve(incoming.len());
+                    for row in incoming.into_iter().rev() {
+                        self.rows.push_front(Rc::new(row));
+                    }
+                } else {
+                    self.merge(incoming);
+                }
                 let seq = page_start.or(local_start).unwrap_or_default();
                 self.start_cursor = Some(Cursor {
                     epoch: next_epoch.clone(),
@@ -1877,7 +1894,10 @@ impl ChatSession {
         });
         self.rows.extend(incoming.into_iter().map(Rc::new));
         // Stable sort (mergeSort).
-        self.rows.sort_by_key(|row| int_of(get(row, "seqStart")));
+        self.rows
+            .make_contiguous()
+            .sort_by_key(|row| int_of(get(row, "seqStart")));
+        self.prepended = 0;
         self.fold.reset();
     }
 
@@ -2099,12 +2119,12 @@ impl ChatSession {
             // Unsequenced (legacy) delivery applies without moving cursors.
             let mut r = row(self.end_cursor.as_ref().map_or(0, |c| c.seq));
             r["sourceSeqRanges"] = json!([]);
-            self.rows.push(Rc::new(r));
+            self.rows.push_back(Rc::new(r));
             return;
         };
         if !self.synced {
             // No authoritative baseline yet: a live overlay the first page replaces.
-            self.rows.push(Rc::new(row(seq)));
+            self.rows.push_back(Rc::new(row(seq)));
             return;
         }
         // A buffered event from the prior epoch can arrive after a reset
@@ -2132,7 +2152,7 @@ impl ChatSession {
                 seq,
             });
         }
-        self.rows.push(Rc::new(row(seq)));
+        self.rows.push_back(Rc::new(row(seq)));
         self.end_cursor = Some(Cursor {
             epoch: event_epoch.to_owned(),
             seq,
@@ -2201,6 +2221,7 @@ impl ChatSession {
                 return;
             }
             self.ended_create_handoff = true;
+            self.fold.release_snapshots();
             if let Some(obj) = Arc::make_mut(&mut self.agent).as_object_mut() {
                 obj.insert(
                     "status".into(),
@@ -2223,8 +2244,8 @@ impl ChatSession {
         self.projection_pending
     }
 
-    /// Folds the stored rows not yet projected (all of them after any change
-    /// other than an append) and keeps unchanged entries identical.
+    /// Fold new pages and live rows, preserving the retained projection unless
+    /// authoritative coverage or a cross-page dependency requires replay.
     pub fn project(&mut self) {
         self.projection_pending = false;
         if self.fold.consumed > self.rows.len() {
@@ -2233,8 +2254,19 @@ impl ChatSession {
         let changed = self.fold.consumed < self.rows.len()
             || (self.rows.is_empty() && !self.timeline.is_empty());
         if changed {
-            let refold = self.fold.consumed == 0;
-            for row in &self.rows[self.fold.consumed..] {
+            let prepended = std::mem::take(&mut self.prepended);
+            let mut refold = self.fold.consumed == 0;
+            if !refold && prepended > 0 {
+                let mut prefix = TimelineFold::default();
+                for row in self.rows.range(..prepended) {
+                    prefix.add(&self.key.host_id, &self.key.agent_id, row);
+                }
+                prefix.consumed = prepended;
+                refold = !self.fold.prepend(prefix, &self.timeline);
+            } else if !refold {
+                self.fold.resume(&mut self.timeline);
+            }
+            for row in self.rows.range(self.fold.consumed..) {
                 self.fold.add(&self.key.host_id, &self.key.agent_id, row);
             }
             self.fold.consumed = self.rows.len();
@@ -2246,8 +2278,8 @@ impl ChatSession {
             }
         }
         // Finishing a paged catch-up can lift the last hold without adding a row.
-        if self.trim_history() || changed {
-            self.timeline = Rc::new(self.fold.entries.clone());
+        if self.trim_history(!changed) || changed {
+            self.timeline = Rc::new(std::mem::take(&mut self.fold.entries));
         }
         if self.turns.len() > self.rows.len() + RETAINED_ENTRIES {
             // A turn can end without ever emitting a timeline item.
@@ -2262,8 +2294,8 @@ impl ChatSession {
         let released = self.history_held && !held;
         self.history_held = held;
         // An idle conversation might never get another event after a jump to latest.
-        if released && self.fold.consumed == self.rows.len() && self.trim_history() {
-            self.timeline = Rc::new(self.fold.entries.clone());
+        if released && self.fold.consumed == self.rows.len() && self.trim_history(true) {
+            self.timeline = Rc::new(std::mem::take(&mut self.fold.entries));
             self.notify();
         }
     }
@@ -2301,8 +2333,13 @@ impl ChatSession {
     /// the newest rows, with the rest one `before` page away. The cut falls where no
     /// dropped entry reaches a sequence the kept ones cover, and never past a tool
     /// call the running turn may still update.
-    fn trim_history(&mut self) -> bool {
-        let count = self.fold.entries.len();
+    fn trim_history(&mut self, published: bool) -> bool {
+        let entries = if published {
+            self.timeline.as_ref()
+        } else {
+            &self.fold.entries
+        };
+        let count = entries.len();
         if count < self.trim_at
             || self.history_held
             || !self.synced
@@ -2318,7 +2355,6 @@ impl ChatSession {
         };
         // Checked again only once as many entries as a cut keeps have arrived.
         self.trim_at = count + RETAINED_ENTRIES;
-        let entries = &self.fold.entries;
         let mut latest = count - RETAINED_ENTRIES;
         if self.running(false)
             && let Some(open) = entries[..latest].iter().position(|entry| {
@@ -2351,7 +2387,11 @@ impl ChatSession {
         self.rows
             .retain(|row| int_of(get(row, "seqStart")) >= start);
         self.rows.shrink_to(self.rows.len().saturating_mul(2));
-        self.fold.drop_front(cut, self.rows.len());
+        self.fold.drop_front(
+            cut,
+            self.rows.len(),
+            published.then_some(&mut self.timeline),
+        );
         self.prune_turns();
         self.start_cursor = Some(Cursor { epoch, seq: start });
         self.has_older = true;
@@ -3393,7 +3433,194 @@ mod history_retention_tests {
     }
 
     #[test]
-    fn refolding_an_older_page_preserves_published_text_and_sparse_tool_ranges() {
+    fn long_stream_reuses_released_snapshots_without_changing_older_readers() {
+        let mut session = synced();
+        let chunk = "한글! ".repeat(128);
+        let send = |session: &mut ChatSession, seq| {
+            live(
+                session,
+                seq,
+                json!({"type":"assistant_message","messageId":"reply","text":chunk}),
+            );
+            session.project();
+        };
+        send(&mut session, 1);
+        send(&mut session, 2);
+        let pinned = session.timeline.clone();
+        send(&mut session, 3);
+        let parser = session.timeline[0].clone();
+        let mut rows = HashSet::new();
+        let mut vectors = HashSet::new();
+        for seq in 4..=256 {
+            let displayed = session.timeline.clone();
+            send(&mut session, seq);
+            assert_eq!(displayed[0]["seqEnd"], seq - 1);
+            assert_eq!(session.timeline[0]["seqEnd"], seq);
+            if seq >= 8 {
+                rows.insert(Rc::as_ptr(&session.timeline[0]));
+                vectors.insert(session.timeline.as_ptr());
+            }
+        }
+        assert_eq!(session.timeline[0]["item"]["text"], chunk.repeat(256));
+        assert_eq!(
+            session.timeline[0]["sourceSeqRanges"],
+            json!([{"startSeq":1,"endSeq":256}])
+        );
+        assert_eq!(pinned[0]["item"]["text"], chunk.repeat(2));
+        assert_eq!(pinned[0]["sourceSeqRanges"][0]["endSeq"], 2);
+        assert_eq!(parser["item"]["text"], chunk.repeat(3));
+        assert_eq!(parser["seqEnd"], 3);
+        assert_eq!(rows.len(), 2, "only current and displayed rows rotate");
+        assert_eq!(vectors.len(), 2, "the panel releases its previous vector");
+    }
+
+    #[test]
+    fn recycled_stream_keeps_sparse_ranges_timestamps_and_interleaved_updates() {
+        let mut session = synced();
+        let mut displayed = session.timeline.clone();
+        for seq in 1..=12 {
+            let item = if seq % 3 == 0 {
+                json!({"type":"tool_call","callId":"side","status":"running",
+                    "detail":{"type":"bash","output":seq},"metadata":{"outOfBand":true}})
+            } else if seq == 11 {
+                json!({"type":"reasoning","text":"","ompRequest":{"totalTokens":25}})
+            } else {
+                json!({"type":"reasoning","text":format!("{seq},")})
+            };
+            let timestamp = (seq % 2 == 1 && seq != 11).then_some(seq);
+            session.live_row(
+                &json!({"epoch":"epoch","seq":seq,"timestamp":timestamp}),
+                &json!({"item":item}),
+            );
+            session.project();
+            if seq > 1 {
+                let last_text = if seq % 3 == 1 { seq - 2 } else { seq - 1 };
+                assert_eq!(displayed[0]["seqEnd"], last_text);
+            }
+            displayed = session.timeline.clone();
+        }
+        let reply = &session.timeline[0];
+        assert_eq!(reply["item"]["text"], "1,2,4,5,7,8,10,");
+        assert_eq!(reply["item"]["ompRequest"]["totalTokens"], 25);
+        assert_eq!(reply["timestamp"], 7);
+        assert_eq!(
+            reply["sourceSeqRanges"],
+            json!([
+                {"startSeq":1,"endSeq":2},{"startSeq":4,"endSeq":5},
+                {"startSeq":7,"endSeq":8},{"startSeq":10,"endSeq":11}
+            ])
+        );
+        assert_eq!(session.timeline[1]["item"]["detail"]["output"], 12);
+        assert_eq!(session.timeline[1]["sourceSeqRanges"][3]["endSeq"], 12);
+    }
+
+    #[test]
+    fn adjacent_pages_join_across_side_activity_and_preserve_live_indexes() {
+        let mut session = synced();
+        let note = json!({"type":"notification","metadata":{"outOfBand":true}});
+        let mut page = json!({"epoch":"epoch","entries":[
+            {"seq":5,"item":note},
+            {"seq":6,"sourceSeqRanges":[{"startSeq":6,"endSeq":6}],
+                "item":{"type":"assistant_message","messageId":"text","text":"body"}},
+            {"seq":7,"turnId":"turn","item":call(7,"running")},
+            {"seq":8,"item":{"type":"todo","items":[{"text":"new"}]}},
+            {"seq":9,"item":{"type":"compaction","status":"loading"}}
+        ]});
+        session.apply_page("tail", &mut page, false);
+        session.project();
+        let original = session.timeline.clone();
+        for mut older in [
+            json!({"epoch":"epoch","entries":[
+                {"seq":3,"sourceSeqRanges":[{"startSeq":3,"endSeq":3}],
+                    "item":{"type":"assistant_message","messageId":"text","text":"old "}},
+                {"seq":4,"item":note}
+            ]}),
+            json!({"epoch":"epoch","entries":[
+                {"seq":1,"item":{"type":"todo","items":[{"text":"old"}]}},
+                {"seq":2,"turnId":"turn","item":call(2,"running")}
+            ]}),
+        ] {
+            session.apply_page("before", &mut older, false);
+        }
+        session.project();
+        assert_eq!(starts(&session), [1, 2, 3, 4, 5, 7, 8, 9]);
+        assert_eq!(session.timeline[2]["item"]["text"], "old body");
+        assert_eq!(
+            session.timeline[2]["sourceSeqRanges"],
+            json!([{"startSeq":3,"endSeq":3},{"startSeq":6,"endSeq":6}])
+        );
+        assert_eq!(original[1]["item"]["text"], "body");
+        assert!(Rc::ptr_eq(&original[0], &session.timeline[4]));
+        assert!(Rc::ptr_eq(&original[2], &session.timeline[5]));
+        assert_eq!(session.latest_tasks()[0]["text"], "new");
+        live(&mut session, 10, call(7, "completed"));
+        live(&mut session, 11, call(2, "failed"));
+        live(
+            &mut session,
+            12,
+            json!({"type":"compaction","status":"skipped"}),
+        );
+        session.project();
+        assert_eq!(session.timeline[1]["item"]["status"], "failed");
+        assert_eq!(session.timeline[5]["item"]["status"], "completed");
+        assert_eq!(session.timeline[7]["item"]["status"], "skipped");
+        assert_eq!(original[2]["item"]["status"], "running");
+    }
+
+    #[test]
+    fn cross_page_calls_and_discarded_whitespace_replay_in_source_order() {
+        let mut session = synced();
+        let mut tail = json!({"epoch":"epoch","entries":[
+            {"seq":4,"item":{"type":"reasoning","text":" "}},
+            {"seq":5,"item":{"type":"reasoning","text":"second"}},
+            {"seq":6,"turnId":"turn","item":call(1,"failed")},
+            {"seq":7,"item":{"type":"compaction","status":"completed"}}
+        ]});
+        session.apply_page("tail", &mut tail, false);
+        session.project();
+        let original = session.timeline.clone();
+        let mut older = json!({"epoch":"epoch","entries":[
+            {"seq":1,"turnId":"turn","item":{"type":"tool_call","callId":"call-1",
+                "status":"running","detail":{"type":"bash","command":"build"}}},
+            {"seq":2,"item":{"type":"compaction","status":"loading"}},
+            {"seq":3,"item":{"type":"reasoning","text":"first"}}
+        ]});
+        session.apply_page("before", &mut older, false);
+        session.project();
+        assert_eq!(starts(&session), [1, 2, 3]);
+        assert_eq!(session.timeline[0]["item"]["detail"]["command"], "build");
+        assert_eq!(session.timeline[0]["item"]["status"], "failed");
+        assert_eq!(session.timeline[1]["seqEnd"], 7);
+        assert_eq!(session.timeline[2]["item"]["text"], "first second");
+        assert_eq!(original[0]["item"]["text"], "second");
+    }
+
+    #[test]
+    fn adjacent_cursor_with_overlapping_sources_reconciles_instead_of_joining_twice() {
+        let mut session = synced();
+        let mut tail = json!({"epoch":"epoch","entries":[
+            {"seq":3,"item":{"type":"notification","metadata":{"outOfBand":true}}},
+            {"seq":4,"item":{"type":"reasoning","text":"suffix"}}
+        ]});
+        session.apply_page("tail", &mut tail, false);
+        session.project();
+        let displayed = session.timeline.clone();
+        let mut older = json!({"epoch":"epoch","endCursor":{"seq":2},"entries":[
+            {"seq":1,"item":{"type":"user_message","text":"prompt"}},
+            {"seqStart":2,"seqEnd":4,"sourceSeqRanges":[
+                {"startSeq":2,"endSeq":2},{"startSeq":4,"endSeq":4}
+            ],"item":{"type":"reasoning","text":"prefix suffix"}}
+        ]});
+        session.apply_page("before", &mut older, false);
+        session.project();
+        assert_eq!(starts(&session), [1, 2, 3]);
+        assert_eq!(session.timeline[1]["item"]["text"], "prefix suffix");
+        assert!(Rc::ptr_eq(&session.timeline[2], &displayed[0]));
+        assert_eq!(displayed[1]["item"]["text"], "suffix");
+    }
+
+    #[test]
+    fn overlapping_history_replaces_only_covered_text_and_sparse_tool_ranges() {
         let mut session = synced();
         let mut page = json!({"epoch":"epoch","hasOlder":true,"entries":[
             {"seq":3,"item":{"type":"assistant_message","messageId":"text","text":"middle"}},
@@ -3412,6 +3639,7 @@ mod history_retention_tests {
         session.project();
         assert_eq!(session.timeline[1]["item"]["text"], "prefix middle");
         assert_eq!(original[0]["item"]["text"], "middle");
+        let before_replay = session.timeline.clone();
         let mut replay = json!({"epoch":"epoch","entries":[
             {"seqStart":4,"seqEnd":7,"sourceSeqRanges":[
                 {"startSeq":6,"endSeq":6},{"startSeq":4,"endSeq":4},
@@ -3424,6 +3652,8 @@ mod history_retention_tests {
         assert_eq!(session.timeline[1]["item"]["text"], "prefix middle");
         assert_eq!(session.timeline[2]["item"]["status"], "failed");
         assert_eq!(session.timeline[3]["item"]["callId"], "call-5");
+        assert!(Rc::ptr_eq(&session.timeline[1], &before_replay[1]));
+        assert!(Rc::ptr_eq(&session.timeline[3], &before_replay[3]));
         assert_eq!(original[1]["item"]["status"], "completed");
     }
 

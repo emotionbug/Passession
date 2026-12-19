@@ -11,10 +11,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+#[path = "timeline_storage/text_tail.rs"]
+mod text_tail;
+use text_tail::TextTail;
+
 const UPSERT_ROW: &str = "INSERT INTO timeline_rows(position, row_json) VALUES (?1, ?2) \
     ON CONFLICT(position) DO UPDATE SET row_json = excluded.row_json";
-const UPDATE_METADATA: &str =
-    "UPDATE timeline_metadata SET epoch = ?1, next_seq = ?2, min_seq = ?3 WHERE id = 1";
+const UPDATE_METADATA: &str = "UPDATE timeline_metadata SET epoch = ?1, next_seq = ?2, min_seq = ?3, version = ?4 WHERE id = 1";
 const READ_METADATA: &str =
     "SELECT version, agent_id, epoch, next_seq, min_seq FROM timeline_metadata WHERE id = 1";
 // Row mutations invalidate native revision certificates in the same transaction.
@@ -100,7 +103,8 @@ const STORED_SEQ_END: &str = "SELECT json_extract(row_json, '$.seqEnd') \
     FROM timeline_rows INDEXED BY timeline_rows_end WHERE position < ?1 \
     ORDER BY json_extract(row_json, '$.seqEnd') DESC LIMIT 1";
 const ROW_AT: &str = "SELECT position, row_json FROM timeline_rows WHERE position = ?1";
-const SCAN_ROWS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 ORDER BY position";
+const SCAN_ROWS: &str =
+    "SELECT position, row_json FROM timeline_rows WHERE position < ?1 ORDER BY position";
 const FORK_ROWS: &str =
     "SELECT row_json FROM timeline_rows WHERE position < ?1 ORDER BY position DESC";
 const FORK_BEFORE: &str = "SELECT r.row_json FROM timeline_rows AS p INDEXED BY timeline_rows_page
@@ -114,7 +118,7 @@ const FORK_BOUNDS: &str = "SELECT
     COUNT(*) FILTER (WHERE json_extract(row_json, '$.seqStart') <= ?2
                         AND json_extract(row_json, '$.seqEnd') > ?2) > 0
     FROM timeline_rows INDEXED BY timeline_rows_page WHERE position < ?1";
-const SCAN_KINDS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 \
+const SCAN_KINDS: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
     AND json_extract(row_json, '$.item.type') IN (?2, ?3) ORDER BY position";
 const LAST_OF_KIND: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
     AND position >= ?3 AND json_extract(row_json, '$.item.type') = ?2 ORDER BY position DESC LIMIT 1";
@@ -354,7 +358,14 @@ fn current_schema(connection: &Connection, agent_id: &str) -> Result<bool> {
     Ok(current)
 }
 
-fn read_header(connection: &Connection, agent_id: &str) -> Result<(String, i64, i64)> {
+struct Header {
+    epoch: String,
+    next_seq: i64,
+    min_seq: i64,
+    has_tail: bool,
+}
+
+fn read_header(connection: &Connection, agent_id: &str) -> Result<Header> {
     let (version, stored_agent, epoch, next_seq, min_seq): (i64, String, String, i64, i64) =
         connection.query_row(READ_METADATA, [], |row| {
             Ok((
@@ -365,12 +376,20 @@ fn read_header(connection: &Connection, agent_id: &str) -> Result<(String, i64, 
                 row.get(4)?,
             ))
         })?;
-    ensure!(version == 1, "Unsupported timeline database version");
+    ensure!(
+        matches!(version, 1 | 2),
+        "Unsupported timeline database version"
+    );
     ensure!(
         stored_agent == agent_id,
         "Timeline checkpoint agent mismatch"
     );
-    Ok((epoch, next_seq, min_seq))
+    Ok(Header {
+        epoch,
+        next_seq,
+        min_seq,
+        has_tail: version == 2,
+    })
 }
 
 pub(super) fn saved_epoch(path: &Path, agent_id: &str) -> Result<Option<String>> {
@@ -382,7 +401,7 @@ pub(super) fn saved_epoch(path: &Path, agent_id: &str) -> Result<Option<String>>
     if !current_schema(&connection, agent_id)? {
         return Ok(None);
     }
-    read_header(&connection, agent_id).map(|(epoch, _, _)| Some(epoch))
+    read_header(&connection, agent_id).map(|header| Some(header.epoch))
 }
 
 /// Read-only callers treat an obsolete projection like an absent checkpoint.
@@ -403,6 +422,7 @@ pub(super) struct Store {
     writable: bool,
     page_indexed: bool,
     projection_indexed: bool,
+    text_tail: Option<TextTail>,
     /// Owns disposable replay storage; it never becomes a durable checkpoint.
     temporary: Option<tempfile::TempDir>,
 }
@@ -423,16 +443,18 @@ impl Store {
             }
             return create(path, agent_id, &Timeline::new()).map(|(store, _)| store);
         }
-        let (version, stored_agent): (i64, String) = connection.query_row(
-            "SELECT version, agent_id FROM timeline_metadata WHERE id = 1",
+        let header = read_header(&connection, agent_id)?;
+        let journal: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='timeline_text_tail')",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
-        ensure!(version == 1, "Unsupported timeline database version");
-        ensure!(
-            stored_agent == agent_id,
-            "Timeline checkpoint agent mismatch"
-        );
+        if !journal {
+            ensure!(!header.has_tail, "Missing timeline text tail");
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(text_tail::SCHEMA)?;
+            transaction.commit()?;
+        }
         if !has_page_schema(&connection)? || !has_projection_indexes(&connection)? {
             upgrade_page_schema(&mut connection)?;
         }
@@ -445,6 +467,7 @@ impl Store {
             writable: true,
             page_indexed: true,
             projection_indexed: true,
+            text_tail: None,
             temporary: None,
         })
     }
@@ -464,12 +487,17 @@ impl Store {
         let sizes = write_rows(&transaction, &timeline.rows)?;
         write_metadata(&transaction, timeline)?;
         transaction.commit()?;
+        self.text_tail = None;
         Ok(sizes)
     }
 
     /// One stored row selected by `sql` with `params`, and its position.
     fn find(&self, sql: &str, params: impl rusqlite::Params) -> Result<Option<(usize, Value)>> {
-        find_row(&self.connection, sql, params)
+        let mut found = find_row(&self.connection, sql, params)?;
+        if let Some((position, row)) = &mut found {
+            self.restore_text(*position, row)?;
+        }
+        Ok(found)
     }
 
     /// Stored rows before `end` in position order, filtered to at most two
@@ -490,7 +518,9 @@ impl Store {
             statement.query(params![end as i64, kinds[0], kinds[kinds.len() - 1]])?
         };
         while let Some(row) = rows.next()? {
-            if !visit(Cow::Owned(decode(row.get_ref(0)?.as_str()?)?))? {
+            let mut value = decode(row.get_ref(1)?.as_str()?)?;
+            self.restore_text(usize::try_from(row.get::<_, i64>(0)?)?, &mut value)?;
+            if !visit(Cow::Owned(value))? {
                 return Ok(false);
             }
         }
@@ -518,11 +548,22 @@ impl Store {
             SEARCH_ROWS_LEGACY
         };
         let mut statement = self.connection.prepare_cached(sql)?;
-        let mut rows = statement.query(params![end as i64, cursor])?;
+        let sealed = self.sealed_end(end);
+        let mut rows = statement.query(params![sealed as i64, cursor])?;
         while let Some(row) = rows.next()? {
             if !visit(&decode(row.get_ref(0)?.as_str()?)?)? {
                 return Ok(false);
             }
+        }
+        if let Some(tail) = self.text_tail
+            && sealed < end
+            && tail.end > cursor
+            && let Some((_, row)) = self.find(
+                LAST_OF_KIND,
+                params![end as i64, "assistant_message", sealed as i64],
+            )?
+        {
+            return visit(&row);
         }
         Ok(true)
     }
@@ -594,10 +635,11 @@ fn read_page_metadata(row: &rusqlite::Row<'_>) -> Result<(i64, i64, Value)> {
     Ok((start, end, ranges))
 }
 
-fn decode_page_row(row: &rusqlite::Row<'_>) -> Result<Value> {
-    let (start, end, ranges) = read_page_metadata(row)?;
-    let decoded = decode(row.get_ref(4)?.as_str()?)?;
-    check_row_metadata(&decoded, (start, end, ranges))?;
+fn decode_page_row(store: &Store, row: &rusqlite::Row<'_>) -> Result<Value> {
+    let metadata = read_page_metadata(row)?;
+    let mut decoded = decode(row.get_ref(4)?.as_str()?)?;
+    check_row_metadata(&decoded, metadata)?;
+    store.restore_text(usize::try_from(row.get::<_, i64>(0)?)?, &mut decoded)?;
     Ok(decoded)
 }
 
@@ -646,10 +688,29 @@ fn valid_page_metadata(start: i64, end: i64, ranges: &Value) -> bool {
 }
 
 fn write_metadata(transaction: &Transaction<'_>, timeline: &Timeline) -> Result<()> {
-    transaction
-        .prepare_cached(UPDATE_METADATA)?
-        .execute(params![timeline.epoch, timeline.next_seq, timeline.min_seq])?;
+    transaction.execute("DELETE FROM timeline_text_tail", [])?;
+    write_header(transaction, timeline, None)?;
     write_revision(transaction, timeline.native_revision.as_ref())?;
+    Ok(())
+}
+
+fn write_header(
+    transaction: &Transaction<'_>,
+    timeline: &Timeline,
+    tail: Option<TextTail>,
+) -> Result<()> {
+    // Older daemons must reject an unsealed checkpoint, not serve its base
+    // row as the entire answer. Compaction restores the original v1 format.
+    let version = if tail.is_some() { 2 } else { 1 };
+    let updated = transaction
+        .prepare_cached(UPDATE_METADATA)?
+        .execute(params![
+            timeline.epoch,
+            timeline.next_seq,
+            timeline.min_seq,
+            version
+        ])?;
+    ensure!(updated == 1, "Missing timeline metadata");
     Ok(())
 }
 
@@ -754,6 +815,7 @@ fn create(path: &Path, agent_id: &str, timeline: &Timeline) -> Result<(Store, Ve
     transaction.execute_batch(&PAGE_SCHEMA)?;
     transaction.execute_batch(&PROJECTION_INDEXES)?;
     transaction.execute_batch(REVISION_SCHEMA)?;
+    transaction.execute_batch(text_tail::SCHEMA)?;
     write_revision(&transaction, timeline.native_revision.as_ref())?;
     transaction.commit()?;
     drop(connection);
@@ -772,7 +834,7 @@ pub(super) fn load(path: &Path, agent_id: &str) -> Result<Timeline> {
 }
 
 /// Serialized JSON length of a row: the stored size, without allocating it.
-pub(super) fn encoded_bytes(row: &Value) -> u64 {
+pub(super) fn encoded_bytes(row: &(impl serde::Serialize + ?Sized)) -> u64 {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -811,14 +873,10 @@ fn hydrate(path: &Path, agent_id: &str, bounded: bool) -> Result<(Timeline, u64)
     }
     let mut store = Store::open(path, agent_id)?;
     let transaction = store.connection.transaction()?;
-    let (epoch, next_seq, min_seq): (String, i64, i64) = transaction.query_row(
-        "SELECT epoch, next_seq, min_seq FROM timeline_metadata WHERE id = 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    timeline.epoch = epoch;
-    timeline.next_seq = next_seq;
-    timeline.min_seq = min_seq;
+    let header = read_header(&transaction, agent_id)?;
+    timeline.epoch = header.epoch;
+    timeline.next_seq = header.next_seq;
+    timeline.min_seq = header.min_seq;
     let encoded: Option<String> = transaction
         .query_row(
             "SELECT revision_json FROM timeline_native_revision WHERE id = 1",
@@ -828,6 +886,9 @@ fn hydrate(path: &Path, agent_id: &str, bounded: bool) -> Result<(Timeline, u64)
         .optional()?;
     timeline.native_revision = encoded.and_then(|encoded| serde_json::from_str(&encoded).ok());
     let count = row_count(&transaction, true)?;
+    if header.has_tail {
+        store.text_tail = Some(TextTail::load(&transaction, count, header.next_seq)?);
+    }
     let mut bytes = 0;
     {
         let mut statement = transaction
@@ -846,7 +907,16 @@ fn hydrate(path: &Path, agent_id: &str, bounded: bool) -> Result<(Timeline, u64)
             if bounded && !timeline.rows.is_empty() && bytes + size > RESIDENT_BYTES {
                 break;
             }
-            timeline.rows.push(decode(encoded)?);
+            let mut value = decode(encoded)?;
+            let size = if timeline.rows.is_empty()
+                && let Some(tail) = store.text_tail
+            {
+                tail.restore(&transaction, &mut value)?;
+                encoded_bytes(&value)
+            } else {
+                size
+            };
+            timeline.rows.push(value);
             timeline.sizes.push(size);
             bytes += size;
         }
@@ -911,12 +981,16 @@ pub(super) fn open_saved(path: &Path, agent_id: &str) -> Result<Timeline> {
         page_indexed = has_page_schema(&connection)?;
         projection_indexed = has_projection_indexes(&connection)?;
     }
-    let (epoch, next_seq, min_seq) = read_header(&connection, agent_id)?;
+    let header = read_header(&connection, agent_id)?;
     let count = row_count(&connection, page_indexed)?;
+    let text_tail = header
+        .has_tail
+        .then(|| TextTail::load(&connection, count, header.next_seq))
+        .transpose()?;
     let mut timeline = Timeline::new();
-    timeline.epoch = epoch;
-    timeline.next_seq = next_seq;
-    timeline.min_seq = min_seq;
+    timeline.epoch = header.epoch;
+    timeline.next_seq = header.next_seq;
+    timeline.min_seq = header.min_seq;
     timeline.base = count;
     timeline.evicted_seq_end = i64::MAX;
     timeline.storage = Some(Store {
@@ -926,6 +1000,7 @@ pub(super) fn open_saved(path: &Path, agent_id: &str) -> Result<Timeline> {
         writable: false,
         page_indexed,
         projection_indexed,
+        text_tail,
         temporary: None,
     });
     Ok(timeline)
@@ -1043,7 +1118,7 @@ impl Timeline {
             while let Some(row) = rows.next()? {
                 let position = stubs.rows.len();
                 check_page_position(row, position)?;
-                let (start, end, ranges) = read_page_metadata(row)?;
+                let (start, end, ranges) = store.page_metadata(row)?;
                 stubs.rows.push(json!({"seqStart":start,"seqEnd":end,
                     "sourceSeqRanges":ranges,"position":position}));
             }
@@ -1106,7 +1181,7 @@ impl Timeline {
         let mut rows = statement.query(params![oldest, end, limit])?;
         while let Some(row) = rows.next()? {
             oldest = row.get(0)?;
-            selected.push(decode_page_row(row)?);
+            selected.push(decode_page_row(store, row)?);
         }
         let older = selected.len() == request.limit
             && oldest > 0
@@ -1131,7 +1206,7 @@ impl Timeline {
         let consider =
             |heap: &mut BinaryHeap<AfterCandidate>, row: &rusqlite::Row<'_>| -> Result<()> {
                 let position = row.get(0)?;
-                let metadata = read_page_metadata(row)?;
+                let metadata = store.page_metadata(row)?;
                 let Some(first) = super::after_key(&metadata.2, start, max) else {
                     return Ok(());
                 };
@@ -1148,13 +1223,28 @@ impl Timeline {
                 }
                 Ok(())
             };
+        // The base row's indexed end can predate the cursor. Consider the
+        // open run separately, just like an exceptional span.
+        let sealed = store.sealed_end(self.len()) as i64;
+        if sealed < self.len() as i64 {
+            let mut statement = store.connection.prepare_cached(
+                "SELECT position, json_extract(row_json, '$.seqStart'),
+                        json_extract(row_json, '$.seqEnd'), json_extract(row_json, '$.sourceSeqRanges')
+                 FROM timeline_rows INDEXED BY timeline_rows_page WHERE position = ?1",
+            )?;
+            let mut rows = statement.query([sealed])?;
+            consider(
+                &mut selected,
+                rows.next()?.context("Missing timeline text row")?,
+            )?;
+        }
         let span: Option<i64> = if store.projection_indexed {
             let width = store
                 .connection
                 .prepare_cached(&REGULAR_SPAN)?
                 .query_row([], |r| r.get(0))?;
             let mut statement = store.connection.prepare_cached(&EXCEPTIONAL_AFTER)?;
-            let mut rows = statement.query(params![width, self.len() as i64, start, max])?;
+            let mut rows = statement.query(params![width, sealed, start, max])?;
             while let Some(row) = rows.next()? {
                 consider(&mut selected, row)?;
             }
@@ -1163,7 +1253,7 @@ impl Timeline {
             None
         };
         let mut statement = store.connection.prepare_cached(STORED_AFTER_CANDIDATES)?;
-        let mut candidates = statement.query(params![start, self.len() as i64, max])?;
+        let mut candidates = statement.query(params![start, sealed, max])?;
         while let Some(row) = candidates.next()? {
             if let Some(span) = span {
                 let end: i64 = row.get(2)?;
@@ -1251,7 +1341,7 @@ impl Timeline {
         let mut rows = statement.query(params![begin as i64, self.len() as i64])?;
         while let Some(row) = rows.next()? {
             check_page_position(row, self.len() - 1 - selected.len())?;
-            selected.push(decode_page_row(row)?);
+            selected.push(decode_page_row(store, row)?);
         }
         ensure!(
             selected.len() == self.len() - begin,
@@ -1341,12 +1431,24 @@ impl Timeline {
             let store = self.store()?;
             if store.page_indexed && store.projection_indexed {
                 self.checked_len()?;
+                let sealed = store.sealed_end(self.base) as i64;
                 (count, exact, crossed) = store
                     .connection
                     .prepare_cached(FORK_BOUNDS)?
-                    .query_row(params![self.base as i64, seq], |row| {
+                    .query_row(params![sealed, seq], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
+                if let Some(tail) = store.text_tail
+                    && sealed < self.base as i64
+                {
+                    let start: i64 =
+                        store
+                            .connection
+                            .query_row(STORED_PAGE_START, [sealed], |r| r.get(0))?;
+                    count += i64::from(tail.end <= seq);
+                    exact |= tail.end == seq;
+                    crossed |= start <= seq && tail.end > seq;
+                }
             } else {
                 legacy = Some(store);
             }
@@ -1388,13 +1490,22 @@ impl Timeline {
             return Ok(());
         }
         let store = self.store()?;
+        let sealed = store.sealed_end(self.base);
+        if let Some(tail) = store.text_tail
+            && sealed < self.base
+            && tail.end <= end
+            && !visit(self.history_row(sealed)?.as_ref())?
+        {
+            return Ok(());
+        }
+        let sealed = sealed as i64;
         let mut statement;
         let mut rows = if through.is_some() && store.page_indexed {
             statement = store.connection.prepare_cached(FORK_BEFORE)?;
-            statement.query(params![self.base as i64, end])?
+            statement.query(params![sealed, end])?
         } else {
             statement = store.connection.prepare_cached(FORK_ROWS)?;
-            statement.query([self.base as i64])?
+            statement.query([sealed])?
         };
         while let Some(row) = rows.next()? {
             let row = decode(row.get_ref(0)?.as_str()?)?;
@@ -1448,6 +1559,13 @@ impl Timeline {
     /// The item of the row holding the latest sequence number.
     pub fn last_item(&self) -> Result<Option<Value>> {
         let seq = self.next_seq - 1;
+        if self.base > 0
+            && let Some(tail) = self.store()?.text_tail
+            && tail.position < self.base
+        {
+            let mut row = self.history_row(tail.position)?.into_owned();
+            return Ok(Some(row["item"].take()));
+        }
         if self.base > 0
             && self.evicted_seq_end >= seq
             && let Some((_, row)) = self
@@ -1620,10 +1738,7 @@ fn ensure_storage(timeline: &mut Timeline, path: &Path, agent_id: &str) -> Resul
 /// Commits one projected row with the sequence metadata. Serialization is
 /// bounded by the affected projected row, not history size.
 fn commit_row(timeline: &mut Timeline, position: usize, encoded: &str) -> Result<()> {
-    let store = timeline
-        .storage
-        .as_mut()
-        .context("Timeline storage missing")?;
+    let store = timeline.store()?;
     if store.temporary.is_some() {
         store
             .connection
@@ -1632,13 +1747,11 @@ fn commit_row(timeline: &mut Timeline, position: usize, encoded: &str) -> Result
         timeline.native_revision = None;
         return Ok(());
     }
-    let transaction = store.connection.transaction()?;
+    let transaction = store.connection.unchecked_transaction()?;
     transaction
         .prepare_cached(UPSERT_ROW)?
         .execute(params![position as i64, encoded])?;
-    transaction
-        .prepare_cached(UPDATE_METADATA)?
-        .execute(params![timeline.epoch, timeline.next_seq, timeline.min_seq])?;
+    write_header(&transaction, timeline, store.text_tail)?;
     transaction.commit()?;
     timeline.native_revision = None;
     Ok(())
@@ -1653,8 +1766,10 @@ pub(super) fn append(
 ) -> Result<Value> {
     ensure_storage(timeline, path, agent_id)?;
     let row = timeline.source_row(item, options);
-    project_row(timeline, row.clone(), None)?;
-    Ok(row)
+    commit_flush(timeline, 1, |timeline, transaction, undo| {
+        project_row(timeline, row.clone(), Some((transaction, undo)))?;
+        Ok(row)
+    })
 }
 
 /// A text merge only appends bytes and modifies the row's closing metadata.
@@ -1770,6 +1885,22 @@ pub(super) fn append_batch(
         return Ok(Vec::new());
     }
     ensure_storage(timeline, path, agent_id)?;
+    commit_flush(timeline, entries.len(), |timeline, transaction, undo| {
+        let mut rows = Vec::with_capacity(entries.len());
+        for (item, options) in entries {
+            let row = timeline.source_row(item, &options);
+            project_row(timeline, row.clone(), Some((transaction, undo)))?;
+            rows.push(row);
+        }
+        Ok(rows)
+    })
+}
+
+fn commit_flush<T>(
+    timeline: &mut Timeline,
+    count: usize,
+    project: impl FnOnce(&mut Timeline, &Connection, &mut Vec<RowUndo>) -> Result<T>,
+) -> Result<T> {
     let mut store = timeline
         .storage
         .take()
@@ -1779,37 +1910,42 @@ pub(super) fn append_batch(
     let old_evicted = timeline.evicted_seq_end;
     let old_revision = timeline.native_revision.take();
     let track_sizes = timeline.sizes.len() == timeline.rows.len();
-    let mut undo = Vec::with_capacity(entries.len());
+    let mut undo = Vec::with_capacity(count);
+    let mut changed = Vec::new();
     let result = (|| {
         let transaction = store.connection.transaction()?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for (item, options) in entries {
-            let row = timeline.source_row(item, &options);
-            project_row(timeline, row.clone(), Some((&transaction, &mut undo)))?;
-            rows.push(row);
+        let rows = project(timeline, &transaction, &mut undo)?;
+        let extension = TextTail::append(&transaction, timeline, &undo, old_next)?;
+        if extension.is_none() {
+            // A boundary seals the old run *before* trim can evict it. A mixed
+            // flush may already have extended that row, so write its final form once.
+            changed.reserve(undo.len() + usize::from(store.text_tail.is_some()));
+            changed.extend(undo.iter().map(|change| (change.index, 0)));
+            if let Some(tail) = store.text_tail {
+                changed.push((tail.position - timeline.base, 0));
+                transaction.execute("DELETE FROM timeline_text_tail", [])?;
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            let mut statement = transaction.prepare_cached(UPSERT_ROW)?;
+            for (index, size) in &mut changed {
+                let encoded = serde_json::to_string(&timeline.rows[*index])?;
+                statement.execute(params![(timeline.base + *index) as i64, encoded])?;
+                *size = encoded.len() as u64;
+            }
         }
-        // Several source events can converge on one resident row. Serialize
-        // and write its final form once, but publish every committed source row.
-        let mut changed: Vec<_> = undo.iter().map(|change| (change.index, 0)).collect();
-        changed.sort_unstable();
-        changed.dedup();
-        let mut statement = transaction.prepare_cached(UPSERT_ROW)?;
-        for (index, size) in &mut changed {
-            let encoded = serde_json::to_string(&timeline.rows[*index])?;
-            statement.execute(params![(timeline.base + *index) as i64, encoded])?;
-            *size = encoded.len() as u64;
-        }
-        drop(statement);
-        transaction
-            .prepare_cached(UPDATE_METADATA)?
-            .execute(params![timeline.epoch, timeline.next_seq, timeline.min_seq])?;
+        let tail = extension.map(|(tail, _)| tail);
+        write_header(&transaction, timeline, tail)?;
         transaction.commit()?;
-        Ok((rows, changed))
+        store.text_tail = tail;
+        Ok((rows, extension))
     })();
     timeline.storage = Some(store);
     match result {
-        Ok((rows, changed)) => {
-            if track_sizes {
+        Ok((rows, extension)) => {
+            if let Some((tail, size)) = extension {
+                timeline.sizes[tail.position - timeline.base] = size;
+            } else if track_sizes {
                 for (index, size) in changed {
                     if index == timeline.sizes.len() {
                         timeline.sizes.push(size);
@@ -2138,6 +2274,60 @@ mod batch_tests {
             Timeline::load(&path, "agent").unwrap().all_rows().unwrap(),
             timeline.all_rows().unwrap()
         );
+    }
+
+    #[test]
+    fn rejected_text_append_and_seal_leave_the_same_recoverable_tail() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("timeline.sqlite3");
+        let mut timeline = Timeline::load(&path, "agent")?;
+        let thought = |text: &str| json!({"type":"reasoning","text":text});
+        let options = json!({"timestamp":"time"});
+        for text in ["first", " second"] {
+            timeline.append_persisted(&path, "agent", thought(text), &options)?;
+        }
+        let before = memory(&timeline);
+        let mut hook = CommitHook::install(&mut timeline, true);
+        for entries in [
+            vec![thought(" not published")],
+            vec![
+                thought(" not sealed"),
+                json!({"type":"user_message","text":"next"}),
+            ],
+        ] {
+            let entries = entries
+                .into_iter()
+                .map(|item| (item, options.clone()))
+                .collect();
+            assert!(
+                timeline
+                    .append_batch_persisted(&path, "agent", entries)
+                    .is_err()
+            );
+            assert_eq!(memory(&timeline), before);
+            let saved = Timeline::open_saved(&path, "agent")?;
+            assert_eq!(saved.all_rows()?, timeline.rows);
+            assert_eq!(saved.next_seq(), timeline.next_seq());
+        }
+        assert_eq!(hook.state.attempts, 2);
+        hook.state.reject = false;
+        timeline.append_persisted(&path, "agent", thought(" third"), &options)?;
+        let expected = timeline.all_rows()?;
+        assert_eq!(expected[0]["item"]["text"], "first second third");
+        let entries = (0..RESIDENT_ROWS)
+            .map(|i| {
+                (
+                    json!({"type":"user_message","text":i.to_string()}),
+                    options.clone(),
+                )
+            })
+            .collect();
+        timeline.append_batch_persisted(&path, "agent", entries)?;
+        assert_eq!(timeline.base, 1);
+        assert_eq!(timeline.history_row(0)?.as_ref(), &expected[0]);
+        let reopened = Timeline::load(&path, "agent")?;
+        assert_eq!(reopened.all_rows()?, timeline.all_rows()?);
+        Ok(())
     }
 
     #[test]

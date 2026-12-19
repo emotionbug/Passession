@@ -13,7 +13,8 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd,
 };
 use regex::Regex;
-use std::sync::LazyLock;
+
+pub(super) mod stream;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -368,13 +369,43 @@ fn linkify(inlines: Vec<Inline>, _workspace_root: Option<&str>) -> Vec<Inline> {
 /// authored links.
 pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) -> Vec<Block> {
     if let Some((prepared, boundaries)) = directives::prepare(source)
-        && let Some(blocks) = parse_markdown(&prepared, boundaries, workspace_root, linkify_files)
+        && let Some(blocks) =
+            parse_markdown(&prepared, boundaries, workspace_root, linkify_files, None)
     {
         return blocks;
     }
-    let plain = normalize_markdown_html(source);
-    parse_markdown(&plain, Vec::new(), workspace_root, linkify_files)
-        .expect("ordinary Markdown has no directive boundaries")
+    let plain = source
+        .contains('<')
+        .then(|| normalize_markdown_html(source));
+    parse_plain(
+        plain.as_deref().unwrap_or(source),
+        workspace_root,
+        linkify_files,
+        None,
+    )
+}
+
+pub(super) fn parse_plain(
+    source: &str,
+    workspace_root: Option<&str>,
+    linkify_files: bool,
+    complete_lines: Option<&str>,
+) -> Vec<Block> {
+    parse_markdown(
+        source,
+        Vec::new(),
+        workspace_root,
+        linkify_files,
+        complete_lines,
+    )
+    .expect("ordinary Markdown has no directive boundaries")
+}
+
+fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_GFM
 }
 
 fn parse_markdown(
@@ -382,20 +413,16 @@ fn parse_markdown(
     boundaries: Vec<(usize, Boundary)>,
     workspace_root: Option<&str>,
     linkify_files: bool,
+    mut complete_lines: Option<&str>,
 ) -> Option<Vec<Block>> {
     let mut boundaries = boundaries.into_iter().peekable();
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    options.insert(Options::ENABLE_GFM);
     let mut b = Builder {
         stack: vec![Frame::Root(Vec::new())],
         workspace_root: workspace_root.map(str::to_owned),
         linkify_files,
         ..Default::default()
     };
-    let markdown = Markdown::new(normalized, options);
+    let markdown = Markdown::new(normalized, markdown_options());
     let mut depth = StyleDepth::default();
     for (offset, event) in markdown.offset_events() {
         if matches!(event, Event::Rule)
@@ -453,7 +480,15 @@ fn parse_markdown(
                         }
                         CodeBlockKind::Indented => String::new(),
                     };
-                    b.stack.push(Frame::Code(lang, String::new()));
+                    // A resumed fence replays only its opener and mutable line.
+                    // Restore the newline hidden by code_block on the last pass.
+                    let mut code = String::new();
+                    if let Some(prefix) = complete_lines.take() {
+                        code.reserve_exact(prefix.len() + 1 + normalized.len());
+                        code.push_str(prefix);
+                        code.push('\n');
+                    }
+                    b.stack.push(Frame::Code(lang, code));
                 }
                 Tag::List(start) => b.stack.push(Frame::List(start, Vec::new())),
                 Tag::Item => b.stack.push(Frame::Item(None, Vec::new(), Vec::new())),
@@ -658,66 +693,10 @@ fn parse_markdown(
 
 // ---- streaming (chat_markdown.dart markdownStableSplit) ----
 
-static HTML_BLOCK_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^ {0,3}<[A-Za-z!/?]").unwrap());
-static REFERENCE_DEFINITION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^ {0,3}\[[^\]\n]+\]:").unwrap());
-static STREAM_FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(`{3,}|~{3,})").unwrap());
-static LIST_MARKER_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:[-*+]|\d{1,9}[.)])(?:\s|$)").unwrap());
-
-/// Where the last top-level block of `source` starts, when the text before it
-/// parses into exactly the blocks it forms in the whole text.
+/// A stable block boundary with a nonempty tail for the synchronous renderer.
 pub fn markdown_stable_split(source: &str) -> Option<usize> {
-    // A later closer can reparent paragraphs; adjacent members can still
-    // coalesce into a single tab set or grid across a blank line.
-    if source.contains(":::")
-        || HTML_BLOCK_LINE.is_match(source)
-        || REFERENCE_DEFINITION.is_match(source)
-    {
-        return None;
-    }
-    let mut split = None;
-    let mut fence: Option<String> = None;
-    let mut previous_blank = false;
-    let mut start = 0;
-    while start < source.len() {
-        let newline = source[start..].find('\n').map(|i| start + i);
-        let end = newline.unwrap_or(source.len());
-        let line = &source[start..end];
-        let marker = STREAM_FENCE.captures(line).map(|c| c[1].to_owned());
-        match &fence {
-            Some(open) => {
-                if let Some(m) = &marker
-                    && m.as_bytes()[0] == open.as_bytes()[0]
-                    && m.len() >= open.len()
-                    && line.trim() == m
-                {
-                    fence = None;
-                }
-                previous_blank = false;
-            }
-            None => {
-                if previous_blank
-                    && start > 0
-                    && !line.is_empty()
-                    && line.trim_start().len() == line.len()
-                    && !LIST_MARKER_LINE.is_match(line)
-                {
-                    split = Some(start);
-                }
-                if marker.is_some() {
-                    fence = marker.clone();
-                }
-                previous_blank = marker.is_none() && line.trim().is_empty();
-            }
-        }
-        match newline {
-            Some(n) => start = n + 1,
-            None => break,
-        }
-    }
-    split
+    let split = stream::scan(source)?.stable;
+    (!source[..split].trim().is_empty() && !source[split..].trim().is_empty()).then_some(split)
 }
 
 // ---- chat find (chat_markdown.dart chatFindPattern / chatFindMarkdownMatchCount) ----

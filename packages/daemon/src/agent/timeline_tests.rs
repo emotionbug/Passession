@@ -682,6 +682,115 @@ fn provider_message_identity_is_durable_without_new_sequence() {
 }
 
 #[test]
+fn unsealed_text_recovers_across_flushes_snapshots_and_old_checkpoints() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("timeline.sqlite3");
+    let mut full = Timeline::seed(&json!({"epoch":"epoch","nextSeq":7}))?;
+    let answer = |text: &str| json!({"type":"assistant_message","text":text,"messageId":"reply"});
+    full.append(json!({"type":"user_message","text":"prompt"}), &options());
+    full.append(answer("prefix "), &options());
+    full.persist(&path, "agent")?;
+    let marker = json!({"revision":"native"});
+    full.certify_native_revision(Some(marker.clone()))?;
+    // Model an existing v1 checkpoint. Neither installing the journal nor
+    // extending the row may rewrite the indexed base.
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "DROP TABLE timeline_text_tail;
+         CREATE TRIGGER reject_text_rewrite BEFORE UPDATE ON timeline_rows
+         BEGIN SELECT RAISE(ABORT, 'rewrote growing text'); END;",
+    )?;
+    let mut writer = Timeline::load(&path, "agent")?;
+    assert!(writer.matches_native_revision(Some(&marker)));
+    assert_eq!(writer.all_rows()?, full.all_rows()?);
+    let mut append = |writer: &mut Timeline, texts: &[&str]| -> Result<()> {
+        let entries = texts
+            .iter()
+            .map(|text| {
+                let opts = json!({"turnId":"turn","timestamp":format!("time-{}", full.next_seq())});
+                let item = answer(text);
+                full.append(item.clone(), &opts);
+                (item, opts)
+            })
+            .collect();
+        writer.append_batch_persisted(&path, "agent", entries)?;
+        assert_eq!(writer.sizes[1], storage::encoded_bytes(&writer.rows[1]));
+        Ok(())
+    };
+    append(&mut writer, &["어"])?;
+    drop(writer);
+    let mut writer = Timeline::load(&path, "agent")?;
+    assert!(writer.native_revision().is_none());
+    append(&mut writer, &["떤", " 답\n", "\"line\"\\\0"])?;
+    append(&mut writer, &[" end"])?;
+    drop(writer);
+    let saved = Timeline::open_saved(&path, "agent")?;
+    let mut loaded = Timeline::load(&path, "agent")?;
+    assert_eq!(loaded.sizes[1], storage::encoded_bytes(&full.rows[1]));
+    assert_eq!(
+        Timeline::saved_epoch(&path, "agent")?.as_deref(),
+        Some("epoch")
+    );
+    assert_saved_pages(&path, &full);
+    for view in [&saved, &loaded] {
+        assert_eq!(view.all_rows()?, full.rows);
+        assert_eq!(view.last_item()?, full.last_item()?);
+        assert_eq!(
+            view.last_assistant_message()?,
+            full.last_assistant_message()?
+        );
+        assert_eq!(view.prompts()?, full.prompts()?);
+        let query = json!({"query":"어떤","cursor":9});
+        let hits = view.search(&query)?;
+        assert_eq!(hits, full.search(&query)?);
+        assert_eq!(hits["locations"][0]["seq"], full.next_seq() - 1);
+        assert!(view.fork_count(Some(8)).is_err());
+        assert_eq!(view.fork_count(Some(full.next_seq() - 1))?, 2);
+        let mut fork = Vec::new();
+        view.scan_fork_rows(Some(full.next_seq() - 1), |row| {
+            fork.push(row.clone());
+            Ok(true)
+        })?;
+        assert_eq!(fork, full.rows.iter().rev().cloned().collect::<Vec<_>>());
+    }
+    let before = json!({"direction":"before","cursor":{"epoch":"epoch","seq":8},"limit":1});
+    storage::take_read_counts();
+    assert_eq!(saved.page(&before)?, full.fetch(&before));
+    assert_eq!(storage::take_read_counts(), (1, 1));
+    db.execute_batch("DROP TRIGGER reject_text_rewrite")?;
+    let closing = json!({"type":"assistant_message","text":"","ompRequest":{"totalTokens":22}});
+    loaded.append_persisted(&path, "agent", closing.clone(), &options())?;
+    assert_eq!(saved.all_rows()?, full.rows);
+    full.append(closing, &options());
+    assert_eq!(Timeline::load(&path, "agent")?.all_rows()?, full.rows);
+    Ok(())
+}
+
+#[test]
+fn incomplete_text_journal_is_not_served_or_discarded() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    for text in ["base", " missing", " suffix"] {
+        timeline.append_persisted(
+            &path,
+            "agent",
+            json!({"type":"assistant_message","text":text}),
+            &options(),
+        )?;
+    }
+    drop(timeline);
+    let connection = rusqlite::Connection::open(&path)?;
+    connection.execute("DELETE FROM timeline_text_tail WHERE start_seq = 2", [])?;
+    assert!(Timeline::load(&path, "agent").is_err());
+    assert!(Timeline::fetch_saved(&path, "agent", &json!({"limit":1})).is_err());
+    let next: i64 =
+        connection.query_row("SELECT next_seq FROM timeline_metadata", [], |r| r.get(0))?;
+    assert_eq!(next, 4);
+    Ok(())
+}
+
+#[test]
 fn incremental_commits_write_only_changed_projection_rows() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("timeline.sqlite3");
@@ -836,7 +945,16 @@ fn full_history_replacement_is_atomic_with_an_existing_connection() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("timeline.sqlite3");
     let mut current = interleaved();
-    current.persist(&path, "agent").unwrap();
+    for text in ["old", " open suffix"] {
+        current
+            .append_persisted(
+                &path,
+                "agent",
+                json!({"type":"assistant_message","text":text}),
+                &options(),
+            )
+            .unwrap();
+    }
     let before = current.fetch(&json!({"limit":0}));
     let old_epoch = current.epoch().to_owned();
     let mut replacement = Timeline::new();

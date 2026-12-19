@@ -79,9 +79,10 @@ A new revision of a streaming message reuses the parsed blocks and laid-out
 paragraphs of its stable prefix: blocks that end before the last block
 boundary that later text cannot change. Only the tail is captured, parsed and
 laid out again. A revision that is not an append of the previous source
-(checked once per revision), link reference definitions, raw HTML or an open
-code fence fall back to whole-document preparation. The reused prefix must
-produce exactly what a full parse would.
+(checked once per revision), link reference definitions or raw HTML can require
+whole-document preparation. An open top-level code fence can resume after a
+complete line. It remains one block for copy, highlighting and search; a
+partial closing fence or CRLF must still parse like a full document.
 
 Row presentation (parsed snapshot, paragraph layouts, fence highlights) is
 disposable and kept for at most 128 rows plus the visible set, least recently

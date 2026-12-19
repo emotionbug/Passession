@@ -9,7 +9,7 @@ use super::canvas::*;
 use super::highlight;
 use super::i18n::t;
 use super::images::{self, ImageState};
-use super::markdown::view::code_rich;
+use super::markdown::view::code_spans;
 use super::paint::Draw;
 use super::rows::RowContext;
 use super::scrollbar;
@@ -340,65 +340,51 @@ fn draw_block(
         } => {
             let size = d.look.code();
             let lh = d.look.typo.system_size(18.0);
-            let mut lines: Vec<Vec<(String, Vec4)>> = Vec::new();
-            if let Some(session) = session {
-                lines.push(vec![(format!("session {session}"), p.muted)]);
-            }
-            for (tool, summary) in actions {
-                let mut line = vec![(tool.clone(), p.muted)];
-                if let Some(summary) = summary {
-                    line.push((format!("  {summary}"), p.foreground));
-                }
-                lines.push(line);
-            }
-            let body = if !log.is_empty() {
-                log.clone()
-            } else if actions.is_empty() {
-                fallback.clone()
+            let body = if log.is_empty() && actions.is_empty() {
+                fallback
             } else {
-                String::new()
+                log
             };
             let mut text = String::new();
             let mut spans = Vec::new();
-            for line in &lines {
-                if !text.is_empty() {
-                    text.push('\n');
-                    spans.push(RichSpan {
-                        len: 1,
-                        font: Font::Mono,
-                        size_px: size,
-                        color: p.foreground,
-                    });
-                }
-                for (part, color) in line {
-                    text.push_str(part);
-                    spans.push(RichSpan {
-                        len: part.len(),
-                        font: Font::Mono,
-                        size_px: size,
-                        color: *color,
-                    });
-                }
-            }
-            if !body.is_empty() {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                    spans.push(RichSpan {
-                        len: 2,
-                        font: Font::Mono,
-                        size_px: size,
-                        color: p.foreground,
-                    });
-                }
-                text.push_str(&body);
+            let mut push = |len, color| {
                 spans.push(RichSpan {
-                    len: body.len(),
+                    len,
                     font: Font::Mono,
                     size_px: size,
-                    color: p.foreground,
+                    color,
                 });
+            };
+            if let Some(session) = session {
+                text.push_str("session ");
+                text.push_str(session);
+                push(text.len(), p.muted);
             }
-            let laid = d.kit.layout_rich(cx, &text, &spans, None, lh / size);
+            for (tool, summary) in actions {
+                if !text.is_empty() {
+                    text.push('\n');
+                    push(1, p.foreground);
+                }
+                text.push_str(tool);
+                push(tool.len(), p.muted);
+                if let Some(summary) = summary {
+                    text.push_str("  ");
+                    text.push_str(summary);
+                    push(2 + summary.len(), p.foreground);
+                }
+            }
+            let text = if body.is_empty() {
+                text.as_str()
+            } else if text.is_empty() {
+                push(body.len(), p.foreground);
+                body.as_str()
+            } else {
+                text.push_str("\n\n");
+                text.push_str(body);
+                push(2 + body.len(), p.foreground);
+                text.as_str()
+            };
+            let laid = d.kit.layout_rich(cx, text, &spans, None, lh / size);
             let content = laidout_size(&laid);
             let h_full = content.y + 36.0;
             let h = max_h
@@ -517,8 +503,8 @@ fn draw_block(
                 d.look.syntax.as_str(),
                 d.look.dark(),
             );
-            let (text, spans) = code_rich(content, colors.as_ref(), p.foreground, d.look.code());
-            let laid = d.kit.layout_rich(cx, &text, &spans, None, code_height(d));
+            let spans = code_spans(content, colors.as_ref(), p.foreground, d.look.code());
+            let laid = d.kit.layout_rich(cx, content, &spans, None, code_height(d));
             let mut gutter: Option<(Rc<_>, f64)> = None;
             if let Some(start) = start_line {
                 let count = content.matches('\n').count() as i64 + 1;
