@@ -216,7 +216,7 @@ The tag identifies the collection version and channel. To build from a different
 
 Standalone daemons before 0.13.60 also checked the commit behind the Git tag. Update those daemons to the matching-tag 0.13.60 release first, or install the official package manually if they reject a later release built from a different commit.
 
-`.github/workflows/docker.yml`, `desktop-packages.yml`, and `release-notes-sync.yml` are also manual-only, alongside relay deployment and rollout. Docker publication requires `publish=true` and an explicit matching source version, including when the selected ref is a tag. These workflows do not establish a completed release or remove the distribution requirements above.
+`.github/workflows/docker.yml`, `desktop-packages.yml`, `desktop-rollout.yml`, and `release-notes-sync.yml` are also manual-only. Docker publication requires `publish=true` and an explicit matching source version, including when the selected ref is a tag. These workflows do not establish a completed release or remove the distribution requirements above.
 
 Linux ARM64 builds use the corresponding Linux toolchain/runner. The former reusable Flutter ARM64 SDK release (`flutter-sdk-*` tags) is not consumed. Leave published `flutter-sdk-*` prereleases untouched; they are not product releases.
 

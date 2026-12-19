@@ -1,4 +1,5 @@
 # Build from repository root: docker build -f packages/relay/Dockerfile .
+# Run one replica behind TLS termination: routing state is process-local.
 FROM rust:1.100.1-bookworm AS build
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./

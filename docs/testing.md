@@ -223,7 +223,7 @@ At the time of this record there was **no actual Windows, macOS, Android-device,
 
 `.github/workflows/ci.yml` has one `tests` job on `ubuntu-24.04`. Pushes to `main`, pull requests, merge queues and manual dispatch install the Makepad Linux build libraries and run `cargo test --locked --workspace --all-targets`, which includes the GUI crates and `xtask` packaging tests. There are no per-platform test jobs, separate lint/build jobs, coverage uploads, release binaries or installers in default CI. A newer run cancels the superseded run for the same ref.
 
-Native packaging, Docker, release publication, relay deployment, rollout and release-note workflows are **manual-only**. Pushing a commit or tag does not launch them. The old path-routing file and CI Recovery workflow are removed; rerun the single CI job when needed.
+Native packaging, Docker, release publication, rollout and release-note workflows are **manual-only**. Pushing a commit or tag does not launch them. The old path-routing file and CI Recovery workflow are removed; rerun the single CI job when needed.
 
 A workflow definition is not execution evidence. Report the actual run ID, platform, revision and result; a Linux test pass does not establish Windows/macOS/mobile execution, signing, publication or distribution readiness.
 
