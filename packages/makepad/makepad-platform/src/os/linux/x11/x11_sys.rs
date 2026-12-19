@@ -26,6 +26,7 @@ pub type Time = c_ulong;
 pub type XIM = *mut _XIM; 
 pub type Atom = c_ulong;
 pub type XEvent = _XEvent;
+pub type XErrorHandler = unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int;
 pub type XIC = *mut _XIC;
 pub type XExtData = _XExtData;
 pub type XPointer = *mut c_char;
@@ -42,6 +43,12 @@ pub const False: u32 = 0;
 pub const VisualIDMask: u32 = 1;
 
 pub const CurrentTime: u32 = 0;
+pub const PropertyNotify: u32 = 28;
+pub const PropertyNewValue: c_int = 0;
+pub const PropertyDelete: c_int = 1;
+pub const PropertyChangeMask: u32 = 1 << 22;
+pub const XA_ATOM: Atom = 4;
+pub const SelectionClear: u32 = 29;
 pub const SelectionNotify: u32 = 31;
 pub const AnyPropertyType: u32 = 0;
 pub const SelectionRequest: u32 = 30;
@@ -366,6 +373,13 @@ extern "C" {
 
     pub fn XEventsQueued(arg1: *mut Display, arg2: c_int) -> c_int;
     
+    pub fn XMaxRequestSize(display: *mut Display) -> c_long;
+    pub fn XSelectInput(display: *mut Display, window: Window, mask: c_long) -> c_int;
+    pub fn XGetSelectionOwner(display: *mut Display, selection: Atom) -> Window;
+    pub fn XNextRequest(display: *mut Display) -> c_ulong;
+    pub fn XSetErrorHandler(handler: XErrorHandler) -> XErrorHandler;
+    pub fn XSync(display: *mut Display, discard: c_int) -> c_int;
+
     pub fn XGetWindowProperty(
         arg1: *mut Display,
         arg2: Window,

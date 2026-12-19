@@ -634,7 +634,7 @@ impl Cx {
                 CxOsOp::CopyToClipboard(content) => {
                     if let Some(window) = opengl_windows.get(0) {
                         unsafe {
-                            xlib_app.copy_to_clipboard(&content, window.xlib_window.window.unwrap(), x11_sys::CurrentTime as u64)
+                            xlib_app.clipboard.copy(content, window.xlib_window.window.unwrap(), x11_sys::CurrentTime as x11_sys::Time)
                         }
                     }
                 }

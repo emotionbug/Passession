@@ -6,7 +6,7 @@ use {
         sync::{Arc, Mutex},
         time::{Duration, Instant},
         cell::{Cell, RefCell},
-        os::raw::{c_char, c_int, c_uint, c_ulong, c_void, c_uchar, c_long},
+        os::raw::{c_char, c_int, c_uint, c_ulong, c_void, c_long},
         ptr,
     },
     self::super::{
@@ -14,6 +14,7 @@ use {
         xlib_event::XlibEvent,
         xlib_window::*,
         xdnd::{Dnd, DndStep},
+        clipboard::Clipboard,
         super::select_timer::SelectTimers,
         super::libc_sys,
         super::module_loader::ModuleLoader,
@@ -81,7 +82,7 @@ pub struct XlibApp {
     event_loop_running: bool,
     pub xim: x11_sys::XIM,
     pub(super) xim_events: Rc<super::xim::Events>,
-    pub clipboard: String,
+    pub(super) clipboard: Clipboard,
     pub display_fd: c_int,
     pub window_map: HashMap<c_ulong, *mut XlibWindow>,
 
@@ -132,7 +133,7 @@ impl XlibApp {
                 xim_events,
                 display,
                 display_fd,
-                clipboard: String::new(),
+                clipboard: Clipboard::new(display),
                 last_scroll_time: 0.0,
                 last_click_time: 0.0,
                 last_click_pos: (0, 0),
@@ -249,116 +250,20 @@ impl XlibApp {
                     if selection.selection == self.dnd.atoms.selection {
                         let step = self.dnd.handle_selection_event(&selection);
                         self.dnd_step(step);
-                    } else if selection.property != 0 {
-                        // Clipboard conversion is asynchronous: its requestor, not
-                        // whichever window now has focus, owns the resulting text.
-                        let Some(window_ptr) = self.window_map.get(&selection.requestor) else {
-                            continue;
-                        };
-                        let window_id = (**window_ptr).window_id;
-                        // PSESS: property None means the owner refused the conversion (no
-                        // clipboard owner, or no UTF8_STRING target, e.g. an image-only
-                        // clipboard); reading property None is a BadAtom that exits the process.
-                        // first get the size of the thing
-                        let mut actual_type = mem::MaybeUninit::uninit();
-                        let mut actual_format = mem::MaybeUninit::uninit();
-                        let mut n_items = mem::MaybeUninit::uninit();
-                        let mut bytes_to_read = mem::MaybeUninit::uninit();
-                        let mut ret = mem::MaybeUninit::uninit();
-                        x11_sys::XGetWindowProperty(
-                            self.display,
-                            selection.requestor,
-                            selection.property,
-                            0,
-                            0,
-                            0,
-                            x11_sys::AnyPropertyType as c_ulong,
-                            actual_type.as_mut_ptr(),
-                            actual_format.as_mut_ptr(),
-                            n_items.as_mut_ptr(),
-                            bytes_to_read.as_mut_ptr(),
-                            ret.as_mut_ptr()
-                        );
-                        //let actual_type = actual_type.assume_init();
-                        //let actual_format = actual_format.assume_init();
-                        //let n_items = n_items.assume_init();
-                        let bytes_to_read = bytes_to_read.assume_init();
-                        //let mut ret = ret.assume_init();
-                        let mut bytes_after = mem::MaybeUninit::uninit();
-                        x11_sys::XGetWindowProperty(
-                            self.display,
-                            selection.requestor,
-                            selection.property,
-                            0,
-                            bytes_to_read as c_long,
-                            0,
-                            x11_sys::AnyPropertyType as c_ulong,
-                            actual_type.as_mut_ptr(),
-                            actual_format.as_mut_ptr(),
-                            n_items.as_mut_ptr(),
-                            bytes_after.as_mut_ptr(),
-                            ret.as_mut_ptr()
-                        );
-                        let ret = ret.assume_init();
-                        //let bytes_after = bytes_after.assume_init();
-                        if ret != ptr::null_mut() && bytes_to_read > 0 {
-                            let utf8_slice = std::slice::from_raw_parts::<u8>(ret as *const _ as *const u8, bytes_to_read as usize);
-                            if let Ok(utf8_string) = String::from_utf8(utf8_slice.to_vec()) {
-                                self.do_callback(XlibEvent::TextInput(window_id, TextInputEvent {
-                                    input: utf8_string,
-                                    was_paste: true,
-                                    replace_last: false
-                                }));
-                            }
-                            x11_sys::XFree(ret as *mut _ as *mut c_void);
-                        }
+                    } else if let Some((window, input)) = self.clipboard.notify(selection) {
+                        self.paste_text(window, input);
                     }
                 },
-                x11_sys::SelectionRequest => {
-                    let request = event.xselectionrequest;
-                    let mut response = x11_sys::XSelectionEvent {
-                        type_: x11_sys::SelectionNotify as i32,
-                        serial: 0,
-                        send_event: 0,
-                        display: self.display,
-                        requestor: request.requestor,
-                        selection: request.selection,
-                        target: request.target,
-                        time: request.time,
-                        property: request.property,
-                    };
-                    if request.target == self.atoms.targets {
-                        let mut targets = [self.atoms.utf8_string];
-                        x11_sys::XChangeProperty(
-                            self.display,
-                            request.requestor,
-                            request.property,
-                            4,
-                            32,
-                            x11_sys::PropModeReplace as i32,
-                            targets.as_mut() as *mut _ as *mut c_uchar,
-                            targets.len() as i32
-                        );
+                x11_sys::SelectionRequest => self.clipboard.request(event.xselectionrequest),
+                x11_sys::SelectionClear => self.clipboard.clear(event.xselectionclear),
+                x11_sys::PropertyNotify => {
+                    if let Some((window, input)) = self.clipboard.property(event.xproperty) {
+                        self.paste_text(window, input);
                     }
-                    else if request.target == self.atoms.utf8_string {
-                        x11_sys::XChangeProperty(
-                            self.display,
-                            request.requestor,
-                            request.property,
-                            self.atoms.utf8_string,
-                            8,
-                            x11_sys::PropModeReplace as i32,
-                            self.clipboard.as_ptr() as *const _ as *const c_uchar,
-                            self.clipboard.len() as i32
-                        );
-                    }
-                    else {
-                        response.property = 0;
-                    }
-                    x11_sys::XSendEvent(self.display, request.requestor, 1, 0, &mut response as *mut _ as *mut x11_sys::XEvent);
                 },
-                x11_sys::DestroyNotify => { // our window got destroyed
+                x11_sys::DestroyNotify => {
                     let destroy_window = event.xdestroywindow;
+                    self.clipboard.destroyed(destroy_window.window);
                     if let Some(window_ptr) = self.window_map.remove(&destroy_window.window) {
                         let window = &mut *window_ptr;
                         window.release_ime();
@@ -610,14 +515,7 @@ impl XlibApp {
                                         continue;
                                     }
                                     if request.allowed.get() {
-                                        x11_sys::XConvertSelection(
-                                            self.display,
-                                            self.atoms.clipboard,
-                                            self.atoms.utf8_string,
-                                            self.atoms.clipboard,
-                                            key.window,
-                                            key.time,
-                                        );
+                                        self.clipboard.paste(key.window, key.time);
                                     }
                                 }
                                 KeyCode::KeyC | KeyCode::KeyX => {
@@ -631,9 +529,8 @@ impl XlibApp {
                                     if self.display.is_null() || !self.window_map.contains_key(&key.window) {
                                         continue;
                                     }
-                                    let response = response.borrow();
-                                    if let Some(text) = response.as_ref() {
-                                        self.copy_to_clipboard(text, key.window, key.time);
+                                    if let Some(text) = response.take() {
+                                        self.clipboard.copy(text, key.window, key.time);
                                     }
                                 }
                                 _ => ()
@@ -777,7 +674,9 @@ impl XlibApp {
             self.do_callback(XlibEvent::Paint);
             let mut timer_ids = Vec::new();
             while self.event_loop_running {
-                let time = self.time_now();
+                let now = Instant::now();
+                self.clipboard.expire(now);
+                let time = now.duration_since(self.timers.time_start).as_secs_f64();
                 self.timers.update_timers(&mut timer_ids);
                 for timer_id in &timer_ids {
                     self.do_callback(XlibEvent::Timer(TimerEvent {
@@ -796,11 +695,12 @@ impl XlibApp {
                     EventFlow::Wait => {
                         if x11_sys::XPending(self.display) == 0 {
                             let fds = [self.display_fd, wake.fd()];
-                            if let Some(deadline) = self.frame_wait_until.take() {
-                                self.timers.select_until(&fds, Some(deadline));
-                            } else {
-                                self.timers.select(&fds);
+                            let mut deadline = self.frame_wait_until.take();
+                            if let Some(expiry) = self.clipboard.deadline() {
+                                let at = expiry.duration_since(self.timers.time_start).as_secs_f64();
+                                deadline = Some(deadline.map_or(at, |frame| frame.min(at)));
                             }
+                            self.timers.select_until(&fds, deadline);
                         }
                         self.event_flow = EventFlow::Poll;
                     }
@@ -888,6 +788,7 @@ impl XlibApp {
             self.xim = ptr::null_mut();
         }
         if !self.display.is_null() {
+            self.clipboard.disconnect();
             unsafe {x11_sys::XCloseDisplay(self.display)};
             self.display = ptr::null_mut();
         }
@@ -1184,22 +1085,19 @@ impl XlibApp {
         }
     }
 
-    pub unsafe fn copy_to_clipboard(&mut self, text: &String, window_id: c_ulong, time: u64) {
-        // store the text on the clipboard
-        self.clipboard = text.clone();
-        // lets set the owner
-        x11_sys::XSetSelectionOwner(
-            self.display,
-            self.atoms.clipboard,
-            window_id,
-            time
-        );
-        x11_sys::XFlush(self.display);
+    unsafe fn paste_text(&mut self, destination: x11_sys::Window, input: String) {
+        // Clipboard conversion is asynchronous. Route it back to the window
+        // that requested the paste, not whichever window now has focus.
+        let Some(&window) = self.window_map.get(&destination) else { return };
+        self.do_callback(XlibEvent::TextInput((*window).window_id, TextInputEvent {
+            input,
+            was_paste: true,
+            replace_last: false,
+        }));
     }
 }
 
 pub struct XlibAtoms {
-    pub clipboard: x11_sys::Atom,
     pub net_wm_moveresize: x11_sys::Atom,
     pub wm_delete_window: x11_sys::Atom,
     pub wm_protocols: x11_sys::Atom,
@@ -1208,19 +1106,15 @@ pub struct XlibAtoms {
     pub net_wm_state: x11_sys::Atom,
     pub new_wm_state_maximized_horz: x11_sys::Atom,
     pub new_wm_state_maximized_vert: x11_sys::Atom,
-    pub targets: x11_sys::Atom,
     pub string: x11_sys::Atom,
-    pub utf8_string: x11_sys::Atom,
     pub text: x11_sys::Atom,
     pub multiple: x11_sys::Atom,
     pub text_plain: x11_sys::Atom,
-    pub atom: x11_sys::Atom,
 }
 
 impl XlibAtoms {
     fn new(display: *mut x11_sys::Display) -> Self {
         unsafe {Self {
-            clipboard: x11_sys::XInternAtom(display, "CLIPBOARD\0".as_ptr() as *const _, 0),
             net_wm_moveresize: x11_sys::XInternAtom(display, "_NET_WM_MOVERESIZE\0".as_ptr() as *const _, 0),
             wm_delete_window: x11_sys::XInternAtom(display, "WM_DELETE_WINDOW\0".as_ptr() as *const _, 0),
             wm_protocols: x11_sys::XInternAtom(display, "WM_PROTOCOLS\0".as_ptr() as *const _, 0),
@@ -1229,13 +1123,7 @@ impl XlibAtoms {
             net_wm_state: x11_sys::XInternAtom(display, "_NET_WM_STATE\0".as_ptr() as *const _, 0),
             new_wm_state_maximized_horz: x11_sys::XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_HORZ\0".as_ptr() as *const _, 0),
             new_wm_state_maximized_vert: x11_sys::XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT\0".as_ptr() as *const _, 0),
-            targets: x11_sys::XInternAtom(display, "TARGETS\0".as_ptr() as *const _, 0),
             string: x11_sys::XInternAtom(display, "STRING\0".as_ptr() as *const _, 0),
-            // PSESS: create the atom like the others. With only_if_exists it is None on an X
-            // server where no client has interned UTF8_STRING yet, and Ctrl+V then sends
-            // XConvertSelection with target None (BadAtom, which exits the process).
-            utf8_string: x11_sys::XInternAtom(display, "UTF8_STRING\0".as_ptr() as *const _, 0),
-            atom: x11_sys::XInternAtom(display, "ATOM\0".as_ptr() as *const _, 0),
             text: x11_sys::XInternAtom(display, "TEXT\0".as_ptr() as *const _, 0),
             text_plain: x11_sys::XInternAtom(display, "text/plain\0".as_ptr() as *const _, 0),
             multiple: x11_sys::XInternAtom(display, "MULTIPLE\0".as_ptr() as *const _, 0),

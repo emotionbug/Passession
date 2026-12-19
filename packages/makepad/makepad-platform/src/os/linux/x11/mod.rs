@@ -3,6 +3,7 @@ pub mod opengl_x11;
 pub mod xlib_app; 
 pub mod xlib_window;
 pub mod xdnd;
+mod clipboard;
 pub mod xlib_event;
 mod xim;
 pub mod linux_x11; 
