@@ -33,7 +33,7 @@
  
  import java.io.BufferedReader;
  import java.io.IOException;
-@@ -77,9 +81,411 @@
+@@ -77,9 +81,418 @@
      private float latestTouchY;
      private int latestTouchPointerId;
  
@@ -41,7 +41,11 @@
 +    private long inputSession;
 +    private MakepadInputConnection inputConnection;
 +    private final MakepadAccessibility accessibility;
-+
++    private boolean resumed, surfaceReady;
++    private final Rect visibleFrame = new Rect();
++    private boolean keyboardObserved, lastKeyboardVisible;
++    private int lastKeyboardHeight;
+ 
 +    private static final int CAN_COPY = 1, CAN_CUT = 2, CAN_PASTE = 4, CAN_SELECT_ALL = 8;
 +    static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
 +        ACTION_PASTE = 3, ACTION_SELECT_ALL = 4;
@@ -52,7 +56,7 @@
 +    // while a native frame is still catching up with a Java dismissal.
 +    private long latestTextActionToken, requestedTextActionToken, textActionRequestGeneration;
 +    private int requestedTextActionCapabilities;
-+    private boolean textActionsResumed, textActionsSurfaceReady, textActionBackPressed;
++    private boolean textActionBackPressed;
 +    private TextActions textActions;
 +    private Magnifier textMagnifier;
 +    private boolean textMagnifierUpdateQueued, requestedTextMagnifierVisible;
@@ -94,7 +98,7 @@
 +        }
 +        // Magnifier.Builder and the size/zoom getters used below are API 29.
 +        if (Build.VERSION.SDK_INT < 29) return;
-+        if (!visible || !textActionsResumed || !textActionsSurfaceReady
++        if (!visible || !resumed || !surfaceReady
 +                || !isAttachedToWindow() || !hasWindowFocus() || !hasFocus()
 +                || !getHolder().getSurface().isValid()
 +                || getWidth() <= 0 || getHeight() <= 0 || right <= left || bottom <= top) {
@@ -162,7 +166,7 @@
 +    }
 +
 +    private void showTextActions(long token, int flags, int left, int top, int right, int bottom) {
-+        boolean available = textActionsResumed && textActionsSurfaceReady
++        boolean available = resumed && surfaceReady
 +            && isAttachedToWindow() && hasWindowFocus() && hasFocus();
 +        if (!available) {
 +            dismissTextActions(token);
@@ -248,10 +252,13 @@
 +        return true;
 +    }
 +
-+    void setTextActionsResumed(boolean resumed) {
-+        if (textActionsResumed == resumed) return;
-+        textActionsResumed = resumed;
++    void setResumed(boolean resumed) {
++        if (this.resumed == resumed) return;
++        this.resumed = resumed;
++        keyboardObserved = false;
 +        cancelTextActions();
++        // A retained surface can resume without another layout pass.
++        if (resumed) observeKeyboard();
 +    }
 +
 +    @Override
@@ -275,7 +282,7 @@
 +    void startAccessibility() { accessibility.start(); }
 +    void stopAccessibility() { accessibility.stop(); }
 +    void updateAccessibilityTree(byte[] tree) {
-+        if (textActionsSurfaceReady) accessibility.update(tree);
++        if (surfaceReady) accessibility.update(tree);
 +    }
 +
 +    @Override
@@ -436,7 +443,7 @@
 +        }
 +    }
 +
- 
++
      public MakepadSurface(Context context){
          super(context);
 +        accessibility = new MakepadAccessibility(this);
@@ -445,29 +452,31 @@
          getHolder().addCallback(this);
  
          setFocusable(true);
-@@ -95,6 +501,10 @@
+@@ -95,6 +508,11 @@
      @Override
      public void surfaceCreated(SurfaceHolder holder) {
          Log.i("SAPP", "surfaceCreated");
-+        textActionsSurfaceReady = true;
++        surfaceReady = true;
++        keyboardObserved = false;
 +        cancelTextActions();
 +        // PSESS: a stale activity's surface must not replace or destroy the live one.
 +        if (!MakepadActivity.isLive(getContext())) return;
          Surface surface = holder.getSurface();
          //surface.setFrameRate(120f,0);
          MakepadNative.surfaceOnSurfaceCreated(surface);
-@@ -103,6 +513,10 @@
+@@ -103,6 +521,11 @@
      @Override
      public void surfaceDestroyed(SurfaceHolder holder) {
          Log.i("SAPP", "surfaceDestroyed");
-+        textActionsSurfaceReady = false;
++        surfaceReady = false;
++        keyboardObserved = false;
 +        cancelTextActions();
 +        accessibility.clear();
 +        if (!MakepadActivity.isLive(getContext())) return;
          Surface surface = holder.getSurface();
          MakepadNative.surfaceOnSurfaceDestroyed(surface);
      }
-@@ -113,6 +527,7 @@
+@@ -113,10 +536,12 @@
                                 int width,
                                 int height) {
          Log.i("SAPP", "surfaceChanged");
@@ -475,7 +484,13 @@
          Surface surface = holder.getSurface();
          //surface.setFrameRate(120f,0);
          MakepadNative.surfaceOnSurfaceChanged(surface, width, height);
-@@ -131,10 +546,15 @@
+-
++        // Native startup initially waits for the first surface dimensions.
++        observeKeyboard();
+     }
+ 
+     @Override
+@@ -131,10 +556,15 @@
          // Save the details of the latest touch-down event,
          // such that we can use them in the `onLongClick` method.
          if (actionMasked == MotionEvent.ACTION_DOWN) {
@@ -492,7 +507,7 @@
          }
          else if (actionMasked == MotionEvent.ACTION_MOVE) {
              latestTouchX = event.getX(index);
-@@ -142,6 +562,7 @@
+@@ -142,6 +572,7 @@
              latestTouchPointerId = pointerId;
              if (pointerId == latestDownTouchPointerId) {
                  if (isTouchBeyondSlopDistance(view)) {
@@ -500,22 +515,48 @@
                      retval = true;
                  }
              }
-@@ -204,7 +625,13 @@
-         int visibleHeight = r.height();
-         int keyboardHeight = screenHeight - visibleHeight;
+@@ -193,18 +624,30 @@
+ 
+     @Override
+     public void onGlobalLayout() {
+-        WindowInsets insets = this.getRootWindowInsets();
+-        if (insets == null) {
+-            return;
+-        }
++        observeKeyboard();
++    }
+ 
+-        Rect r = new Rect();
+-        this.getWindowVisibleDisplayFrame(r);
+-        int screenHeight = this.getRootView().getHeight();
+-        int visibleHeight = r.height();
+-        int keyboardHeight = screenHeight - visibleHeight;
++    private void observeKeyboard() {
++        if (!resumed || !surfaceReady || !MakepadActivity.isLive(getContext())) return;
++        WindowInsets insets = getRootWindowInsets();
++        if (insets == null) return;
  
 -        MakepadNative.surfaceOnResizeTextIME(keyboardHeight, insets.isVisible(WindowInsets.Type.ime()));
++        getWindowVisibleDisplayFrame(visibleFrame);
++        int screenHeight = getRootView().getHeight();
++        int keyboardHeight = screenHeight - visibleFrame.height();
++
 +        // PSESS: WindowInsets.Type (API 30) does not exist on the supported
 +        // API 24 floor; there, a visible-frame shrink beyond 15% of the root
 +        // height is the IME.
 +        boolean keyboardVisible = Build.VERSION.SDK_INT >= 30
 +            ? insets.isVisible(WindowInsets.Type.ime())
 +            : keyboardHeight > screenHeight * 0.15f;
++        if (keyboardObserved && keyboardHeight == lastKeyboardHeight
++                && keyboardVisible == lastKeyboardVisible) return;
++        keyboardObserved = true;
++        lastKeyboardHeight = keyboardHeight;
++        lastKeyboardVisible = keyboardVisible;
 +        MakepadNative.surfaceOnResizeTextIME(keyboardHeight, keyboardVisible);
      }
  
      // docs says getCharacters are deprecated
-@@ -213,9 +640,25 @@
+@@ -213,9 +656,25 @@
      @SuppressWarnings("deprecation")
      @Override
      public boolean onKey(View v, int keyCode, KeyEvent event) {
@@ -542,7 +583,7 @@
          }
  
          if (event.getAction() == KeyEvent.ACTION_UP && keyCode != 0) {
-@@ -223,17 +666,15 @@
+@@ -223,18 +682,16 @@
              MakepadNative.surfaceOnKeyUp(keyCode, metaState);
          }
  
@@ -553,10 +594,6 @@
 -                if (characters != null && characters.length() >= 0) {
 -                    character = characters.charAt(0);
 -                }
--            }
--
--            if (character != 0) {
--                MakepadNative.surfaceOnCharacter(character);
 +        if (!event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()
 +                && (event.getAction() == KeyEvent.ACTION_UP || event.getAction() == KeyEvent.ACTION_MULTIPLE)) {
 +            String characters = event.getCharacters();
@@ -567,9 +604,14 @@
 +                int character = event.getUnicodeChar();
 +                if (character >= 32 && character != 127) MakepadNative.surfaceOnCharacter(character);
              }
+-
+-            if (character != 0) {
+-                MakepadNative.surfaceOnCharacter(character);
+-            }
          }
  
-@@ -248,16 +689,14 @@
+         // if ((keyCode == KeyEvent.KEYCODE_BACK)) {
+@@ -248,16 +705,14 @@
          return true;
      }
  
@@ -578,10 +620,10 @@
 -    // This code is a workaround which fixes the bug.
 -    // See https://groups.google.com/g/android-developers/c/50XcWooqk7I
 -    // For some reason it only works if placed here and not in the parent layout.
-+    @Override
+     @Override
 +    public boolean onCheckIsTextEditor() { return inputConnection != null; }
 +
-     @Override
++    @Override
      public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
 -        InputConnection connection = super.onCreateInputConnection(outAttrs);
 -        outAttrs.imeOptions |= EditorInfo.IME_FLAG_NO_FULLSCREEN;
@@ -592,7 +634,7 @@
      }
  
      public Surface getNativeSurface() {
-@@ -280,9 +719,14 @@
+@@ -280,9 +735,14 @@
      }
  
      @Override
@@ -609,7 +651,7 @@
          return insets;
      }
  }
-@@ -296,14 +740,33 @@
+@@ -296,14 +756,33 @@
      private MakepadSurface view;
      Handler mHandler;
  
@@ -621,7 +663,7 @@
 +    // (destroyed or stopped after its replacement was created) must not pause,
 +    // stop, resize or quit it. Main-thread owned.
 +    private static MakepadActivity sLive;
-+
+ 
 +    static boolean isLive(Context context) { return context != null && context == sLive; }
 +
 +    protected final boolean isLiveActivity() { return sLive == this; }
@@ -640,7 +682,7 @@
 +    }
 +
 +    private final HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables = new HashMap<>();
- 
++
      // networking, make these static because of activity switching
 -    static Handler mWebSocketsHandler;
      static HashMap<Long, MakepadWebSocket> mActiveWebsockets = new HashMap<>();
@@ -648,7 +690,7 @@
  
      static {
          System.loadLibrary("makepad");
-@@ -311,15 +774,11 @@
+@@ -311,15 +790,11 @@
  
      @Override
      public void onCreate(Bundle savedInstanceState) {
@@ -665,7 +707,7 @@
          view = new MakepadSurface(this);
          // Put it inside a parent layout which can resize it using padding
          ResizingLayout layout = new ResizingLayout(this);
-@@ -328,13 +787,6 @@
+@@ -328,13 +803,6 @@
  
          MakepadNative.activityOnCreate(this);
  
@@ -679,7 +721,7 @@
          String cache_path = this.getCacheDir().getAbsolutePath();
          float density = getResources().getDisplayMetrics().density;
          boolean isEmulator = this.isEmulator();
-@@ -373,47 +825,60 @@
+@@ -373,47 +841,60 @@
              }
          }
  */      
@@ -692,14 +734,14 @@
      protected void onResume() {
          super.onResume();
 -        MakepadNative.activityOnResume();
-+        view.setTextActionsResumed(true);
 +        if (sLive == this) MakepadNative.activityOnResume();
++        view.setResumed(true);
  
          //% MAIN_ACTIVITY_ON_RESUME
      }
      @Override
      protected void onPause() {
-+        view.setTextActionsResumed(false);
++        view.setResumed(false);
          super.onPause();
 -        MakepadNative.activityOnPause();
 +        if (sLive == this) MakepadNative.activityOnPause();
@@ -747,7 +789,7 @@
      }
  
      @Override
-@@ -430,7 +895,10 @@
+@@ -430,7 +911,10 @@
  
                      if (fullscreen) {
                          getWindow().setFlags(LayoutParams.FLAG_LAYOUT_NO_LIMITS, LayoutParams.FLAG_LAYOUT_NO_LIMITS);
@@ -759,7 +801,7 @@
                          if (Build.VERSION.SDK_INT >= 30) {
                              getWindow().setDecorFitsSystemWindows(false);
                          } else {
-@@ -456,6 +924,41 @@
+@@ -456,6 +940,41 @@
          finish();
      }
      
@@ -801,7 +843,7 @@
      public void showKeyboard(final boolean show) {
          runOnUiThread(new Runnable() {
              @Override
-@@ -509,9 +1012,9 @@
+@@ -509,9 +1028,9 @@
          webSocket.connect();
  
          if (webSocket.isConnected()) {
@@ -814,7 +856,7 @@
          }
      }
  
-@@ -529,12 +1032,6 @@
+@@ -529,12 +1048,6 @@
          if (socket != null) {
              socket.closeSocketAndClearCallback();
          }
@@ -827,7 +869,7 @@
          mActiveWebsockets.remove(id);
      }
  
-@@ -640,7 +1137,7 @@
+@@ -640,7 +1153,7 @@
          VideoPlayerRunnable runnable = new VideoPlayerRunnable(VideoPlayer);
  
          mVideoPlayerRunnables.put(videoId, runnable);

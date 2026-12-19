@@ -85,6 +85,10 @@ class MakepadSurface
     private long inputSession;
     private MakepadInputConnection inputConnection;
     private final MakepadAccessibility accessibility;
+    private boolean resumed, surfaceReady;
+    private final Rect visibleFrame = new Rect();
+    private boolean keyboardObserved, lastKeyboardVisible;
+    private int lastKeyboardHeight;
 
     private static final int CAN_COPY = 1, CAN_CUT = 2, CAN_PASTE = 4, CAN_SELECT_ALL = 8;
     static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
@@ -96,7 +100,7 @@ class MakepadSurface
     // while a native frame is still catching up with a Java dismissal.
     private long latestTextActionToken, requestedTextActionToken, textActionRequestGeneration;
     private int requestedTextActionCapabilities;
-    private boolean textActionsResumed, textActionsSurfaceReady, textActionBackPressed;
+    private boolean textActionBackPressed;
     private TextActions textActions;
     private Magnifier textMagnifier;
     private boolean textMagnifierUpdateQueued, requestedTextMagnifierVisible;
@@ -138,7 +142,7 @@ class MakepadSurface
         }
         // Magnifier.Builder and the size/zoom getters used below are API 29.
         if (Build.VERSION.SDK_INT < 29) return;
-        if (!visible || !textActionsResumed || !textActionsSurfaceReady
+        if (!visible || !resumed || !surfaceReady
                 || !isAttachedToWindow() || !hasWindowFocus() || !hasFocus()
                 || !getHolder().getSurface().isValid()
                 || getWidth() <= 0 || getHeight() <= 0 || right <= left || bottom <= top) {
@@ -206,7 +210,7 @@ class MakepadSurface
     }
 
     private void showTextActions(long token, int flags, int left, int top, int right, int bottom) {
-        boolean available = textActionsResumed && textActionsSurfaceReady
+        boolean available = resumed && surfaceReady
             && isAttachedToWindow() && hasWindowFocus() && hasFocus();
         if (!available) {
             dismissTextActions(token);
@@ -292,10 +296,13 @@ class MakepadSurface
         return true;
     }
 
-    void setTextActionsResumed(boolean resumed) {
-        if (textActionsResumed == resumed) return;
-        textActionsResumed = resumed;
+    void setResumed(boolean resumed) {
+        if (this.resumed == resumed) return;
+        this.resumed = resumed;
+        keyboardObserved = false;
         cancelTextActions();
+        // A retained surface can resume without another layout pass.
+        if (resumed) observeKeyboard();
     }
 
     @Override
@@ -319,7 +326,7 @@ class MakepadSurface
     void startAccessibility() { accessibility.start(); }
     void stopAccessibility() { accessibility.stop(); }
     void updateAccessibilityTree(byte[] tree) {
-        if (textActionsSurfaceReady) accessibility.update(tree);
+        if (surfaceReady) accessibility.update(tree);
     }
 
     @Override
@@ -501,7 +508,8 @@ class MakepadSurface
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         Log.i("SAPP", "surfaceCreated");
-        textActionsSurfaceReady = true;
+        surfaceReady = true;
+        keyboardObserved = false;
         cancelTextActions();
         // PSESS: a stale activity's surface must not replace or destroy the live one.
         if (!MakepadActivity.isLive(getContext())) return;
@@ -513,7 +521,8 @@ class MakepadSurface
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i("SAPP", "surfaceDestroyed");
-        textActionsSurfaceReady = false;
+        surfaceReady = false;
+        keyboardObserved = false;
         cancelTextActions();
         accessibility.clear();
         if (!MakepadActivity.isLive(getContext())) return;
@@ -531,7 +540,8 @@ class MakepadSurface
         Surface surface = holder.getSurface();
         //surface.setFrameRate(120f,0);
         MakepadNative.surfaceOnSurfaceChanged(surface, width, height);
-
+        // Native startup initially waits for the first surface dimensions.
+        observeKeyboard();
     }
 
     @Override
@@ -614,16 +624,17 @@ class MakepadSurface
 
     @Override
     public void onGlobalLayout() {
-        WindowInsets insets = this.getRootWindowInsets();
-        if (insets == null) {
-            return;
-        }
+        observeKeyboard();
+    }
 
-        Rect r = new Rect();
-        this.getWindowVisibleDisplayFrame(r);
-        int screenHeight = this.getRootView().getHeight();
-        int visibleHeight = r.height();
-        int keyboardHeight = screenHeight - visibleHeight;
+    private void observeKeyboard() {
+        if (!resumed || !surfaceReady || !MakepadActivity.isLive(getContext())) return;
+        WindowInsets insets = getRootWindowInsets();
+        if (insets == null) return;
+
+        getWindowVisibleDisplayFrame(visibleFrame);
+        int screenHeight = getRootView().getHeight();
+        int keyboardHeight = screenHeight - visibleFrame.height();
 
         // PSESS: WindowInsets.Type (API 30) does not exist on the supported
         // API 24 floor; there, a visible-frame shrink beyond 15% of the root
@@ -631,6 +642,11 @@ class MakepadSurface
         boolean keyboardVisible = Build.VERSION.SDK_INT >= 30
             ? insets.isVisible(WindowInsets.Type.ime())
             : keyboardHeight > screenHeight * 0.15f;
+        if (keyboardObserved && keyboardHeight == lastKeyboardHeight
+                && keyboardVisible == lastKeyboardVisible) return;
+        keyboardObserved = true;
+        lastKeyboardHeight = keyboardHeight;
+        lastKeyboardVisible = keyboardVisible;
         MakepadNative.surfaceOnResizeTextIME(keyboardHeight, keyboardVisible);
     }
 
@@ -832,14 +848,14 @@ public class MakepadActivity
     @Override
     protected void onResume() {
         super.onResume();
-        view.setTextActionsResumed(true);
         if (sLive == this) MakepadNative.activityOnResume();
+        view.setResumed(true);
 
         //% MAIN_ACTIVITY_ON_RESUME
     }
     @Override
     protected void onPause() {
-        view.setTextActionsResumed(false);
+        view.setResumed(false);
         super.onPause();
         if (sLive == this) MakepadNative.activityOnPause();
 

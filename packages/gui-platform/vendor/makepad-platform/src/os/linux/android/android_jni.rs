@@ -2,6 +2,7 @@ use makepad_jni_sys as jni_sys;
 #[cfg(not(no_android_choreographer))]
 use crate::module_loader::ModuleLoader;
 use std::time::Duration;
+use super::super::android_frame::{Delivery, FrameInbox};
 use super::super::android_input::{Edit, Inserted, Update};
 
 use {
@@ -133,16 +134,39 @@ pub enum FromJavaMessage {
 }
 unsafe impl Send for FromJavaMessage {}
 
+impl FromJavaMessage {
+    pub(super) fn delivery(&self) -> Delivery {
+        match self {
+            Self::SwitchedActivity(..) | Self::SurfaceDestroyed => Delivery::RetireSurface,
+            // Don't paint with the previous window's dimensions when the
+            // slice ends between SurfaceCreated and the new SurfaceChanged.
+            Self::SurfaceCreated { .. } | Self::SurfaceChanged { .. }
+            | Self::Pause | Self::Stop | Self::Destroy => Delivery::Suspend,
+            Self::Wake => Delivery::Wake,
+            Self::RenderLoop => Delivery::Vsync,
+            // Even adjacent moves can cross a gesture threshold and return.
+            // Keep all pointer samples and IME revisions in arrival order.
+            _ => Delivery::Ordered,
+        }
+    }
+}
+
+pub(super) static FRAME_INBOX: FrameInbox = FrameInbox::new();
 static MESSAGES_TX: Mutex<Option<mpsc::Sender<FromJavaMessage>>> = Mutex::new(None);
 
 pub fn send_from_java_message(message: FromJavaMessage) {
-    if let Ok(mut tx) = MESSAGES_TX.lock(){
-        if let Some(tx) = tx.as_mut(){
-            tx.send(message).ok();
-        }
-        else{
+    let delivery = message.delivery();
+    if let Ok(tx) = MESSAGES_TX.lock() {
+        if let Some(tx) = tx.as_ref() {
+            if FRAME_INBOX.enqueue(delivery) {
+                tx.send(message).ok();
+            }
+        } else {
             crate::log!("Receiving message from java whilst already shutdown {:?}", message);
         }
+    }
+    if delivery == Delivery::RetireSurface {
+        FRAME_INBOX.finish_surface_use();
     }
 }
 
@@ -413,53 +437,88 @@ pub extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnLongClick(
     });
 }
 
+struct MotionMethods {
+    action: jni_sys::jmethodID,
+    index: jni_sys::jmethodID,
+    count: jni_sys::jmethodID,
+    time: jni_sys::jmethodID,
+    id: jni_sys::jmethodID,
+    x: jni_sys::jmethodID,
+    y: jni_sys::jmethodID,
+    orientation: jni_sys::jmethodID,
+    pressure: jni_sys::jmethodID,
+}
+
+impl MotionMethods {
+    unsafe fn load(env: *mut jni_sys::JNIEnv, event: jni_sys::jobject) -> Self {
+        let class = (**env).GetObjectClass.unwrap()(env, event);
+        let lookup = (**env).GetMethodID.unwrap();
+        let method = |name: &std::ffi::CStr, signature: &std::ffi::CStr| {
+            let id = lookup(env, class, name.as_ptr() as _, signature.as_ptr() as _);
+            assert!(!id.is_null());
+            id
+        };
+        let methods = Self {
+            action: method(c"getActionMasked", c"()I"),
+            index: method(c"getActionIndex", c"()I"),
+            count: method(c"getPointerCount", c"()I"),
+            time: method(c"getEventTime", c"()J"),
+            id: method(c"getPointerId", c"(I)I"),
+            x: method(c"getX", c"(I)F"),
+            y: method(c"getY", c"(I)F"),
+            orientation: method(c"getOrientation", c"(I)F"),
+            pressure: method(c"getPressure", c"(I)F"),
+        };
+        (**env).DeleteLocalRef.unwrap()(env, class);
+        methods
+    }
+
+    unsafe fn dispatch(&self, env: *mut jni_sys::JNIEnv, event: jni_sys::jobject) {
+        let int = (**env).CallIntMethod.unwrap();
+        let float = (**env).CallFloatMethod.unwrap();
+        let action = int(env, event, self.action);
+        let state = match action {
+            0 | 5 => TouchState::Start,
+            1 | 3 | 6 => TouchState::Stop,
+            2 => TouchState::Move,
+            _ => return,
+        };
+        let cancelled = action == 3;
+        let index = int(env, event, self.index);
+        let count = int(env, event, self.count);
+        let time = (**env).CallLongMethod.unwrap()(env, event, self.time) as f64 / 1000.0;
+        let mut touches = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            touches.push(TouchPoint {
+                state: if cancelled || i == index { state } else { TouchState::Move },
+                uid: int(env, event, self.id, i) as u64,
+                rotation_angle: float(env, event, self.orientation, i) as f64,
+                force: float(env, event, self.pressure, i) as f64,
+                radius: dvec2(1.0, 1.0),
+                handled: Cell::new(Area::Empty),
+                sweep_lock: Cell::new(Area::Empty),
+                abs: dvec2(float(env, event, self.x, i) as f64, float(env, event, self.y, i) as f64),
+                time,
+            });
+        }
+        send_from_java_message(FromJavaMessage::Touch { touches, cancelled });
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTouch(
     env: *mut jni_sys::JNIEnv,
     _: jni_sys::jclass,
     event: jni_sys::jobject,
 ) {
-    let action_masked = unsafe {ndk_utils::call_int_method!(env, event, "getActionMasked", "()I")};
-    let action_index = unsafe {ndk_utils::call_int_method!(env, event, "getActionIndex", "()I")};
-    let touch_count = unsafe {ndk_utils::call_int_method!(env, event, "getPointerCount", "()I")};
-
-    let time = unsafe {ndk_utils::call_long_method!(env, event, "getEventTime", "()J")} as i64;
-    
-    let mut touches = Vec::with_capacity(touch_count as usize);
-    for touch_index in 0..touch_count {
-        let id = unsafe {ndk_utils::call_int_method!(env, event, "getPointerId", "(I)I", touch_index)};
-        let x = unsafe {ndk_utils::call_float_method!(env, event, "getX", "(I)F", touch_index)};
-        let y = unsafe {ndk_utils::call_float_method!(env, event, "getY", "(I)F", touch_index)};
-        let rotation_angle = unsafe {ndk_utils::call_float_method!(env, event, "getOrientation", "(I)F", touch_index)} as f64;
-        let force = unsafe {ndk_utils::call_float_method!(env, event, "getPressure", "(I)F", touch_index)} as f64;
-
-        touches.push(TouchPoint {
-            state: {
-                if action_masked == 3 {
-                    TouchState::Stop
-                } else if action_index == touch_index {
-                    match action_masked {
-                        0 | 5 => TouchState::Start,
-                        1 | 6 => TouchState::Stop,
-                        2 => TouchState::Move,
-                        _ => return,
-                    }
-                }
-                else {
-                    TouchState::Move
-                }
-            },
-            uid: id as u64,
-            rotation_angle,
-            force,
-            radius: dvec2(1.0, 1.0),
-            handled: Cell::new(Area::Empty),
-            sweep_lock: Cell::new(Area::Empty),
-            abs: dvec2(x as f64, y as f64),
-            time: time as f64 / 1000.0,
-        });
+    // MotionEvent is a final boot class: its method IDs survive activity
+    // replacement. Cache only IDs on the UI thread, never a JNIEnv or event.
+    thread_local! {
+        static METHODS: std::cell::OnceCell<MotionMethods> = const { std::cell::OnceCell::new() };
     }
-    send_from_java_message(FromJavaMessage::Touch { touches, cancelled: action_masked == 3 });
+    METHODS.with(|methods| {
+        methods.get_or_init(|| MotionMethods::load(env, event)).dispatch(env, event)
+    });
 }
 
 #[no_mangle]

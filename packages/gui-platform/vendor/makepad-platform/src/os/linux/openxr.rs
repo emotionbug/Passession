@@ -26,20 +26,16 @@ use makepad_jni_sys as jni_sys;
 
 impl Cx{
     pub(crate) fn openxr_render_loop(&mut self, from_java_rx: &mpsc::Receiver<FromJavaMessage>)->bool{
-        if self.os.openxr.session.is_some(){
-            loop{
-                match from_java_rx.try_recv() {
-                    Ok(message) => {
-                        self.handle_message(message);
-                    },
-                    Err(_) => {
-                        break;
-                    }
-                }
+        if self.os.openxr.session.is_some() && self.android_surface_ready() {
+            self.dispatch_android_messages(from_java_rx.try_iter());
+            if self.os.quit || self.os.openxr.session.is_none() {
+                return true;
             }
             self.openxr_handle_events();
             self.handle_other_events();
-            self.openxr_handle_drawing();
+            if self.android_surface_ready() {
+                self.openxr_handle_drawing();
+            }
             return true
         }
         false

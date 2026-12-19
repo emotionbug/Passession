@@ -9,7 +9,7 @@ use {
     std::ffi::CString,
     //std::os::raw::{c_void},
     std::time::{Duration, Instant},
-    super::super::android_frame::{FrameClock, Wait},
+    super::super::android_frame::{dispatch_batch, FrameClock, Wait},
     super::super::android_input::{Admission, Mirror},
     std::sync::{mpsc},
     std::collections::HashMap,
@@ -128,13 +128,8 @@ impl Cx {
                     Some(msg)
                 }
             };
-            // A lifecycle event queued behind the final vsync takes priority.
-            // Conversely, a callback behind an input message must not be lost.
-            let mut frame_ready = wait == Wait::Frame;
-            for msg in message.into_iter().chain(from_java_rx.try_iter()) {
-                frame_ready |= matches!(&msg, FromJavaMessage::RenderLoop);
-                self.handle_message(msg);
-            }
+            let vsync = self.dispatch_android_messages(message.into_iter().chain(from_java_rx.try_iter()));
+            let frame_ready = wait == Wait::Frame || vsync;
             if self.os.quit {
                 break;
             }
@@ -146,7 +141,7 @@ impl Cx {
             self.os.frame_clock.serviced(now);
             let paint = active && frame_ready && self.frame_pacer.delay(now).is_zero();
             self.handle_android_events(paint);
-            if active {
+            if active && FRAME_INBOX.can_paint() {
                 let dirty = self.android_needs_draw();
                 if paint && (dirty || !self.os.video_surfaces.is_empty()) {
                     self.frame_pacer.record(now);
@@ -175,9 +170,24 @@ impl Cx {
         self.os.timers.next_delay(now, self.os.frame_clock.zero_timer_delay(now, interval))
     }
 
+    pub(crate) fn android_surface_ready(&self) -> bool {
+        FRAME_INBOX.can_paint() && self.os.display.as_ref().is_some_and(|d| !d.surface.is_null())
+    }
+
     fn android_drawable(&self) -> bool {
-        self.os.frame_source.is_some()
-            && self.os.display.as_ref().is_some_and(|d| !d.surface.is_null())
+        self.os.frame_source.is_some() && self.android_surface_ready()
+    }
+
+    pub(crate) fn dispatch_android_messages(&mut self, messages: impl Iterator<Item = FromJavaMessage>) -> bool {
+        dispatch_batch(messages, |msg| {
+            FRAME_INBOX.received(msg.delivery());
+            self.handle_message(msg);
+        });
+        let vsync = FRAME_INBOX.take_vsync();
+        if vsync {
+            self.os.frame_clock.vsync_arrived();
+        }
+        vsync
     }
 
     pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
@@ -197,8 +207,7 @@ impl Cx {
                 }
             },
             FromJavaMessage::FrameSource(source) => self.os.frame_source = Some(source),
-            FromJavaMessage::RenderLoop => self.os.frame_clock.vsync_arrived(),
-            FromJavaMessage::Wake => {}
+            FromJavaMessage::RenderLoop | FromJavaMessage::Wake => {}
             FromJavaMessage::BackPressed => {
                 self.call_event_handler(&Event::BackPressed { handled: Cell::new(false)});
             }
@@ -603,17 +612,19 @@ impl Cx {
         if display.window.is_null() || !display.surface.is_null() {
             return;
         }
-        let mut result = unsafe { display.create_surface() };
-        if result == Err(egl_sys::EGL_CONTEXT_LOST) {
-            self.invalidate_android_context();
-            result = unsafe { self.os.display.as_mut().unwrap().create_surface() };
-            if result == Err(egl_sys::EGL_CONTEXT_LOST) {
+        let mut retried = false;
+        loop {
+            let Some(surface) = FRAME_INBOX.use_surface() else { return };
+            let result = unsafe { self.os.display.as_mut().unwrap().create_surface() };
+            drop(surface);
+            let Err(error) = result else { break };
+            if error == egl_sys::EGL_CONTEXT_LOST {
                 self.invalidate_android_context();
+                if !retried {
+                    retried = true;
+                    continue;
+                }
             }
-        }
-        if let Err(error) = result {
-            // An Android callback may have been queued while the drawable was
-            // being destroyed. Wait for the next native window notification.
             crate::warning!("Cannot bind Android EGL surface (EGL error {error:#x}); waiting for a new native window");
             return;
         }
@@ -671,7 +682,7 @@ impl Cx {
         // SurfaceDestroyed unbinds the EGL context, but a queued RenderLoop can
         // still arrive. Do not consume redraws/next frames or cache GPU objects
         // from no-context GL calls; SurfaceCreated/Changed makes it current again.
-        if !self.os.display.as_ref().is_some_and(|display| !display.surface.is_null()) {
+        if !self.android_surface_ready() {
             return;
         }
         if self.android_needs_draw() {
@@ -816,7 +827,10 @@ impl Cx {
             
             let window = loop {
                 // Here use blocking method `recv` to reduce CPU usage during cold start.
-                match from_java_rx.recv() {
+                match from_java_rx.recv().map(|msg| {
+                    FRAME_INBOX.received(msg.delivery());
+                    msg
+                }) {
                     Ok(FromJavaMessage::Init(params)) => {
                         cx.os.dpi_factor = params.density;
                         cx.os_type = OsType::Android(params);
@@ -947,6 +961,7 @@ impl Cx {
         &mut self,
         pass_id: PassId,
     ) {
+        let Some(surface) = FRAME_INBOX.use_surface() else { return };
         if self.setup_render_pass(pass_id).is_none() {
             return;
         }
@@ -959,6 +974,7 @@ impl Cx {
         let display = self.os.display.as_mut().unwrap();
         let presented = damage.present(&display.egl_surface(), frame);
         display.damage = damage;
+        drop(surface);
         if !presented {
             self.handle_egl_swap_failure(pass_id);
         }

@@ -1,8 +1,108 @@
 //! Android waits on messages and independent model and paint deadlines.
 //! Only uncapped Choreographer rendering needs a one-shot vsync.
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
 
 const BACKGROUND_BATCH: Duration = Duration::from_millis(250);
+const MAX_MESSAGES: usize = 32;
+const INPUT_BUDGET: Duration = Duration::from_millis(2);
+
+// Never look ahead to decide whether to yield: the next item might be an
+// editor acknowledgement, a pointer transition or an acquired native window.
+pub(super) fn dispatch_batch<T>(messages: impl Iterator<Item = T>, mut handle: impl FnMut(T)) {
+    let start = Instant::now();
+    for message in messages.take(MAX_MESSAGES) {
+        handle(message);
+        if start.elapsed() >= INPUT_BUDGET {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Ordered,
+    Wake,
+    Vsync,
+    Suspend,
+    RetireSurface,
+}
+
+// One native loop per process. Input stays FIFO; the render thread must also
+// see a display tick or a pending teardown *behind* the current input slice.
+pub(super) struct FrameInbox {
+    wake_queued: AtomicBool,
+    vsync: AtomicBool,
+    suspending: AtomicUsize,
+    retiring: AtomicUsize,
+    surface: Mutex<()>,
+}
+
+impl FrameInbox {
+    pub const fn new() -> Self {
+        Self {
+            wake_queued: AtomicBool::new(false),
+            vsync: AtomicBool::new(false),
+            suspending: AtomicUsize::new(0),
+            retiring: AtomicUsize::new(0),
+            surface: Mutex::new(()),
+        }
+    }
+
+    // Publish before sending. Wake and Vsync share a single channel marker;
+    // the tick itself is latched independently of that marker's FIFO position.
+    pub fn enqueue(&self, delivery: Delivery) -> bool {
+        match delivery {
+            Delivery::Ordered => {}
+            Delivery::Wake | Delivery::Vsync => {
+                if delivery == Delivery::Vsync {
+                    self.vsync.store(true, Ordering::Release);
+                }
+                return !self.wake_queued.swap(true, Ordering::AcqRel);
+            }
+            Delivery::Suspend => { self.suspending.fetch_add(1, Ordering::Release); }
+            Delivery::RetireSurface => { self.retiring.fetch_add(1, Ordering::Release); }
+        }
+        true
+    }
+
+    pub fn received(&self, delivery: Delivery) {
+        match delivery {
+            Delivery::Ordered => {}
+            Delivery::Wake | Delivery::Vsync => {
+                // Acquire any tick coalesced into the marker after it was sent.
+                self.wake_queued.swap(false, Ordering::AcqRel);
+            }
+            Delivery::Suspend => { self.suspending.fetch_sub(1, Ordering::AcqRel); }
+            Delivery::RetireSurface => { self.retiring.fetch_sub(1, Ordering::AcqRel); }
+        }
+    }
+
+    pub fn take_vsync(&self) -> bool {
+        self.vsync.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn can_paint(&self) -> bool {
+        self.suspending.load(Ordering::Acquire) == 0 && self.retiring.load(Ordering::Acquire) == 0
+    }
+
+    // SurfaceHolder requires rendering to stop before surfaceDestroyed
+    // returns. Join only in-flight window GL work, never wait on input or an
+    // application callback while holding the UI thread.
+    pub fn use_surface(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.surface.lock().unwrap();
+        (self.retiring.load(Ordering::Acquire) == 0).then_some(guard)
+    }
+
+    pub fn finish_surface_use(&self) {
+        drop(self.surface.lock().unwrap());
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Wait {
@@ -96,6 +196,51 @@ impl FrameClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tick_behind_input_is_serviced_once_without_skipping_ordered_events() {
+        let inbox = FrameInbox::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let count = MAX_MESSAGES * 3;
+        for id in 0..count {
+            assert!(inbox.enqueue(Delivery::Ordered));
+            tx.send(id).unwrap();
+        }
+        assert!(inbox.enqueue(Delivery::Wake));
+        assert!(!inbox.enqueue(Delivery::Vsync));
+        let mut delivered = Vec::new();
+        dispatch_batch(rx.try_iter(), |id| delivered.push(id));
+        assert!((1..=MAX_MESSAGES).contains(&delivered.len()));
+        assert!(inbox.take_vsync());
+        // The original wake is still in the queue when the next tick lands.
+        assert!(!inbox.enqueue(Delivery::Vsync));
+        delivered.extend(rx.try_iter());
+        assert!(delivered.iter().copied().eq(0..count));
+        inbox.received(Delivery::Wake);
+        assert!(inbox.take_vsync());
+        assert!(!inbox.take_vsync());
+        assert!(inbox.enqueue(Delivery::Wake));
+    }
+
+    #[test]
+    fn pending_surface_loss_fences_the_old_window_across_batch_boundaries() {
+        let inbox = FrameInbox::new();
+        assert!(inbox.enqueue(Delivery::Vsync));
+        assert!(inbox.enqueue(Delivery::RetireSurface));
+        assert!(inbox.enqueue(Delivery::RetireSurface));
+        assert!(inbox.enqueue(Delivery::Suspend));
+        inbox.received(Delivery::Vsync);
+        assert!(inbox.take_vsync());
+        assert!(!inbox.can_paint());
+        inbox.received(Delivery::RetireSurface);
+        assert!(inbox.use_surface().is_none());
+        inbox.finish_surface_use();
+        inbox.received(Delivery::RetireSurface);
+        assert!(inbox.use_surface().is_some());
+        assert!(!inbox.can_paint());
+        inbox.received(Delivery::Suspend);
+        assert!(inbox.can_paint());
+    }
 
     #[test]
     fn idle_wait_is_interruptible_by_input_signals_and_timer_deadlines() {
