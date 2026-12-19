@@ -18,6 +18,7 @@ use crate::common::paint::{HitMap, Painter};
 use crate::common::{UiCommand, UiContext, UiEffect, accessibility};
 use crate::features::composer::attachments;
 use crate::features::composer::controller::*;
+use crate::features::composer::drafts::EditorWatch;
 use crate::features::composer::i18n::t;
 use crate::features::composer::json::*;
 use crate::features::composer::service;
@@ -233,6 +234,7 @@ pub struct PanelState {
     pub usage_reset: Option<i64>,
     pub last_usage_reset: i64,
     pub seen_revision: u64,
+    editor_watch: Option<EditorWatch>,
     pub theme_epoch: u64,
     pub applied_placeholder: String,
     pub guard: Option<(String, bool)>,
@@ -602,17 +604,22 @@ impl Widget for ComposerPanel {
             ui.push(UiEffect::SetCloseGuard { owner, dirty });
         }
 
-        // Anything the service changed since the last draw (other panes, delivery, blobs).
+        // Shared changes (load, delivery, attachment inbox, blobs) can also
+        // replace a draft record. Rebind its watch before the next edit.
+        if self.st.hidden {
+            return;
+        }
         let revision = service::with(|svc| svc.revision());
-        if !self.st.hidden && revision != self.st.seen_revision {
+        if revision != self.st.seen_revision {
             self.st.seen_revision = revision;
+            self.watch_editor();
             let mut out = Outputs::default();
             self.ctl().sync_editor(&mut out);
-            let pending_inbox = {
-                let ctl = self.ctl();
-                let (host, ws) = (ctl.target.host_id.clone(), ctl.target.workspace_id.clone());
-                service::with(|svc| svc.drafts.inbox_pending(&host, &ws))
-            };
+            let target = &self.ctl_ref().target;
+            let pending_inbox = service::with(|svc| {
+                svc.drafts
+                    .inbox_pending(&target.host_id, &target.workspace_id)
+            });
             if pending_inbox {
                 self.ctl().take_attachments();
             }
@@ -663,6 +670,7 @@ impl Widget for ComposerPanel {
 impl ComposerPanel {
     /// A retained composer must release its editors even after their areas expired.
     fn hide(&mut self, cx: &mut Cx) {
+        self.st.editor_watch = None;
         self.st.cancel_gestures();
         self.st.restore_input_focus = false;
         self.input.release_focus(cx);
@@ -702,6 +710,12 @@ impl ComposerPanel {
         self.st.ctl.as_ref().expect("composer controller")
     }
 
+    fn watch_editor(&mut self) {
+        self.st.editor_watch = Some(service::with(|svc| {
+            svc.drafts.watch_editor(&self.ctl_ref().key)
+        }));
+    }
+
     /// Apply target/agent/commands handed over by the Ref API (which has no UiContext).
     fn sync(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         if self.st.ctl.is_none() {
@@ -723,6 +737,7 @@ impl ComposerPanel {
                 self.close_overlay(cx, ui);
             }
             if draft_changed {
+                self.st.editor_watch = None;
                 self.ctl().agent.reply_activity = None;
                 self.st.last_usage_reset = 0;
                 self.st.usage_reset = None;
@@ -736,6 +751,22 @@ impl ComposerPanel {
         }
         if !self.ctl().initialized {
             let out = self.ctl().ensure_initialized(ui);
+            self.apply(cx, ui, &path, uid, out);
+        }
+        // Catch up before input, including the first draw after a hidden tab
+        // becomes visible. A local edit consumes its own revision in apply().
+        if !self.st.hidden
+            && self
+                .st
+                .editor_watch
+                .as_mut()
+                .is_none_or(EditorWatch::changed)
+        {
+            if self.st.editor_watch.is_none() {
+                self.watch_editor();
+            }
+            let mut out = Outputs::default();
+            self.ctl().sync_editor(&mut out);
             self.apply(cx, ui, &path, uid, out);
         }
         if let Some(agent) = self.st.pending_agent.take() {
@@ -785,6 +816,14 @@ impl ComposerPanel {
         uid: WidgetUid,
         out: Outputs,
     ) {
+        if out.edited
+            && let Some(watch) = &mut self.st.editor_watch
+            && watch.changed()
+            && watch.shared()
+        {
+            // A peer window may have processed the input event before us.
+            cx.new_next_frame();
+        }
         if let Some((text, caret)) = out.set_editor {
             let len = text.len();
             self.input.set_text_snapshot(cx, text);
@@ -851,12 +890,11 @@ impl ComposerPanel {
         }
         let caret = self.input.cursor().index;
         self.st.last_cursor = caret;
-        let out = self
-            .st
-            .ctl
-            .as_mut()
-            .unwrap()
-            .editor_changed(self.input.text_snapshot(), caret);
+        let out = self.st.ctl.as_mut().unwrap().editor_changed(
+            self.input.text_snapshot(),
+            caret,
+            self.input.take_text_change(),
+        );
         let path = HeapLiveIdPath::default();
         let uid = self.widget_uid();
         self.apply(cx, ui, &path, uid, out);
@@ -893,7 +931,8 @@ impl ComposerPanel {
         if let Some(text) = changed {
             self.st.input_manual_scroll = false;
             self.st.last_cursor = cursor;
-            let out = self.ctl().editor_changed(text.clone(), cursor);
+            let change = self.input.take_text_change();
+            let out = self.ctl().editor_changed(text.clone(), cursor, change);
             self.apply(cx, ui, path, uid, out);
         } else if cursor != self.st.last_cursor {
             if !self.input.is_dragging_selection() {

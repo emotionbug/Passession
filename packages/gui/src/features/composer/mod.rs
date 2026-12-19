@@ -162,8 +162,7 @@ pub fn restore_text_if_empty(
         true
     });
     if restored {
-        // The revision bump reaches the owning ComposerPanel in its `handle_event` sync;
-        // guarantee it an event so it re-syncs and redraws itself.
+        // Give this draft's visible editors an event to observe the replacement.
         cx.new_next_frame();
     }
 }

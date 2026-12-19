@@ -12,8 +12,9 @@ use super::attachments::wire_attachment;
 use super::blobs::{ImageContent, ImageIdentity};
 use super::json::*;
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 pub const DRAFTS_STORAGE_KEY: &str = "paseo.chat.drafts.v1";
@@ -48,6 +49,7 @@ pub struct Draft {
     pub fields: Rc<Value>,
     text: Option<Arc<str>>,
     generation: Option<i64>,
+    viewers: Weak<Cell<u64>>,
 }
 
 impl Default for Draft {
@@ -56,6 +58,7 @@ impl Default for Draft {
             fields: Rc::new(json!({"attachments": [], "images": [], "queue": [], "config": {}})),
             text: Some(Arc::default()),
             generation: None,
+            viewers: Weak::new(),
         }
     }
 }
@@ -81,6 +84,7 @@ impl Draft {
             fields: Rc::new(Value::Object(fields)),
             text,
             generation,
+            viewers: Weak::new(),
         }
     }
 
@@ -105,6 +109,26 @@ impl Draft {
 
     fn edited(&mut self) {
         self.generation = Some(self.generation.unwrap_or_default() + 1);
+    }
+}
+
+pub(super) struct EditorWatch {
+    revision: Rc<Cell<u64>>,
+    seen: u64,
+}
+
+impl EditorWatch {
+    pub(super) fn changed(&mut self) -> bool {
+        let current = self.revision.get();
+        if self.seen == current {
+            return false;
+        }
+        self.seen = current;
+        true
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        Rc::strong_count(&self.revision) > 1
     }
 }
 
@@ -230,7 +254,7 @@ pub struct DraftStore {
     /// Bumped whenever some draft's pending/queue changes (timeline outgoing rows).
     outgoing_revision: u64,
     pub persistence_error: Option<String>,
-    /// Editor or attachment inbox changes since the last drain.
+    /// Shared changes since the last drain. Typing notifies only the draft's viewers.
     changed: bool,
     /// Only drafts with work that a daemon event could settle: key -> (host, agent).
     delivery_targets: HashMap<String, (String, String)>,
@@ -381,6 +405,21 @@ impl DraftStore {
         }
     }
 
+    /// Subscribe to the live record, never a cloned controller snapshot.
+    /// Only visible panels keep the revision alive.
+    pub(super) fn watch_editor(&mut self, key: &str) -> EditorWatch {
+        let draft = self.draft_entry(key);
+        let revision = draft.viewers.upgrade().unwrap_or_else(|| {
+            let revision = Rc::new(Cell::new(0));
+            draft.viewers = Rc::downgrade(&revision);
+            revision
+        });
+        EditorWatch {
+            seen: revision.get(),
+            revision,
+        }
+    }
+
     fn fields_mut(&mut self, key: &str) -> &mut Value {
         Rc::make_mut(&mut self.draft_entry(key).fields)
     }
@@ -397,7 +436,10 @@ impl DraftStore {
         };
         draft.text = Some(text);
         draft.edited();
-        self.save(Some(key), false);
+        if let Some(revision) = draft.viewers.upgrade() {
+            revision.set(revision.get() + 1);
+        }
+        self.mark_draft_dirty(key);
     }
 
     pub fn image_identity(&self, key: &str, index: usize) -> Option<&Rc<ImageIdentity>> {
@@ -473,7 +515,7 @@ impl DraftStore {
                 }
             }
         }
-        self.save(Some(key), delivery);
+        self.save(key, delivery);
     }
 
     /// A completed edit can replace only its own slot. Keep concurrent text and imports.
@@ -549,7 +591,7 @@ impl DraftStore {
             }
         }
         self.changed = true;
-        self.save(None, false);
+        self.mark_dirty();
     }
 
     pub fn add_draft_attachments(
@@ -643,7 +685,7 @@ impl DraftStore {
         if clears_editor {
             self.image_ids.remove(key);
         }
-        self.save(Some(key), true);
+        self.save(key, true);
     }
 
     /// The fork tab is disposable only after its request succeeded and no
@@ -661,7 +703,7 @@ impl DraftStore {
         }
         self.drafts.remove(key);
         self.image_ids.remove(key);
-        self.save(Some(key), true);
+        self.save(key, true);
         true
     }
 
@@ -693,7 +735,7 @@ impl DraftStore {
             remove(current, "sendError");
             remove(current, "sendErrorMessageId");
         }
-        self.save(Some(key), true);
+        self.save(key, true);
     }
 
     /// Monotonic exact-ID delivery evidence. A canonical user row is not a receipt.
@@ -757,7 +799,7 @@ impl DraftStore {
                 }
             }
         }
-        self.save(Some(key), true);
+        self.save(key, true);
         true
     }
 
@@ -779,7 +821,7 @@ impl DraftStore {
             set(current, "failedMessage", submitted.clone());
             remove(current, "pending");
         }
-        self.save(Some(key), true);
+        self.save(key, true);
         true
     }
 
@@ -842,17 +884,19 @@ impl DraftStore {
         false
     }
 
-    fn save(&mut self, key: Option<&str>, delivery: bool) {
-        self.revision += 1;
-        if let Some(key) = key {
-            if !self.loaded {
-                self.dirty_drafts.insert(key.to_owned());
-            }
-            self.changed = true;
-            if delivery {
-                self.outgoing_revision += 1;
-                self.refresh_delivery(key);
-            }
+    fn mark_draft_dirty(&mut self, key: &str) {
+        self.mark_dirty();
+        if !self.loaded && !self.dirty_drafts.contains(key) {
+            self.dirty_drafts.insert(key.to_owned());
+        }
+    }
+
+    fn save(&mut self, key: &str, delivery: bool) {
+        self.mark_draft_dirty(key);
+        self.changed = true;
+        if delivery {
+            self.outgoing_revision += 1;
+            self.refresh_delivery(key);
         }
     }
 
@@ -1076,6 +1120,28 @@ mod image_tests {
         );
         assert_eq!(draft["queue"], json!([]));
         assert!(draft.get("pending").is_none());
+    }
+
+    #[test]
+    fn edits_reach_both_views_of_the_draft_without_waking_another_workspace() {
+        let mut store = DraftStore::default();
+        let key = draft_key("host", "work", "agent");
+        let other = draft_key("host", "other", "agent");
+        let mut first = store.watch_editor(&key);
+        let mut second = store.watch_editor(&key);
+        let mut unrelated = store.watch_editor(&other);
+        store.edit_text(&key, "하".into());
+        assert!(first.changed() && first.shared());
+        store.edit_text(&key, "한".into());
+        assert!(first.changed() && second.changed());
+        assert!(!second.changed() && !unrelated.changed());
+        assert!(!store.drain_changed());
+        drop(second);
+        assert!(!first.shared());
+        store.add_attachments("host", "work", vec![json!({"id": "doc"})], None);
+        store.edit_text(&key, "한글".into());
+        assert!(store.drain_changed() && first.changed());
+        assert!(store.inbox_pending("host", "work"));
     }
 
     #[test]

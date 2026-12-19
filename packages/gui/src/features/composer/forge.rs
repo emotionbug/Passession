@@ -4,9 +4,11 @@
 //! owner runs the 300ms debounce timer and the search requests.
 
 use super::json::*;
+use makepad_widgets::makepad_draw::text::layouter::EditorChange;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -148,14 +150,87 @@ const FORGE_REFERENCE_PATHS: &[(&str, bool, &str)] = &[
     ("gitlab", false, "/-/issues/"),
 ];
 
-fn web_urls(body: &str) -> impl Iterator<Item = &str> {
-    // The forge grammar ends URLs at Markdown closing delimiters.
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?i:https?)://[^\s<>"'`)\]]+"#).unwrap());
-    URL.find_iter(body).map(|m| m.as_str())
+// The forge grammar ends URLs at Markdown closing delimiters.
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i:https?)://[^\s<>"'`)\]]+"#).unwrap());
+
+#[derive(Default)]
+struct WebUrls {
+    ranges: Vec<Range<usize>>,
+    indexed_len: Option<usize>,
 }
 
-fn extract_forge_refs(urls: &[String], remote_url: Option<&str>) -> Vec<ForgeRef> {
+impl WebUrls {
+    /// A match can start up to one scheme before an edit, or run through it
+    /// from an earlier URL. A split can also expose a nested URL anywhere in
+    /// the old tail. Never walk to a word boundary in a long URL-free draft.
+    fn update(&mut self, body: &str, change: Option<EditorChange>) -> bool {
+        let Some((old_len, change)) = self.indexed_len.replace(body.len()).zip(change) else {
+            self.ranges.clear();
+            self.ranges.extend(URL.find_iter(body).map(|m| m.range()));
+            return true;
+        };
+        let old = change.range(old_len);
+        let new = change.range(body.len());
+        let first = self.ranges.partition_point(|url| url.end < old.start);
+        let mut after = self.ranges.partition_point(|url| url.start < old.end);
+        const SCHEME: usize = "https://".len();
+        let mut start = body[..new.start]
+            .char_indices()
+            .rev()
+            .nth(SCHEME - 1)
+            .map_or(0, |(at, _)| at);
+        if first > 0 {
+            start = start.max(self.ranges[first - 1].end);
+        }
+        let mut end = new.end;
+        if first < after {
+            start = start.min(self.ranges[first].start);
+            end += self.ranges[after - 1].end.saturating_sub(old.end);
+        }
+
+        // Include enough characters for a scheme crossing the right edge
+        // and its first body character. Extend a match only if it hit the cut.
+        let limit = body[end..]
+            .char_indices()
+            .nth(SCHEME)
+            .map_or(body.len(), |(offset, _)| end + offset);
+        let replacements: Vec<_> = URL
+            .find_iter(&body[start..limit])
+            .take_while(|m| start + m.start() < end)
+            .map(|m| {
+                let range = start + m.start()..start + m.end();
+                if range.end == limit && limit < body.len() {
+                    URL.find_at(body, range.start).unwrap().range()
+                } else {
+                    range
+                }
+            })
+            .collect();
+        if let Some(last) = replacements.last() {
+            // Removing a delimiter can merge an otherwise untouched URL.
+            let consumed = old.end + last.end.saturating_sub(new.end);
+            after += self.ranges[after..].partition_point(|url| url.start < consumed);
+        }
+        if old.end != new.end {
+            for url in &mut self.ranges[after..] {
+                url.start = url.start - old.end + new.end;
+                url.end = url.end - old.end + new.end;
+            }
+        }
+        if first == after && replacements.is_empty() {
+            return false;
+        }
+        self.ranges.splice(first..after, replacements);
+        true
+    }
+}
+
+fn extract_forge_refs(
+    body: &str,
+    urls: &[Range<usize>],
+    remote_url: Option<&str>,
+) -> Vec<ForgeRef> {
     if urls.is_empty() {
         return Vec::new();
     }
@@ -174,8 +249,8 @@ fn extract_forge_refs(urls: &[String], remote_url: Option<&str>) -> Vec<ForgeRef
     let mut refs = Vec::new();
     let mut seen = HashSet::new();
     let remote_path = remote_path.to_lowercase();
-    for raw in urls {
-        let raw = raw.trim_end_matches(['.', ',', ';', ':', '!']);
+    for range in urls {
+        let raw = body[range.clone()].trim_end_matches(['.', ',', ';', ':', '!']);
         let Some((scheme, host, path)) = split_url(raw) else {
             continue;
         };
@@ -255,6 +330,8 @@ pub fn forge_attachment_key(attachment: &Value) -> Option<String> {
 /// message or attachment payloads.
 pub struct ForgeInput<'a> {
     pub text: &'a str,
+    /// An edit relative to the preceding update, or None for a replacement.
+    pub change: Option<EditorChange>,
     pub remote_url: Option<&'a str>,
     pub attachments: &'a [Value],
     pub connected: bool,
@@ -313,7 +390,7 @@ pub struct ForgeAutoAttach {
     latest: Option<Rc<ForgeSnapshot>>,
     /// Only URLs can contribute references. Ordinary prose edits do not invalidate
     /// lookups, reparse repositories, or rebuild an unchanged auto-attach run.
-    url_region: Vec<String>,
+    urls: WebUrls,
     removed_changed: bool,
     removed: HashSet<String>,
     lookups: Vec<Lookup>,
@@ -373,14 +450,19 @@ impl ForgeAutoAttach {
             && current.refs.contains(reference)
     }
 
+    /// A restore or another editor replaced the text without a local edit.
+    pub(crate) fn invalidate_text(&mut self) {
+        self.urls.indexed_len = None;
+    }
+
     pub fn update(&mut self, input: ForgeInput<'_>) -> ForgeEffects {
         let mut effects = ForgeEffects::default();
-        let body = if input.remote_url.is_some() {
-            input.text
+        let urls_changed = if input.remote_url.is_some() {
+            self.urls.update(input.text, input.change)
         } else {
-            ""
+            self.urls.ranges.clear();
+            self.urls.indexed_len.take().is_some()
         };
-        let same_urls = web_urls(body).eq(self.url_region.iter().map(String::as_str));
         let same_context = self.latest.as_ref().is_some_and(|last| {
             last.server_id == input.server_id
                 && last.cwd == input.cwd
@@ -392,15 +474,11 @@ impl ForgeAutoAttach {
                     .filter_map(forge_attachment_key)
                     .eq(last.attachments.iter().map(String::as_str))
         });
-        if same_context && same_urls && !self.removed_changed {
+        if same_context && !urls_changed && !self.removed_changed {
             return effects;
         }
-        if !same_urls {
-            self.url_region.clear();
-            self.url_region.extend(web_urls(body).map(str::to_owned));
-        }
         let input = Rc::new(ForgeSnapshot {
-            refs: extract_forge_refs(&self.url_region, input.remote_url),
+            refs: extract_forge_refs(input.text, &self.urls.ranges, input.remote_url),
             remote_url: input.remote_url.map(str::to_owned),
             attachments: input
                 .attachments
@@ -667,11 +745,84 @@ impl ForgeAutoAttach {
 }
 
 #[test]
+fn incremental_urls_match_full_scan_across_unicode_and_link_boundaries() {
+    let source = "한 https://a/http://b)\n👩‍💻HTTPS://c] http:// x";
+    let mut index = WebUrls::default();
+    index.update(source, None);
+    let expected = index.ranges.clone();
+    let boundaries = source
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([source.len()]);
+    for start in boundaries.clone() {
+        for end in boundaries.clone().filter(|&at| at >= start) {
+            for insert in ["", "하", "](httpſ://例", "https://", "\n"] {
+                let mut edited = source.to_owned();
+                edited.replace_range(start..end, insert);
+                let change = EditorChange::new(start..end, source.len());
+                index.update(&edited, Some(change));
+                assert!(
+                    index
+                        .ranges
+                        .iter()
+                        .cloned()
+                        .eq(URL.find_iter(&edited).map(|m| m.range())),
+                    "{start}..{end} → {insert:?} in {edited:?}"
+                );
+                let undo = EditorChange::new(start..start + insert.len(), edited.len());
+                index.update(source, Some(undo));
+                assert_eq!(index.ranges, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pasted_url_keeps_its_debounce_through_ime_edits_and_invalid_links() {
+    let mut auto = ForgeAutoAttach::default();
+    let mut text = String::new();
+    let mut replace = |auto: &mut ForgeAutoAttach, range: Range<usize>, replacement: &str| {
+        let change = EditorChange::new(range.clone(), text.len());
+        text.replace_range(range, replacement);
+        auto.update(ForgeInput {
+            text: &text,
+            change: Some(change),
+            remote_url: Some("git@github.com:team/repo.git"),
+            attachments: &[],
+            connected: true,
+            server_id: "host",
+            cwd: "/work",
+        })
+    };
+    replace(&mut auto, 0..0, "ㅎ ");
+    let pasted = "https://github.com/team/repo/issues/7, https://github.com/team/repo/issues/%A한";
+    assert!(replace(&mut auto, 4..4, pasted).start_timer);
+    for syllable in ["하", "한", "👩‍💻"] {
+        let effects = replace(&mut auto, 0.."ㅎ".len(), syllable);
+        assert!(!effects.start_timer && !effects.cancel_timer);
+    }
+    let mut searches = auto.timer_fired().searches;
+    assert_eq!(searches.len(), 1);
+    let request = searches.pop().unwrap();
+    assert_eq!(request.query, "7");
+    let start = "👩‍💻 ".len();
+    let removed = replace(&mut auto, start..start + "https://".len(), "");
+    assert!(removed.cancel_timer && !removed.start_timer);
+    let items = vec![serde_json::json!({"kind":"issue","number":7})];
+    assert!(
+        auto.search_finished(request.lookup, request.index, "/work", Ok(items))
+            .attach
+            .is_empty()
+    );
+}
+
+#[test]
 fn prose_edits_keep_pending_urls_and_removed_links_drop_late_results() {
     let mut auto = ForgeAutoAttach::default();
     let update = |text: &str, auto: &mut ForgeAutoAttach| {
         auto.update(ForgeInput {
             text,
+            change: None,
             connected: true,
             remote_url: Some("git@github.com:team/İ.git"),
             server_id: "host",

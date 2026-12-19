@@ -14,6 +14,7 @@ use super::model_picks::{MODEL_PICKS_KEY, ModelPicks, ModelRef, record_recent, t
 use super::ops::UploadFile;
 use super::service::{self, PanelNotice, SendJob, SendOrigin};
 use crate::common::{UiContext, UiEffect};
+use makepad_widgets::makepad_draw::text::layouter::EditorChange;
 use psess_gui_core::{CoreError, CoreEvent};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -163,6 +164,8 @@ pub enum EditorInsert {
 /// UI effects the widget applies after a controller call.
 #[derive(Default)]
 pub struct Outputs {
+    /// This panel published its own text, so its editor is already current.
+    pub edited: bool,
     /// Replace the editor text and put the caret at this byte offset.
     pub set_editor: Option<(Arc<str>, usize)>,
     /// Insert text at the caret.
@@ -719,6 +722,7 @@ impl Controller {
             // An external replacement (including send) invalidates both
             // command and file completion ranges from the previous draft.
             self.autocomplete.update("", 0);
+            self.forge_auto.invalidate_text();
             out.set_editor = Some((text.clone(), text.len()));
             out.redraw = true;
         }
@@ -734,13 +738,27 @@ impl Controller {
     }
 
     /// Flutter `_editorChanged`: the user's own edit.
-    pub fn editor_changed(&mut self, text: Arc<str>, cursor: usize) -> Outputs {
-        if Arc::ptr_eq(&text, &self.editor_text) || text == self.editor_text {
+    pub fn editor_changed(
+        &mut self,
+        text: Arc<str>,
+        cursor: usize,
+        change: Option<EditorChange>,
+    ) -> Outputs {
+        let unchanged = Arc::ptr_eq(&text, &self.editor_text)
+            || match change {
+                Some(edit) => {
+                    text[edit.range(text.len())]
+                        == self.editor_text[edit.range(self.editor_text.len())]
+                }
+                None => text == self.editor_text,
+            };
+        if unchanged {
             return self.cursor_moved(cursor);
         }
         self.record_editor(text);
         let mut out = self.cursor_moved(cursor);
-        self.sync_forge_auto_attach(&mut out);
+        out.edited = true;
+        self.sync_forge_auto_attach(&mut out, change);
         out
     }
 
@@ -1264,8 +1282,9 @@ impl Controller {
         if let Some((next, caret)) = self.autocomplete.applied(&self.editor_text, option) {
             self.autocomplete.update("", 0);
             self.record_editor(next.into());
+            out.edited = true;
             out.set_editor = Some((self.editor_text.clone(), caret));
-            self.sync_forge_auto_attach(&mut out);
+            self.sync_forge_auto_attach(&mut out, None);
             out.focus = true;
             out.redraw = true;
         }
@@ -1300,13 +1319,14 @@ impl Controller {
         );
     }
 
-    fn sync_forge_auto_attach(&mut self, out: &mut Outputs) {
+    fn sync_forge_auto_attach(&mut self, out: &mut Outputs, change: Option<EditorChange>) {
         if self.is_subagent() || !self.initialized {
             return;
         }
         let draft = self.draft_fields();
         let effects = self.forge_auto.update(ForgeInput {
             text: &self.editor_text,
+            change,
             remote_url: self.remote_url.as_deref(),
             attachments: list_ref(&draft["attachments"]),
             connected: self.connected(),
@@ -2251,7 +2271,7 @@ impl Controller {
                 if let Ok(payload) = checked {
                     let url = owned(get(&payload, "remoteUrl"));
                     self.remote_url = (!url.is_empty()).then_some(url);
-                    self.sync_forge_auto_attach(out);
+                    self.sync_forge_auto_attach(out, None);
                 }
                 // Without a remote nothing auto-attaches (extractForgeRefs).
             }
@@ -2614,14 +2634,14 @@ mod tests {
         composer.target.id = "agent".into();
         composer.key = composer.target.draft_key();
         let draft: Arc<str> = Arc::from("head\n한글 draft");
-        let mut out = composer.editor_changed(draft.clone(), "head\n한".len());
+        let mut out = composer.editor_changed(draft.clone(), "head\n한".len(), None);
         assert!(Arc::ptr_eq(&composer.editor_text, &draft));
         let saved = composer.draft();
         assert!(Arc::ptr_eq(&saved.text_snapshot(), &draft));
         let revision = service::with(|svc| svc.drafts.revision());
         composer.sync_editor(&mut out);
         assert!(out.set_editor.is_none());
-        composer.editor_changed(draft.clone(), draft.len());
+        composer.editor_changed(draft.clone(), draft.len(), None);
         assert_eq!(service::with(|svc| svc.drafts.revision()), revision);
         composer.update_draft(json!({"text": "restored"}));
         composer.sync_editor(&mut out);
@@ -2649,13 +2669,13 @@ mod tests {
         let mut composer = Controller::new(1);
         composer.set_target(&mut ui, first.clone());
         let text: Arc<str> = "하".into();
-        composer.editor_changed(text.clone(), text.len());
+        composer.editor_changed(text.clone(), text.len(), None);
         let out = composer.set_target(&mut ui, second.clone());
         assert_eq!(out.set_editor, Some(("".into(), 0)));
-        composer.editor_changed("하".into(), text.len());
+        composer.editor_changed("하".into(), text.len(), None);
         let out = composer.set_target(&mut ui, first);
         assert!(Arc::ptr_eq(&out.set_editor.unwrap().0, &text));
-        composer.editor_changed("한".into(), text.len());
+        composer.editor_changed("한".into(), text.len(), None);
         let out = composer.set_target(&mut ui, second);
         assert_eq!(out.set_editor, Some((text.clone(), text.len())));
         drop(ui);
@@ -2672,7 +2692,7 @@ mod tests {
         composer
             .autocomplete
             .set_commands(vec![json!({"name":"btw-stop"})], false, None);
-        composer.editor_changed("/btw-stop".into(), 9);
+        composer.editor_changed("/btw-stop".into(), 9, None);
         let mut out = Outputs::default();
         composer.sync_editor(&mut out);
         assert!(composer.autocomplete.visible());

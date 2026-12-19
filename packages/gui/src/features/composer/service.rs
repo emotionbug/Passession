@@ -381,7 +381,7 @@ impl ComposerService {
         })
     }
 
-    /// Monotonic revision of everything panels render from the service.
+    /// Shared service changes. Each draft notifies its own viewers of text edits.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -1556,7 +1556,7 @@ mod queue_recovery_tests {
             ("second", "interrupt"),
             ("third", "steer"),
         ] {
-            ctl.editor_changed(text.into(), text.len());
+            ctl.editor_changed(text.into(), text.len(), None);
             ctl.submit(&mut ui, None, Some(mode));
         }
         // A duplicate click does not re-submit the previous editor generation.

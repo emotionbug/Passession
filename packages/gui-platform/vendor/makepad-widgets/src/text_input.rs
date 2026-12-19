@@ -820,6 +820,7 @@ pub struct TextInput {
     #[rust] text: String,
     /// One immutable revision for notification, layout and the editor's owner.
     #[rust] shared_text: Option<Arc<str>>,
+    #[rust] pending_change: Option<EditorChange>,
     /// Seconds between opacity toggles; omit to use the platform default.
     /// Zero holds the caret visible.
     #[live] blink_speed: Option<f64>,
@@ -853,6 +854,7 @@ pub struct TextInput {
         if nodes[index].id == live_id!(text){
             if !apply.from.is_update_from_doc(){
                 self.shared_text = None;
+                self.pending_change = None;
                 self.laidout_text = None;
                 self.previous_layout = None;
                 return self.text.apply(cx, apply, index, nodes)
@@ -1421,6 +1423,12 @@ impl TextInput {
         self.shared_text.get_or_insert_with(|| Arc::from(self.text.as_str())).clone()
     }
 
+    /// Edits since the owner's last read or programmatic replacement. Independent
+    /// of layout: navigation can consume the pending reflow before action dispatch.
+    pub fn take_text_change(&mut self) -> Option<EditorChange> {
+        self.pending_change.take()
+    }
+
     /// Replace the editor (including history and composition) with an owner's revision.
     pub fn set_text_snapshot(&mut self, cx: &mut Cx, text: Arc<str>) {
         self.set_text(cx, &text);
@@ -1467,6 +1475,11 @@ impl TextInput {
 
     fn invalidate_edited_layout(&mut self, change: EditorChange) {
         self.shared_text = None;
+        if let Some(pending) = &mut self.pending_change {
+            pending.include(change);
+        } else {
+            self.pending_change = Some(change);
+        }
         // More edits can arrive before painting. Their common untouched
         // edges still refer to the last layout, never to an intermediate IME state.
         if let Some(layout) = self.laidout_text.take() {
@@ -2100,6 +2113,7 @@ impl Widget for TextInput {
         );
         self.history.clear();
         self.shared_text = None;
+        self.pending_change = None;
         self.laidout_text = None;
         self.previous_layout = None;
         self.draw_bg.redraw(cx);
@@ -3606,6 +3620,28 @@ mod keyboard_edit_tests {
         input.update_text_layout(&mut cx, Some(120.0), true);
         input.update_text_scroll(viewport, content, true);
         assert!(input.text_scroll.y > 0.0);
+    }
+
+    #[test]
+    fn owner_change_spans_edits_across_reflow_undo_and_replacement() {
+        let (mut cx, mut input) = editor();
+        let old = "first 한글 tail";
+        input.set_text(&mut cx, old);
+        input.set_cursor(&mut cx, Cursor { index: 6, prefer_next_row: false }, false);
+        assert!(input.insert_text(&mut cx, "👩‍💻".into(), false));
+        input.retained_text_layout(&mut cx, Some(80.0));
+        assert!(input.insert_text(&mut cx, "하".into(), false));
+        let edit = input.take_text_change().unwrap();
+        assert_eq!(edit.range(old.len()), 6..6);
+        assert_eq!(&input.text[edit.range(input.text.len())], "👩‍💻하");
+        let before_undo = input.text.len();
+        assert!(input.undo(&mut cx));
+        let undo = input.take_text_change().unwrap();
+        assert_eq!(undo.range(before_undo), edit.range(before_undo));
+        assert_eq!(undo.range(input.text.len()), 6..6);
+        assert!(input.redo(&mut cx));
+        input.set_text(&mut cx, "replacement");
+        assert!(input.take_text_change().is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use super::kit::WaModalWidgetExt;
+use makepad_widgets::makepad_draw::text::layouter::EditorChange;
 use makepad_widgets::*;
 use serde_json::{Map, Value, json};
 
@@ -803,6 +804,7 @@ impl WaNewTabView {
         let draft = object_of(&data, "creationDraft");
         self.title = str_of(draft, "title").to_owned();
         self.prompt = str_of(draft, "prompt").to_owned();
+        self.forge_auto.invalidate_text();
         self.config = object_of(draft, "config").clone();
         self.initial_config = self.config.clone();
         // `resolveLaunchTarget`: a carried draft's choice, else the remembered one; only the blank
@@ -1067,7 +1069,7 @@ impl WaNewTabView {
         sync_input(cx, &self.view.wa_input(id!(path)), directory);
         self.load_repository_status(ctx);
         self.load_providers(ctx);
-        self.sync_forge(cx, ctx);
+        self.sync_forge(cx, ctx, None);
     }
 
     fn apply_forge(&mut self, cx: &mut Cx, ctx: &UiContext, effects: forge::ForgeEffects) {
@@ -1107,14 +1109,15 @@ impl WaNewTabView {
             attached = true;
         }
         if attached {
-            self.sync_forge(cx, ctx);
+            self.sync_forge(cx, ctx, None);
             self.presentation_dirty = true;
         }
     }
 
-    fn sync_forge(&mut self, cx: &mut Cx, ctx: &UiContext) {
+    fn sync_forge(&mut self, cx: &mut Cx, ctx: &UiContext, change: Option<EditorChange>) {
         let effects = self.forge_auto.update(forge::ForgeInput {
             text: &self.prompt,
+            change,
             remote_url: self.remote_url.as_deref(),
             attachments: &self.attachments,
             connected: self.connected,
@@ -1621,7 +1624,7 @@ impl WaNewTabView {
             if reconnected {
                 self.load_providers(ctx);
             }
-            self.sync_forge(cx, ctx);
+            self.sync_forge(cx, ctx, None);
             self.presentation_dirty = true;
         }
         // Completion can release this observation while later events are still queued.
@@ -1727,7 +1730,7 @@ impl WaNewTabView {
                     Ok(status) => {
                         let remote = str_of(&status, "remoteUrl");
                         self.remote_url = (!remote.is_empty()).then(|| remote.to_owned());
-                        self.sync_forge(cx, ctx);
+                        self.sync_forge(cx, ctx, None);
                     }
                     Err(_) => self.remote_url = None,
                 }
@@ -1952,7 +1955,7 @@ impl WaNewTabView {
                         let files = array_of(&body, "files");
                         if !files.is_empty() {
                             self.attachments.extend(files.iter().cloned());
-                            self.sync_forge(cx, ctx);
+                            self.sync_forge(cx, ctx, None);
                         }
                         self.report_attachment_errors(ctx, &body);
                     }
@@ -2472,7 +2475,7 @@ impl WaNewTabView {
     #[cfg(not(target_arch = "wasm32"))]
     fn insert_paths(&mut self, cx: &mut Cx, ctx: &mut UiContext, paths: String) {
         let prompt = self.root().wa_input(id!(prompt)).input();
-        {
+        let change = {
             let Some(mut input) = prompt.borrow_mut() else {
                 return;
             };
@@ -2480,10 +2483,11 @@ impl WaNewTabView {
                 return;
             }
             self.prompt = input.text();
-        }
+            input.take_text_change()
+        };
         prompt.set_key_focus(cx);
         self.prompt_reveal = true;
-        self.sync_forge(cx, ctx);
+        self.sync_forge(cx, ctx, change);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2582,10 +2586,16 @@ impl WaNewTabView {
             self.set_directory(cx, ctx, text.trim());
         }
         let prompt = view.wa_input(id!(prompt));
-        if !locked && let Some(text) = prompt.changed(actions) {
-            self.prompt = text;
+        let input = prompt.input();
+        if !locked
+            && input.changed_ref(actions).is_some()
+            && let Some(mut field) = input.borrow_mut()
+        {
+            self.prompt = field.text();
+            let change = field.take_text_change();
+            drop(field);
             self.prompt_reveal = true;
-            self.sync_forge(cx, ctx);
+            self.sync_forge(cx, ctx, change);
             self.presentation_dirty = true;
         }
         if prompt.returned(actions).is_some() {
@@ -2730,7 +2740,7 @@ impl WaNewTabView {
         {
             let removed = self.attachments.remove(index);
             self.forge_auto.mark_removed(&removed);
-            self.sync_forge(cx, ctx);
+            self.sync_forge(cx, ctx, None);
             self.presentation_dirty = true;
         }
         // Bottom row and the Add project form.
@@ -3087,7 +3097,7 @@ impl WaNewTabView {
                             .attachments
                             .push(attachments::forge_attachment(&item, self.legacy_forge)),
                     }
-                    self.sync_forge(cx, ctx);
+                    self.sync_forge(cx, ctx, None);
                 }
             }
             token if token.starts_with("feature:") => {
@@ -4016,7 +4026,7 @@ impl Widget for WaNewTabView {
                 self.catalog_cwd = self.path.trim().to_owned();
                 self.load_repository_status(ctx);
                 self.load_providers(ctx);
-                self.sync_forge(cx, ctx);
+                self.sync_forge(cx, ctx, None);
                 self.presentation_dirty = true;
             }
             if self.forge_timer.is_event(event).is_some() {

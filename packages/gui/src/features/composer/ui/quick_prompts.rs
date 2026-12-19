@@ -512,7 +512,7 @@ impl ComposerPanel {
     fn replace_quick_text(&mut self, next: String) -> Outputs {
         let cursor = next.len();
         let ctl = self.ctl();
-        let mut out = ctl.editor_changed(next.into(), cursor);
+        let mut out = ctl.editor_changed(next.into(), cursor, None);
         out.set_editor = Some((ctl.editor_text.clone(), cursor));
         out.focus = true;
         out

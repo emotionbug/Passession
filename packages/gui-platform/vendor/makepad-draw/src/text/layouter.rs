@@ -245,6 +245,11 @@ impl EditorChange {
         self.prefix = self.prefix.min(next.prefix);
         self.suffix = self.suffix.min(next.suffix);
     }
+
+    /// The replaced bytes in either revision, given that revision's byte length.
+    pub fn range(self, len: usize) -> std::ops::Range<usize> {
+        self.prefix..len - self.suffix
+    }
 }
 
 #[derive(Debug)]
