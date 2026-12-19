@@ -2,26 +2,20 @@
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 use {
-    std::cell::{Cell, RefCell},
+    std::sync::{Arc, Mutex},
     crate::{
         event::DragItem,
         windows::{
-            core::{implement, Ref},
+            core::{implement_decl, Ref, Result},
             Win32::{
                 System::{
                     Ole::{
                         IDropTarget,
                         DROPEFFECT,
                         DROPEFFECT_NONE,
-                        CF_HDROP,
                         IDropTarget_Impl,
                     },
-                    Com::{
-                        IDataObject,
-                        FORMATETC,
-                        DVASPECT_CONTENT,
-                        TYMED_HGLOBAL,
-                    },
+                    Com::IDataObject,
                     SystemServices::MODIFIERKEYS_FLAGS,
                 },
                 Foundation::{
@@ -51,45 +45,46 @@ use {
 /// The `DROPEFFECT` in each message is what the drag source allows.
 #[derive(Clone)]
 pub enum DropTargetMessage {
-    Enter(MODIFIERKEYS_FLAGS,POINTL,DROPEFFECT,Vec<DragItem>),
+    Enter(MODIFIERKEYS_FLAGS,POINTL,DROPEFFECT,Arc<Vec<DragItem>>),
     Leave,
-    Over(MODIFIERKEYS_FLAGS,POINTL,DROPEFFECT,Vec<DragItem>),
+    Over(MODIFIERKEYS_FLAGS,POINTL,DROPEFFECT,Arc<Vec<DragItem>>),
     Drop(MODIFIERKEYS_FLAGS,POINTL,DROPEFFECT,Vec<DragItem>),
 }
 
 // This uses WM_USER to send user messages back to the message queue of the window; careful when using WM_USER elsewhere
 pub const WM_DROPTARGET: u32 = WM_USER + 0;
 
-#[derive(Clone)]
-#[implement(IDropTarget)]
-pub struct DropTarget {
-    pub drag_items: RefCell<Vec<DragItem>>,  // Windows only provides the data for Enter and Drop, but makepad needs it for Over as well
-    pub effect: Cell<DROPEFFECT>,  // what the widgets last answered; a drop they take reports it
-    pub hwnd: HWND,  // which window to send the messages to
+struct Drag {
+    items: Arc<Vec<DragItem>>,
+    effect: DROPEFFECT,
 }
+
+pub struct DropTarget {
+    // Opaque window handle for SendMessageW, never dereferenced by the COM callback.
+    hwnd: usize,
+    drag: Mutex<Option<Drag>>,
+}
+implement_decl! { impl DropTarget as pub DropTarget_Impl: [IDropTarget] }
 
 /// The files of a drag (`CF_HDROP`); empty when it carries none.
 fn drag_items_from_data_object(data_object: &IDataObject) -> Vec<DragItem> {
-    let format = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
-    match unsafe { data_object.GetData(&format) } {
+    match unsafe { data_object.GetData(&FILE_DROP_FORMAT) } {
         Ok(medium) => convert_medium_to_dragitems(medium),
         Err(_) => Vec::new(),
     }
 }
 
 impl DropTarget {
+    pub(super) fn new(hwnd: HWND) -> Self {
+        Self { hwnd: hwnd.0 as usize, drag: Mutex::new(None) }
+    }
+
     /// Hands the message to the window and returns its answer: the drop effect the
     /// widgets chose for Enter/Over, nonzero for a Drop a widget took.
     fn send(&self, message: DropTargetMessage) -> isize {
         let param = Box::new(message);
         let result = unsafe { SendMessageW(
-            self.hwnd,
+            HWND(self.hwnd as *mut _),
             WM_DROPTARGET,
             Some(WPARAM(0)),
             Some(LPARAM(Box::into_raw(param) as isize))
@@ -97,9 +92,7 @@ impl DropTarget {
         result.0
     }
 
-    /// Remembers the effect and reports it to the drag source.
-    fn answer(&self, pdweffect: *mut DROPEFFECT, effect: DROPEFFECT) {
-        self.effect.set(effect);
+    fn answer(pdweffect: *mut DROPEFFECT, effect: DROPEFFECT) {
         if !pdweffect.is_null() {
             unsafe { *pdweffect = effect };
         }
@@ -114,66 +107,53 @@ impl DropTarget {
 
 impl IDropTarget_Impl for DropTarget_Impl {
 
-    fn DragEnter(&self,_p_data_obj: Ref<'_, IDataObject>,_grf_key_state: MODIFIERKEYS_FLAGS,_pt: &POINTL,_pdweffect: *mut DROPEFFECT) -> windows_core::Result<()> {
-
-        let items = _p_data_obj.as_ref().map(drag_items_from_data_object).unwrap_or_default();
-
-        // store locally for Over messages
-        self.drag_items.replace(items.clone());
-
-        // nothing we can take: refuse, so the source shows its "no drop" cursor
-        if items.is_empty() {
-            self.answer(_pdweffect, DROPEFFECT_NONE);
-            return Ok(());
-        }
-
-        let effect = self.send(DropTargetMessage::Enter(_grf_key_state,*_pt,DropTarget::allowed(_pdweffect),items));
-        self.answer(_pdweffect, DROPEFFECT(effect as u32));
-
+    fn DragEnter(&self, data: Ref<'_, IDataObject>, flags: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let items = data.as_ref().map(drag_items_from_data_object).unwrap_or_default();
+        let answer = if items.is_empty() {
+            *self.drag.lock().unwrap() = None;
+            DROPEFFECT_NONE
+        } else {
+            let items = Arc::new(items);
+            let result = self.send(DropTargetMessage::Enter(flags, *pt, DropTarget::allowed(effect), items.clone()));
+            let effect = DROPEFFECT(result as u32);
+            *self.drag.lock().unwrap() = Some(Drag { items, effect });
+            effect
+        };
+        DropTarget::answer(effect, answer);
         Ok(())
     }
 
-    fn DragLeave(&self) -> windows_core::Result<()> {
-
-        // forget the locally stored data
-        self.drag_items.replace(Vec::new());
-
+    fn DragLeave(&self) -> Result<()> {
+        *self.drag.lock().unwrap() = None;
         self.send(DropTargetMessage::Leave);
-
         Ok(())
     }
 
-    fn DragOver(&self,_grf_key_state: MODIFIERKEYS_FLAGS,_pt: &POINTL,_pdweffect: *mut DROPEFFECT) -> windows_core::Result<()> {
-
-        let items = self.drag_items.borrow().clone();
-        if items.is_empty() {
-            self.answer(_pdweffect, DROPEFFECT_NONE);
-            return Ok(());
+    fn DragOver(&self, flags: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        // Do not hold the lock across SendMessageW: it can re-enter the window procedure.
+        let items = self.drag.lock().unwrap().as_ref().map(|drag| drag.items.clone());
+        let mut answer = DROPEFFECT_NONE;
+        if let Some(items) = items {
+            let result = self.send(DropTargetMessage::Over(flags, *pt, DropTarget::allowed(effect), items));
+            if let Some(drag) = self.drag.lock().unwrap().as_mut() {
+                answer = DROPEFFECT(result as u32);
+                drag.effect = answer;
+            }
         }
-
-        let effect = self.send(DropTargetMessage::Over(_grf_key_state,*_pt,DropTarget::allowed(_pdweffect),items));
-        self.answer(_pdweffect, DROPEFFECT(effect as u32));
-
+        DropTarget::answer(effect, answer);
         Ok(())
     }
 
-    fn Drop(&self,_p_data_obj: Ref<'_, IDataObject>, _grf_key_state: MODIFIERKEYS_FLAGS, _pt: &POINTL,_pdweffect: *mut DROPEFFECT) -> windows_core::Result<()> {
-
-        let items = _p_data_obj.as_ref().map(drag_items_from_data_object).unwrap_or_default();
-
-        // forget the locally stored data, after Drop we don't need it anymore
-        self.drag_items.replace(Vec::new());
-
-        if items.is_empty() {
-            self.answer(_pdweffect, DROPEFFECT_NONE);
+    fn Drop(&self, data: Ref<'_, IDataObject>, flags: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let items = data.as_ref().map(drag_items_from_data_object).unwrap_or_default();
+        let last = self.drag.lock().unwrap().take().map_or(DROPEFFECT_NONE, |drag| drag.effect);
+        let taken = if items.is_empty() {
             self.send(DropTargetMessage::Leave);
-            return Ok(());
-        }
-
-        let effect = self.effect.get();
-        let taken = self.send(DropTargetMessage::Drop(_grf_key_state,*_pt,DropTarget::allowed(_pdweffect),items)) != 0;
-        self.answer(_pdweffect, if taken { effect } else { DROPEFFECT_NONE });
-
+            false
+        } else {
+            self.send(DropTargetMessage::Drop(flags, *pt, DropTarget::allowed(effect), items)) != 0
+        };
+        DropTarget::answer(effect, if taken { last } else { DROPEFFECT_NONE });
         Ok(())
     }
 }

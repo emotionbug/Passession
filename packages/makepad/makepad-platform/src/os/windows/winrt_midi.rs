@@ -1,12 +1,12 @@
 use {
     std::sync::{Arc, Mutex},
     std::sync::mpsc,
-    makepad_futures_legacy::executor,
     crate::{
         thread::SignalToUI,
         makepad_live_id::{LiveId},
         midi::*,
         windows::{
+            core::HSTRING,
             Foundation::TypedEventHandler,
             Storage::Streams::{
                 DataWriter,
@@ -49,7 +49,7 @@ type InputSenders = Arc<Mutex<Vec<mpsc::Sender<(MidiPortId, MidiData) >> >>;
 
 #[derive(Clone)]
 pub struct WinRTMidiPort {
-    winrt_id: String,
+    winrt_id: HSTRING,
     desc: MidiPortDesc
 }
 
@@ -82,40 +82,29 @@ enum WinRTMidiEvent {
 
 impl WinRTMidiAccess {
     
-    async fn create_midi_in_port(winrt_id: &str) -> WindowsResult<MidiInPort> {
-        let port = MidiInPort::FromIdAsync(&winrt_id.into()) ? .await ?;
-        Ok(port)
-    }
-    
-    async fn create_midi_out_port(winrt_id: &str) -> WindowsResult<IMidiOutPort> {
-        let port = MidiOutPort::FromIdAsync(&winrt_id.into()) ? .await ?;
-        Ok(port)
-    }
-    
-    
-    async fn get_ports_list() -> WindowsResult<Vec<WinRTMidiPort >> {
-        let input_query = MidiInPort::GetDeviceSelector().unwrap();
+    fn get_ports_list() -> WindowsResult<Vec<WinRTMidiPort>> {
+        let input_query = MidiInPort::GetDeviceSelector()?;
         let mut ports = Vec::new();
-        let collection = DeviceInformation::FindAllAsyncAqsFilter(&input_query) ? .await ?;
+        let collection = DeviceInformation::FindAllAsyncAqsFilter(&input_query)?.join()?;
         for item in collection {
-            let winrt_id = item.Id().unwrap().to_string();
+            let winrt_id = item.Id()?;
             ports.push(WinRTMidiPort {
                 desc: MidiPortDesc {
-                    name: item.Name().unwrap().to_string(),
-                    port_id: LiveId::from_str(&winrt_id).into(),
+                    name: item.Name()?.to_string_lossy(),
+                    port_id: LiveId::from_str(&winrt_id.to_string_lossy()).into(),
                     port_type: MidiPortType::Input,
                 },
                 winrt_id
             });
         }
-        let output_query = MidiOutPort::GetDeviceSelector().unwrap();
-        let collection = DeviceInformation::FindAllAsyncAqsFilter(&output_query) ? .await ?;
+        let output_query = MidiOutPort::GetDeviceSelector()?;
+        let collection = DeviceInformation::FindAllAsyncAqsFilter(&output_query)?.join()?;
         for item in collection {
-            let winrt_id = item.Id().unwrap().to_string();
+            let winrt_id = item.Id()?;
             ports.push(WinRTMidiPort {
                 desc: MidiPortDesc {
-                    name: item.Name().unwrap().to_string(),
-                    port_id: LiveId::from_str(&winrt_id).into(),
+                    name: item.Name()?.to_string_lossy(),
+                    port_id: LiveId::from_str(&winrt_id.to_string_lossy()).into(),
                     port_type: MidiPortType::Output,
                 },
                 winrt_id
@@ -147,7 +136,7 @@ impl WinRTMidiAccess {
             // now lets watch device changes
             let query = MidiInPort::GetDeviceSelector().unwrap();
             let input_watcher = DeviceInformation::CreateWatcherAqsFilter(&query).unwrap();
-            let query = MidiInPort::GetDeviceSelector().unwrap();
+            let query = MidiOutPort::GetDeviceSelector().unwrap();
             let output_watcher = DeviceInformation::CreateWatcherAqsFilter(&query).unwrap();
             
             fn bind_watcher(watch_sender: mpsc::Sender::<WinRTMidiEvent>, watcher: &DeviceWatcher) {
@@ -181,7 +170,7 @@ impl WinRTMidiAccess {
             while let Ok(msg) = watch_receiver.recv() {
                 match msg {
                     WinRTMidiEvent::UpdateDevices => {
-                        ports_list = executor::block_on(Self::get_ports_list()).unwrap();
+                        ports_list = Self::get_ports_list().unwrap();
                         let mut descs = Vec::new();
                         for port in &ports_list {
                             descs.push(port.desc.clone());
@@ -198,7 +187,7 @@ impl WinRTMidiAccess {
                                     continue; 
                                 }
                                 // open this output
-                                if let Ok(midi_output) = executor::block_on(Self::create_midi_out_port(&port.winrt_id)){
+                                if let Ok(midi_output) = MidiOutPort::FromIdAsync(&port.winrt_id).and_then(|op| op.join()) {
                                     midi_outputs.push(WinRTMidiOutput{
                                         port_id: *port_id,
                                         midi_output
@@ -231,7 +220,7 @@ impl WinRTMidiAccess {
                                     continue;
                                 }
                                 // open this input  
-                                if let Ok(midi_input) = executor::block_on(Self::create_midi_in_port(&port.winrt_id)){
+                                if let Ok(midi_input) = MidiInPort::FromIdAsync(&port.winrt_id).and_then(|op| op.join()) {
                                     let input_senders = midi_access_clone.lock().unwrap().input_senders.clone();
                                     let port_id = *port_id;
                                     let event_token = midi_input.MessageReceived(&TypedEventHandler::<MidiInPort, MidiMessageReceivedEventArgs>::new(move | _, msg | {

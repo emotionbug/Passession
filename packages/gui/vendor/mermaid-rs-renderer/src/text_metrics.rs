@@ -1,15 +1,15 @@
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
-use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use ttf_parser::{Face, GlyphId};
 
 use crate::unicode_width::{Cluster, consume_cluster, is_cjk_wide_char};
 
-static TEXT_MEASURER: Lazy<Mutex<TextMeasurer>> = Lazy::new(|| Mutex::new(TextMeasurer::new()));
+static TEXT_MEASURER: LazyLock<Mutex<TextMeasurer>> =
+    LazyLock::new(|| Mutex::new(TextMeasurer::new()));
 const FONT_CACHE_VERSION: &str = "v2-font-family-case";
 
 pub fn measure_text_width(text: &str, font_size: f32, font_family: &str) -> Option<f32> {

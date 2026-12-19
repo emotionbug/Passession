@@ -1,9 +1,9 @@
 use crate::font::{TTFFont, Glyph, HorizontalMetrics};
 use crate::geometry::{Point, Rectangle};
 use crate::path::PathCommand;
-use resvg::usvg::{Options, Tree};
 use std::{result, rc::Rc};
 pub use ttf_parser::{Face, FaceParsingError, GlyphId};
+use usvg::{Options, Resolvers, Tree};
 
 struct OutlineBuilder(Vec<PathCommand>);
 
@@ -55,6 +55,21 @@ pub fn from_ttf_parser_face(face: &Face<'_>) -> TTFFont {
     }
 }
 
+fn cache_svg(
+    images: &mut Vec<Option<Option<Rc<Tree>>>>,
+    document: ttf_parser::svg::SvgDocument<'_>,
+) -> Result<()> {
+    let tree = Tree::from_data_nested(document.data, &Options::default(), &Resolvers::default())
+        .map_err(|_| Error)?;
+    let start = usize::from(document.start_glyph_id.0);
+    let end = usize::from(document.end_glyph_id.0);
+    if images.len() <= end {
+        images.resize(end + 1, None);
+    }
+    images[start..=end].fill(Some(Some(Rc::new(tree))));
+    Ok(())
+}
+
 impl TTFFont {
     pub fn get_glyph_by_id(&mut self, face: &Face<'_>, id: usize) -> Result<&Glyph> {
         if self.cached_decoded_glyphs.len() <= id {
@@ -69,13 +84,7 @@ impl TTFFont {
 
             if self.cached_svg_images[id.0 as usize].is_none() {
                 match face.glyph_svg_image(id) {
-                    Some(svg_image) => {
-                        let opt = Options::default();
-                        let tree = Rc::new(Tree::from_data(&svg_image.data, &opt).map_err(|_| Error)?);
-                        for id in svg_image.start_glyph_id.0..svg_image.end_glyph_id.0 {
-                            self.cached_svg_images[id as usize] = Some(Some(tree.clone()));
-                        }
-                    }
+                    Some(document) => cache_svg(&mut self.cached_svg_images, document)?,
                     None => {
                         self.cached_svg_images[id.0 as usize] = Some(None);
                     }
@@ -103,5 +112,27 @@ impl TTFFont {
             }));
         }
         Ok(glyph_slot.as_ref().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_glyphs_share_the_document_through_its_last_glyph() {
+        let mut images = Vec::new();
+        let document = ttf_parser::svg::SvgDocument {
+            data: br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4">
+                <path id="glyph2" d="M0 0H4V4Z"/>
+            </svg>"#,
+            start_glyph_id: GlyphId(2),
+            end_glyph_id: GlyphId(4),
+        };
+        cache_svg(&mut images, document).unwrap();
+        let tree = images[2].as_ref().unwrap().as_ref().unwrap();
+        assert!(tree.node_by_id("glyph2").is_some());
+        let last = images[4].as_ref().unwrap().as_ref().unwrap();
+        assert!(Rc::ptr_eq(tree, last));
     }
 }

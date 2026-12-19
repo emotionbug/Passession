@@ -19,7 +19,6 @@ use {
             core::{w, BOOL, HRESULT},
             core::PCWSTR,
             core::PCSTR,
-            //core::IntoParam,
             Win32::{
                 UI::{
                     WindowsAndMessaging::{
@@ -450,17 +449,6 @@ pub fn init_win32_app_global(event_callback: Box<dyn FnMut(Win32Event) -> EventF
         *app.borrow_mut() = Some(Win32App::new(event_callback));
     });
 }
-/*
-// copied from Microsoft so it refers to the right IDataObject
-#[allow(non_snake_case)]
-pub unsafe fn DoDragDrop<P0, P1>(pdataobj: P0, pdropsource: P1, dwokeffects: DROPEFFECT, pdweffect: *mut DROPEFFECT) -> HRESULT
-where
-P0: IntoParam<IDataObject>,
-P1: IntoParam<IDropSource>,
-{
-    ::windows_targets::link!("ole32.dll" "system" fn DoDragDrop(pdataobj: *mut::core::ffi::c_void, pdropsource: *mut::core::ffi::c_void, dwokeffects: DROPEFFECT, pdweffect: *mut DROPEFFECT) -> HRESULT);
-    DoDragDrop(pdataobj.into_param().abi(), pdropsource.into_param().abi(), dwokeffects, pdweffect)
-}*/
 
 pub struct Win32App {
     event_callback: Option<Box<dyn FnMut(Win32Event) -> EventFlow >>,

@@ -80,7 +80,8 @@ pub fn icon_path(svg: &str) -> Option<Arc<String>> {
 /// Flattens the filled, visible shapes of an SVG document into one absolute path string.
 fn flatten_svg(svg: &str) -> Option<String> {
     use resvg::usvg;
-    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).ok()?;
+    let tree =
+        usvg::Tree::from_str(svg, &usvg::Options::default(), &super::svg::resolvers()).ok()?;
     let mut out = String::new();
     write_group(&mut out, tree.root());
     let trimmed = out.trim();

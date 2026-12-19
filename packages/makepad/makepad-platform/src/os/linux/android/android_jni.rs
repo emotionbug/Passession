@@ -1,4 +1,4 @@
-use makepad_jni_sys as jni_sys;
+use jni::sys as jni_sys;
 #[cfg(not(no_android_choreographer))]
 use crate::module_loader::ModuleLoader;
 use std::time::Duration;
@@ -7,7 +7,10 @@ use super::super::android_input::{Edit, Inserted, Update};
 
 use {
     std::sync::{LazyLock, Mutex, OnceLock},
-    jni::objects::GlobalRef,
+    jni::{
+        errors::ThrowRuntimeExAndDefault, jni_str, objects::{JClass, JObject}, refs::Global,
+        AttachConfig, AttachmentExceptionPolicy, Env, EnvUnowned, JavaVM,
+    },
     std::{cell::Cell, ffi::CString, sync::mpsc::{self, Sender}},
     self::super::{
         ndk_sys,
@@ -21,7 +24,7 @@ use {
         makepad_math::*,
         WebSocketMessage,
     },
-    makepad_android_state::{get_activity, get_java_vm, ActivityOwner},
+    makepad_android_state::{get_activity, Activity, ActivityOwner},
 };
 
 
@@ -184,23 +187,34 @@ pub(super) static ACTIVITY_OWNER: LazyLock<ActivityOwner> =
 
 // Networking outlives any Activity, including the gap between destroy and
 // recreation. Resolve the class on the Java thread with the app class loader.
-static NETWORK_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+static NETWORK_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 
-pub(super) unsafe fn start_message_loop(env: *mut jni_sys::JNIEnv) -> Option<mpsc::Receiver<FromJavaMessage>> {
+pub(super) fn start_message_loop(
+    env: &mut Env,
+) -> jni::errors::Result<Option<mpsc::Receiver<FromJavaMessage>>> {
     let mut tx = MESSAGES_TX.lock().unwrap();
     if tx.is_some() {
-        return None;
+        return Ok(None);
     }
-    let mut env = jni::JNIEnv::from_raw(env.cast()).unwrap();
-    let class = env.find_class("dev/makepad/android/MakepadActivity").unwrap();
-    NETWORK_CLASS.set(env.new_global_ref(class).unwrap()).unwrap();
+    let class = env.find_class(jni_str!("dev/makepad/android/MakepadActivity"))?;
+    NETWORK_CLASS.set(env.new_global_ref(class)?).unwrap();
     let (sender, receiver) = mpsc::channel();
     *tx = Some(sender);
-    Some(receiver)
+    Ok(Some(receiver))
 }
 
+/// # Safety
+/// Use only on the calling thread while attached. Makepad's raw JNI calls
+/// manage their own local references and pending exceptions.
 pub unsafe fn attach_jni_env() -> *mut jni_sys::JNIEnv {
-    get_java_vm().unwrap().attach_current_thread_permanently().unwrap().get_raw().cast()
+    JavaVM::singleton()
+        .unwrap()
+        .attach_current_thread_with_config(
+            || AttachConfig::new().exceptions_policy(AttachmentExceptionPolicy::Ignore),
+            None,
+            |env| -> jni::errors::Result<_> { Ok(env.get_raw()) },
+        )
+        .unwrap()
 }
 
 
@@ -297,7 +311,7 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onAndroidParams(
     send_from_java_message(FromJavaMessage::Init(AndroidParams {
         cache_path: jstring_to_string(env, cache_path),
         density: density as f64,
-        is_emulator: is_emulator != 0,
+        is_emulator,
         android_version: jstring_to_string(env, android_version),
         build_number: jstring_to_string(env, build_number),
         kernel_version: jstring_to_string(env, kernel_version),
@@ -351,15 +365,18 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnStop(
 }
 
 #[no_mangle]
-unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnDestroy(
-    env: *mut jni_sys::JNIEnv,
-    _: jni_sys::jclass,
-    activity: jni_sys::jobject,
+extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnDestroy(
+    mut env: EnvUnowned,
+    _: JClass,
+    activity: JObject,
     finishing: jni_sys::jboolean,
 ) {
-    if ACTIVITY_OWNER.clear(env, activity) && finishing != 0 {
-        send_from_java_message(FromJavaMessage::Destroy);
-    }
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if ACTIVITY_OWNER.clear(env, &activity) && finishing {
+            send_from_java_message(FromJavaMessage::Destroy);
+        }
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[no_mangle]
@@ -369,7 +386,7 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnWindowFocu
     has_focus: jni_sys::jboolean,
 ) {
     send_from_java_message(FromJavaMessage::WindowFocusChanged {
-        has_focus: has_focus != 0,
+        has_focus,
     });
 }
 
@@ -438,8 +455,8 @@ struct MotionMethods {
 
 impl MotionMethods {
     unsafe fn load(env: *mut jni_sys::JNIEnv, event: jni_sys::jobject) -> Self {
-        let class = (**env).GetObjectClass.unwrap()(env, event);
-        let lookup = (**env).GetMethodID.unwrap();
+        let class = ((**env).v1_6.GetObjectClass)(env, event);
+        let lookup = (**env).v1_6.GetMethodID;
         let method = |name: &std::ffi::CStr, signature: &std::ffi::CStr| {
             let id = lookup(env, class, name.as_ptr() as _, signature.as_ptr() as _);
             assert!(!id.is_null());
@@ -456,13 +473,13 @@ impl MotionMethods {
             orientation: method(c"getOrientation", c"(I)F"),
             pressure: method(c"getPressure", c"(I)F"),
         };
-        (**env).DeleteLocalRef.unwrap()(env, class);
+        ((**env).v1_6.DeleteLocalRef)(env, class);
         methods
     }
 
     unsafe fn dispatch(&self, env: *mut jni_sys::JNIEnv, event: jni_sys::jobject) {
-        let int = (**env).CallIntMethod.unwrap();
-        let float = (**env).CallFloatMethod.unwrap();
+        let int = (**env).v1_6.CallIntMethod;
+        let float = (**env).v1_6.CallFloatMethod;
         let action = int(env, event, self.action);
         let state = match action {
             0 | 5 => TouchState::Start,
@@ -473,7 +490,7 @@ impl MotionMethods {
         let cancelled = action == 3;
         let index = int(env, event, self.index);
         let count = int(env, event, self.count);
-        let time = (**env).CallLongMethod.unwrap()(env, event, self.time) as f64 / 1000.0;
+        let time = ((**env).v1_6.CallLongMethod)(env, event, self.time) as f64 / 1000.0;
         let mut touches = Vec::with_capacity(count as usize);
         for i in 0..count {
             touches.push(TouchPoint {
@@ -583,7 +600,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextApplied(
     ended_composition: jni_sys::jboolean,
 ) {
     send_from_java_message(FromJavaMessage::TextApplied {
-        session: session as u64, revision: revision as u64, ended_composition: ended_composition != 0,
+        session: session as u64, revision: revision as u64, ended_composition,
     });
 }
 
@@ -618,11 +635,11 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextSubmit(
 unsafe fn editor_text_from_java(env: *mut jni_sys::JNIEnv, text: jni_sys::jstring) -> Option<Inserted> {
     if text.is_null() { return None; }
     // JNI modified UTF-8 cannot preserve emoji or embedded NUL.
-    let len = (**env).GetStringLength.unwrap()(env, text) as usize;
-    let chars = (**env).GetStringChars.unwrap()(env, text, std::ptr::null_mut());
+    let len = ((**env).v1_6.GetStringLength)(env, text) as usize;
+    let chars = ((**env).v1_6.GetStringChars)(env, text, std::ptr::null_mut());
     if chars.is_null() { return None; }
     let value = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len));
-    (**env).ReleaseStringChars.unwrap()(env, text, chars);
+    ((**env).v1_6.ReleaseStringChars)(env, text, chars);
     Some(Inserted { text: value, units: len })
 }
 
@@ -644,7 +661,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_setAccessibilityEnabled(
     _: jni_sys::jclass,
     enabled: jni_sys::jboolean,
 ) {
-    send_from_java_message(FromJavaMessage::AccessibilityEnabled(enabled != 0));
+    send_from_java_message(FromJavaMessage::AccessibilityEnabled(enabled));
 }
 
 #[no_mangle]
@@ -699,18 +716,18 @@ pub unsafe fn to_java_accessibility_tree(tree: &crate::AccessibilityTree, dpi: f
     }
     let Ok(len) = i32::try_from(bytes.len()) else { return; };
     let env = attach_jni_env();
-    let class = (**env).GetObjectClass.unwrap()(env, activity.as_raw().cast());
+    let class = ((**env).v1_6.GetObjectClass)(env, activity.as_raw());
     if class.is_null() { return; }
-    let method = (**env).GetMethodID.unwrap()(env, class, c"updateAccessibilityTree".as_ptr() as _, c"([B)V".as_ptr() as _);
-    (**env).DeleteLocalRef.unwrap()(env, class);
+    let method = ((**env).v1_6.GetMethodID)(env, class, c"updateAccessibilityTree".as_ptr() as _, c"([B)V".as_ptr() as _);
+    ((**env).v1_6.DeleteLocalRef)(env, class);
     if method.is_null() { return; }
-    let array = (**env).NewByteArray.unwrap()(env, len);
+    let array = ((**env).v1_6.NewByteArray)(env, len);
     if array.is_null() { return; }
     if len != 0 {
-        (**env).SetByteArrayRegion.unwrap()(env, array, 0, len, bytes.as_ptr().cast());
+        ((**env).v1_6.SetByteArrayRegion)(env, array, 0, len, bytes.as_ptr().cast());
     }
-    (**env).CallVoidMethod.unwrap()(env, activity.as_raw().cast(), method, array);
-    (**env).DeleteLocalRef.unwrap()(env, array);
+    ((**env).v1_6.CallVoidMethod)(env, activity.as_raw(), method, array);
+    ((**env).v1_6.DeleteLocalRef)(env, array);
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -725,24 +742,24 @@ pub(super) unsafe fn to_java_text_input(update: Update, traits: EditorTraits) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
     let string = if let Some(utf16) = update.replacement {
-        (**env).NewString.unwrap()(env, utf16.as_ptr(), utf16.len() as i32)
+        ((**env).v1_6.NewString)(env, utf16.as_ptr(), utf16.len() as i32)
     } else {
         std::ptr::null_mut()
     };
     let (compose_start, compose_end) = update.composing.map_or((-1, -1), |(a, b)| (a as i32, b as i32));
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "updateTextInput",
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "updateTextInput",
         "(JJIILjava/lang/String;IIIIZZZZZ)V", update.session as i64, update.revision as i64,
         update.range.0 as i32, update.range.1 as i32, string,
         update.selection.0 as i32, update.selection.1 as i32, compose_start, compose_end,
         traits.password as i32, traits.numeric as i32, traits.terminal as i32,
         traits.single_line as i32, update.restart as i32);
-    if !string.is_null() { (**env).DeleteLocalRef.unwrap()(env, string); }
+    if !string.is_null() { ((**env).v1_6.DeleteLocalRef)(env, string); }
 }
 
 pub unsafe fn to_java_text_actions(token: u64, flags: i32, rect: Rect, dpi: f64) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "showTextActions", "(JIIIII)V",
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "showTextActions", "(JIIIII)V",
         token as i64, flags,
         (rect.pos.x * dpi).floor() as i32, (rect.pos.y * dpi).floor() as i32,
         ((rect.pos.x + rect.size.x) * dpi).ceil() as i32,
@@ -752,14 +769,14 @@ pub unsafe fn to_java_text_actions(token: u64, flags: i32, rect: Rect, dpi: f64)
 pub unsafe fn to_java_hide_text_actions() {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "hideTextActions", "()V");
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "hideTextActions", "()V");
 }
 
 pub unsafe fn to_java_text_magnifier(source: Option<(DVec2, Rect)>, dpi: f64) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
     let (pos, viewport) = source.unwrap_or_default();
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "updateTextMagnifier", "(ZFFFFFF)V",
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "updateTextMagnifier", "(ZFFFFFF)V",
         source.is_some() as i32, pos.x * dpi, pos.y * dpi,
         viewport.pos.x * dpi, viewport.pos.y * dpi,
         (viewport.pos.x + viewport.size.x) * dpi, (viewport.pos.y + viewport.size.y) * dpi);
@@ -774,7 +791,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnResizeTextIME(
 ) {
     send_from_java_message(FromJavaMessage::ResizeTextIME {
         keyboard_height: keyboard_height as u32,
-        is_open: is_open != 0
+        is_open
     });
 }
 
@@ -883,7 +900,7 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onVideoPlaybackP
 ) {
     let env = attach_jni_env();
 
-    let global_ref = (**env).NewGlobalRef.unwrap()(env, surface_texture);
+    let global_ref = ((**env).v1_6.NewGlobalRef)(env, surface_texture);
 
     send_from_java_message(FromJavaMessage::VideoPlaybackPrepared {
         video_id: video_id as u64,
@@ -945,9 +962,9 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onMidiDeviceOpen
 }
 
 unsafe fn jstring_to_string(env: *mut jni_sys::JNIEnv, java_string: jni_sys::jstring) -> String {
-    let chars = (**env).GetStringUTFChars.unwrap()(env, java_string, std::ptr::null_mut());
+    let chars = ((**env).v1_6.GetStringUTFChars)(env, java_string, std::ptr::null_mut());
     let rust_string = std::ffi::CStr::from_ptr(chars).to_str().unwrap().to_string();
-    (**env).ReleaseStringUTFChars.unwrap()(env, java_string, chars);
+    ((**env).v1_6.ReleaseStringUTFChars)(env, java_string, chars);
     rust_string
 }
 
@@ -956,46 +973,46 @@ unsafe fn java_string_array_to_vec(env: *mut jni_sys::JNIEnv, object_array: jni_
         return Vec::new();
     }
     let mut out = Vec::new();
-    let length = (**env).GetArrayLength.unwrap()(env, object_array);
+    let length = ((**env).v1_6.GetArrayLength)(env, object_array);
     for i in 0..length {
-        let string = (**env).GetObjectArrayElement.unwrap()(env, object_array, i as jni_sys::jsize);
+        let string = ((**env).v1_6.GetObjectArrayElement)(env, object_array, i as jni_sys::jsize);
         out.push(jstring_to_string(env, string));
-        (**env).DeleteLocalRef.unwrap()(env, string);
+        ((**env).v1_6.DeleteLocalRef)(env, string);
     }
     out
 }
 
 unsafe fn java_byte_array_to_vec(env: *mut jni_sys::JNIEnv, byte_array: jni_sys::jobject) -> Vec<u8> {
-    let bytes = (**env).GetByteArrayElements.unwrap()(env, byte_array, std::ptr::null_mut());
-    let length = (**env).GetArrayLength.unwrap()(env, byte_array);
+    let bytes = ((**env).v1_6.GetByteArrayElements)(env, byte_array, std::ptr::null_mut());
+    let length = ((**env).v1_6.GetArrayLength)(env, byte_array);
     let mut out_bytes = Vec::new();
     let slice = std::slice::from_raw_parts(bytes as *const u8, length as usize);
     out_bytes.extend_from_slice(slice);
-    (**env).ReleaseByteArrayElements.unwrap()(env, byte_array, bytes, jni_sys::JNI_ABORT);
+    ((**env).v1_6.ReleaseByteArrayElements)(env, byte_array, bytes, jni_sys::JNI_ABORT);
     out_bytes
 }
 
 pub unsafe fn to_java_set_full_screen(env: *mut jni_sys::JNIEnv, fullscreen: bool) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "setFullScreen", "(Z)V", fullscreen as i32);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "setFullScreen", "(Z)V", fullscreen as i32);
 }
 
 pub unsafe fn to_java_switch_activity(env: *mut jni_sys::JNIEnv) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "switchActivity", "()V");
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "switchActivity", "()V");
 }
 
 
-pub(super) unsafe fn to_java_load_asset(activity: &GlobalRef, filepath: &str)->Option<Vec<u8>> {
+pub(super) unsafe fn to_java_load_asset(activity: &Activity, filepath: &str)->Option<Vec<u8>> {
     let env = attach_jni_env();
 
-    let asset_manager = ndk_utils::call_object_method!(
-        env, activity.as_raw().cast(), "getAssets", "()Landroid/content/res/AssetManager;"
+    let asset_manager = ndk_utils::call_method!(CallObjectMethod,
+        env, activity.as_raw(), "getAssets", "()Landroid/content/res/AssetManager;"
     );
     let mgr = ndk_sys::AAssetManager_fromJava(env, asset_manager);
     let file_path = CString::new(filepath).unwrap();
     let asset = ndk_sys::AAssetManager_open(mgr, file_path.as_ptr(), ndk_sys::AASSET_MODE_BUFFER as _);
-    (**env).DeleteLocalRef.unwrap()(env, asset_manager);
+    ((**env).v1_6.DeleteLocalRef)(env, asset_manager);
     if asset.is_null() {
         return None;
     }
@@ -1010,26 +1027,26 @@ pub(super) unsafe fn to_java_load_asset(activity: &GlobalRef, filepath: &str)->O
 pub unsafe fn to_java_show_keyboard(visible: bool) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "showKeyboard", "(Z)V", visible as i32);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "showKeyboard", "(Z)V", visible as i32);
 }
 
 pub unsafe fn to_java_copy_to_clipboard(content: String) {
     let Some(activity) = get_activity() else { return };
     let env = attach_jni_env();
     let utf16: Vec<u16> = content.encode_utf16().collect();
-    let content = (**env).NewString.unwrap()(env, utf16.as_ptr(), utf16.len() as i32);
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "copyToClipboard", "(Ljava/lang/String;)V", content);
-    (**env).DeleteLocalRef.unwrap()(env, content);
+    let content = ((**env).v1_6.NewString)(env, utf16.as_ptr(), utf16.len() as i32);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "copyToClipboard", "(Ljava/lang/String;)V", content);
+    ((**env).v1_6.DeleteLocalRef)(env, content);
 }
 
 macro_rules! call_network {
     ($env:ident, $method:literal, $sig:literal $(, $arg:expr)*) => {{
-        let class = NETWORK_CLASS.get().unwrap().as_raw().cast();
-        let method = (**$env).GetStaticMethodID.unwrap()(
+        let class = NETWORK_CLASS.get().unwrap().as_raw();
+        let method = ((**$env).v1_6.GetStaticMethodID)(
             $env, class, concat!($method, "\0").as_ptr().cast(), concat!($sig, "\0").as_ptr().cast(),
         );
         assert!(!method.is_null());
-        (**$env).CallStaticVoidMethod.unwrap()($env, class, method, $($arg,)*)
+        ((**$env).v1_6.CallStaticVoidMethod)($env, class, method, $($arg,)*)
     }};
 }
 
@@ -1037,17 +1054,17 @@ pub unsafe fn to_java_http_request(request_id: LiveId, request: HttpRequest) {
     let env = attach_jni_env();
     let headers = CString::new(request.get_headers_string()).unwrap();
     let url = CString::new(request.url).unwrap();
-    let url = ((**env).NewStringUTF.unwrap())(env, url.as_ptr());
+    let url = ((**env).v1_6.NewStringUTF)(env, url.as_ptr());
 
     let method = CString::new(request.method.to_string()).unwrap();
-    let method = ((**env).NewStringUTF.unwrap())(env, method.as_ptr());
+    let method = ((**env).v1_6.NewStringUTF)(env, method.as_ptr());
 
-    let headers = ((**env).NewStringUTF.unwrap())(env, headers.as_ptr());
+    let headers = ((**env).v1_6.NewStringUTF)(env, headers.as_ptr());
 
     let java_body = match &request.body {
         Some(body) => {
-            let java_body = (**env).NewByteArray.unwrap()(env, body.len() as i32);
-            (**env).SetByteArrayRegion.unwrap()(
+            let java_body = ((**env).v1_6.NewByteArray)(env, body.len() as i32);
+            ((**env).v1_6.SetByteArrayRegion)(
                 env,
                 java_body,
                 0,
@@ -1071,7 +1088,7 @@ pub unsafe fn to_java_http_request(request_id: LiveId, request: HttpRequest) {
         java_body as jni_sys::jobject
     );
     for local in [url, method, headers, java_body] {
-        (**env).DeleteLocalRef.unwrap()(env, local);
+        ((**env).v1_6.DeleteLocalRef)(env, local);
     }
 }
 
@@ -1082,7 +1099,7 @@ pub unsafe fn to_java_websocket_open(
 ) {
     let env = attach_jni_env();
     let url = CString::new(request.url.clone()).unwrap();
-    let url = ((**env).NewStringUTF.unwrap())(env, url.as_ptr());
+    let url = ((**env).v1_6.NewStringUTF)(env, url.as_ptr());
 
     call_network!(
         env,
@@ -1092,13 +1109,13 @@ pub unsafe fn to_java_websocket_open(
         url,
         recv as jni_sys::jlong
     );
-    (**env).DeleteLocalRef.unwrap()(env, url);
+    ((**env).v1_6.DeleteLocalRef)(env, url);
 }
 
 pub unsafe fn to_java_websocket_send_message(request_id: LiveId, message: Vec<u8>) {
     let env = attach_jni_env();
-    let message_bytes = (**env).NewByteArray.unwrap()(env, message.len() as i32);
-    (**env).SetByteArrayRegion.unwrap()(
+    let message_bytes = ((**env).v1_6.NewByteArray)(env, message.len() as i32);
+    ((**env).v1_6.SetByteArrayRegion)(
         env,
         message_bytes,
         0,
@@ -1113,7 +1130,7 @@ pub unsafe fn to_java_websocket_send_message(request_id: LiveId, message: Vec<u8
         request_id.get_value() as jni_sys::jlong,
         message_bytes as jni_sys::jobject
     );
-    (**env).DeleteLocalRef.unwrap()(env, message_bytes);
+    ((**env).v1_6.DeleteLocalRef)(env, message_bytes);
 }
 
 pub unsafe fn to_java_websocket_close(request_id: LiveId) {
@@ -1131,9 +1148,9 @@ pub fn to_java_get_audio_devices(flag: jni_sys::jlong) -> Vec<String> {
     let Some(activity) = get_activity() else { return Vec::new() };
     unsafe {
         let env = attach_jni_env();
-        let string_array = ndk_utils::call_object_method!(env, activity.as_raw().cast(), "getAudioDevices", "(J)[Ljava/lang/String;", flag);
+        let string_array = ndk_utils::call_method!(CallObjectMethod, env, activity.as_raw(), "getAudioDevices", "(J)[Ljava/lang/String;", flag);
         let devices = java_string_array_to_vec(env, string_array);
-        (**env).DeleteLocalRef.unwrap()(env, string_array);
+        ((**env).v1_6.DeleteLocalRef)(env, string_array);
         devices
     }
 }
@@ -1142,7 +1159,7 @@ pub fn to_java_open_all_midi_devices(delay: jni_sys::jlong) {
     let Some(activity) = get_activity() else { return };
     unsafe {
         let env = attach_jni_env();
-        ndk_utils::call_void_method!(env, activity.as_raw().cast(), "openAllMidiDevices", "(J)V", delay);
+        ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "openAllMidiDevices", "(J)V", delay);
     }
 }
 
@@ -1158,8 +1175,8 @@ pub unsafe fn to_java_prepare_video_playback(env: *mut jni_sys::JNIEnv, video_id
         VideoSource::InMemory(data) => {
             let source = &*data;
 
-            let java_body = (**env).NewByteArray.unwrap()(env, source.len() as i32);
-            (**env).SetByteArrayRegion.unwrap()(
+            let java_body = ((**env).v1_6.NewByteArray)(env, source.len() as i32);
+            ((**env).v1_6.SetByteArrayRegion)(
                 env,
                 java_body,
                 0,
@@ -1171,73 +1188,71 @@ pub unsafe fn to_java_prepare_video_playback(env: *mut jni_sys::JNIEnv, video_id
         },
         VideoSource::Network(url) | VideoSource::Filesystem(url) => {
             let url = CString::new(url.clone()).unwrap();
-            let url = ((**env).NewStringUTF.unwrap())(env, url.as_ptr());
+            let url = ((**env).v1_6.NewStringUTF)(env, url.as_ptr());
             url
         }
     };
 
-    ndk_utils::call_void_method!(
+    ndk_utils::call_method!(CallVoidMethod,
         env,
-        activity.as_raw().cast(),
+        activity.as_raw(),
         "prepareVideoPlayback",
         "(JLjava/lang/Object;IZZ)V",
         video_id.get_value() as jni_sys::jlong,
         video_source,
         external_texture_handle as jni_sys::jint,
-        autoplay as jni_sys::jboolean as std::ffi::c_uint,
-        should_loop as jni_sys::jboolean as std::ffi::c_uint
+        autoplay as std::ffi::c_int,
+        should_loop as std::ffi::c_int
     );
 
-    (**env).DeleteLocalRef.unwrap()(env, video_source);
+    ((**env).v1_6.DeleteLocalRef)(env, video_source);
 }
 
 pub unsafe fn to_java_update_tex_image(env: *mut jni_sys::JNIEnv, video_decoder_ref: jni_sys::jobject) -> bool {
-    let class = (**env).GetObjectClass.unwrap()(env, video_decoder_ref);
-    let update_tex_image_cstring = CString::new("maybeUpdateTexImage").unwrap();
-    let signature_cstring = CString::new("()Z").unwrap();
-    let mid_update_tex_image = (**env).GetMethodID.unwrap()(
+    let class = ((**env).v1_6.GetObjectClass)(env, video_decoder_ref);
+    let mid_update_tex_image = ((**env).v1_6.GetMethodID)(
         env,
         class,
-        update_tex_image_cstring.as_ptr(),
-        signature_cstring.as_ptr()
+        c"maybeUpdateTexImage".as_ptr(),
+        c"()Z".as_ptr()
     );
 
-    let updated = (**env).CallBooleanMethod.unwrap()(env, video_decoder_ref, mid_update_tex_image);
-    (**env).DeleteLocalRef.unwrap()(env, class);
+    let updated = ((**env).v1_6.CallBooleanMethod)(env, video_decoder_ref, mid_update_tex_image);
+    ((**env).v1_6.DeleteLocalRef)(env, class);
 
-    updated != 0
+    updated
 }
 
 pub unsafe fn to_java_begin_video_playback(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "beginVideoPlayback", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "beginVideoPlayback", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_pause_video_playback(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "pauseVideoPlayback", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "pauseVideoPlayback", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_resume_video_playback(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "resumeVideoPlayback", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "resumeVideoPlayback", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_mute_video_playback(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "muteVideoPlayback", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "muteVideoPlayback", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_unmute_video_playback(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "unmuteVideoPlayback", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "unmuteVideoPlayback", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_cleanup_video_playback_resources(env: *mut jni_sys::JNIEnv, video_id: LiveId) {
     let Some(activity) = get_activity() else { return };
-    ndk_utils::call_void_method!(env, activity.as_raw().cast(), "cleanupVideoPlaybackResources", "(J)V", video_id);
+    ndk_utils::call_method!(CallVoidMethod, env, activity.as_raw(), "cleanupVideoPlaybackResources", "(J)V", video_id);
 }
 
 pub unsafe fn to_java_cleanup_video_decoder_ref(env: *mut jni_sys::JNIEnv, video_decoder_ref: jni_sys::jobject) {
-    (**env).DeleteGlobalRef.unwrap()(env, video_decoder_ref);
+    ((**env).v1_6.DeleteGlobalRef)(env, video_decoder_ref);
 }

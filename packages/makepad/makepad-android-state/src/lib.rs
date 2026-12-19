@@ -3,40 +3,28 @@
 mod activity_slot;
 
 use activity_slot::ActivitySlot;
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv, JavaVM,
-};
-use makepad_jni_sys as jni_sys;
-use std::sync::{Mutex, OnceLock};
+use jni::{errors::Result, objects::JObject, refs::Global, sys, Env, JavaVM};
+use std::sync::{Arc, Mutex};
 
-static VM: OnceLock<JavaVM> = OnceLock::new();
-static ACTIVITY: ActivitySlot<GlobalRef> = ActivitySlot::new();
+pub type Activity = Global<JObject<'static>>;
+static ACTIVITY: ActivitySlot<Arc<Activity>> = ActivitySlot::new();
 
 /// # Safety
 /// Android supplies the process VM, which outlives all native callers.
 #[no_mangle]
 #[doc(hidden)]
 pub unsafe extern "system" fn JNI_OnLoad(
-    vm: *mut jni_sys::JavaVM,
+    vm: *mut sys::JavaVM,
     _: *mut std::ffi::c_void,
-) -> jni_sys::jint {
-    jni_on_load(vm.cast());
-    jni_sys::JNI_VERSION_1_6
-}
-
-#[no_mangle]
-unsafe extern "C" fn jni_on_load(vm: *mut std::ffi::c_void) {
-    let _ = VM.set(JavaVM::from_raw(vm.cast()).expect("invalid Android VM"));
-}
-
-pub fn get_java_vm() -> Option<&'static JavaVM> {
-    VM.get()
+) -> sys::jint {
+    // Register the process VM for JavaVM::singleton() before any worker starts.
+    JavaVM::from_raw(vm);
+    sys::JNI_VERSION_1_6
 }
 
 /// Hold this reference through the entire JNI operation, including any use of
 /// its raw handle. Between activities there is no current reference.
-pub fn get_activity() -> Option<GlobalRef> {
+pub fn get_activity() -> Option<Arc<Activity>> {
     ACTIVITY.snapshot()
 }
 
@@ -50,31 +38,23 @@ impl ActivityOwner {
         OWNER.lock().unwrap().take()
     }
 
-    /// # Safety
-    /// Pass the environment and local `this` reference from activityOnCreate.
-    pub unsafe fn install(
-        &self,
-        env: *mut jni_sys::JNIEnv,
-        activity: jni_sys::jobject,
-    ) -> Option<GlobalRef> {
-        let env = JNIEnv::from_raw(env.cast()).unwrap();
-        let local = JObject::from_raw(activity.cast());
-        let global = env.new_global_ref(local).unwrap();
-        // NewGlobalRef can return null with a pending OutOfMemoryError.
-        let current = (!global.is_null()).then_some(global);
-        ACTIVITY.replace(current.clone());
+    /// Publish the Activity from activityOnCreate. A failed NewGlobalRef
+    /// must also retire the old Activity.
+    pub fn install(&self, env: &Env, activity: JObject) -> Result<Arc<Activity>> {
+        let current = if activity.is_null() {
+            Err(jni::errors::Error::NullPtr("Android activity"))
+        } else {
+            env.new_global_ref(activity).map(Arc::new)
+        };
+        ACTIVITY.replace(current.as_ref().ok().cloned());
         current
     }
 
-    /// # Safety
-    /// Pass the environment and local `this` reference from activityOnDestroy.
-    pub unsafe fn clear(
-        &self,
-        env: *mut jni_sys::JNIEnv,
-        activity: jni_sys::jobject,
-    ) -> bool {
-        let env = JNIEnv::from_raw(env.cast()).unwrap();
-        let local = JObject::from_raw(activity.cast());
-        ACTIVITY.clear_if(|current| env.is_same_object(current, &local).unwrap())
+    /// Only the current Activity's activityOnDestroy can retire it.
+    pub fn clear(&self, env: &Env, activity: &JObject) -> bool {
+        // IsSameObject fails only for a pending exception; leave it for Java.
+        ACTIVITY.clear_if(|current| {
+            env.is_same_object(current.as_obj(), activity).unwrap_or(false)
+        })
     }
 }

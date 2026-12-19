@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 use windows::{
+    Foundation::Collections::IIterable,
+    Storage::{IStorageItem, StorageFile},
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
@@ -34,7 +36,10 @@ use windows::{
             SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                IClassFactory, IClassFactory_Impl,
+            },
             DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
             Threading::{
@@ -45,6 +50,10 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+            Notifications::{
+                INotificationActivationCallback, INotificationActivationCallback_Impl,
+                NOTIFICATION_USER_INPUT_DATA,
+            },
             Shell::{
                 IDataTransferManagerInterop, ITaskbarList3,
                 SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, TaskbarList,
@@ -60,7 +69,7 @@ use windows::{
             },
         },
     },
-    core::{HSTRING, Interface, PCWSTR, PWSTR, w},
+    core::{AgileReference, HSTRING, Interface, PCWSTR, PWSTR, implement_decl, w},
 };
 
 const AUMID: &str = crate::paths::DESKTOP_APP_ID;
@@ -319,17 +328,18 @@ const ACTIVATOR_GUID: windows::core::GUID =
 /// flutter_local_notifications_windows `NotificationActivationCallback`: a
 /// toast click (or one of its actions) calls `Activate` with the toast's
 /// `launch` payload, whether or not this process was running at the time.
-#[windows::core::implement(windows::Win32::UI::Notifications::INotificationActivationCallback)]
 struct ToastActivation;
 
-impl windows::Win32::UI::Notifications::INotificationActivationCallback_Impl
-    for ToastActivation_Impl
-{
+implement_decl! {
+    impl ToastActivation as ToastActivation_Impl: [INotificationActivationCallback]
+}
+
+impl INotificationActivationCallback_Impl for ToastActivation_Impl {
     fn Activate(
         &self,
         _app: &PCWSTR,
         invoked_args: &PCWSTR,
-        _data: *const windows::Win32::UI::Notifications::NOTIFICATION_USER_INPUT_DATA,
+        _data: *const NOTIFICATION_USER_INPUT_DATA,
         _count: u32,
     ) -> windows::core::Result<()> {
         let payload = if invoked_args.is_null() {
@@ -342,10 +352,13 @@ impl windows::Win32::UI::Notifications::INotificationActivationCallback_Impl
     }
 }
 
-#[windows::core::implement(windows::Win32::System::Com::IClassFactory)]
 struct ToastActivationFactory;
 
-impl windows::Win32::System::Com::IClassFactory_Impl for ToastActivationFactory_Impl {
+implement_decl! {
+    impl ToastActivationFactory as ToastActivationFactory_Impl: [IClassFactory]
+}
+
+impl IClassFactory_Impl for ToastActivationFactory_Impl {
     fn CreateInstance(
         &self,
         outer: windows::core::Ref<'_, windows::core::IUnknown>,
@@ -356,8 +369,7 @@ impl windows::Win32::System::Com::IClassFactory_Impl for ToastActivationFactory_
         if outer.is_some() {
             return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
         }
-        let callback: windows::Win32::UI::Notifications::INotificationActivationCallback =
-            ToastActivation.into();
+        let callback: INotificationActivationCallback = ToastActivation.into();
         unsafe { callback.query(iid, object) }.ok()
     }
 
@@ -466,7 +478,7 @@ pub(crate) fn init_notifications(_shared: &Arc<Shared>) -> Result<(), PlatformEr
         .name("psess-toast-activator".into())
         .spawn(move || unsafe {
             use windows::Win32::System::Com::{
-                CLSCTX_LOCAL_SERVER, CoRegisterClassObject, IClassFactory, REGCLS_MULTIPLEUSE,
+                CLSCTX_LOCAL_SERVER, CoRegisterClassObject, REGCLS_MULTIPLEUSE,
             };
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let factory: IClassFactory = ToastActivationFactory.into();
@@ -872,15 +884,13 @@ pub(crate) fn launch_command_script(
     Ok(())
 }
 
-fn storage_item_for_share(
+fn storage_items_for_share(
     path: &Path,
-) -> windows::core::Result<windows::core::AgileReference<windows::Storage::IStorageItem>> {
-    use windows::Storage::{IStorageItem, StorageFile};
-    // Marshal the file across the worker, UI and share-event apartments.
-    StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
-        .and_then(|op| op.join())
-        .and_then(|file| file.cast::<IStorageItem>())
-        .and_then(|item| windows::core::AgileReference::new(&item))
+) -> windows::core::Result<AgileReference<IIterable<IStorageItem>>> {
+    // Both the share handler and the consumer of its iterable can run in other apartments.
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
+    let items = IIterable::<IStorageItem>::from_marshaled(vec![Some(file.cast()?)])?;
+    AgileReference::new(&items)
 }
 
 /// share_plus Windows: the DataTransferManager share UI for this window.
@@ -891,11 +901,11 @@ pub(crate) fn share_file(
     name: String,
     done: Completion,
 ) {
-    use windows::{ApplicationModel::DataTransfer::*, Storage::*};
+    use windows::ApplicationModel::DataTransfer::*;
     let owner = shared.clone();
     shared.spawn_blocking(move || {
-        let item = match storage_item_for_share(&path) {
-            Ok(item) => item,
+        let items = match storage_items_for_share(&path) {
+            Ok(items) => items,
             Err(error) => {
                 done.fail(native_error("Could not share the file", error));
                 return;
@@ -915,9 +925,7 @@ pub(crate) fn share_file(
                         if let Some(args) = args.as_ref() {
                             let data = args.Request()?.Data()?;
                             data.Properties()?.SetTitle(&title)?;
-                            let items: windows_collections::IIterable<IStorageItem> =
-                                vec![Some(item.resolve()?)].into();
-                            data.SetStorageItemsReadOnly(&items)?;
+                            data.SetStorageItemsReadOnly(&items.resolve()?)?;
                         }
                         Ok(())
                     },
@@ -1314,15 +1322,16 @@ mod tests {
         let (finish, wait) = std::sync::mpsc::channel::<()>();
         let source = std::thread::spawn(move || {
             let _apartment = Apartment::initialize(COINIT_MULTITHREADED);
-            send.send(storage_item_for_share(&path)).unwrap();
+            send.send(storage_items_for_share(&path)).unwrap();
             let _ = wait.recv();
         });
         let reference = receive.recv().unwrap().unwrap();
         let destination = std::thread::spawn(move || {
             let _apartment = Apartment::initialize(COINIT_APARTMENTTHREADED);
-            let item = reference.resolve().unwrap();
-            assert_eq!(item.Name().unwrap().to_string(), "공유.txt");
-            let resolved = PathBuf::from(item.Path().unwrap().to_string());
+            let items = reference.resolve().unwrap();
+            let item = items.First().unwrap().Current().unwrap();
+            assert_eq!(item.Name().unwrap(), "공유.txt");
+            let resolved = PathBuf::from(item.Path().unwrap().to_os_string());
             assert_eq!(
                 std::fs::read(resolved).unwrap(),
                 b"apartment-safe shared file"

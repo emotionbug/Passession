@@ -16,6 +16,7 @@ use makepad_widgets::*;
 
 use super::icons_data::{EXTENSION_TO_ICON, SVG_ICONS};
 use crate::common::host_http::{IMAGE_MAX_BYTES, MAX_BASE64_BYTES};
+use crate::common::svg;
 
 mod input;
 pub(crate) mod metrics;
@@ -201,56 +202,50 @@ fn decode_svg(bytes: &[u8], scale: impl Fn(f32, f32) -> f32) -> Result<Decoded, 
         bytes
     };
     let xml = std::str::from_utf8(xml).map_err(|error| error.to_string())?;
-    // A drawing from another host must never resolve <image> against the
-    // client's filesystem, including through an embedded sub-document.
-    let mut options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
+    // The resolver loads the platform faces once, only when a label needs them.
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(|| {
+        usvg::FontdbResolver::new(|| {
+            use psess_gui_platform::appearance::{FontRequest, system_fonts};
+            let fonts = system_fonts(&FontRequest::default());
+            let mut db = usvg::fontdb::Database::new();
+            for face in [
+                fonts.ui.regular,
+                fonts.ui.semibold,
+                fonts.ui.italic,
+                fonts.ui.bold_italic,
+                fonts.hangul.regular,
+                fonts.mono,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                db.load_font_source(usvg::fontdb::Source::Binary(face.data));
+            }
+            let family = db
+                .faces()
+                .next()
+                .and_then(|f| f.families.first())
+                .map(|(name, _)| name.clone());
+            if let Some(name) = family.or(fonts.ui_family_name) {
+                db.set_sans_serif_family(&name);
+                db.set_serif_family(name);
+            }
+            if let Some(name) = fonts.mono_family_name {
+                db.set_monospace_family(name);
+            }
+            db
+        })
+    });
+    let options = usvg::Options {
+        font_family: "sans-serif".into(),
         ..Default::default()
     };
-    if xml.contains("<text") {
-        // usvg starts without fonts. Reuse the platform's outline fonts for
-        // labels, resolved once on a worker, not when painting a thumbnail.
-        static FONTS: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
-            std::sync::LazyLock::new(|| {
-                use psess_gui_platform::appearance::{FontRequest, system_fonts};
-                let fonts = system_fonts(&FontRequest::default());
-                let mut db = usvg::fontdb::Database::new();
-                for face in [
-                    fonts.ui.regular,
-                    fonts.ui.semibold,
-                    fonts.ui.italic,
-                    fonts.ui.bold_italic,
-                    fonts.hangul.regular,
-                    fonts.mono,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    db.load_font_source(usvg::fontdb::Source::Binary(face.data));
-                }
-                if let Some(name) = fonts.ui_family_name {
-                    db.set_sans_serif_family(&name);
-                    db.set_serif_family(name);
-                }
-                if let Some(name) = fonts.mono_family_name {
-                    db.set_monospace_family(name);
-                }
-                Arc::new(db)
-            });
-        options.fontdb = FONTS.clone();
-        if let Some((family, _)) = options
-            .fontdb
-            .faces()
-            .next()
-            .and_then(|f| f.families.first())
-        {
-            options.font_family.clone_from(family);
-        }
-    }
-    let tree = usvg::Tree::from_str(xml, &options).map_err(|error| error.to_string())?;
+    let resolvers = usvg::Resolvers {
+        font: &*FONTS,
+        ..svg::resolvers()
+    };
+    let tree =
+        usvg::Tree::from_str(xml, &options, &resolvers).map_err(|error| error.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     let longer = w.max(h);
@@ -263,20 +258,10 @@ fn decode_svg(bytes: &[u8], scale: impl Fn(f32, f32) -> f32) -> Result<Decoded, 
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let mut rgba = pixmap.take();
-    // tiny-skia stores premultiplied alpha; textures take straight alpha.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let a = pixel[3] as u32;
-        if a > 0 && a < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((*channel as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
     Ok(Decoded {
         width: pw as usize,
         height: ph as usize,
-        rgba,
+        rgba: svg::straight_rgba(pixmap),
     })
 }
 

@@ -32,7 +32,7 @@ psess-tailnet = { path = "../tailnet" }
 getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "process", "net"] }
 # Desktop updates and mobile push-token registration (`mobile/expo.rs`).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
@@ -93,18 +93,17 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
-windows-collections = "0.3"
-# COM implementation macros expand absolute windows_core paths.
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+# WebView2's COM interfaces use the 0.62 projection, including HWND and RECT.
+windows-webview = { package = "windows", version = "0.62", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.101", default-features = false, features = [
+  "std",
   "Data_Xml_Dom",
-  "Foundation",
   "Foundation_Collections",
-  "Storage",
   "Storage_Streams",
   "UI_Notifications",
   "ApplicationModel_DataTransfer",
-  "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Gdi",
@@ -117,11 +116,9 @@ windows = { version = "0.62", features = [
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
-  "Win32_System_WinRT",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Notifications",
   "Win32_UI_Shell",
-  "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -130,7 +127,7 @@ windows = { version = "0.62", features = [
 rqrr = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22.5"
 makepad-android-state = { path = "../makepad/makepad-android-state" }
 
 [dev-dependencies]

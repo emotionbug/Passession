@@ -2,7 +2,6 @@
 //! Makepad's Win32 loop dispatches WebView2's STA callbacks; none wait or pump messages.
 
 use super::{WebViewEvent, WebViewOptions, bootstrap, parse_message, wrap_html};
-use crate::desktop::windows_util::Wide;
 use makepad_widgets::{
     Cx, Rect, SignalToUI, WindowId, makepad_platform::os::windows::win32_app::window_hwnd,
 };
@@ -29,9 +28,9 @@ use webview2_com::{
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     WebMessageReceivedEventHandler, take_pwstr,
 };
-use windows::{
+use windows_webview::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{E_FAIL, E_POINTER, HWND, POINT, RECT},
         Graphics::Gdi::ClientToScreen,
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
@@ -42,7 +41,7 @@ use windows::{
             },
         },
     },
-    core::{BOOL, Interface, PCWSTR, PWSTR, w},
+    core::{BOOL, Error, HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult, w},
 };
 
 // Makepad and WebView2 expose HWND through different windows-rs releases.
@@ -116,7 +115,7 @@ struct Page {
 enum Setup {
     Environment(ICoreWebView2Environment),
     Controller(Controller),
-    Navigate(Wide),
+    Navigate(HSTRING),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -135,7 +134,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn complete(shared: &Weak<Self>, stage: &str, result: Result<Setup, windows::core::Error>) {
+    fn complete(shared: &Weak<Self>, stage: &str, result: WinResult<Setup>) {
         if let Some(shared) = shared.upgrade() {
             shared.setup.set(Some(
                 result.map_err(|error| format!("WebView2 {stage}: {error}")),
@@ -183,7 +182,7 @@ impl WebView {
                 .join("PSESS")
                 .join("PSESS Sessions")
         };
-        let user_data = Wide::new(app_data.join("WebView2"));
+        let user_data = HSTRING::from(app_data.join("WebView2").as_path());
         let clip = unsafe {
             CreateWindowExW(
                 WS_EX_NOPARENTNOTIFY,
@@ -229,23 +228,15 @@ impl WebView {
         ));
         // Makepad has already called OleInitialize on this thread.
         unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                user_data.pcwstr(),
-                None,
-                &handler,
-            )
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &user_data, None, &handler)
         }
         .map_err(|error| format!("Starting WebView2: {error}"))?;
         Ok(view)
     }
 
-    fn advance(&mut self, cx: &mut Cx, setup: Setup) -> Result<(), windows::core::Error> {
+    fn advance(&mut self, cx: &mut Cx, setup: Setup) -> WinResult<()> {
         if parent_handle(self.window) != Some(self.parent) {
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "The Makepad window was closed",
-            ));
+            return Err(Error::new(E_FAIL, "The Makepad window was closed"));
         }
         match setup {
             Setup::Environment(environment) => {
@@ -267,14 +258,14 @@ impl WebView {
             Setup::Controller(controller) => {
                 let options = self.options.take().expect("one WebView2 controller");
                 let page = Page::configure(controller, &options, &self.shared)?;
-                let html = Wide::new(wrap_html(&options.html, &options.theme));
+                let html = HSTRING::from(wrap_html(&options.html, &options.theme));
                 let bootstrap = bootstrap(
                     &options,
                     "(message) => window.chrome.webview.postMessage(message)",
                 );
                 // The document-created script runs before parsing; the bridge needs the form.
                 // Block native link and form actions, including same-document navigations.
-                let script = Wide::new(format!(
+                let script = HSTRING::from(format!(
                     "if (window === window.top) {{
                         for (const type of ['click', 'auxclick'])
                             document.addEventListener(type, event => {{
@@ -298,7 +289,7 @@ impl WebView {
                 );
                 unsafe {
                     page.core
-                        .AddScriptToExecuteOnDocumentCreated(script.pcwstr(), &handler)?
+                        .AddScriptToExecuteOnDocumentCreated(&script, &handler)?
                 };
                 self.page = Some(page);
                 self.apply_placement(cx)
@@ -306,7 +297,7 @@ impl WebView {
             Setup::Navigate(html) => {
                 let page = self.page.as_ref().expect("WebView2 script registered");
                 self.shared.navigation.set(Navigation::AllowInitial);
-                unsafe { page.core.NavigateToString(html.pcwstr()) }
+                unsafe { page.core.NavigateToString(&html) }
             }
         }
     }
@@ -319,7 +310,7 @@ impl WebView {
         }
     }
 
-    fn apply_placement(&mut self, cx: &mut Cx) -> windows::core::Result<()> {
+    fn apply_placement(&mut self, cx: &mut Cx) -> WinResult<()> {
         let show = self.placement.is_some() && self.ready;
         if self.shown == show && self.applied == self.placement {
             return Ok(());
@@ -381,7 +372,7 @@ impl WebView {
             return;
         }
         if let Some(page) = &self.page
-            && let Err(error) = unsafe { page.core.ExecuteScript(Wide::new(script).pcwstr(), None) }
+            && let Err(error) = unsafe { page.core.ExecuteScript(&HSTRING::from(script), None) }
         {
             self.shared.post(WebViewEvent::Failed(format!(
                 "Running WebView2 script: {error}"
@@ -465,7 +456,7 @@ impl Page {
         controller: Controller,
         options: &WebViewOptions,
         shared: &Rc<Shared>,
-    ) -> windows::core::Result<Self> {
+    ) -> WinResult<Self> {
         let core = unsafe { controller.0.CoreWebView2()? };
         let scaling = controller.0.cast::<ICoreWebView2Controller3>()?;
         let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -521,7 +512,7 @@ impl Page {
         })
     }
 
-    fn subscribe(core: &ICoreWebView2, shared: &Rc<Shared>) -> windows::core::Result<()> {
+    fn subscribe(core: &ICoreWebView2, shared: &Rc<Shared>) -> WinResult<()> {
         let mut token = 0;
         let starting = Rc::downgrade(shared);
         let completed = Rc::downgrade(shared);
@@ -633,6 +624,6 @@ impl Page {
     }
 }
 
-fn missing_interface() -> windows::core::Error {
-    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+fn missing_interface() -> Error {
+    Error::from_hresult(E_POINTER)
 }

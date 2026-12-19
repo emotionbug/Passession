@@ -14,7 +14,8 @@ version = "0.25"
 features = ["opentype-layout"]
 default-features = false
 
-# SVG glyph parsing does not need the renderer or system fonts.
-[dependencies.resvg]
-version = "0.45.1"
+# OpenType SVG documents may be gzip-compressed.
+[dependencies.usvg]
+version = "0.51.0"
 default-features = false
+features = ["svgz"]

@@ -1,7 +1,5 @@
 use std::cell::{Cell, RefCell};
 
-#[allow(unused)]
-use makepad_jni_sys as jni_sys;
 use crate::event::LongPressEvent;
 
 use {
@@ -13,7 +11,7 @@ use {
     super::super::android_input::{Admission, Mirror},
     std::sync::{mpsc, Arc},
     std::collections::HashMap,
-    jni_sys::jobject,
+    jni::sys::jobject,
     self::super::{
         android_media::CxAndroidMedia,
         android_jni::{self, *},
@@ -794,11 +792,17 @@ impl Cx {
     pub unsafe fn android_entry<F>(env: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, startup: F)
     where F: FnOnce() -> Box<Cx> + Send + 'static {
         let activity_thread_id = libc_sys::gettid() as u64;
-        let Some(activity) = ACTIVITY_OWNER.install(env.cast(), activity.cast()) else { return };
-        let Some(from_java_rx) = start_message_loop(env.cast()) else {
-            send_from_java_message(FromJavaMessage::SwitchedActivity(activity_thread_id));
-            return;
-        };
+        let mut env = jni::EnvUnowned::from_raw(env.cast());
+        let startup_state = env.with_env(|env| -> jni::errors::Result<_> {
+            let local = jni::objects::JObject::from_raw(env, activity.cast());
+            let activity = ACTIVITY_OWNER.install(env, local)?;
+            let Some(from_java_rx) = start_message_loop(env)? else {
+                send_from_java_message(FromJavaMessage::SwitchedActivity(activity_thread_id));
+                return Ok(None);
+            };
+            Ok(Some((activity, from_java_rx)))
+        }).resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        let Some((activity, from_java_rx)) = startup_state else { return };
         
         std::panic::set_hook(Box::new(|info| {
             crate::log!("Custom panic hook: {}", info);
@@ -943,7 +947,7 @@ impl Cx {
         });*/
     }
 
-    fn android_load_dependencies(&mut self, activity: &jni::objects::GlobalRef) {
+    fn android_load_dependencies(&mut self, activity: &makepad_android_state::Activity) {
         for (path, dep) in &mut self.dependencies {
             if let Some(data) = unsafe { to_java_load_asset(activity, path) } {
                 dep.data = Some(Ok(Arc::new(data)))

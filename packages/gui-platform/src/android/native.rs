@@ -23,23 +23,22 @@ pub(crate) fn prepare_process(_cx: &mut Cx) -> anyhow::Result<()> {
 /// ConnectivityManager callbacks carry real java.net.NetworkInterface snapshots;
 /// they never ask Android to create a VPN or alter routing/DNS.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeTailnetNetwork(
-    mut env: jni::JNIEnv,
-    _class: jni::objects::JClass,
-    snapshot: jni::objects::JString,
-) -> jni::sys::jstring {
-    let result = env
-        .get_string(&snapshot)
-        .map(String::from)
-        .map_err(anyhow::Error::from)
-        .and_then(|snapshot| psess_tailnet::android_network_update(&snapshot));
-    match result {
-        Ok(()) => std::ptr::null_mut(),
-        Err(error) => env
-            .new_string(format!("{error:#}"))
-            .map(|text| text.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
-    }
+pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeTailnetNetwork<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    snapshot: jni::objects::JString<'local>,
+) -> jni::objects::JString<'local> {
+    env.with_env(|env| {
+        let result = snapshot
+            .try_to_string(env)
+            .map_err(anyhow::Error::from)
+            .and_then(|snapshot| psess_tailnet::android_network_update(&snapshot));
+        match result {
+            Ok(()) => Ok(jni::objects::JString::null()),
+            Err(error) => env.new_string(format!("{error:#}")),
+        }
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 pub(crate) fn os_app_paths() -> AppPaths {

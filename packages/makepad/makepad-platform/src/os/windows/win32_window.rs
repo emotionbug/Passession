@@ -15,9 +15,6 @@ use {
     crate::{
         windows::{
             core::{PCWSTR, Error, Result as WinResult},
-            //core::IntoParam,
-            //core::Result as coreResult,
-            //core::HRESULT,
             Win32::{
                 Foundation::{
                     HWND,
@@ -42,6 +39,7 @@ use {
                     Ole::{
                         CF_UNICODETEXT,
                         RegisterDragDrop,
+                        RevokeDragDrop,
                         IDropTarget,
                         DROPEFFECT,
                         DROPEFFECT_COPY,
@@ -369,19 +367,7 @@ fn drop_effect(response: DragResponse, allowed: DROPEFFECT) -> DROPEFFECT {
         _ => DROPEFFECT(0),
     }
 }
-/*
-// Copied from Microsoft so it refers to the right IDropTarget
-#[allow(non_snake_case)]
-pub unsafe fn RegisterDragDrop<P0, P1>(hwnd: P0, pdroptarget: P1) -> coreResult<()>
-where
-    P0: IntoParam<HWND>,
-    P1: IntoParam<IDropTarget>,
-{
-    ::windows_targets::link!("ole32.dll" "system" fn RegisterDragDrop(hwnd : HWND, pdroptarget : * mut::core::ffi::c_void) -> HRESULT);
-    RegisterDragDrop(hwnd.into_param().abi(), pdroptarget.into_param().abi()).ok()
-}
-*/
-//#[derive(Clone)]
+
 pub struct Win32Window {
     pub window_id: WindowId,
     pub last_window_geom: WindowGeom,
@@ -443,8 +429,7 @@ impl Win32Window {
         ) }.unwrap_or_default();
         // The caption takes the app's light/dark theme before the window is first shown.
         super::win32_app::apply_dark_caption(hwnd);
-        // create DropTarget object that accesses the same data object, convert to COM and give to Microsoft
-        let drop_target: IDropTarget = DropTarget { drag_items: RefCell::new(Vec::new()),effect: Cell::new(DROPEFFECT(0)),hwnd, }.into();
+        let drop_target: IDropTarget = DropTarget::new(hwnd).into();
         unsafe { RegisterDragDrop(hwnd, &drop_target).unwrap() };
 
         Win32Window {
@@ -697,6 +682,7 @@ impl Win32Window {
                 }
             },
             WM_DESTROY => { // window actively destroyed
+                let _ = RevokeDragDrop(hwnd);
                 with_win32_app(|app| {
                     app.all_windows.retain(|&window| window != hwnd);
                     app.window_handles.retain(|&(_, window)| window != hwnd);
@@ -749,7 +735,7 @@ impl Win32Window {
                                     },
                                     handled: Arc::new(Mutex::new(false)),
                                     abs: DVec2 { x: point.x as f64 / dpi_factor,y: point.y as f64 / dpi_factor, },
-                                    items: Arc::new(drag_items),
+                                    items: drag_items,
                                     response: response.clone(),
                                 }
                             )

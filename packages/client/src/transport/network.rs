@@ -25,6 +25,12 @@ static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     tls_config(roots)
 });
 
+/// The bundled roots used by host connections, app updates and push registration.
+/// In particular these do not require a Java trust manager on Android.
+pub fn webpki_tls_config() -> ClientConfig {
+    (**TLS_CONFIG).clone()
+}
+
 fn tls_config(roots: RootCertStore) -> Arc<ClientConfig> {
     Arc::new(
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())

@@ -5,15 +5,18 @@
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::OnceCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::ImageEncoder;
+use makepad_widgets::makepad_draw::makepad_vector::ttf_parser::Face;
 use mermaid_rs_renderer::{self as mermaid, DiagramKind, LayoutConfig, Theme};
 #[cfg(not(target_arch = "wasm32"))]
 use psess_gui_platform::appearance::{self as fonts, FontFace, FontRequest, Role};
+use resvg::usvg::{FontData, FontKey, fontdb};
 use resvg::{tiny_skia, usvg};
 
 use super::{Failure, FailureKind};
+use crate::common::svg;
 
 fn invalid(detail: impl Into<String>) -> Failure {
     Failure::new(FailureKind::Invalid, detail)
@@ -276,7 +279,7 @@ fn svg_document(svg: &str, outlined: bool) -> Result<usvg::roxmltree::Document<'
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn install_face(db: &mut usvg::fontdb::Database, face: &FontFace) -> Option<usvg::fontdb::ID> {
+fn install_face(db: &mut fontdb::Database, face: &FontFace) -> Option<fontdb::ID> {
     if let Some(existing) = db.faces().find(|info| {
         info.index == face.index
             && db.with_face_data(info.id, |data, _| data.as_ptr() == face.data.as_ptr())
@@ -284,19 +287,19 @@ fn install_face(db: &mut usvg::fontdb::Database, face: &FontFace) -> Option<usvg
     }) {
         return Some(existing.id);
     }
-    db.load_font_source(usvg::fontdb::Source::Binary(face.data.clone()))
+    db.load_font_source(fontdb::Source::Binary(face.data.clone()))
         .into_iter()
         .find(|id| db.face(*id).is_some_and(|info| info.index == face.index))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn font_options(missing: Arc<Mutex<Option<char>>>) -> Result<usvg::Options<'static>, Failure> {
+fn diagram_fonts() -> Result<DiagramFonts, Failure> {
     let request = FontRequest {
         locale: sys_locale::get_locale().unwrap_or_default(),
         ..Default::default()
     };
     let system = fonts::system_fonts(&request);
-    let mut db = usvg::fontdb::Database::new();
+    let mut db = fontdb::Database::new();
     let primary = system
         .ui
         .regular
@@ -323,51 +326,14 @@ fn font_options(missing: Arc<Mutex<Option<char>>>) -> Result<usvg::Options<'stat
     {
         install_face(&mut db, &face);
     }
-    db.set_sans_serif_family(&family);
-    db.set_serif_family(&family);
-    let fallback = usvg::FontResolver::default_fallback_selector();
-    let mut options = render_options(family, Arc::new(db));
-    options.font_resolver.select_fallback = Box::new(move |character, excluded, db| {
-        if let Some(id) = fallback(character, excluded, db) {
-            return Some(id);
-        }
-        let role = excluded
-            .first()
-            .and_then(|id| db.face(*id))
-            .map(|face| {
-                match (
-                    face.weight.0 >= 600,
-                    face.style != usvg::fontdb::Style::Normal,
-                ) {
-                    (false, false) => Role::Regular,
-                    (true, false) => Role::Semibold,
-                    (false, true) => Role::Italic,
-                    (true, true) => Role::BoldItalic,
-                }
-            })
-            .unwrap_or(Role::Regular);
-        let face = fonts::fallback_fonts(&request, &[(role, character)])
-            .into_iter()
-            .next()
-            .flatten();
-        if let Some(face) = face
-            && let Some(id) =
-                install_face(Arc::make_mut(db), &face).filter(|id| !excluded.contains(id))
-        {
-            return Some(id);
-        }
-        if let Ok(mut missing) = missing.lock() {
-            missing.get_or_insert(character);
-        }
-        None
-    });
-    Ok(options)
+    db.set_sans_serif_family(family);
+    Ok(DiagramFonts::new(Arc::new(db), request))
 }
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static BUNDLED_FILES: OnceCell<Result<Vec<Arc<Vec<u8>>>, Failure>> = const { OnceCell::new() };
-    static BUNDLED_FONTS: OnceCell<Result<(String, Arc<usvg::fontdb::Database>), Failure>> =
+    static BUNDLED_FONTS: OnceCell<Result<Arc<fontdb::Database>, Failure>> =
         const { OnceCell::new() };
 }
 
@@ -402,16 +368,16 @@ pub(super) fn load_bundled_fonts(cx: &makepad_widgets::Cx) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn bundled_database() -> Result<(String, Arc<usvg::fontdb::Database>), Failure> {
+fn bundled_database() -> Result<Arc<fontdb::Database>, Failure> {
     BUNDLED_FILES.with(|files| {
         let files = files
             .get()
             .ok_or_else(|| font("Bundled diagram fonts are unavailable"))?
             .as_ref()
             .map_err(Clone::clone)?;
-        let mut db = usvg::fontdb::Database::new();
+        let mut db = fontdb::Database::new();
         for data in files {
-            db.load_font_source(usvg::fontdb::Source::Binary(data.clone()));
+            db.load_font_source(fontdb::Source::Binary(data.clone()));
         }
         let family = db
             .faces()
@@ -419,51 +385,140 @@ fn bundled_database() -> Result<(String, Arc<usvg::fontdb::Database>), Failure> 
             .and_then(|face| face.families.first())
             .map(|(family, _)| family.clone())
             .ok_or_else(|| font("No usable bundled outline font is available"))?;
-        db.set_sans_serif_family(&family);
-        db.set_serif_family(&family);
-        Ok((family, Arc::new(db)))
+        db.set_sans_serif_family(family);
+        Ok(Arc::new(db))
     })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn font_options(missing: Arc<Mutex<Option<char>>>) -> Result<usvg::Options<'static>, Failure> {
+fn diagram_fonts() -> Result<DiagramFonts, Failure> {
     BUNDLED_FONTS.with(|fonts| {
-        let (family, db) = fonts
+        fonts
             .get_or_init(bundled_database)
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let fallback = usvg::FontResolver::default_fallback_selector();
-        let mut options = render_options(family.clone(), db.clone());
-        options.font_resolver.select_fallback = Box::new(move |character, excluded, db| {
-            fallback(character, excluded, db).or_else(|| {
-                if let Ok(mut missing) = missing.lock() {
-                    missing.get_or_insert(character);
-                }
-                None
-            })
-        });
-        Ok(options)
+            .clone()
+            .map(DiagramFonts::new)
     })
 }
 
-fn render_options(family: String, fontdb: Arc<usvg::fontdb::Database>) -> usvg::Options<'static> {
-    usvg::Options {
-        font_family: family,
-        fontdb,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..Default::default()
+/// The database contains the renderer's fixed sans-serif family and bundled
+/// alternatives. OS fallback faces are appended per diagram so keys stay stable
+/// while usvg shapes other labels, without changing the primary family.
+struct DiagramFonts {
+    db: Arc<fontdb::Database>,
+    faces: Mutex<Vec<FontData>>,
+    missing: OnceLock<char>,
+    #[cfg(not(target_arch = "wasm32"))]
+    request: FontRequest,
+}
+
+impl DiagramFonts {
+    fn new(
+        db: Arc<fontdb::Database>,
+        #[cfg(not(target_arch = "wasm32"))] request: FontRequest,
+    ) -> Self {
+        let faces = db
+            .faces()
+            .map(|info| {
+                let fontdb::Source::Binary(data) = &info.source else {
+                    unreachable!("diagram fonts are loaded from memory")
+                };
+                FontData {
+                    data: data.clone(),
+                    index: info.index,
+                }
+            })
+            .collect();
+        Self {
+            db,
+            faces: Mutex::new(faces),
+            missing: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            request,
+        }
+    }
+}
+
+impl usvg::FontResolver for DiagramFonts {
+    fn select_font(&self, font: &usvg::Font) -> Option<FontKey> {
+        let id = self.db.query(&fontdb::Query {
+            families: &[fontdb::Family::SansSerif],
+            weight: fontdb::Weight(font.weight()),
+            stretch: font.stretch().into(),
+            style: font.style().into(),
+        })?;
+        let index = self.db.faces().position(|face| face.id == id)?;
+        Some(FontKey(index as u64))
+    }
+
+    fn select_fallback(
+        &self,
+        character: char,
+        _font: &usvg::Font,
+        used: &[FontKey],
+    ) -> Option<FontKey> {
+        let faces = self.faces.lock().unwrap();
+        for (index, face) in faces.iter().enumerate() {
+            let key = FontKey(index as u64);
+            if !used.contains(&key)
+                && Face::parse(face.as_bytes(), face.index)
+                    .ok()
+                    .and_then(|face| face.glyph_index(character))
+                    .is_some_and(|glyph| glyph.0 != 0)
+            {
+                return Some(key);
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let role = match (
+                _font.weight() >= 600,
+                _font.style() != usvg::FontStyle::Normal,
+            ) {
+                (false, false) => Role::Regular,
+                (true, false) => Role::Semibold,
+                (false, true) => Role::Italic,
+                (true, true) => Role::BoldItalic,
+            };
+            if let Some(face) = fonts::fallback_fonts(&self.request, &[(role, character)])
+                .into_iter()
+                .next()
+                .flatten()
+                && !used.iter().any(|key| {
+                    let known = &faces[key.0 as usize];
+                    known.index == face.index && known.as_bytes() == face.data.as_slice()
+                })
+            {
+                let mut faces = faces;
+                let key = FontKey(faces.len() as u64);
+                faces.push(FontData {
+                    data: face.data,
+                    index: face.index,
+                });
+                return Some(key);
+            }
+        }
+
+        self.missing.get_or_init(|| character);
+        None
+    }
+
+    fn load(&self, key: FontKey) -> Option<FontData> {
+        self.faces.lock().unwrap().get(key.0 as usize).cloned()
     }
 }
 
 fn canonicalize(raw: &str) -> Result<Rendered, Failure> {
-    svg_document(raw, false)?;
-    let missing = Arc::new(Mutex::new(None));
-    let options = font_options(missing.clone())?;
-    let tree = usvg::Tree::from_str(raw, &options).map_err(|e| unsupported(e.to_string()))?;
-    if let Some(character) = *missing.lock().map_err(|_| worker("Font resolver failed"))? {
+    let doc = svg_document(raw, false)?;
+    let fonts = diagram_fonts()?;
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        ..svg::resolvers()
+    };
+    let tree = usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &resolvers)
+        .map_err(|e| unsupported(e.to_string()))?;
+    drop(doc);
+    if let Some(&character) = fonts.missing.get() {
         return Err(font(format!(
             "No installed outline font supports U+{:04X}",
             character as u32
@@ -488,17 +543,7 @@ fn rasterize(tree: &usvg::Tree, width: u32, height: u32) -> Result<Vec<u8>, Fail
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| too_large("Could not allocate Mermaid image"))?;
     resvg::render(tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
-    let mut rgba = pixmap.take();
-    // tiny-skia is premultiplied; the GUI image buffer and PNG encoder are not.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        if alpha > 0 && alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
-    }
-    Ok(rgba)
+    Ok(svg::straight_rgba(pixmap))
 }
 
 /// Encode only on export, using exactly the displayed revision's RGBA pixels.
@@ -883,15 +928,15 @@ A->>A: Outside";
         let rendered = render(SEQUENCE, false).unwrap();
         let doc = svg_document(&rendered.svg, true).unwrap();
         assert!(doc.descendants().filter(|n| n.has_tag_name("path")).count() > 30);
-        let options = usvg::Options {
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: Box::new(|_, _, _| panic!("SVG requested embedded resources")),
-                resolve_string: Box::new(|_, _| panic!("SVG requested external resources")),
+        let resolvers = usvg::Resolvers {
+            image_href: usvg::ImageHrefResolver {
+                resolve_data: Box::new(|_, _, _, _| panic!("SVG requested embedded resources")),
+                resolve_string: Box::new(|_, _, _| panic!("SVG requested external resources")),
             },
-            // Deliberately empty font DB: portable exported paths need no fonts.
+            // No font resolver: portable exported paths need no fonts.
             ..Default::default()
         };
-        let tree = usvg::Tree::from_str(&rendered.svg, &options).unwrap();
+        let tree = usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &resolvers).unwrap();
         let portable = rasterize(&tree, rendered.width, rendered.height).unwrap();
         assert_eq!(portable.len(), rendered.rgba.len());
         assert!(
@@ -924,10 +969,11 @@ A->>A: Outside";
         let source = "sequenceDiagram\nA->>B: 한글 العربية Ελληνικά";
         match render(source, false) {
             Ok(rendered) => {
-                let options = usvg::Options::default();
-                let tree = usvg::Tree::from_str(&rendered.svg, &options).unwrap();
-                let paths = svg_document(&rendered.svg, true)
-                    .unwrap()
+                let doc = svg_document(&rendered.svg, true).unwrap();
+                let tree =
+                    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &svg::resolvers())
+                        .unwrap();
+                let paths = doc
                     .descendants()
                     .filter(|node| node.has_tag_name("path"))
                     .count();

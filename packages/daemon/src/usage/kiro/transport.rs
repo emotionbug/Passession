@@ -17,21 +17,13 @@ pub(super) fn error(message: &str) -> Value {
 // Build on a blocking thread: native root loading and extra-CA reads may block.
 // The default native roots remain enabled when approved extra roots are added.
 pub(super) fn client(extra: Option<&Path>) -> Result<Client, &'static str> {
-    client_with_ca(extra)
-}
-fn client_with_ca(extra: Option<&Path>) -> Result<Client, &'static str> {
     let mut builder = Client::builder()
-        .use_rustls_tls()
-        .tls_built_in_webpki_certs(false)
-        .tls_built_in_native_certs(true)
         .no_gzip()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12));
     if let Some(path) = extra {
-        for certificate in read_extra_ca(path)? {
-            builder = builder.add_root_certificate(certificate);
-        }
+        builder = builder.tls_certs_merge(read_extra_ca(path)?);
     }
     builder.build().map_err(|_| {
         if extra.is_some() {
@@ -625,12 +617,12 @@ tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n\
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ca.pem");
         std::fs::write(&path, CA).unwrap();
-        assert!(client_with_ca(Some(&path)).is_ok());
+        assert!(client(Some(&path)).is_ok());
         std::fs::write(
             &path,
             "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        assert!(client_with_ca(Some(&path)).is_err());
+        assert!(client(Some(&path)).is_err());
     }
 }

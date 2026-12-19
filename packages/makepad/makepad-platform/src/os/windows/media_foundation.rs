@@ -1,5 +1,5 @@
 use {
-    std::sync::{Arc, Mutex},
+    std::sync::{Arc, Mutex, Weak},
     crate::{
         makepad_live_id::*,
         thread::SignalToUI,
@@ -7,9 +7,10 @@ use {
         os::windows::win32_app::TRUE,
         windows::{
             core::{
-                implement,
-                AsImpl,
-                //Interface,
+                implement_decl,
+                AgileReference,
+                ComObject,
+                IUnknown,
                 PWSTR,
                 GUID,
                 HRESULT,
@@ -68,31 +69,34 @@ pub const MFVideoFormat_GRAY: GUID = GUID::from_u128(0x3030_3859_0000_0010_8000_
 struct MfInput {
     destroy_after_update: bool,
     symlink: String,
-    active_format: Option<VideoFormatId>,
+    active: Option<Arc<SourceReaderConfig>>,
     desc: VideoInputDesc,
-    reader_callback: IMFSourceReaderCallback,
+    reader_callback: ComObject<SourceReaderCallback>,
     source_reader: IMFSourceReader,
     media_types: Vec<MfMediaType>
 }
 
 impl MfInput {
-    fn activate(&mut self, video_format: VideoFormat, callback: Arc<Mutex<Option<Box<dyn FnMut(VideoBufferRef) + Send + 'static >> > >) {
-        if self.active_format.is_some() {panic!()};
-        self.active_format = Some(video_format.format_id);
-        let cb = unsafe{self.reader_callback.as_impl()};
-        *cb.config.lock().unwrap() = Some(SourceReaderConfig{
-            video_format,
-            callback
-        });
-        *cb.source_reader.lock().unwrap() = Some(self.source_reader.clone());
+    fn activate(&mut self, video_format: VideoFormat, callback: Arc<Mutex<Option<VideoInputFn>>>) {
+        assert!(self.active.is_none());
+        let source_reader = match AgileReference::new(&self.source_reader) {
+            Ok(reader) => reader,
+            Err(err) => {
+                crate::warning!("Could not marshal the video source reader: {err}");
+                return;
+            }
+        };
+        let config = Arc::new(SourceReaderConfig { video_format, callback, source_reader });
+        // The reader owns its callback. Keep the back-reference weak so dropping the
+        // input releases the reader even if a worker is still delivering its last frame.
+        *self.reader_callback.config.lock().unwrap() = Arc::downgrade(&config);
+        self.active = Some(config);
         unsafe { // trigger first frame
             let mt = self.media_types.iter().find( | v | v.format_id == video_format.format_id).unwrap();
             //let desc = self.desc.formats.iter().find( | v | v.format_id == format_id).unwrap();
             self.source_reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt.media_type).unwrap();
             self.source_reader.ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0, None, None, None, None).unwrap();
         }
-    }
-    fn deactivate(&mut self) {
     }
 }
 
@@ -132,14 +136,14 @@ impl MediaFoundationAccess {
         for (index, (input_id, format_id)) in inputs.iter().enumerate() {
             if let Some(input) = self.inputs.iter_mut().find( | v | v.desc.input_id == *input_id) {
                 let video_format = input.desc.formats.iter().find(|f| f.format_id == *format_id).unwrap();
-                if input.active_format.is_none() { // activate
+                if input.active.is_none() { // activate
                     input.activate(*video_format, self.video_input_cb[index].clone());
                 }
             }
         }
         for input in &mut self.inputs {
-            if input.active_format.is_some() && inputs.iter().find( | v | v.0 == input.desc.input_id).is_none() {
-                input.deactivate();
+            if input.active.is_some() && !inputs.iter().any(|v| v.0 == input.desc.input_id) {
+                input.active = None;
             }
         }
     }
@@ -190,12 +194,10 @@ impl MediaFoundationAccess {
                     let attributes = attributes.unwrap();
                     attributes.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, TRUE.0 as u32).unwrap();
                     
-                    let reader_callback: IMFSourceReaderCallback = SourceReaderCallback {
-                        config: Mutex::new(None),
-                        source_reader: Mutex::new(None)
-                    }.into();
-                    
-                    attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &reader_callback).unwrap();
+                    let reader_callback = ComObject::new(SourceReaderCallback {
+                        config: Mutex::new(Weak::new()),
+                    });
+                    attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, reader_callback.as_interface::<IUnknown>()).unwrap();
                     
                     let mut formats = Vec::new();
                     let mut media_types = Vec::new();
@@ -238,7 +240,7 @@ impl MediaFoundationAccess {
                     }
                     self.inputs.push(MfInput {
                         reader_callback,
-                        active_format: None,
+                        active: None,
                         destroy_after_update: false,
                         desc: VideoInputDesc {
                             input_id: LiveId::from_str(&symlink).into(),
@@ -255,7 +257,6 @@ impl MediaFoundationAccess {
             let mut index = 0;
             while index < self.inputs.len() {
                 if self.inputs[index].destroy_after_update {
-                    self.inputs[index].deactivate();
                     self.inputs.remove(index);
                 }
                 else {
@@ -272,26 +273,17 @@ impl MediaFoundationAccess {
 }
 
 
-struct SourceReaderConfig{
+struct SourceReaderConfig {
     video_format: VideoFormat,
-    callback:Arc<Mutex<Option<VideoInputFn> > >
+    callback: Arc<Mutex<Option<VideoInputFn>>>,
+    // Media Foundation delivers samples on worker threads, not the creating apartment.
+    source_reader: AgileReference<IMFSourceReader>,
 }
 
-#[implement(IMFSourceReaderCallback)]
 struct SourceReaderCallback {
-    config: Mutex<Option<SourceReaderConfig>>,
-    source_reader: Mutex<Option< IMFSourceReader >>,
+    config: Mutex<Weak<SourceReaderConfig>>,
 }
-/*
-implement_com!{
-    for_struct: SourceReaderCallback,
-    identity: IMFSourceReaderCallback,
-    wrapper_struct: SourceReaderCallback_Com,
-    interface_count: 1,
-    interfaces: {
-        0: IMFSourceReaderCallback
-    }
-}*/
+implement_decl! { impl SourceReaderCallback as SourceReaderCallback_Impl: [IMFSourceReaderCallback] }
 
 impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     fn OnReadSample(
@@ -302,53 +294,31 @@ impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
         _lltimestamp: i64,
         psample: Ref<'_, IMFSample>
     ) -> crate::windows::core::Result<()> {
-        unsafe{
-            if let Some(sample) = psample.as_ref(){
-                if let Ok(buffer) = sample.GetBufferByIndex(0){
-                    let config = self.config.lock().unwrap();
-                    if let Some(config) = &*config{
-                        if let Some(cb) = &mut *config.callback.lock().unwrap(){
-                            let mut ptr = 0 as *mut u8;
-                            let mut len = 0;
-                            if buffer.Lock(&mut ptr, None, Some(&mut len)).is_ok(){
-                                let ptr = ptr as *mut u32;
-                                let data = std::slice::from_raw_parts_mut(ptr, len as usize>>2);
-                                cb(VideoBufferRef{
-                                    format: config.video_format,
-                                    data: VideoBufferRefData::U32(data)
-                                });
-                                buffer.Unlock().unwrap();
-                            }
-                            /*
-                            let buffer_2d:IMF2DBuffer = buffer.cast()?;
-                            let mut ptr = 0 as *mut u8;
-                            let mut stride = 0;
-                            
-                            if buffer_2d.Lock2D(&mut ptr, &mut stride).is_ok(){
-                                let video_format = config.video_format;
-                                let data = match video_format.pixel_format{
-                                    VideoPixelFormat::YUY2=>std::slice::from_raw_parts_mut(ptr, video_format.width * video_format.height * 2),
-                                    VideoPixelFormat::NV12=>std::slice::from_raw_parts_mut(ptr, video_format.width * video_format.height * 2),
-                                    VideoPixelFormat::GRAY=>std::slice::from_raw_parts_mut(ptr, video_format.width * video_format.height),
-                                    VideoPixelFormat::RGB24=>std::slice::from_raw_parts_mut(ptr, video_format.width * video_format.height * 3),
-                                    VideoPixelFormat::MJPEG=>std::slice::from_raw_parts_mut(ptr, stride.abs() as usize),
-                                    VideoPixelFormat::Unsupported(_)=>&mut []
-                                };
-                                
-                                cb(VideoFrame{
-                                    flipped: stride < 0,
-                                    stride: stride.abs() as usize,
-                                    video_format,
-                                    data
-                                });
-                            }*/
+        let Some(config) = self.config.lock().unwrap().upgrade() else {
+            return Ok(());
+        };
+        unsafe {
+            if let Some(sample) = psample.as_ref() {
+                if let Ok(buffer) = sample.GetBufferByIndex(0) {
+                    if let Some(cb) = &mut *config.callback.lock().unwrap() {
+                        let mut ptr = std::ptr::null_mut();
+                        let mut len = 0;
+                        if buffer.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+                            let data = std::slice::from_raw_parts(ptr.cast::<u32>(), len as usize >> 2);
+                            cb(VideoBufferRef {
+                                format: config.video_format,
+                                data: VideoBufferRefData::U32(data),
+                            });
+                            buffer.Unlock()?;
                         }
-                        buffer.Unlock().ok();
-                    };
+                    }
                 }
             }
-            let _=  self.source_reader.lock().unwrap().as_ref().unwrap()
-                .ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0, None, None, None, None);
+            let reader = config.source_reader.resolve()?;
+            drop(config);
+            reader.ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0, None, None, None, None,
+            )?;
         }
         
         Ok(())
@@ -367,20 +337,10 @@ impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     }
 }
 
-#[implement(IMMNotificationClient)]
 struct MediaFoundationChangeListener {
     change_signal: SignalToUI
 }
-/*
-implement_com!{
-    for_struct: MediaFoundationChangeListener,
-    identity: IMMNotificationClient,
-    wrapper_struct: MediaFoundationChangeListener_Com,
-    interface_count: 1,
-    interfaces: {
-        0: IMMNotificationClient
-    }
-}*/
+implement_decl! { impl MediaFoundationChangeListener as MediaFoundationChangeListener_Impl: [IMMNotificationClient] }
 
 impl IMMNotificationClient_Impl for MediaFoundationChangeListener_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> crate::windows::core::Result<()> {

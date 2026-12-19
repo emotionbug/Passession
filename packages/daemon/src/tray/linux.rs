@@ -1,25 +1,27 @@
-use super::{
-    CONFIRM_LABEL, Confirmation, OPEN_LABEL, RETRY_INTERVAL, STOP_LABEL, icon, open_app,
-    request_stop,
-};
+use super::{Confirmation, icon, open_app, request_stop};
 use anyhow::Result;
-use ksni::{Tray, TrayMethods, menu::StandardItem};
+use futures_util::StreamExt;
+use menu::{Action, Menu};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zbus::{Connection, ObjectPath, object_server::InterfaceRef};
+
+mod menu;
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MENU_PATH: ObjectPath<'static> = ObjectPath::from_static_str_unchecked("/MenuBar");
 
 pub(super) fn is_container() -> bool {
     std::env::var_os("container").is_some_and(|value| !value.is_empty())
         || [
             "/.dockerenv",
             "/run/.containerenv",
-            "/run/systemd/container",
             "/run/host/container-manager",
-            "/run/.toolboxenv",
+            "/run/systemd/container",
+            "/.toolboxenv",
             "/.flatpak-info",
         ]
         .iter()
@@ -28,10 +30,10 @@ pub(super) fn is_container() -> bool {
 
 pub(super) async fn watcher_available() -> bool {
     let probe = async {
-        let bus = zbus::Connection::session().await?;
+        let bus = Connection::session().await?;
         zbus::fdo::DBusProxy::new(&bus)
             .await?
-            .name_has_owner(WATCHER.try_into().map_err(zbus::Error::from)?)
+            .name_has_owner(WATCHER.try_into()?)
             .await
     };
     matches!(
@@ -40,122 +42,118 @@ pub(super) async fn watcher_available() -> bool {
     )
 }
 
-enum Action {
-    Open,
-    Stop,
-    Confirm,
-}
+type Pixmap = (i32, i32, Vec<u8>);
 
 struct Notifier {
     id: String,
     title: String,
-    image: ksni::Icon,
-    stop_armed: bool,
+    image: Vec<Pixmap>,
+}
+
+// The title and icon are constant for the lifetime of this tray child.
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl Notifier {
+    #[zbus(property)]
+    fn category(&self) -> &str {
+        "ApplicationStatus"
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &str {
+        "Active"
+    }
+
+    #[zbus(property)]
+    fn window_id(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> &str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> &[Pixmap] {
+        &self.image
+    }
+
+    #[zbus(property)]
+    fn tool_tip(&self) -> (&str, Vec<Pixmap>, &str, &str) {
+        ("", Vec::new(), &self.title, "")
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn menu(&self) -> ObjectPath<'static> {
+        MENU_PATH
+    }
+}
+
+async fn register(
+    home: &Path,
+    title: String,
     actions: mpsc::UnboundedSender<Action>,
-    offline: CancellationToken,
-}
-
-impl Tray for Notifier {
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn title(&self) -> String {
-        self.title.clone()
-    }
-
-    fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip {
-            title: self.title(),
-            ..Default::default()
-        }
-    }
-
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![self.image.clone()]
-    }
-
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-        self.offline.cancel();
-        false
-    }
-
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        vec![
-            StandardItem {
-                label: self.title.replace('_', "__"),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: OPEN_LABEL.into(),
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.actions.send(Action::Open);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: STOP_LABEL.into(),
-                enabled: !self.stop_armed,
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.actions.send(Action::Stop);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: CONFIRM_LABEL.into(),
-                visible: self.stop_armed,
-                enabled: self.stop_armed,
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.actions.send(Action::Confirm);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    }
-}
-
-pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -> Result<()> {
+) -> Result<(Connection, zbus::proxy::OwnerChangedStream<'static>)> {
     let (width, height, mut data) = icon()?;
     for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1); // StatusNotifierItem uses network-order ARGB32.
     }
-    let (actions, mut requests) = mpsc::unbounded_channel();
-    let offline = CancellationToken::new();
+    let menu = Menu::new(&title, actions);
     let notify = Notifier {
         id: format!(
             "sh.paseo.daemon.{}",
             hex::encode(Sha256::digest(home.as_os_str().as_encoded_bytes()))
         ),
         title,
-        image: ksni::Icon {
-            width: width.try_into()?,
-            height: height.try_into()?,
-            data,
-        },
-        stop_armed: false,
-        actions,
-        offline: offline.clone(),
+        image: vec![(width.try_into()?, height.try_into()?, data)],
     };
-    let tray = tokio::select! {
+    let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+    let bus = zbus::connection::Builder::session()
+        .name(name.as_str())
+        .serve_at("/StatusNotifierItem", notify)
+        .serve_at(MENU_PATH, menu)
+        .build()
+        .await?;
+    let watcher = zbus::Proxy::new(&bus, WATCHER, "/StatusNotifierWatcher", WATCHER).await?;
+    // Subscribe before registration so even an immediate shell restart is observed.
+    let changes = watcher.receive_owner_changed().await?;
+    watcher
+        .call_method("RegisterStatusNotifierItem", &(name,))
+        .await?;
+    Ok((bus, changes))
+}
+
+pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -> Result<()> {
+    let (actions, mut requests) = mpsc::unbounded_channel();
+    let (bus, mut changes) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = tokio::time::timeout(PROBE_TIMEOUT, notify.spawn()) => result??,
+        result = tokio::time::timeout(PROBE_TIMEOUT, register(home, title, actions)) => result??,
     };
+    let menu: InterfaceRef<Menu> = bus.object_server().interface(MENU_PATH).await?;
     let mut confirmation = Confirmation::default();
-    // Watcher shutdown signals cover shell restarts; a failed bus connection
-    // may instead close the signal stream without delivering such a signal.
-    let mut monitor =
-        tokio::time::interval_at(tokio::time::Instant::now() + RETRY_INTERVAL, RETRY_INTERVAL);
     loop {
         let deadline = confirmation.0;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            _ = offline.cancelled() => break,
+            // A new watcher needs a new registration. The parent retries after exit.
+            _ = changes.next() => break,
+            _ = bus.closed() => break,
             action = requests.recv() => match action {
                 Some(Action::Open) => {
                     let home = home.to_owned();
@@ -167,7 +165,7 @@ pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -
                 }
                 Some(Action::Stop) if confirmation.0.is_none() => {
                     confirmation.arm();
-                    tray.update(|tray| tray.stop_armed = true).await;
+                    Menu::set_armed(&menu, true).await?;
                 }
                 Some(_) => {},
                 None => break,
@@ -179,16 +177,10 @@ pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -
                 }
             } => {
                 if confirmation.expire() {
-                    tray.update(|tray| tray.stop_armed = false).await;
-                }
-            }
-            _ = monitor.tick() => {
-                if !watcher_available().await {
-                    break;
+                    Menu::set_armed(&menu, false).await?;
                 }
             }
         }
     }
-    let _ = tokio::time::timeout(Duration::from_millis(500), tray.shutdown()).await;
     Ok(())
 }

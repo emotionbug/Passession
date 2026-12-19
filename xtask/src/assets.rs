@@ -1,6 +1,5 @@
 use crate::{build::assert_architecture, common::*};
 use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Client;
 use std::{
     env, fs,
     io::Write,
@@ -13,7 +12,7 @@ pub(crate) fn download(url: &str, destination: &Path, digest: &str, github: bool
     if destination.is_file() && sha256_file(destination)? == digest {
         return Ok(());
     }
-    let client = Client::builder()
+    let client = crate::common::http_client()
         .timeout(Duration::from_secs(600))
         .user_agent("psess-xtask")
         .build()?;

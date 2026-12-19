@@ -90,14 +90,6 @@
       "path": "libs/futures"
     },
     {
-      "name": "makepad-futures-legacy",
-      "version": "1.0.0",
-      "archiveSha256": "e27bf6f655d3a5b538f8f298ba7a6a9103984ec24fbd7b10d0aed22d3b339a67",
-      "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
-      "dirty": true,
-      "path": "libs/futures_legacy"
-    },
-    {
       "name": "makepad-html",
       "version": "1.0.0",
       "archiveSha256": "84c6d9872427cddc4505748e130fe93c54031e56d8c5b010a906c77e595e8e7e",
@@ -112,14 +104,6 @@
       "revision": "a1868e19d3bb955200957efb3c880791a43424eb",
       "dirty": true,
       "path": "libs/http"
-    },
-    {
-      "name": "makepad-jni-sys",
-      "version": "0.4.0",
-      "archiveSha256": "9775cbec5fa0647500c3e5de7c850280a88335d1d2d770e5aa2332b801ba7064",
-      "revision": "7a017e5aafdc835988dc489efb7357e1ac4c7df0",
-      "dirty": false,
-      "path": "libs/jni-sys"
     },
     {
       "name": "makepad-live-compiler",

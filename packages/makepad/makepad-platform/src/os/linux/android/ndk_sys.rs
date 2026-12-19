@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use makepad_jni_sys as jni_sys;
+use jni::sys as jni_sys;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

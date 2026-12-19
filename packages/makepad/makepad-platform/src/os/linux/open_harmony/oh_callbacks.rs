@@ -1,9 +1,16 @@
-use self::super::oh_sys::*;
 use crate::area::Area;
 use crate::event::{TextInputEvent, TouchPoint, TouchState};
 use crate::makepad_math::*;
 use napi_derive_ohos::napi;
-use napi_ohos::{Env, JsObject, JsString, NapiRaw};
+use napi_ohos::{
+    bindgen_prelude::{CallbackInfo, FromNapiValue, Function, JsObjectValue, Object},
+    sys,
+    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
+    Env, JsValue, Status,
+};
+use ohos_sys::vsync::{
+    OH_NativeVSync, OH_NativeVSync_Create, OH_NativeVSync_Destroy, OH_NativeVSync_RequestFrame,
+};
 use ohos_sys::xcomponent::{
     OH_NativeXComponent, OH_NativeXComponent_Callback, OH_NativeXComponent_GetTouchEvent,
     OH_NativeXComponent_GetXComponentSize, OH_NativeXComponent_RegisterCallback,
@@ -17,6 +24,43 @@ use std::sync::mpsc;
 use super::raw_file::RawFileMgr;
 
 unsafe impl Send for FromOhosMessage {}
+
+// Bind the ArkTS receiver on its own thread. One queue keeps show/hide requests
+// ordered without passing an Env or a JS value to the render thread.
+pub struct KeyboardCallback(ThreadsafeFunction<bool, (), bool, Status, false, true>);
+
+impl KeyboardCallback {
+    pub fn new(env: &Env, receiver: Object<'_>) -> napi_ohos::Result<Self> {
+        let callback = env.create_function::<bool, ()>("setKeyboardVisible", Self::dispatch)?;
+        let keyboard = callback
+            .bind(receiver)?
+            .build_threadsafe_function::<bool>()
+            .weak::<true>()
+            .build()?;
+        Ok(Self(keyboard))
+    }
+
+    extern "C" fn dispatch(env: sys::napi_env, info: sys::napi_callback_info) -> sys::napi_value {
+        let result = CallbackInfo::<1>::new(env, info, Some(1), false).and_then(|call| {
+            let receiver = Object::from_raw(env, call.this());
+            let visible = unsafe { bool::from_napi_value(env, call.get_arg(0)) }?;
+            let name = if visible { c"showKeyBoard" } else { c"hideKeyBoard" };
+            let method: Function<'_, (), ()> = receiver.get_c_named_property(name)?;
+            method.apply(receiver, ())
+        });
+        if let Err(err) = result {
+            crate::error!("Failed to update ArkTS keyboard: {err}");
+        }
+        std::ptr::null_mut()
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let status = self.0.call(visible, ThreadsafeFunctionCallMode::NonBlocking);
+        if status != Status::Ok {
+            crate::error!("Failed to queue ArkTS keyboard request: {status:?}");
+        }
+    }
+}
 
 struct VSyncParams {
     pub vsync: *mut OH_NativeVSync,
@@ -109,7 +153,8 @@ extern "C" fn on_surface_destroyed_cb(_component: *mut OH_NativeXComponent, _win
 
 #[no_mangle]
 extern "C" fn on_dispatch_touch_event_cb(component: *mut OH_NativeXComponent, window: *mut c_void) {
-    let mut touch_event: MaybeUninit<OH_NativeXComponent_TouchEvent> = MaybeUninit::uninit();
+    // The native side need only fill the active points in the fixed-size array.
+    let mut touch_event: MaybeUninit<OH_NativeXComponent_TouchEvent> = MaybeUninit::zeroed();
     let res =
         unsafe { OH_NativeXComponent_GetTouchEvent(component, window, touch_event.as_mut_ptr()) };
     if res != 0 {
@@ -118,9 +163,11 @@ extern "C" fn on_dispatch_touch_event_cb(component: *mut OH_NativeXComponent, wi
     }
     let touch_event = unsafe { touch_event.assume_init() };
 
+    if touch_event.numPoints == 0 {
+        return;
+    }
     let mut touches = Vec::with_capacity(touch_event.numPoints as usize);
-    for idx in 0..touch_event.numPoints {
-        let point = &(touch_event.touchPoints[idx as usize]);
+    for point in touch_event.touchPoints.iter().take(touch_event.numPoints as usize) {
         let touch_state = match point.type_ {
             OH_NativeXComponent_TouchEventType::OH_NATIVEXCOMPONENT_DOWN => TouchState::Start,
             OH_NativeXComponent_TouchEventType::OH_NATIVEXCOMPONENT_UP => TouchState::Stop,
@@ -153,96 +200,79 @@ extern "C" fn on_dispatch_touch_event_cb(component: *mut OH_NativeXComponent, wi
 
 #[no_mangle]
 extern "C" fn on_vsync_cb(_timestamp: ::core::ffi::c_longlong, data: *mut c_void) {
-    unsafe {
-        let _ = (*(data as *mut VSyncParams))
-            .tx
-            .send(FromOhosMessage::VSync);
+    // Each successful request transfers ownership to exactly one frame callback.
+    let params = unsafe { Box::from_raw(data.cast::<VSyncParams>()) };
+    if params.tx.send(FromOhosMessage::VSync).is_ok() {
+        params.request_frame();
     }
-    let res = unsafe {
-        OH_NativeVSync_RequestFrame((*(data as *mut VSyncParams)).vsync, on_vsync_cb, data)
-    };
-    if res != 0 {
-        crate::error!("Failed to register vsync callbacks");
-    }
-    //crate::log!("OnVSyncCallBack, timestamp = {}, register call back = {}",timestamp,res);
 }
 
-#[no_mangle]
-extern "C" fn on_frame_cb(
-    _component: *mut OH_NativeXComponent,
-    _timestamp: u64,
-    _target_timestamp: u64,
-) {
-    send_from_ohos_message(FromOhosMessage::VSync);
+impl VSyncParams {
+    fn request_frame(self: Box<Self>) {
+        let vsync = self.vsync;
+        let data = Box::into_raw(self);
+        let res = unsafe { OH_NativeVSync_RequestFrame(vsync, Some(on_vsync_cb), data.cast()) };
+        if res != 0 {
+            unsafe { drop(Box::from_raw(data)) };
+            crate::error!("Failed to register vsync callbacks: {res}");
+        }
+    }
+}
+
+impl Drop for VSyncParams {
+    fn drop(&mut self) {
+        unsafe { OH_NativeVSync_Destroy(self.vsync) };
+    }
 }
 
 pub fn init_globals(from_ohos_tx: mpsc::Sender<FromOhosMessage>) {
     OHOS_MSG_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(from_ohos_tx));
 }
 
-pub fn register_xcomponent_callbacks(env: &Env, xcomponent: &JsObject) {
-    crate::log!("reginter xcomponent callbacks");
-    let raw = unsafe { xcomponent.raw() };
-    let raw_env = env.raw();
-    let mut native_xcomponent: *mut OH_NativeXComponent = core::ptr::null_mut();
-    unsafe {
-        let res = napi_ohos::sys::napi_unwrap(
-            raw_env,
-            raw,
-            &mut native_xcomponent as *mut *mut OH_NativeXComponent as *mut *mut c_void,
-        );
-        assert!(res == 0);
+#[napi(module_exports)]
+fn init(exports: Object<'_>) -> napi_ohos::Result<()> {
+    extern "C" {
+        fn ohos_init_app_main();
     }
-    crate::log!("Got native_xcomponent!");
-    let cbs = Box::new(OH_NativeXComponent_Callback {
+    unsafe { ohos_init_app_main() };
+
+    // ArkTS can import the module before an XComponent loads it.
+    let Some(xcomponent) = exports
+        .get_c_named_property::<Option<Object<'_>>>(c"__NATIVE_XCOMPONENT_OBJ__")?
+    else {
+        return Ok(());
+    };
+    let mut native_xcomponent = std::ptr::null_mut();
+    napi_ohos::check_status!(unsafe {
+        sys::napi_unwrap(xcomponent.value().env, xcomponent.raw(), &mut native_xcomponent)
+    })?;
+    // XComponent retains the callback table after registration.
+    static CALLBACKS: OH_NativeXComponent_Callback = OH_NativeXComponent_Callback {
         OnSurfaceCreated: Some(on_surface_created_cb),
         OnSurfaceChanged: Some(on_surface_changed_cb),
         OnSurfaceDestroyed: Some(on_surface_destroyed_cb),
         DispatchTouchEvent: Some(on_dispatch_touch_event_cb),
-    });
+    };
     let res = unsafe {
-        OH_NativeXComponent_RegisterCallback(native_xcomponent, Box::leak(cbs) as *mut _)
+        OH_NativeXComponent_RegisterCallback(native_xcomponent.cast(), (&raw const CALLBACKS).cast_mut())
     };
     if res != 0 {
-        crate::error!("Failed to register XComponent callbacks");
-    } else {
-        crate::log!("Register XComponent callbacks successfully");
-    }
-}
-
-pub fn register_vsync_callback(from_ohos_tx: mpsc::Sender<FromOhosMessage>) {
-    //vsync call back
-    let vsync = unsafe { OH_NativeVSync_Create(c"makepad".as_ptr(), 7) };
-    let param = VSyncParams {
-        vsync: vsync,
-        tx: from_ohos_tx,
-    };
-    let data = Box::new(param);
-    let res = unsafe {
-        OH_NativeVSync_RequestFrame(vsync, on_vsync_cb, Box::into_raw(data) as *mut c_void)
-    };
-    if res != 0 {
-        crate::error!("Failed to register vsync callbacks");
-    } else {
-        crate::log!("Registerd vsync callbacks successfully");
-    }
-}
-
-#[allow(unused)]
-pub fn debug_jsobject(obj: &JsObject, obj_name: &str) -> napi_ohos::Result<()> {
-    let names = obj.get_property_names()?;
-    crate::log!("Getting property names of object {obj_name}");
-    let len = names.get_array_length()?;
-    crate::log!("{obj_name} has {len} elements");
-    for i in 0..len {
-        let name: JsString = names.get_element(i)?;
-        let name = name.into_utf8()?;
-        crate::log!("{obj_name} property {i}: {}", name.as_str()?)
+        return Err(napi_ohos::Error::from_reason(format!(
+            "Failed to register XComponent callbacks: {res}"
+        )));
     }
     Ok(())
 }
 
-#[derive(Debug)]
+pub fn register_vsync_callback(from_ohos_tx: mpsc::Sender<FromOhosMessage>) {
+    let vsync = unsafe { OH_NativeVSync_Create(c"makepad".as_ptr(), 7) };
+    if vsync.is_null() {
+        crate::error!("Failed to create native vsync");
+        return;
+    }
+    Box::new(VSyncParams { vsync, tx: from_ohos_tx }).request_frame();
+}
+
 pub enum FromOhosMessage {
     Init {
         device_type: String,
@@ -251,8 +281,7 @@ pub enum FromOhosMessage {
         files_dir: String,
         cache_dir: String,
         temp_dir: String,
-        raw_env: napi_ohos::sys::napi_env,
-        arkts_ref: napi_ohos::sys::napi_ref,
+        keyboard: KeyboardCallback,
         raw_file: RawFileMgr,
     },
     SurfaceChanged {

@@ -3,13 +3,11 @@ use {
     std::sync::{Arc, Mutex},
     std::collections::HashSet,
     crate::{
-        //implement_com,
         makepad_live_id::*,
         audio::*,
         thread::SignalToUI,
         windows::{
-            core::implement,
-            core::PCWSTR,
+            core::{implement_decl, PCWSTR},
             Win32::Foundation::{
                 WAIT_OBJECT_0,
                 HANDLE,
@@ -238,11 +236,11 @@ impl WasapiAccess {
         let dev_id = device.GetId().unwrap();
         let props = device.OpenPropertyStore(STGM_READ).unwrap();
         let mut value = props.GetValue(&PKEY_Device_FriendlyName).unwrap();
-        let dev_name = PropVariantToBSTR(&value).unwrap_or_default().to_string();
+        let dev_name = String::from_utf16_lossy(&PropVariantToBSTR(&value).unwrap_or_default());
         let _ = PropVariantClear(&mut value);
         //assert!(value.Anonymous.Anonymous.vt == VT_LPWSTR);
         //let dev_name = value.Anonymous.Anonymous.Anonymous.pwszVal;
-        (dev_name.to_string(), dev_id.to_string().unwrap())
+        (dev_name, dev_id.to_string().unwrap())
     }
     
     // add audio device enumeration for input and output
@@ -525,20 +523,10 @@ impl WasapiInput {
     }
 }
 
-#[implement(IMMNotificationClient)]
 struct WasapiChangeListener {
     change_signal:SignalToUI
 }
-/*
-implement_com!{
-    for_struct: WasapiChangeListener,
-    identity: IMMNotificationClient,
-    wrapper_struct: WasapiChangeListener_Com,
-    interface_count: 1,
-    interfaces: {
-        0: IMMNotificationClient
-    }
-}*/
+implement_decl! { impl WasapiChangeListener as WasapiChangeListener_Impl: [IMMNotificationClient] }
 
 impl IMMNotificationClient_Impl for WasapiChangeListener_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> crate::windows::core::Result<()> {

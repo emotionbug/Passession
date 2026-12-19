@@ -14,7 +14,7 @@ crypto_secretbox = { version = "0.1", default-features = false, features = ["sal
 curve25519-dalek = "5"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"

@@ -4,8 +4,12 @@
 use super::{WebViewEvent, WebViewOptions, bootstrap, parse_message, wrap_html};
 use crate::android::with_activity;
 use jni::{
-    JNIEnv,
-    objects::{JClass, JString, JValue},
+    EnvUnowned, JValue,
+    errors::ThrowRuntimeExAndDefault,
+    jni_sig, jni_str,
+    objects::{JClass, JString},
+    signature::MethodSignature,
+    strings::JNIStr,
     sys::{jdouble, jlong},
 };
 use makepad_widgets::{Cx, Rect, SignalToUI, WindowId};
@@ -27,8 +31,13 @@ pub(super) fn supported() -> bool {
         return available;
     }
     match with_activity(|env, activity| {
-        env.call_method(activity, "psessWebViewSupported", "()Z", &[])?
-            .z()
+        env.call_method(
+            activity,
+            jni_str!("psessWebViewSupported"),
+            jni_sig!("()Z"),
+            &[],
+        )?
+        .z()
     }) {
         Ok(available) => *AVAILABLE.get_or_init(|| available),
         Err(_) => false, // A caller before activity startup must not cache this.
@@ -90,8 +99,8 @@ impl WebView {
             let script = env.new_string(script)?;
             env.call_method(
                 activity,
-                "psessWebViewCreate",
-                "(JLjava/lang/String;Ljava/lang/String;I)V",
+                jni_str!("psessWebViewCreate"),
+                jni_sig!("(JLjava/lang/String;Ljava/lang/String;I)V"),
                 &[
                     JValue::Long(id),
                     JValue::Object(&html),
@@ -118,8 +127,8 @@ impl WebView {
         let [x, y, width, height] = placement.frame;
         let [left, top, clip_width, clip_height] = placement.visible;
         self.call(
-            "psessWebViewPlace",
-            "(JIIIIIIIID)V",
+            jni_str!("psessWebViewPlace"),
+            jni_sig!("(JIIIIIIIID)V"),
             &[
                 JValue::Long(self.id),
                 JValue::Int(x),
@@ -140,8 +149,8 @@ impl WebView {
             let script = env.new_string(script)?;
             env.call_method(
                 activity,
-                "psessWebViewEvaluate",
-                "(JLjava/lang/String;)V",
+                jni_str!("psessWebViewEvaluate"),
+                jni_sig!("(JLjava/lang/String;)V"),
                 &[JValue::Long(self.id), JValue::Object(&script)],
             )?
             .v()
@@ -152,14 +161,18 @@ impl WebView {
     }
 
     pub(super) fn blur(&mut self) {
-        self.call("psessWebViewBlur", "(J)V", &[JValue::Long(self.id)]);
+        self.call(
+            jni_str!("psessWebViewBlur"),
+            jni_sig!("(J)V"),
+            &[JValue::Long(self.id)],
+        );
     }
 
     pub(super) fn pump(&mut self, _: &mut Cx) -> Vec<WebViewEvent> {
         std::mem::take(EVENTS.lock().unwrap().get_mut(&self.id).unwrap())
     }
 
-    fn call(&self, method: &str, signature: &str, args: &[JValue]) {
+    fn call(&self, method: &JNIStr, signature: MethodSignature, args: &[JValue]) {
         if let Err(error) =
             with_activity(|env, activity| env.call_method(activity, method, signature, args)?.v())
         {
@@ -171,7 +184,11 @@ impl WebView {
 impl Drop for WebView {
     fn drop(&mut self) {
         EVENTS.lock().unwrap().remove(&self.id);
-        self.call("psessWebViewDestroy", "(J)V", &[JValue::Long(self.id)]);
+        self.call(
+            jni_str!("psessWebViewDestroy"),
+            jni_sig!("(J)V"),
+            &[JValue::Long(self.id)],
+        );
     }
 }
 
@@ -185,22 +202,25 @@ fn queue(id: jlong, event: WebViewEvent) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onMessage(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _: JClass,
     id: jlong,
     message: JString,
 ) {
-    if let Ok(message) = env.get_string(&message) {
-        let text: String = message.into();
-        if let Some(event) = parse_message(&text) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let Ok(text) = message.try_to_string(env)
+            && let Some(event) = parse_message(&text)
+        {
             queue(id, event);
         }
-    }
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onScroll(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     id: jlong,
     dy: jdouble,
@@ -210,12 +230,16 @@ pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onScroll(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onFailed(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _: JClass,
     id: jlong,
     message: JString,
 ) {
-    if let Ok(message) = env.get_string(&message) {
-        queue(id, WebViewEvent::Failed(message.into()));
-    }
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let Ok(text) = message.try_to_string(env) {
+            queue(id, WebViewEvent::Failed(text));
+        }
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }

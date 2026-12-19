@@ -5,10 +5,12 @@ use crate::{
     windows::Win32::{
         System::{
             Com::{
+                DVASPECT_CONTENT,
+                FORMATETC,
                 STGMEDIUM,
                 TYMED_HGLOBAL,
             },
-            Ole::ReleaseStgMedium,
+            Ole::{CF_HDROP, ReleaseStgMedium},
             Memory::{
                 GlobalAlloc,
                 GlobalLock,
@@ -26,13 +28,19 @@ use crate::{
     },
 };
 
-// This is where all binary conversion code goes between makepad DragItem and Windows HGLOBAL/DROPFILES structure
+pub(super) const FILE_DROP_FORMAT: FORMATETC = FORMATETC {
+    cfFormat: CF_HDROP.0,
+    ptd: std::ptr::null_mut(),
+    dwAspect: DVASPECT_CONTENT.0,
+    lindex: -1,
+    tymed: TYMED_HGLOBAL.0 as u32,
+};
 
 // PSESS: convert an incoming CF_HDROP medium from an internal or external source to one
 // DragItem per file. Upstream decoded the DROPFILES block by hand, one UTF-16 unit per
 // character (names outside the BMP came out wrong), refused the ANSI form, and returned
 // nothing at all when the user dragged more than one file. The shell reads every form.
-pub fn convert_medium_to_dragitems(medium: STGMEDIUM) -> Vec<DragItem> {
+pub fn convert_medium_to_dragitems(mut medium: STGMEDIUM) -> Vec<DragItem> {
 
     let mut items = Vec::new();
 
@@ -67,7 +75,7 @@ pub fn convert_medium_to_dragitems(medium: STGMEDIUM) -> Vec<DragItem> {
         }
     }
 
-    unsafe { ReleaseStgMedium(&medium as *const STGMEDIUM as *mut STGMEDIUM) };
+    unsafe { ReleaseStgMedium(&mut medium) };
 
     items
 }

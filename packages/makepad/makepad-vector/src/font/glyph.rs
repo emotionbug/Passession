@@ -1,8 +1,8 @@
 use crate::font::HorizontalMetrics;
 use crate::geometry::Rectangle;
 use crate::path::PathCommand;
-use resvg::usvg::Tree;
 use std::rc::Rc;
+use usvg::Tree;
 
 /// A glyph in a font.
 #[derive(Clone, Debug)]

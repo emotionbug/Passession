@@ -872,7 +872,7 @@ fn fetch(reference: &ComponentRef) -> Result<PathBuf> {
         );
         return Ok(output);
     }
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::common::http_client()
         .timeout(std::time::Duration::from_secs(600))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let url = attempt.url();

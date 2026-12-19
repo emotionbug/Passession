@@ -2,9 +2,8 @@
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 use crate::{
-    windows::core::implement,
     windows::{
-        core::BOOL,
+        core::{implement_decl, BOOL, HRESULT},
         Win32::{
             System::{
                 Ole::{
@@ -26,24 +25,14 @@ use crate::{
     },
 };
 
-#[implement(IDropSource)]
 pub struct DropSource { }
-/*
-implement_com!{
-    for_struct: DropSource,
-    identity: IDropSource,
-    wrapper_struct: DropSource_Com,
-    interface_count: 1,
-    interfaces: {
-        0: IDropSource
-    }
-}*/
+implement_decl! { impl DropSource as pub DropSource_Impl: [IDropSource] }
 
 // IDropSource implementation for DropSource, which validates a drop on left mouse button up
 
 impl IDropSource_Impl for DropSource_Impl {
 
-    fn QueryContinueDrag(&self, _: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> windows_core::HRESULT {
+    fn QueryContinueDrag(&self, _: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
 
         // if the left mousebutton is not pressed anymore, drop that item
         if (grfkeystate & MK_LBUTTON) == MODIFIERKEYS_FLAGS(0) {
@@ -55,7 +44,7 @@ impl IDropSource_Impl for DropSource_Impl {
         }
     }
 
-    fn GiveFeedback(&self, _: DROPEFFECT) -> windows_core::HRESULT {
+    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
 
         DRAGDROP_S_USEDEFAULTCURSORS
     }

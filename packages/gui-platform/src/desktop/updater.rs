@@ -194,6 +194,7 @@ impl Updater {
         Self {
             version,
             client: reqwest::Client::builder()
+                .tls_backend_preconfigured(psess_client::transport::webpki_tls_config())
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(30))
                 .user_agent("Passession-Component-Updater")

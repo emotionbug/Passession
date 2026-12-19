@@ -4,7 +4,7 @@ pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;
 #[cfg(not(target_arch = "wasm32"))]
-pub use network::connect_websocket;
+pub use network::{connect_websocket, webpki_tls_config};
 #[cfg(not(target_arch = "wasm32"))]
 mod socks;
 pub mod target;

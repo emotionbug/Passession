@@ -1,8 +1,8 @@
 use crate::ir::{DiagramKind, Direction, Graph, NodeStyle, Subgraph};
 use anyhow::{Result, bail};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
+use std::sync::LazyLock;
 
 type NodeTokenParts = (
     String,
@@ -11,41 +11,42 @@ type NodeTokenParts = (
     Vec<String>,
 );
 
-static HEADER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(flowchart|graph)\s+(\w+)").unwrap());
-static SUBGRAPH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^subgraph\s+(.*)$").unwrap());
-static INIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^%%\{\s*init\s*:\s*(\{.*\})\s*\}%%").unwrap());
-static PIPE_LABEL_RE: Lazy<Regex> = Lazy::new(|| {
+static HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(flowchart|graph)\s+(\w+)").unwrap());
+static SUBGRAPH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^subgraph\s+(.*)$").unwrap());
+static INIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^%%\{\s*init\s*:\s*(\{.*\})\s*\}%%").unwrap());
+static PIPE_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<left>.+?)\s*(?P<arrow><[-.=ox]*[-=]+[-.=ox]*>|<[-.=ox]*[-=]+[-.=ox]*|[-.=ox]*[-=]+[-.=ox]*>|[-.=ox]*[-=]+[-.=ox]*)\|(?P<label>.+?)\|\s*(?P<right>.+)$",
     )
     .unwrap()
 });
-static QUOTED_LABEL_ARROW_RE: Lazy<Regex> = Lazy::new(|| {
+static QUOTED_LABEL_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"^(?P<left>.+?)\s*(?P<start><)?(?P<dash1>[-.=ox]*[-=]+[-.=ox]*)\s+"(?P<label>[^"]+)"\s+(?P<dash2>[-.=ox]*[-=]+[-.=ox]*)(?P<end>>)?\s*(?P<right>.+)$"#,
     )
     .unwrap()
 });
-static LABEL_ARROW_RE: Lazy<Regex> = Lazy::new(|| {
+static LABEL_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<left>.+?)\s*(?P<start><)?(?P<dash1>[-.=ox]*[-=]+[-.=ox]*)\s+(?P<label>[^<>=]+?)\s+(?P<dash2>[-.=ox]*[-=]+[-.=ox]*)(?P<end>>)?\s*(?P<right>.+)$",
     )
     .unwrap()
 });
-static COMPACT_DOTTED_LABEL_ARROW_RE: Lazy<Regex> = Lazy::new(|| {
+static COMPACT_DOTTED_LABEL_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<left>.+?)\s*(?P<start><)?(?P<dash1>[-=ox]*[-=]+[-=ox]*)\.(?P<label>[^<>=|].*?)\.(?P<dash2>[-.=ox]*[-=]+[-.=ox]*)(?P<end>>)?\s*(?P<right>.+)$",
     )
     .unwrap()
 });
-static ARROW_RE: Lazy<Regex> = Lazy::new(|| {
+static ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<left>.+?)\s*(?P<arrow><[-.=ox]*[-=]+[-.=ox]*>|<[-.=ox]*[-=]+[-.=ox]*|[-.=ox]*[-=]+[-.=ox]*>|[-.=ox]*[-=]+[-.=ox]*)\s*(?P<right>.+)$",
     )
     .unwrap()
 });
-static ARROW_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+static ARROW_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<[-.=ox]*[-=]+[-.=ox]*>|<[-.=ox]*[-=]+[-.=ox]*|[-.=ox]*[-=]+[-.=ox]*>|[-.=ox]*[-=]+[-.=ox]*").unwrap()
 });
 

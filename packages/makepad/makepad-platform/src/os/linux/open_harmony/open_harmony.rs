@@ -1,40 +1,29 @@
 use {
     self::super::{
         super::gl_sys::LibGl,
-        super::gl_sys, arkts_obj_ref::ArkTsObjRef, oh_callbacks::*, oh_media::CxOpenHarmonyMedia,
+        super::gl_sys, oh_callbacks::*, oh_media::CxOpenHarmonyMedia,
         raw_file::RawFileMgr,
     },
     crate::{
         cx::{Cx, OpenHarmonyParams, OsType}, cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace}, cx_stdin::{PollTimer, PollTimers}, egl_sys::{self, LibEgl, EGL_NONE}, event::{Event, KeyCode, KeyEvent, TouchUpdateEvent, VirtualKeyboardEvent, WindowGeom}, gpu_info::GpuPerformance, makepad_math::*, os::cx_native::EventFlow, pass::{CxPassParent, PassClearColor, PassClearDepth, PassId}, thread::SignalToUI, window::CxWindowPool, WindowGeomChangeEvent
     },
     napi_derive_ohos::napi,
-    napi_ohos::{sys::*, Env, JsObject, NapiRaw},
+    napi_ohos::{bindgen_prelude::{JsObjectValue, Object}, Env},
     std::{ffi::CString, os::raw::c_void, ptr::null_mut, sync::{mpsc, Arc}, time::Instant},
 };
 
 #[napi(js_name = "onCreate")]
-pub fn ohos_ability_on_create(env: Env, ark_ts: JsObject) -> napi_ohos::Result<()> {
-    let raw_env = env.raw();
-    let raw_ark = unsafe { ark_ts.raw() };
-    let mut arkts_ref = std::ptr::null_mut();
-
-    let status = unsafe { napi_create_reference(raw_env, raw_ark, 1, &mut arkts_ref) };
-    assert!(status == 0);
-
-    let arkts_obj = ArkTsObjRef::new(raw_env, arkts_ref);
-    let device_type = arkts_obj
-        .get_string("deviceType")
-        .unwrap_or("phone".to_string());
-    let os_full_name = arkts_obj
-        .get_string("osFullName")
-        .unwrap_or("OpenHarmony".to_string());
-    let display_density = arkts_obj.get_number("displayDensity").unwrap_or(3.25);
-    let files_dir = arkts_obj.get_string("filesDir").unwrap();
-    let cache_dir = arkts_obj.get_string("cacheDir").unwrap();
-    let temp_dir = arkts_obj.get_string("tempDir").unwrap();
-    let res_mgr = arkts_obj.get_property("resMgr").unwrap();
-
-    let raw_file = RawFileMgr::new(raw_env, res_mgr);
+pub fn ohos_ability_on_create(env: Env, ark_ts: Object<'_>) -> napi_ohos::Result<()> {
+    let device_type = ark_ts.get_c_named_property(c"deviceType")
+        .unwrap_or_else(|_| "phone".to_string());
+    let os_full_name = ark_ts.get_c_named_property(c"osFullName")
+        .unwrap_or_else(|_| "OpenHarmony".to_string());
+    let display_density = ark_ts.get_c_named_property(c"displayDensity").unwrap_or(3.25);
+    let files_dir = ark_ts.get_c_named_property(c"filesDir")?;
+    let cache_dir = ark_ts.get_c_named_property(c"cacheDir")?;
+    let temp_dir = ark_ts.get_c_named_property(c"tempDir")?;
+    let raw_file = RawFileMgr::new(ark_ts.get_c_named_property(c"resMgr")?)?;
+    let keyboard = KeyboardCallback::new(&env, ark_ts)?;
 
     crate::log!("call onCreate, device_type = {}, os_full_name = {}, display_density = {}, files_dir = {}, cache_dir = {}, temp_dir = {}", device_type, os_full_name, display_density, files_dir,cache_dir,temp_dir);
 
@@ -45,8 +34,7 @@ pub fn ohos_ability_on_create(env: Env, ark_ts: JsObject) -> napi_ohos::Result<(
         files_dir,
         cache_dir,
         temp_dir,
-        raw_env,
-        arkts_ref,
+        keyboard,
         raw_file,
     });
     Ok(())
@@ -259,8 +247,7 @@ impl Cx {
             files_dir,
             cache_dir,
             temp_dir,
-            raw_env,
-            arkts_ref,
+            keyboard,
             raw_file,
         }) = from_ohos_rx.recv()
         {
@@ -274,7 +261,7 @@ impl Cx {
                 os_full_name,
                 display_density,
             });
-            self.os.arkts_obj = Some(ArkTsObjRef::new(raw_env, arkts_ref));
+            self.os.keyboard = Some(keyboard);
             return true;
         } else {
             crate::error!("Failed to receive init message from ArkTS layer");
@@ -306,7 +293,7 @@ impl Cx {
         }
     }
 
-    pub fn ohos_init<F>(exports: JsObject, env: Env, startup: F)
+    pub fn ohos_init<F>(startup: F)
     where
         F: FnOnce() -> Box<Cx> + Send + 'static,
     {
@@ -318,13 +305,6 @@ impl Cx {
             }));
             Cx::ohos_startup(startup);
         });
-
-        if let Ok(xcomponent) = exports.get_named_property::<JsObject>("__NATIVE_XCOMPONENT_OBJ__")
-        {
-            register_xcomponent_callbacks(&env, &xcomponent);
-        } else {
-            crate::log!("Failed to get xcomponent in ohos_init");
-        }
     }
 
     fn ohos_startup<F>(startup: F)
@@ -527,22 +507,8 @@ impl Cx {
                 CxOsOp::StopTimer(timer_id) => {
                     self.os.timers.timers.remove(&timer_id);
                 }
-                CxOsOp::ShowTextIME(_area, _pos) => {
-                    let _ = self.os.arkts_obj.as_mut().unwrap().call_js_function(
-                        "showKeyBoard",
-                        0,
-                        std::ptr::null_mut(),
-                    );
-                }
-                CxOsOp::HideTextIME => {
-                    let _ = self.os.arkts_obj.as_mut().unwrap().call_js_function(
-                        "hideKeyBoard",
-                        0,
-                        std::ptr::null_mut(),
-                    );
-                    //self.os.keyboard_visible = false;
-                    //unsafe {android_jni::to_java_show_keyboard(false);}
-                }
+                CxOsOp::ShowTextIME(..) => self.os.keyboard.as_ref().unwrap().set_visible(true),
+                CxOsOp::HideTextIME => self.os.keyboard.as_ref().unwrap().set_visible(false),
                 e=>{
                     crate::error!("Not implemented on this platform: CxOsOp::{:?}", e);
                 }
@@ -595,7 +561,7 @@ pub struct CxOs {
     pub quit: bool,
     pub timers: PollTimers,
     pub raw_file: Option<RawFileMgr>,
-    pub arkts_obj: Option<ArkTsObjRef>,
+    keyboard: Option<KeyboardCallback>,
     pub(crate) start_time: Instant,
     pub(crate) display: Option<CxOhosDisplay>,
 }
@@ -616,7 +582,7 @@ impl Default for CxOs {
             quit: false,
             timers: Default::default(),
             raw_file: None,
-            arkts_obj: None,
+            keyboard: None,
             start_time: Instant::now(),
             display: None,
         }

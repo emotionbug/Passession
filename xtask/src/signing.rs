@@ -34,9 +34,7 @@ fn execute(command: &mut Command, sensitive: bool) -> Result<String> {
 
 fn certificate(source: &str, destination: &Path) -> Result<()> {
     let bytes = if source.starts_with("https://") {
-        let client = reqwest::blocking::Client::builder()
-            .https_only(true)
-            .build()?;
+        let client = crate::common::http_client().https_only(true).build()?;
         // URL credentials and query parameters must not appear in error messages.
         let response = client
             .get(source)

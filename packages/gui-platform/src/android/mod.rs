@@ -15,8 +15,10 @@ use crate::{
     platform::Completion,
 };
 use jni::{
-    JNIEnv,
-    objects::{JClass, JObject, JString, JValue},
+    Env, EnvUnowned, JValue, JavaVM,
+    errors::ThrowRuntimeExAndDefault,
+    jni_sig, jni_str,
+    objects::{JClass, JObject, JString},
     sys::jlong,
 };
 use serde_json::{Map, Value};
@@ -39,23 +41,23 @@ static PENDING: LazyLock<Mutex<HashMap<i64, Pending>>> =
 static NEXT_CHANNEL: AtomicI64 = AtomicI64::new(-1);
 
 pub(crate) fn with_activity<R>(
-    f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
+    f: impl FnOnce(&mut Env, &JObject) -> jni::errors::Result<R>,
 ) -> Result<R, PlatformError> {
-    let vm = makepad_android_state::get_java_vm()
-        .ok_or_else(|| PlatformError::native("The Java VM is not available yet."))?;
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| PlatformError::native(e.to_string()))?;
+    let vm = JavaVM::singleton()
+        .map_err(|_| PlatformError::native("The Java VM is not available yet."))?;
     let activity = makepad_android_state::get_activity()
         .ok_or_else(|| PlatformError::native("The Android activity is not available."))?;
-    // The render thread stays attached between calls. There is no return to
-    // Java to free local strings, replies or audio arrays on that thread.
-    let result = env.with_local_frame(16, |env| f(env, activity.as_obj()));
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
-    }
-    result.map_err(|e| PlatformError::native(format!("Android bridge: {e}")))
+    // Scoped attachments push a local frame even on the already-attached
+    // render thread, which never returns to Java to free local references.
+    vm.attach_current_thread_for_scope(|env| {
+        let result = f(env, activity.as_obj());
+        if env.exception_check() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        result
+    })
+    .map_err(|e| PlatformError::native(format!("Android bridge: {e}")))
 }
 
 fn parse_reply(text: &str) -> Result<Value, PlatformError> {
@@ -85,13 +87,12 @@ pub(crate) fn call(method: &str, args: Value) -> Result<Value, PlatformError> {
         let value = env
             .call_method(
                 activity,
-                "psessCall",
-                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                jni_str!("psessCall"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
                 &[JValue::Object(&method), JValue::Object(&args)],
             )?
             .l()?;
-        let text: String = env.get_string(&JString::from(value))?.into();
-        Ok(text)
+        JString::cast_local(env, value)?.try_to_string(env)
     })?;
     parse_reply(&reply)
 }
@@ -102,8 +103,8 @@ fn call_async_raw(id: i64, method: &str, args: Value) -> Result<(), PlatformErro
         let args = env.new_string(args.to_string())?;
         env.call_method(
             activity,
-            "psessCallAsync",
-            "(JLjava/lang/String;Ljava/lang/String;)V",
+            jni_str!("psessCallAsync"),
+            jni_sig!("(JLjava/lang/String;Ljava/lang/String;)V"),
             &[
                 JValue::Long(id),
                 JValue::Object(&method),
@@ -153,8 +154,8 @@ pub(crate) fn audio_play(
         let bytes = env.byte_array_from_slice(pcm16)?;
         env.call_method(
             activity,
-            "psessAudioPlay",
-            "(J[BII)V",
+            jni_str!("psessAudioPlay"),
+            jni_sig!("(J[BII)V"),
             &[
                 JValue::Long(request as i64),
                 JValue::Object(&bytes),
@@ -168,8 +169,8 @@ pub(crate) fn audio_play(
 
 pub(crate) fn audio_cancel() {
     let _ = with_activity(|env, activity| {
-        env.call_method(activity, "psessAudioCancel", "()V", &[])?;
-        Ok(())
+        env.call_method(activity, jni_str!("psessAudioCancel"), jni_sig!("()V"), &[])?
+            .v()
     });
 }
 
@@ -189,19 +190,19 @@ fn finish(id: i64, result: Result<Value, PlatformError>) {
     }
 }
 
-fn jstring(env: &mut JNIEnv, value: &JString) -> String {
-    env.get_string(value).map(Into::into).unwrap_or_default()
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeResult(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     id: jlong,
     reply: JString,
 ) {
-    let reply = jstring(&mut env, &reply);
-    finish(id, parse_reply(&reply));
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let reply = reply.try_to_string(env).unwrap_or_default();
+        finish(id, parse_reply(&reply));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }
 
 fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> {
@@ -237,14 +238,21 @@ fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> 
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeEvent(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     kind: JString,
     payload: JString,
 ) {
-    let kind = jstring(&mut env, &kind);
-    let mut payload: Value =
-        serde_json::from_str(&jstring(&mut env, &payload)).unwrap_or(Value::Null);
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let kind = kind.try_to_string(env).unwrap_or_default();
+        let payload = payload.try_to_string(env).unwrap_or_default();
+        handle_event(&kind, serde_json::from_str(&payload).unwrap_or(Value::Null));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+fn handle_event(kind: &str, mut payload: Value) {
     let text = |key: &str| {
         payload
             .get(key)
@@ -252,7 +260,7 @@ pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeEvent(
             .unwrap_or("")
             .to_owned()
     };
-    match kind.as_str() {
+    match kind {
         "link" => deliver(MobileSignal::Link(text("url"))),
         "sharedImages" => deliver(MobileSignal::SharedImages(shared_images(&payload))),
         "notificationTap" => {

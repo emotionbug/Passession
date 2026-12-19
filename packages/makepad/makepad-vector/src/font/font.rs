@@ -1,7 +1,7 @@
 use crate::font::Glyph;
 use crate::geometry::Rectangle;
-use resvg::usvg::Tree;
 use std::rc::Rc;
+use usvg::Tree;
 
 /// A font.
 #[derive(Clone, Debug)]

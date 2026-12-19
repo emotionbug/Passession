@@ -18,7 +18,7 @@ hex = "0.4"
 psess-client = { path = "../packages/client" }
 psess-protocol = { path = "../packages/protocol" }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -16,6 +16,7 @@ pub mod overlay;
 pub mod paint;
 pub mod provider_icon;
 pub mod state_delta;
+pub(crate) mod svg;
 pub mod transition;
 pub(crate) mod wake;
 pub(crate) mod web_links;

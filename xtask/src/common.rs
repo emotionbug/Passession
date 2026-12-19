@@ -13,6 +13,11 @@ use std::{
     time::Duration,
 };
 
+pub(crate) fn http_client() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(psess_client::transport::webpki_tls_config())
+}
+
 pub fn root() -> Result<PathBuf> {
     // A release tool built by the planning job can run in a different checkout.
     let directory = match env::var_os("PSESS_XTASK_ROOT") {

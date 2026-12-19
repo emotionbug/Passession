@@ -30,6 +30,13 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(apple_bundle,apple_sim,lines, use_gles_3, linux_direct,quest,no_android_choreographer,ohos_sim,use_unstable_unix_socket_ancillary_data_2021)");
     println!("cargo:rerun-if-env-changed=MAKEPAD");
     println!("cargo:rerun-if-env-changed=MAKEPAD_PACKAGE_DIR");
+
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos") {
+        // The N-API module is the host's libentry.so, not libmakepad_platform.so.
+        println!("cargo:rerun-if-env-changed=NAPI_BUILD_TARGET_NAME");
+        let name = env::var("NAPI_BUILD_TARGET_NAME").unwrap_or_else(|_| "entry".into());
+        println!("cargo:rustc-env=NAPI_BUILD_TARGET_NAME={name}");
+    }
     
     if let Ok(configs) = env::var("MAKEPAD"){
         for config in configs.split(['+', ',']){

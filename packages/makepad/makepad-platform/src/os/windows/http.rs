@@ -3,14 +3,13 @@ use crate::LiveId;
 use crate::event::HttpRequest;
 use crate::event::{HttpError, NetworkResponseItem, NetworkResponse, HttpResponse};
 use std::sync::mpsc::{Sender};
-use makepad_futures_legacy::executor;
 
 use windows::{
     core::*,
-    Web::Http::{HttpClient, IHttpContent,  HttpStreamContent, HttpCompletionOption, HttpMethod, HttpRequestMessage},
+    Web::Http::{HttpClient, HttpStreamContent, HttpCompletionOption, HttpMethod, HttpRequestMessage},
     Foundation::Uri,
     Win32::System::WinRT::IBufferByteAccess,
-    Storage::Streams::{DataWriter, Buffer, InputStreamOptions, InMemoryRandomAccessStream},
+    Storage::Streams::{DataWriter, Buffer, IBuffer, InputStreamOptions, InMemoryRandomAccessStream},
 };
 
 pub struct WindowsHttpSocket{}
@@ -28,9 +27,8 @@ impl WindowsHttpSocket{
     pub fn open(request_id:LiveId, request: HttpRequest, response_sender:Sender<NetworkResponseItem>){
         // parse the url
         
-        async fn create_request(request: &HttpRequest) -> windows::core::Result<HttpRequestMessage> {
-            
-            let uri = Uri::CreateUri(&request.url.to_string().into())?;
+        fn create_request(request: &HttpRequest) -> Result<HttpRequestMessage> {
+            let uri = Uri::CreateUri(&request.url.as_str().into())?;
             let req = HttpRequestMessage::Create(&HttpMethod::Create(&request.method.to_string().into())?, &uri)?;
                         
             let headers_map = req.Headers()?;
@@ -39,7 +37,7 @@ impl WindowsHttpSocket{
                 for value in values {
                     match key.as_str(){
                         "Content-Type"=>{ // need to set this on content
-                            content_type = Some(value.clone());
+                            content_type = Some(value);
                         }
                         _=>{
                             headers_map.Append(&key.into(), &value.into())?;
@@ -53,9 +51,9 @@ impl WindowsHttpSocket{
                 let stream = InMemoryRandomAccessStream::new()?;
                 let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
                 // Write the bytes to the stream
-                writer.WriteBytes(&body)?;
-                writer.StoreAsync()?.await?;
-                writer.FlushAsync()?.await?;
+                writer.WriteBytes(body)?;
+                writer.StoreAsync()?.join()?;
+                writer.FlushAsync()?.join()?;
                 // Reset stream position to beginning
                 stream.Seek(0)?;
                     
@@ -67,91 +65,59 @@ impl WindowsHttpSocket{
                     headers_map.Append(&"Content-Type".into(), &content_type.into())?;
                 }
                 
-                req.SetContent(&content.cast::<IHttpContent>()?)?;
+                req.SetContent(&content)?;
             }
             
             Ok(req)
         }        
                 
-        async fn streaming_request(request_id:LiveId, request: HttpRequest, response_sender:&Sender<NetworkResponseItem>) -> windows::core::Result<()> {
+        fn read_buffer(buffer: &IBuffer) -> Result<Vec<u8>> {
+            let len = buffer.Length()? as usize;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let access: IBufferByteAccess = buffer.cast()?;
+            Ok(unsafe { std::slice::from_raw_parts(access.Buffer()?, len) }.to_vec())
+        }
+
+        fn run(request_id: LiveId, request: HttpRequest, sender: &Sender<NetworkResponseItem>) -> Result<()> {
             let client = HttpClient::new()?;
-            let req =  create_request(&request).await?;
-            let response = client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead)?.await?;
-            
-            let input_stream = response.Content()?.ReadAsInputStreamAsync()?.await?;
-            let buffer = Buffer::Create(1024*1024)?; // 1MB chunks
+            let req = create_request(&request)?;
+            let response = client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead)?.join()?;
+            let content = response.Content()?;
+            let reply = |body| HttpResponse {
+                headers: Default::default(),
+                metadata_id: request.metadata_id,
+                status_code: 0,
+                body,
+            };
+            let send = |response| send_response(sender, NetworkResponseItem { request_id, response });
+            if !request.is_streaming {
+                let buffer = content.ReadAsBufferAsync()?.join()?;
+                send(NetworkResponse::HttpResponse(reply(Some(read_buffer(&buffer)?))));
+                return Ok(());
+            }
+
+            let stream = content.ReadAsInputStreamAsync()?.join()?;
+            let buffer = Buffer::Create(1024 * 1024)?;
+            let capacity = buffer.Capacity()?;
             loop {
-                // Read data into buffer
-                input_stream
-                .ReadAsync(&buffer, buffer.Capacity()?, InputStreamOptions::Partial)?
-                .await?;
-                // Process the chunk of data
-                let chunk_size = buffer.Length()?;
-                // ok we got a buffer, lets emit i
-                if chunk_size == 0{
-                    break;
+                let chunk = stream.ReadAsync(&buffer, capacity, InputStreamOptions::Partial)?.join()?;
+                let bytes = read_buffer(&chunk)?;
+                if bytes.is_empty() {
+                    send(NetworkResponse::HttpStreamComplete(reply(None)));
+                    return Ok(());
                 }
-                let byte_access:IBufferByteAccess = buffer.cast()?;
-                // Get pointer to the buffer's data
-                let chunk =  unsafe {std::slice::from_raw_parts(byte_access.Buffer()? as *const u8, chunk_size as usize)};
-                let message = NetworkResponseItem {
-                    request_id: request_id,
-                    response: NetworkResponse::HttpStreamResponse(HttpResponse{
-                        headers: Default::default(),
-                        metadata_id: request.metadata_id,
-                        status_code: 0,
-                        body:Some(chunk.to_vec())
-                    }),
-                };
-                if !send_response(response_sender, message) {
+                if !send(NetworkResponse::HttpStreamResponse(reply(Some(bytes)))) {
                     return Ok(());
                 }
             }
-            let message = NetworkResponseItem {
-                request_id: request_id,
-                response: NetworkResponse::HttpStreamComplete(HttpResponse{
-                    headers: Default::default(),
-                    metadata_id: request.metadata_id,
-                    status_code: 0,
-                    body:None
-                }),
-            };
-            send_response(response_sender, message);
-            Ok(())
         }
-        
-        async fn non_streaming_request(request_id:LiveId, request: HttpRequest, response_sender:&Sender<NetworkResponseItem>) -> windows::core::Result<()> {
-            let client = HttpClient::new()?;
-            let req =  create_request(&request).await?;
-            let response = client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead)?.await?;
-            
-            let buffer = response.Content()?.ReadAsBufferAsync()?.await?;
-            let byte_access:IBufferByteAccess = buffer.cast()?;
-            let chunk_size = buffer.Length()?;
-            let chunk =  unsafe {std::slice::from_raw_parts(byte_access.Buffer()? as *const u8, chunk_size as usize)};
-            let message = NetworkResponseItem {
-                request_id: request_id,
-                response: NetworkResponse::HttpResponse(HttpResponse{
-                    headers: Default::default(),
-                    metadata_id: request.metadata_id,
-                    status_code: 0,
-                    body:Some(chunk.to_vec())
-                }),
-            };
-            send_response(response_sender, message);
-            Ok(())
-        }
-        
-                
-        // create a thread and run the request
-        let _reader_thread = std::thread::spawn(move || {
+
+        // Wait for WinRT operations only on the request's dedicated worker.
+        std::thread::spawn(move || {
             let metadata_id = request.metadata_id;
-            let result = if request.is_streaming {
-                executor::block_on(streaming_request(request_id, request, &response_sender))
-            } else {
-                executor::block_on(non_streaming_request(request_id, request, &response_sender))
-            };
-            if let Err(error) = result {
+            if let Err(error) = run(request_id, request, &response_sender) {
                 send_response(&response_sender, NetworkResponseItem {
                     request_id,
                     response: NetworkResponse::HttpRequestError(HttpError {

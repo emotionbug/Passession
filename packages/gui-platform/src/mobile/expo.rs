@@ -45,6 +45,7 @@ pub(super) async fn issue(shared: &Arc<Shared>, device_token: &str) -> Result<St
         "projectId": PROJECT_ID,
     });
     let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(psess_client::transport::webpki_tls_config())
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30))
         .build()

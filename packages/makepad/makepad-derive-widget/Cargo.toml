@@ -16,8 +16,5 @@ nightly = []
 [lib]
 proc-macro = true
 
-[dependencies.makepad-live-id]
-path = "../makepad-live-id"
-
 [dependencies.makepad-micro-proc-macro]
 path = "../makepad-micro-proc-macro"

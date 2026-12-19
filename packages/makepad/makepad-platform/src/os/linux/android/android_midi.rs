@@ -1,8 +1,7 @@
 #![allow(non_upper_case_globals)]
-use makepad_jni_sys as jni_sys;
 use {
     std::sync::{Arc, Mutex, mpsc},
-    jni_sys::jobject,
+    jni::sys::jobject,
     super::{
         android_jni::attach_jni_env,
         amidi_sys::*,
