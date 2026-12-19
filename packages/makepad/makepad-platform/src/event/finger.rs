@@ -272,8 +272,8 @@ impl Margin {
     
     pub fn rect_contains_with_margin(pos: DVec2, rect: &Rect, margin: &Option<Margin>) -> bool {
         if let Some(margin) = margin {
-            return
-            pos.x >= rect.pos.x - margin.left
+            return rect.has_area()
+                && pos.x >= rect.pos.x - margin.left
                 && pos.x <= rect.pos.x + rect.size.x + margin.right
                 && pos.y >= rect.pos.y - margin.top
                 && pos.y <= rect.pos.y + rect.size.y + margin.bottom;
@@ -940,6 +940,11 @@ impl Event {
         if self.is_keyboard_input() && !cx.keyboard_event_is_for_area(self, area) {
             return Hit::Nothing;
         }
+        // Custom hit shapes may extend a visible target. They must not revive a
+        // fully clipped one, or prevent an existing capture from being released.
+        let hit_test = |abs, rect: &Rect, margin: &Option<Margin>| {
+            rect.has_area() && hit_test(abs, rect, margin)
+        };
         match self {
             Event::KeyFocus(kf) => {
                 if area == kf.focus {
@@ -1457,7 +1462,7 @@ impl Event {
                 let rect = area.clipped_rect(&cx);
                 if let Some(capture) = cx.fingers.find_area_capture(area) {
                     let digit_id = live_id_num!(touch, e.uid).into();
-                    if capture.tap_cancelled || capture.digit_id != digit_id {
+                    if !rect.has_area() || capture.tap_cancelled || capture.digit_id != digit_id {
                         return Hit::Nothing
                     }
                     capture.has_long_press_occurred = true;
@@ -1644,6 +1649,43 @@ mod psess_touch_tests {
         Shielded { cx, content, popover, nested, _lists: lists }
     }
 
+    #[test]
+    fn clipped_edges_cannot_capture_or_shield_a_visible_neighbor() {
+        let Shielded { mut cx, content, popover, _lists, .. } = shielded();
+        let Area::Rect(owner) = popover else { unreachable!() };
+        for (clip, abs) in [
+            ((dvec2(5., 0.), dvec2(35., 10.)), dvec2(35., 0.)),
+            ((dvec2(40., -10.), dvec2(60., 0.)), dvec2(55., 0.)),
+        ] {
+            cx.draw_lists[owner.draw_list_id].rect_areas[owner.rect_id].draw_clip = clip;
+            let click = Event::MouseDown(MouseDownEvent {
+                abs, button: MouseButton::PRIMARY, window_id: crate::window::CxWindowPool::id_zero(),
+                modifiers: KeyModifiers::default(), handled: Cell::new(Area::Empty), time: 0.3,
+            });
+            let options = HitOptions::new().with_margin(Margin { right: 5., bottom: 5., ..Default::default() });
+            assert!(matches!(click.hits_with_options(&mut cx, popover, options), Hit::Nothing));
+            assert!(matches!(click.hits_with_test(&mut cx, popover, |_, _, _| true), Hit::Nothing));
+            assert!(matches!(click.hits(&mut cx, content), Hit::FingerDown(_)));
+            cx.fingers.release_digit(live_id!(mouse).into());
+        }
+    }
+
+    #[test]
+    fn clipping_during_touch_keeps_release_but_not_a_hit() {
+        let Shielded { mut cx, popover, content, _lists, .. } = shielded();
+        let Area::Rect(owner) = popover else { unreachable!() };
+        let clip = (dvec2(50., 0.), dvec2(60., 10.));
+        cx.draw_lists[owner.draw_list_id].rect_areas[owner.rect_id].draw_clip = clip;
+        let down = touches(1, 50., TouchState::Start);
+        assert!(matches!(down.hits(&mut cx, popover), Hit::FingerDown(_)));
+        cx.draw_lists[owner.draw_list_id].rect_areas[owner.rect_id].draw_clip.1.x = 50.;
+        let up = touches(1, 50., TouchState::Stop);
+        assert!(matches!(up.hits(&mut cx, popover), Hit::FingerUp(up) if !up.is_over));
+        end_touches(&mut cx, &up);
+        let down = touches(2, 50., TouchState::Start);
+        assert!(matches!(down.hits(&mut cx, popover), Hit::Nothing));
+        assert!(matches!(down.hits(&mut cx, content), Hit::FingerDown(_)));
+    }
     #[test]
     fn one_contact_cannot_press_drag_or_release_another_contacts_widget() {
         let Shielded { mut cx, content, popover, _lists, .. } = shielded();
