@@ -15,6 +15,7 @@ use crate::common::paint::{Font, HitMap};
 use crate::common::{FileLinkIntent, PanelTarget, TabPlacement, UiContext, UiEffect};
 use crate::theme::{self, Palette, Typography, with_alpha};
 
+use super::editor::buffer::Selection;
 use super::editor::field::{FieldEvent, TextField};
 use super::editor::view::{EditorLook, SourceEditor};
 use super::handle::Snapshot;
@@ -145,6 +146,16 @@ struct Zoom {
     key: String,
 }
 
+#[derive(Clone, Copy)]
+enum PendingFind {
+    Count,
+    Navigate {
+        revision: u64,
+        selection: Selection,
+        previous: bool,
+    },
+}
+
 pub struct FileView {
     pub owner: String,
     focus_owner: WidgetUid,
@@ -163,6 +174,7 @@ pub struct FileView {
     match_case: bool,
     query: TextField,
     replacement: TextField,
+    pending_find: Option<PendingFind>,
     match_count: usize,
     match_index: usize,
     focus: Focus,
@@ -231,6 +243,7 @@ impl FileView {
             match_case: false,
             query: TextField::new(""),
             replacement: TextField::new(""),
+            pending_find: None,
             match_count: 0,
             match_index: 0,
             focus: Focus::None,
@@ -303,6 +316,7 @@ impl FileView {
             html.close();
         }
         self.location_applied = false;
+        self.pending_find = None;
         self.match_count = 0;
         self.match_index = 0;
         self.zoom = Zoom {
@@ -767,56 +781,72 @@ impl FileView {
 
     fn close_find(&mut self, cx: &mut Cx) {
         self.find_visible = false;
+        self.pending_find = None;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.buffer.cancel_find();
+        }
         self.set_focus(cx, Focus::Editor);
     }
 
     fn count_matches(&mut self) {
-        let Some(editor) = self.editor.as_mut() else {
-            return;
-        };
-        self.match_count = editor
-            .buffer
-            .matches(self.query.text(), self.match_case)
-            .len();
-        self.match_index = 0;
+        self.pending_find = Some(PendingFind::Count);
+        self.poll_find();
     }
 
     fn find_next(&mut self, previous: bool) {
-        let Some(editor) = self.editor.as_mut() else {
+        let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let selection = editor.buffer.selection;
-        let matches = editor.buffer.matches(self.query.text(), self.match_case);
-        self.match_count = matches.len();
-        self.match_index = 0;
-        if matches.is_empty() {
-            return;
-        }
-        let owner = self.owner.clone();
-        store::with(|s| {
-            if let Some(session) = s.session_mut(&owner) {
-                session.view = TextView::Source;
-            }
+        self.pending_find = Some(PendingFind::Navigate {
+            revision: editor.buffer.revision,
+            selection: editor.buffer.selection,
+            previous,
         });
-        let index = if previous {
-            matches
-                .partition_point(|matched| matched.start < selection.start())
-                .checked_sub(1)
-                .unwrap_or(matches.len() - 1)
-        } else {
-            let index = matches.partition_point(|matched| matched.start < selection.end());
-            if index == matches.len() { 0 } else { index }
+        self.poll_find();
+    }
+
+    /// Enter can arrive before the count. Don't move the caret if an edit or a
+    /// selection change superseded that request while the search was running.
+    fn poll_find(&mut self) -> bool {
+        let Some(pending) = self.pending_find else {
+            return false;
         };
-        let matched = matches[index].clone();
-        editor.select(matched.start, matched.end);
-        self.match_index = index + 1;
+        self.match_count = 0;
+        self.match_index = 0;
+        let Some(editor) = self.editor.as_mut() else {
+            self.pending_find = None;
+            return false;
+        };
+        let current = (editor.buffer.revision, editor.buffer.selection);
+        let Some(matches) = editor.buffer.matches(self.query.text(), self.match_case) else {
+            return false;
+        };
+        self.pending_find = None;
+        self.match_count = matches.len();
+        if let PendingFind::Navigate {
+            revision,
+            selection,
+            previous,
+        } = pending
+            && (revision, selection) == current
+            && let Some((index, matched)) = matches.navigate(selection, previous)
+        {
+            store::with(|s| {
+                if let Some(session) = s.session_mut(&self.owner) {
+                    session.view = TextView::Source;
+                }
+            });
+            editor.select(matched.start, matched.end);
+            self.match_index = index + 1;
+        }
+        true
     }
 
     fn replace_selection(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if editor.read_only {
+        if editor.read_only || self.pending_find.is_some() {
             return;
         }
         if editor
@@ -833,6 +863,7 @@ impl FileView {
             return;
         };
         if editor.read_only
+            || self.pending_find.is_some()
             || !editor.buffer.replace_all(
                 self.query.text(),
                 self.match_case,
@@ -1262,8 +1293,13 @@ impl FileView {
         changed |= self.handle_commands(cx, ui);
         changed |= self.handle_owner_events(ui);
         self.sync(cx, ui, observing);
-        if matches!(event, Event::Signal) && !self.markdown.image_keys().is_empty() {
-            self.request_markdown_images(cx, ui);
+        if matches!(event, Event::Signal) {
+            if self.find_visible && self.editor_session == self.session_id {
+                changed |= self.poll_find();
+            }
+            if !self.markdown.image_keys().is_empty() {
+                self.request_markdown_images(cx, ui);
+            }
         }
         if let Event::BackPressed { handled } = event
             && !handled.get()
@@ -2746,6 +2782,8 @@ impl FileView {
         }
         let status = if self.query.text().is_empty() {
             String::new()
+        } else if self.pending_find.is_some() {
+            "…".to_owned()
         } else if self.match_count == 0 {
             t("paneFind.noMatches")
         } else if self.match_index > 0 {
@@ -3157,6 +3195,58 @@ fn slot_state(slot: Option<ImageSlot>) -> ImageState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_find_pending_navigation_tracks_query_revision_and_selection() {
+        fn finish(view: &mut FileView) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while view.pending_find.is_some() {
+                assert!(std::time::Instant::now() < deadline, "find did not finish");
+                if !view.poll_find() {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        let mut view = FileView::new("large-find", WidgetUid(0));
+        let count = 64 * 1024;
+        view.editor = Some(SourceEditor::new(
+            format!("{}İ", "A".repeat(count)),
+            "test.txt",
+            "large-find".into(),
+            false,
+        ));
+        view.query.set_text("a");
+        view.find_next(false);
+        assert!(view.pending_find.is_some());
+        assert_eq!((view.match_count, view.match_index), (0, 0));
+
+        view.query.set_text("i\u{307}");
+        view.find_next(true);
+        finish(&mut view);
+        assert_eq!((view.match_count, view.match_index), (1, 1));
+        assert_eq!(view.editor.as_ref().unwrap().buffer.selected_text(), "İ");
+
+        view.query.set_text("a");
+        view.find_next(false);
+        let caret = Selection::caret(42);
+        view.editor.as_mut().unwrap().buffer.set_selection(caret);
+        finish(&mut view);
+        assert_eq!((view.match_count, view.match_index), (count, 0));
+        assert_eq!(view.editor.as_ref().unwrap().buffer.selection, caret);
+
+        view.match_case = true;
+        view.find_next(false);
+        view.editor.as_mut().unwrap().sync_text(&"a".repeat(count));
+        view.count_matches();
+        finish(&mut view);
+        assert_eq!((view.match_count, view.match_index), (count, 0));
+        assert_eq!(view.editor.as_ref().unwrap().buffer.selection, caret);
+        view.find_next(true);
+        assert_eq!(view.match_index, 42);
+        assert_eq!(view.editor.as_ref().unwrap().buffer.selected_text(), "a");
+    }
 
     #[test]
     fn file_find_keeps_unicode_selection_and_navigation_after_replace() {

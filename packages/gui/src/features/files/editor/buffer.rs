@@ -3,8 +3,11 @@
 //! navigation, grouped undo/redo and literal find/replace. All offsets are UTF-8 byte offsets on
 //! char boundaries.
 
+mod find;
+
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use makepad_widgets::event::TextImeEvent;
 use makepad_widgets::text_input::{
@@ -18,6 +21,7 @@ use makepad_widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::geometry::Geometry;
+use find::{FindCache, Matches};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Selection {
@@ -63,7 +67,8 @@ struct Group {
 
 #[derive(Default)]
 pub struct TextBuffer {
-    text: String,
+    // Search and syntax highlighting can read the same revision on background threads.
+    text: Arc<String>,
     line_starts: Vec<usize>,
     pub(super) geometry: Geometry,
     find: FindCache,
@@ -80,7 +85,7 @@ pub struct TextBuffer {
 impl TextBuffer {
     pub fn new(text: String) -> TextBuffer {
         let mut buffer = TextBuffer {
-            text,
+            text: Arc::new(text),
             line_starts: Vec::new(),
             ..TextBuffer::default()
         };
@@ -101,6 +106,10 @@ impl TextBuffer {
     }
 
     pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn snapshot(&self) -> &Arc<String> {
         &self.text
     }
 
@@ -166,10 +175,10 @@ impl TextBuffer {
     /// Replaces the whole text (a reload or a remote change); selection is clamped and history
     /// dropped, as a controller value replacement did.
     pub fn set_text(&mut self, text: String) {
-        if text == self.text {
+        if text == *self.text {
             return;
         }
-        self.text = text;
+        self.text = Arc::new(text);
         self.index();
         let clamp = |offset: usize, text: &str| floor_boundary(text, offset.min(text.len()));
         self.selection = Selection {
@@ -248,7 +257,7 @@ impl TextBuffer {
                 .splice(old_starts, new_starts.inspect(|_| added += 1));
         }
         self.geometry.invalidate(first..last + 1, added + 1);
-        self.text.replace_range(start..end, inserted);
+        Arc::make_mut(&mut self.text).replace_range(start..end, inserted);
     }
 
     /// Replaces `start..end` with `text`, recording undo; the caret lands after the insertion.
@@ -418,7 +427,8 @@ impl TextBuffer {
         {
             return false;
         }
-        let Some(drop) = drag.drop_text(cx, self.text(), TextInteraction::shortcut(event.modifiers))
+        let Some(drop) =
+            drag.drop_text(cx, self.text(), TextInteraction::shortcut(event.modifiers))
         else {
             return false;
         };
@@ -596,10 +606,18 @@ impl TextBuffer {
         }
     }
 
-    /// Byte ranges of literal, non-overlapping matches (Flutter `_matches`).
-    pub fn matches(&mut self, needle: &str, match_case: bool) -> &[Range<usize>] {
+    /// `None` until the current revision's scan is ready. Poll again on a UI signal.
+    pub(in crate::features::files) fn matches(
+        &mut self,
+        needle: &str,
+        match_case: bool,
+    ) -> Option<&Matches> {
         self.find
             .matches(&self.text, self.revision, needle, match_case)
+    }
+
+    pub(in crate::features::files) fn cancel_find(&mut self) {
+        self.find.cancel();
     }
 
     pub fn replace_match(&mut self, needle: &str, match_case: bool, replacement: &str) -> bool {
@@ -607,13 +625,10 @@ impl TextBuffer {
         if selection.is_empty() {
             return false;
         }
+        // A manually selected occurrence may overlap a search hit. Keep whole-string
+        // lowercase here (including contextual final sigma), as in the original editor.
         let selected = self.selected_text();
-        let same = if match_case {
-            selected == needle
-        } else {
-            selected.to_lowercase() == needle.to_lowercase()
-        };
-        if !same {
+        if selected != needle && (match_case || selected.to_lowercase() != needle.to_lowercase()) {
             return false;
         }
         self.replace(
@@ -626,23 +641,20 @@ impl TextBuffer {
     }
 
     pub fn replace_all(&mut self, needle: &str, match_case: bool, replacement: &str) -> bool {
-        let matches = self
+        let Some(out) = self
             .find
-            .matches(&self.text, self.revision, needle, match_case);
-        if matches.is_empty() {
+            .matches(&self.text, self.revision, needle, match_case)
+            .and_then(|matches| matches.replaced(&self.text, replacement))
+        else {
             return false;
+        };
+        let caret = Selection::caret(floor_boundary(&out, self.selection.head));
+        if out == *self.text {
+            self.set_selection(caret);
+        } else {
+            self.ime_composing = false;
+            self.record_edit(0..self.len(), Cow::Owned(out), EditKind::Other, caret);
         }
-        let mut out = String::with_capacity(self.text.len());
-        let mut last = 0;
-        for matched in matches {
-            out.push_str(&self.text[last..matched.start]);
-            out.push_str(replacement);
-            last = matched.end;
-        }
-        out.push_str(&self.text[last..]);
-        let head = floor_boundary(&out, self.selection.head);
-        self.replace(0, self.len(), &out, EditKind::Other);
-        self.set_selection(Selection::caret(head));
         true
     }
 }
@@ -652,83 +664,6 @@ fn newline_starts(text: &str, start: usize) -> impl Iterator<Item = usize> + '_ 
         .enumerate()
         .filter(|&(_, byte)| byte == b'\n')
         .map(move |(index, _)| start + index + 1)
-}
-
-#[derive(Default)]
-struct FindCache {
-    needle: String,
-    revision: u64,
-    match_case: bool,
-    matches: Vec<Range<usize>>,
-    #[cfg(test)]
-    scans: usize,
-}
-
-impl FindCache {
-    fn matches(
-        &mut self,
-        text: &str,
-        revision: u64,
-        needle: &str,
-        match_case: bool,
-    ) -> &[Range<usize>] {
-        if self.revision != revision || self.match_case != match_case || self.needle != needle {
-            self.revision = revision;
-            self.match_case = match_case;
-            self.needle.clear();
-            self.needle.push_str(needle);
-            self.matches = find_matches(text, needle, match_case);
-            #[cfg(test)]
-            {
-                self.scans += 1;
-            }
-        }
-        &self.matches
-    }
-}
-
-/// Match the complete lowercase expansion of each source character, without letting a
-/// match start or end inside an expansion. Record byte ranges in the original text.
-fn find_matches(text: &str, needle: &str, match_case: bool) -> Vec<Range<usize>> {
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    if match_case {
-        return text
-            .match_indices(needle)
-            .map(|(index, matched)| index..index + matched.len())
-            .collect();
-    }
-    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    let (first, rest) = needle.split_first().unwrap();
-    let mut matches = Vec::new();
-    let mut candidates = text.char_indices();
-    'candidate: while let Some((start, ch)) = candidates.next() {
-        let mut lower = ch.to_lowercase();
-        if lower.next() != Some(*first) {
-            continue;
-        }
-        let mut tail = candidates.clone();
-        let mut expected = rest.iter().copied();
-        loop {
-            for lower in lower {
-                if expected.next() != Some(lower) {
-                    continue 'candidate;
-                }
-            }
-            if expected.len() == 0 {
-                matches.push(start..tail.offset());
-                candidates = tail;
-                break;
-            }
-            let Some((_, next)) = tail.next() else {
-                // No later start can have more lowercase characters left.
-                break 'candidate;
-            };
-            lower = next.to_lowercase();
-        }
-    }
-    matches
 }
 
 pub fn floor_boundary(text: &str, mut index: usize) -> usize {
@@ -775,6 +710,7 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn pointer_selection_reverses_across_words_and_logical_lines_in_source_bytes() {
@@ -1083,6 +1019,7 @@ mod tests {
             "İ i\u{307} I ı Iİİi\u{307}",
             "ẞ ß ss SS Σ ς ΟΣ Οσ",
             "ÉCOLE école K K 😺",
+            "İi\u{307}\u{307}İiİi\u{307}i",
         ] {
             for query in [
                 "",
@@ -1099,6 +1036,8 @@ mod tests {
                 "i\u{307}",
                 "\u{307}",
                 "İi",
+                "\u{307}i\u{307}",
+                "i\u{307}i",
                 "ss",
                 "ß",
                 "ẞ",
@@ -1111,7 +1050,9 @@ mod tests {
             ] {
                 for match_case in [false, true] {
                     assert_eq!(
-                        find_matches(text, query, match_case),
+                        find::find_matches(text, query, match_case, &AtomicBool::new(false))
+                            .iter()
+                            .collect::<Vec<_>>(),
                         legacy_matches(text, query, match_case),
                         "{text:?}, {query:?}, {match_case}",
                     );
@@ -1123,8 +1064,9 @@ mod tests {
     #[test]
     fn find_cache_reuses_matches_and_replace_all_preserves_utf8_caret() {
         let mut buffer = TextBuffer::new("İ İ i".into());
-        assert_eq!(buffer.matches("i\u{307}", false), &[0..2, 3..5]);
-        assert_eq!(buffer.matches("i\u{307}", false).len(), 2);
+        let hits = buffer.matches("i\u{307}", false).unwrap();
+        assert!(hits.iter().eq([0..2, 3..5]));
+        assert_eq!(buffer.matches("i\u{307}", false).unwrap().len(), 2);
         assert_eq!(buffer.find.scans, 1);
 
         buffer.set_selection(Selection::caret(2));
@@ -1132,15 +1074,71 @@ mod tests {
         assert_eq!(buffer.find.scans, 1);
         assert_eq!(buffer.text(), "한 한 i");
         assert_eq!(buffer.selection, Selection::caret(0));
-        assert!(buffer.matches("i\u{307}", false).is_empty());
+        assert_eq!(buffer.matches("i\u{307}", false).unwrap().len(), 0);
         assert_eq!(buffer.find.scans, 2);
 
         assert!(buffer.undo());
         assert_eq!(buffer.selection, Selection::caret(2));
-        assert_eq!(buffer.matches("i\u{307}", false), &[0..2, 3..5]);
-        assert!(buffer.matches("i\u{307}", true).is_empty());
-        assert_eq!(buffer.matches("İ", true), &[0..2, 3..5]);
+        let hits = buffer.matches("i\u{307}", false).unwrap();
+        assert!(hits.iter().eq([0..2, 3..5]));
+        assert_eq!(buffer.matches("i\u{307}", true).unwrap().len(), 0);
+        assert!(buffer.matches("İ", true).unwrap().iter().eq([0..2, 3..5]));
         assert_eq!(buffer.find.scans, 5);
+    }
+
+    #[test]
+    fn find_reuses_long_prefix_after_mismatch_and_skips_consumed_matches() {
+        let prefix = "a".repeat(4096);
+        let text = format!("{prefix}{prefix}{prefix}B{prefix}b");
+        let mut buffer = TextBuffer::new(text);
+        let query = format!("{prefix}b");
+        let hits = buffer.matches(&query, false).unwrap();
+        assert!(hits.iter().eq([8192..12289, 12289..16386]));
+        assert!(buffer.replace_all(&query, false, "!"));
+        assert_eq!(buffer.text(), format!("{prefix}{prefix}!!"));
+    }
+
+    #[test]
+    fn find_navigates_dense_variable_width_matches_and_wraps_across_gaps() {
+        let gap = " ".repeat(300);
+        let text = format!("{}{gap}{}", "İi\u{307}".repeat(80), "İ".repeat(90));
+        let expected = legacy_matches(&text, "İ", false);
+        let mut buffer = TextBuffer::new(text.clone());
+        let hits = buffer.matches("İ", false).unwrap();
+        assert!(hits.iter().eq(expected.iter().cloned()));
+        for offset in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let selection = Selection::caret(offset);
+            let at = expected.partition_point(|r| r.start < offset);
+            let next = at % expected.len();
+            let prev = at.checked_sub(1).unwrap_or(expected.len() - 1);
+            assert_eq!(
+                hits.navigate(selection, false),
+                Some((next, expected[next].clone()))
+            );
+            assert_eq!(
+                hits.navigate(selection, true),
+                Some((prev, expected[prev].clone()))
+            );
+        }
+        assert!(buffer.replace_all("İ", false, "x"));
+        assert_eq!(
+            buffer.text(),
+            format!("{}{gap}{}", "x".repeat(160), "x".repeat(90))
+        );
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), text);
+    }
+
+    #[test]
+    fn find_replace_selection_accepts_overlapping_manual_ranges_and_contextual_lowercase() {
+        let mut buffer = TextBuffer::new("aaa ΟΣ".into());
+        let hits = buffer.matches("aa", false).unwrap();
+        assert_eq!(hits.navigate(Selection::caret(0), false), Some((0, 0..2)));
+        buffer.set_selection(Selection { anchor: 3, head: 1 });
+        assert!(buffer.replace_match("AA", false, "b"));
+        buffer.set_selection(Selection { anchor: 3, head: 7 });
+        assert!(buffer.replace_match("ος", false, "x"));
+        assert_eq!(buffer.text(), "ab x");
     }
 
     #[test]

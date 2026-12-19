@@ -7,6 +7,7 @@
 //! The editor is not a widget: its owner forwards hits inside the editor rect and draws it into
 //! a rect, so one widget area serves the whole file view.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -20,8 +21,8 @@ use crate::common::paint::Font;
 use crate::theme::{Palette, with_alpha};
 
 use super::buffer::{Selection, TextBuffer};
-use super::geometry::char_cols;
-use crate::features::files::highlight::{self, Highlighted};
+use super::geometry::{RowSlice, cluster_cols, line_cols};
+use crate::features::files::highlight;
 use crate::features::files::kit::{Kit, RichFont, RichSpan, rect, spec};
 use makepad_widgets::makepad_draw::event::DigitId;
 
@@ -50,13 +51,34 @@ enum Reveal {
     CenterLine(usize),
 }
 
-/// Source-to-display byte map of one laid-out row (empty without tabs).
+/// Source and display byte offsets immediately after each expanded tab.
 type TabMap = Rc<[(usize, usize)]>;
 
-/// A laid-out visual row and its source-to-display byte map (empty without tabs).
+/// Painting, hit testing and navigation use the same viewport slice. Keyboard
+/// navigation may need a different slice before we scroll the caret into view.
+enum RowTarget {
+    Viewport,
+    Offset(usize),
+    X(f64),
+}
+
+#[derive(Clone)]
 struct RowLayout {
+    slice: RowSlice,
+    origin: f64,
     laid: Rc<LaidoutText>,
     map: TabMap,
+}
+
+impl RowLayout {
+    fn index_at_x(&self, x: f64) -> usize {
+        let within = SourceEditor::index_at_x(&self.laid, &self.map, x - self.origin);
+        (self.slice.start + within).min(self.slice.end)
+    }
+
+    fn x_at(&self, offset: usize) -> f64 {
+        self.origin + SourceEditor::x_in_row(&self.laid, &self.map, offset - self.slice.start)
+    }
 }
 
 pub struct SourceEditor {
@@ -95,56 +117,46 @@ pub struct SourceEditor {
     reveal: Option<Reveal>,
     /// The text revision the last highlight request was for.
     highlight_requested: u64,
+    highlighted: Option<Rc<highlight::Highlighted>>,
     pub content_rect: Rect,
 }
 
-/// Display text of a row: each tab expanded to its tab stop. Returns the text and the byte
-/// positions in the display string of each source char boundary (`map[i]` for source byte
-/// `i` of the row).
-fn display(row: &str) -> (String, Vec<(usize, usize)>) {
+/// Between tab stops, UTF-8 source and display bytes advance one for one.
+fn display(row: &str, mut column: usize) -> (Cow<'_, str>, Vec<(usize, usize)>) {
     if !row.contains('\t') {
-        return (row.to_owned(), Vec::new());
+        return (Cow::Borrowed(row), Vec::new());
     }
     let mut text = String::with_capacity(row.len() + 8);
     let mut map = Vec::new();
-    let mut column = 0;
-    for (index, c) in row.char_indices() {
-        map.push((index, text.len()));
-        let cols = char_cols(c, column);
-        if c == '\t' {
-            text.push_str(&" ".repeat(cols));
-        } else {
-            text.push(c);
-        }
+    let mut start = 0;
+    for (index, _) in row.match_indices('\t') {
+        let run = &row[start..index];
+        column += line_cols(run);
+        let cols = cluster_cols("\t", column);
         column += cols;
+        text.push_str(run);
+        text.extend(std::iter::repeat_n(' ', cols));
+        start = index + 1;
+        if cols > 1 {
+            map.push((start, text.len()));
+        }
     }
-    map.push((row.len(), text.len()));
-    (text, map)
+    text.push_str(&row[start..]);
+    (Cow::Owned(text), map)
 }
 
 fn to_display(map: &[(usize, usize)], source: usize) -> usize {
-    if map.is_empty() {
-        return source;
-    }
-    map.iter()
-        .find(|(s, _)| *s >= source)
-        .map(|(_, d)| *d)
-        .unwrap_or_else(|| map.last().unwrap().1)
+    let n = map.partition_point(|&(s, _)| s <= source);
+    let (s, d) = map[..n].last().copied().unwrap_or_default();
+    d + (source - s)
 }
 
 fn to_source(map: &[(usize, usize)], display: usize) -> usize {
-    if map.is_empty() {
-        return display;
-    }
-    let mut best = 0;
-    for (source, d) in map {
-        if *d <= display {
-            best = *source;
-        } else {
-            break;
-        }
-    }
-    best
+    let n = map.partition_point(|&(_, d)| d <= display);
+    let (s, d) = map[..n].last().copied().unwrap_or_default();
+    let source = s + (display - d);
+    // A hit inside expanded spaces still refers to the tab's leading edge.
+    map.get(n).map_or(source, |&(end, _)| source.min(end - 1))
 }
 
 impl SourceEditor {
@@ -185,6 +197,7 @@ impl SourceEditor {
             owner_draw_pos: DVec2::default(),
             reveal: None,
             highlight_requested: u64::MAX,
+            highlighted: None,
             content_rect: Rect::default(),
         }
     }
@@ -375,77 +388,75 @@ impl SourceEditor {
         look: &EditorLook,
         line: usize,
         row: usize,
-        highlighted: Option<&Highlighted>,
-    ) -> (Rc<LaidoutText>, TabMap, usize) {
+        target: RowTarget,
+    ) -> RowLayout {
         let (start, end) = self.row_range(line, row);
-        if let Some(cached) = self.layouts.get(&(line, row)) {
-            return (cached.laid.clone(), cached.map.clone(), start);
+        let width = self.char_width.max(1.0);
+        let mut left = self.scroll.x;
+        let mut right = left + self.content_rect.size.x.max(0.0);
+        let mut caret = None;
+        match target {
+            RowTarget::X(x) if x < left || x > right => {
+                left = x;
+                right = x;
+            }
+            RowTarget::Offset(at) => caret = Some(at),
+            _ => {}
         }
-        let (display_text, map) = display(&self.buffer.text()[start..end]);
+        let cols = (left / width) as usize..(right / width).ceil() as usize;
+        let slice = self.buffer.geometry.slice(line, start..end, cols, caret);
+        if let Some(cached) = self.layouts.get(&(line, row))
+            && cached.slice == slice
+        {
+            return cached.clone();
+        }
+        let RowSlice { start, end, column } = slice;
+        let (display_text, map) = display(&self.buffer.text()[start..end], column);
         let fg = look.palette.foreground;
         let mut spans = Vec::new();
         let line_start = self.buffer.line_start(line);
-        let tokens = if look.highlighting {
-            highlighted.and_then(|h| h.line(line, self.buffer.line(line)))
-        } else {
-            None
-        };
-        match tokens {
-            Some(tokens) => {
-                // Cut the line's token runs to this row, then to display bytes.
-                let mut position = line_start;
-                for (len, style) in tokens {
-                    let (a, b) = (position.max(start), (position + len).min(end));
-                    position += len;
-                    if a >= b {
-                        continue;
-                    }
-                    let da = to_display(&map, a - start);
-                    let db = to_display(&map, b - start);
-                    let color = style.map(|s| look.syntax[s as usize]).unwrap_or(fg);
-                    spans.push(RichSpan {
-                        len: db - da,
-                        font: RichFont::Mono,
-                        size: look.font_size,
-                        color,
-                    });
+        let mut covered = 0;
+        if let Some(h) = &self.highlighted {
+            let tokens = h.runs(
+                line,
+                self.buffer.line(line),
+                self.buffer.revision,
+                start - line_start,
+            );
+            for &(until, style) in tokens {
+                if covered == display_text.len() {
+                    break;
                 }
-                let covered: usize = spans.iter().map(|s| s.len).sum();
-                if covered < display_text.len() {
-                    spans.push(RichSpan {
-                        len: display_text.len() - covered,
-                        font: RichFont::Mono,
-                        size: look.font_size,
-                        color: fg,
-                    });
+                let next = to_display(&map, (line_start + until).min(end) - start);
+                if next == covered {
+                    continue;
                 }
+                spans.push(RichSpan {
+                    len: next - covered,
+                    font: RichFont::Mono,
+                    size: look.font_size,
+                    color: style.map(|s| look.syntax[s as usize]).unwrap_or(fg),
+                });
+                covered = next;
             }
-            None => spans.push(RichSpan {
-                len: display_text.len(),
-                font: RichFont::Mono,
-                size: look.font_size,
-                color: fg,
-            }),
         }
-        if display_text.is_empty() {
-            spans.clear();
+        if spans.is_empty() || covered < display_text.len() {
             spans.push(RichSpan {
-                len: 0,
+                len: display_text.len() - covered,
                 font: RichFont::Mono,
                 size: look.font_size,
                 color: fg,
             });
         }
         let laid = kit.layout_rich(cx, &display_text, &spans, None, 1.0);
-        let map: TabMap = map.into();
-        self.layouts.insert(
-            (line, row),
-            RowLayout {
-                laid: laid.clone(),
-                map: map.clone(),
-            },
-        );
-        (laid, map, start)
+        let layout = RowLayout {
+            slice,
+            origin: column as f64 * width,
+            laid,
+            map: map.into(),
+        };
+        self.layouts.insert((line, row), layout.clone());
+        layout
     }
 
     fn x_in_row(laid: &LaidoutText, map: &[(usize, usize)], within: usize) -> f64 {
@@ -484,13 +495,9 @@ impl SourceEditor {
             ((rel_y / line_height) as usize).min(total.saturating_sub(1))
         };
         let (line, within_row) = self.row_to_line(row);
-        let highlighted = highlight::result(&self.highlight_key);
-        let (laid, map, start) =
-            self.layout_row(cx, kit, look, line, within_row, highlighted.as_deref());
-        let rel_x = abs.x - self.content_rect.pos.x + self.scroll.x;
-        let index = Self::index_at_x(&laid, &map, rel_x);
-        let (_, end) = self.row_range(line, within_row);
-        (start + index).min(end)
+        let x = abs.x - self.content_rect.pos.x + self.scroll.x;
+        self.layout_row(cx, kit, look, line, within_row, RowTarget::X(x))
+            .index_at_x(x)
     }
 
     fn caret_point(
@@ -503,13 +510,8 @@ impl SourceEditor {
         let line_height = self.line_height(look);
         let row = self.row_of(offset);
         let (line, within_row) = self.row_to_line(row);
-        let highlighted = highlight::result(&self.highlight_key);
-        let (laid, map, start) =
-            self.layout_row(cx, kit, look, line, within_row, highlighted.as_deref());
-        dvec2(
-            Self::x_in_row(&laid, &map, offset - start),
-            row as f64 * line_height,
-        )
+        let layout = self.layout_row(cx, kit, look, line, within_row, RowTarget::Offset(offset));
+        dvec2(layout.x_at(offset), row as f64 * line_height)
     }
 
     fn scroll_bounds(&self, look: &EditorLook) -> DVec2 {
@@ -576,16 +578,22 @@ impl SourceEditor {
         self.viewport = area;
         self.ensure_geometry(look, content.size.x);
         // Highlight the newest text (worker; debounced by one in-flight job per editor).
-        if look.highlighting && self.highlight_requested != self.buffer.revision {
-            self.highlight_requested = self.buffer.revision;
-            highlight::request(
+        if look.highlighting
+            && self.highlight_requested != self.buffer.revision
+            && highlight::request(
                 &self.highlight_key,
                 self.buffer.revision,
-                self.buffer.text(),
+                self.buffer.snapshot(),
                 &self.filename,
-            );
+            )
+        {
+            self.highlight_requested = self.buffer.revision;
         }
-        let highlighted = highlight::result(&self.highlight_key);
+        self.highlighted = if look.highlighting {
+            highlight::result(&self.highlight_key)
+        } else {
+            None
+        };
         let style_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -599,7 +607,10 @@ impl SourceEditor {
         };
         let key = (
             self.buffer.revision,
-            highlighted.as_ref().map(|h| h.revision).unwrap_or(u64::MAX),
+            self.highlighted
+                .as_ref()
+                .map(|h| h.revision)
+                .unwrap_or(u64::MAX),
             style_key,
             look.highlighting,
             self.buffer.geometry.cols,
@@ -674,16 +685,15 @@ impl SourceEditor {
         for row in first..last {
             let (line, within_row) = self.row_to_line(row);
             let y = content.pos.y + top + row as f64 * line_height - self.scroll.y;
-            let (laid, map, start) =
-                self.layout_row(cx, kit, look, line, within_row, highlighted.as_deref());
-            let (_, end) = self.row_range(line, within_row);
+            let layout = self.layout_row(cx, kit, look, line, within_row, RowTarget::Viewport);
+            let RowSlice { start, end, .. } = layout.slice;
             let x0 = content.pos.x - self.scroll.x;
             // Selection under the text.
             let (a, b) = (sel.start(), sel.end());
             if !(sel.is_empty() || b < start || a > end || b == start) {
                 let (ra, rb) = (a.max(start), b.min(end));
-                let xa = Self::x_in_row(&laid, &map, ra - start);
-                let mut xb = Self::x_in_row(&laid, &map, rb - start);
+                let xa = layout.x_at(ra);
+                let mut xb = layout.x_at(rb);
                 // A selected line break shows as a char-wide tail.
                 if b > end && end == self.buffer.line_end(line) {
                     xb += self.char_width * 0.5;
@@ -702,8 +712,12 @@ impl SourceEditor {
                     }
                 }
             }
-            let text_h = laid.size_in_lpxs.height as f64;
-            kit.draw_rich(cx, dvec2(x0, y + (line_height - text_h) / 2.0), &laid);
+            let text_h = layout.laid.size_in_lpxs.height as f64;
+            kit.draw_rich(
+                cx,
+                dvec2(x0 + layout.origin, y + (line_height - text_h) / 2.0),
+                &layout.laid,
+            );
             if within_row == 0 {
                 numbers.push((line, y));
             }
@@ -711,7 +725,7 @@ impl SourceEditor {
                 let head = sel.head;
                 let at_row_end = head == end && (end == self.buffer.line_end(line));
                 if head >= start && (head < end || at_row_end) {
-                    let x = Self::x_in_row(&laid, &map, head - start);
+                    let x = layout.x_at(head);
                     caret_rect = Some(rect(x0 + x, y, 2.0, line_height));
                 }
             }
@@ -964,7 +978,8 @@ impl SourceEditor {
             self.buffer.move_selection_handle(action.endpoint, offset);
             self.blink.restart(cx);
             self.update_text_input(cx);
-            self.show_actions = action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
+            self.show_actions =
+                action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
         }
         true
     }
@@ -1112,7 +1127,9 @@ impl SourceEditor {
                     && self.ime_area.is_valid(cx)
                     && self.viewport.contains(fe.abs)
                     && !self.read_only
-                    && self.buffer.release_move(cx, &mut self.drag, fe, self.handles_revision)
+                    && self
+                        .buffer
+                        .release_move(cx, &mut self.drag, fe, self.handles_revision)
                 {
                     self.reveal = Some(Reveal::Caret);
                 } else if self.wants_touch_focus(hit) {
@@ -1251,11 +1268,8 @@ impl SourceEditor {
             self.buffer.len()
         } else {
             let (line, within) = self.row_to_line(row as usize);
-            let highlighted = highlight::result(&self.highlight_key);
-            let (laid, map, start) =
-                self.layout_row(cx, kit, look, line, within, highlighted.as_deref());
-            let (_, end) = self.row_range(line, within);
-            (start + Self::index_at_x(&laid, &map, x)).min(end)
+            self.layout_row(cx, kit, look, line, within, RowTarget::X(x))
+                .index_at_x(x)
         };
         let preferred = self.preferred_x;
         self.buffer.move_head(target, extend);
@@ -1345,7 +1359,7 @@ impl SourceEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::geometry::{line_cols, wrap_line};
+    use super::super::geometry::wrap_line;
     use super::*;
     use makepad_widgets::makepad_draw::event::TextImeEvent;
 
@@ -1447,11 +1461,9 @@ mod tests {
         assert!(editor.buffer.is_composing());
         editor.set_focused(&mut cx, false);
         editor.set_focused(&mut cx, true);
-        editor.buffer.handle_edit_key(
-            TextInputKeyCommand::Move(TextInputMotion::Left),
-            true,
-            true,
-        );
+        editor
+            .buffer
+            .handle_edit_key(TextInputKeyCommand::Move(TextInputMotion::Left), true, true);
         assert_eq!(editor.buffer.selected_text(), "한");
     }
 
@@ -1482,7 +1494,11 @@ mod tests {
         editor.read_only = false;
         let actions = editor.text_action_capabilities();
         assert!(actions.copy && actions.cut && actions.paste);
-        assert!(editor.handle_hit(&mut cx, &mut kit, &look, &cut).text_changed);
+        assert!(
+            editor
+                .handle_hit(&mut cx, &mut kit, &look, &cut)
+                .text_changed
+        );
         assert_eq!(clip.response.take().as_deref(), Some("한글"));
         assert_eq!(editor.text(), " text");
         let actions = editor.text_action_capabilities();
@@ -1666,6 +1682,10 @@ mod tests {
         assert_eq!(wrap_line("abcdefghij", 4), vec![0, 4, 8]);
         assert_eq!(wrap_line("short", 10), vec![0]);
         assert_eq!(line_cols("한글"), 4);
+        assert_eq!(line_cols("e\u{301}\t한"), 6);
+        assert_eq!(wrap_line("e\u{301}x", 1), vec![0, 3]);
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(wrap_line(&format!("{joined}x"), 2), vec![0, joined.len()]);
     }
 
     fn assert_full_geometry(buffer: &TextBuffer, cols: usize) {
@@ -1728,15 +1748,65 @@ mod tests {
     }
 
     #[test]
+    fn tab_offsets_round_trip_across_a_long_unicode_row() {
+        let prefix = "한글".repeat(4096);
+        let row = format!("{prefix}\t가\tabc\t\tend");
+        let (expanded, map) = display(&row, 0);
+        assert_eq!(expanded, format!("{prefix}    가  abc     end"));
+        let mut column = 0;
+        let mut offset = 0;
+        for (source, ch) in row.char_indices() {
+            assert_eq!(to_display(&map, source), offset);
+            let cols = cluster_cols(&row[source..source + ch.len_utf8()], column);
+            let bytes = if ch == '\t' { cols } else { ch.len_utf8() };
+            for hit in offset..offset + if ch == '\t' { bytes } else { 1 } {
+                assert_eq!(to_source(&map, hit), source);
+            }
+            column += cols;
+            offset += bytes;
+        }
+        assert_eq!(to_display(&map, row.len()), expanded.len());
+        assert_eq!(to_source(&map, expanded.len()), row.len());
+    }
+
+    #[test]
+    fn wide_line_windows_seek_graphemes_and_reveal_offscreen_carets() {
+        let row = "한e\u{301}\t".repeat(8192);
+        let text = format!("first\n{row}\n{}", "x".repeat(65536));
+        let mut buffer = TextBuffer::new(text);
+        buffer.ensure_geometry(0, 14.0);
+        let bytes = buffer.line_start(1)..buffer.line_end(1);
+        let view = buffer.geometry.slice(1, bytes.clone(), 16001..16101, None);
+        assert!(view.start > bytes.start && view.end < bytes.end);
+        assert_eq!(
+            view.column,
+            line_cols(&buffer.text()[bytes.start..view.start])
+        );
+        assert!(buffer.text()[view.start..view.end].starts_with('한'));
+        let tail = buffer
+            .geometry
+            .slice(1, bytes.clone(), 0..100, Some(bytes.end));
+        assert_eq!(tail.end, bytes.end);
+        assert!(tail.start > view.end);
+        let bytes = buffer.line_start(2)..buffer.line_end(2);
+        let view = buffer.geometry.slice(2, bytes.clone(), 40000..40100, None);
+        assert_eq!(view.start, bytes.start + view.column);
+        assert!(view.start < bytes.start + 40000 && view.end > bytes.start + 40100);
+        assert!(view.end - view.start < 1024);
+        assert_eq!(view, buffer.geometry.slice(2, bytes, 40001..40101, None));
+    }
+
+    #[test]
     fn tab_display_mapping() {
-        let (text, map) = display("a\tb");
+        let (text, map) = display("a\tb", 0);
         assert_eq!(text, "a   b");
         assert_eq!(to_display(&map, 2), 4);
         assert_eq!(to_source(&map, 3), 1);
         assert_eq!(to_source(&map, 4), 2);
         // Tabs reach the next multiple of four columns; Hangul takes two.
-        assert_eq!(display("\t\tx").0, "        x");
-        assert_eq!(display("한\tx").0, "한  x");
+        assert_eq!(display("\t\tx", 0).0, "        x");
+        assert_eq!(display("한\tx", 0).0, "한  x");
+        assert_eq!(display("\tx", 3).0, " x");
         assert_eq!(line_cols("ab\tc\t"), 8);
         assert_eq!(wrap_line("abc\tdef", 4), vec![0, 4]);
     }

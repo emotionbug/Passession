@@ -3,9 +3,10 @@
 //! results carry each line's fingerprint so a row edited since the parse draws plain until the
 //! next result lands. One job per document runs at a time; the newest text is parsed next.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use makepad_widgets::*;
@@ -13,19 +14,42 @@ use psess_highlight::{ColorScheme, HighlightStyle, SyntaxThemeId, resolve_syntax
 
 use super::kit::hex_color;
 
-/// One line's tokens as `(byte length, style)` runs.
-pub type LineTokens = Vec<(usize, Option<HighlightStyle>)>;
+/// Exclusive byte ends let a viewport seek directly to its first intersecting run.
+type LineTokens = Vec<(usize, Option<HighlightStyle>)>;
 
 pub struct Highlighted {
     pub revision: u64,
     lines: Vec<(u64, LineTokens)>,
+    checked: Cell<Option<(u64, usize, bool)>>,
 }
 
 impl Highlighted {
-    /// The tokens of `line` if its text still matches what was parsed.
-    pub fn line(&self, index: usize, text: &str) -> Option<&LineTokens> {
-        let (fingerprint, tokens) = self.lines.get(index)?;
-        (*fingerprint == line_fingerprint(text)).then_some(tokens)
+    /// The last parse may still be useful while an edit is being highlighted.
+    /// Validate a stale physical line once, not once per wrapped row.
+    pub(super) fn runs(
+        &self,
+        index: usize,
+        text: &str,
+        revision: u64,
+        from: usize,
+    ) -> &[(usize, Option<HighlightStyle>)] {
+        let Some((fingerprint, tokens)) = self.lines.get(index) else {
+            return &[];
+        };
+        if revision != self.revision {
+            let matches = match self.checked.get() {
+                Some((r, line, valid)) if (r, line) == (revision, index) => valid,
+                _ => {
+                    let valid = *fingerprint == line_fingerprint(text);
+                    self.checked.set(Some((revision, index, valid)));
+                    valid
+                }
+            };
+            if !matches {
+                return &[];
+            }
+        }
+        &tokens[tokens.partition_point(|&(end, _)| end <= from)..]
     }
 }
 
@@ -35,20 +59,63 @@ pub fn line_fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
+#[test]
+fn reopening_a_file_ignores_a_late_parse_with_the_same_revision() {
+    let key = "reopened";
+    WORKER.with(|worker| {
+        let mut worker = worker.borrow_mut();
+        worker.docs.insert(
+            key.into(),
+            Doc {
+                running: Some(LiveId::unique()),
+                result: None,
+            },
+        );
+        worker
+            .receiver
+            .sender()
+            .send(Done {
+                key: key.into(),
+                ticket: LiveId::unique(),
+                revision: 0,
+                result: Ok(vec![(line_fingerprint("old text"), vec![(8, None)])]),
+            })
+            .unwrap();
+    });
+    poll();
+    assert!(result(key).is_none());
+    forget(key);
+}
+
+#[test]
+fn runs_seek_to_intersecting_tokens_and_reject_stale_source() {
+    let text = "한\txy";
+    let h = Highlighted {
+        revision: 1,
+        lines: vec![(
+            line_fingerprint(text),
+            vec![(3, None), (4, None), (6, None)],
+        )],
+        checked: Cell::new(None),
+    };
+    assert_eq!(h.runs(0, text, 1, 3)[0].0, 4);
+    assert_eq!(h.runs(0, text, 2, 5)[0].0, 6);
+    assert!(h.runs(0, text, 2, 6).is_empty());
+    assert!(h.runs(0, "abc", 3, 0).is_empty());
+}
+
 struct Done {
     key: String,
+    ticket: LiveId,
     revision: u64,
     result: Result<Vec<(u64, LineTokens)>, String>,
 }
 
 #[derive(Default)]
 struct Doc {
-    running: bool,
-    next: Option<(u64, Arc<str>, String)>,
+    running: Option<LiveId>,
     result: Option<Rc<Highlighted>>,
 }
-
-use std::rc::Rc;
 
 struct Worker {
     receiver: ToUIReceiver<Done>,
@@ -59,19 +126,29 @@ thread_local! {
     static WORKER: RefCell<Worker> = RefCell::new(Worker { receiver: ToUIReceiver::default(), docs: HashMap::new() });
 }
 
-fn spawn(sender: ToUISender<Done>, key: String, revision: u64, text: Arc<str>, filename: String) {
-    let _ = crate::common::background::spawn("psess-files-highlight", move || {
+fn spawn(
+    sender: ToUISender<Done>,
+    ticket: LiveId,
+    key: String,
+    revision: u64,
+    text: Arc<String>,
+    filename: String,
+) -> std::io::Result<()> {
+    crate::common::background::spawn("psess-files-highlight", move || {
         let result = psess_highlight::highlight_code(&text, &filename)
             .map(|lines| {
-                let raw: Vec<&str> = text.split('\n').collect();
+                let mut raw = text.split('\n');
                 lines
                     .into_iter()
-                    .enumerate()
-                    .map(|(index, tokens)| {
-                        let line = raw.get(index).copied().unwrap_or("");
+                    .map(|tokens| {
+                        let line = raw.next().unwrap_or("");
+                        let mut end = 0;
                         let runs = tokens
                             .iter()
-                            .map(|token| (token.text.len(), token.style))
+                            .map(|token| {
+                                end += token.text.len();
+                                (end, token.style)
+                            })
                             .collect();
                         (line_fingerprint(line), runs)
                     })
@@ -80,31 +157,42 @@ fn spawn(sender: ToUISender<Done>, key: String, revision: u64, text: Arc<str>, f
             .map_err(|error| error.to_string());
         let _ = sender.send(Done {
             key,
+            ticket,
             revision,
             result,
         });
-    });
+    })
 }
 
-/// Asks for tokens of `text` at `revision` (no-op when that revision is parsed or queued).
-pub fn request(key: &str, revision: u64, text: &str, filename: &str) {
+/// A completion wakes the editor. Wait for that draw to take the latest
+/// snapshot: retaining a pending Arc would force a full copy on every edit.
+pub(super) fn request(key: &str, revision: u64, text: &Arc<String>, filename: &str) -> bool {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
-        let sender = worker.receiver.sender();
-        let doc = worker.docs.entry(key.to_owned()).or_default();
-        if doc.result.as_ref().is_some_and(|r| r.revision == revision)
-            || doc.next.as_ref().is_some_and(|(r, _, _)| *r == revision)
+        if let Some(doc) = worker.docs.get(key) {
+            if doc.result.as_ref().is_some_and(|r| r.revision == revision) {
+                return true;
+            }
+            if doc.running.is_some() {
+                return false;
+            }
+        }
+        let ticket = LiveId::unique();
+        if spawn(
+            worker.receiver.sender(),
+            ticket,
+            key.to_owned(),
+            revision,
+            Arc::clone(text),
+            filename.to_owned(),
+        )
+        .is_err()
         {
-            return;
+            return false;
         }
-        let text: Arc<str> = Arc::from(text);
-        if doc.running {
-            doc.next = Some((revision, text, filename.to_owned()));
-            return;
-        }
-        doc.running = true;
-        spawn(sender, key.to_owned(), revision, text, filename.to_owned());
-    });
+        worker.docs.entry(key.to_owned()).or_default().running = Some(ticket);
+        true
+    })
 }
 
 pub fn result(key: &str) -> Option<Rc<Highlighted>> {
@@ -127,23 +215,23 @@ pub fn forget(key: &str) {
 pub fn poll() -> bool {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
-        let sender = worker.receiver.sender();
         let mut any = false;
         while let Ok(done) = worker.receiver.try_recv() {
             let Some(doc) = worker.docs.get_mut(&done.key) else {
                 continue;
             };
+            // A closed and reopened tab can have the same key and revision.
+            if doc.running != Some(done.ticket) {
+                continue;
+            }
             any = true;
-            doc.running = false;
+            doc.running = None;
             if let Ok(lines) = done.result {
                 doc.result = Some(Rc::new(Highlighted {
                     revision: done.revision,
                     lines,
+                    checked: Cell::new(None),
                 }));
-            }
-            if let Some((revision, text, filename)) = doc.next.take() {
-                doc.running = true;
-                spawn(sender.clone(), done.key.clone(), revision, text, filename);
             }
         }
         any

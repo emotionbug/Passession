@@ -8,9 +8,11 @@ Keep selection offsets in source text, not in a previous frame's glyph rectangle
 
 The source editor shifts later line offsets after an edit and remeasures width
 and wrap only for changed lines. A change in wrap columns or font size rebuilds
-line geometry. File Find reuses byte ranges for the current buffer revision,
-query and case option, so navigation and replacement use the same original UTF-8
-boundaries.
+line geometry. Long unwrapped lines are laid out around the viewport or the
+requested caret. Horizontal scrolling must not restart tab stops or split a
+grapheme. File Find and syntax highlighting share immutable buffer revisions.
+A late result cannot move the selection in more recent text or color a reopened
+file. Find navigation and replacement use the same original UTF-8 boundaries.
 
 The composer, chat, Markdown preview, source editor, single-line fields, Git
 diffs, PR comments, terminal and logs share Makepad's `TextSelectionController`.

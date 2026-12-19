@@ -1,6 +1,8 @@
 //! Reusable column widths and visual row offsets for the source editor.
 
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Tab stops follow the shared text layout (`TAB_STOP_IN_SPACES`).
 const TAB_WIDTH: usize = 4;
@@ -23,8 +25,111 @@ pub(super) struct Geometry {
 
 struct LineGeometry {
     width: usize,
-    /// Empty for a line with no wrapping; otherwise includes the initial 0.
-    starts: Vec<usize>,
+    index: LineIndex,
+}
+
+// A line needs either visual rows or horizontal seeks, never both. Most lines
+// allocate neither. For plain ASCII the byte offset is already the column.
+enum LineIndex {
+    Plain,
+    Wrapped(Vec<usize>),
+    Wide(Vec<(usize, usize)>),
+}
+
+const PAGE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowSlice {
+    pub start: usize,
+    pub end: usize,
+    pub column: usize,
+}
+
+impl LineGeometry {
+    fn measure(line: &str, cols: usize) -> Self {
+        if cols == 0 && line.len() > PAGE * 4 {
+            if line.is_ascii() && !line.contains('\t') {
+                return Self {
+                    width: line.len(),
+                    index: LineIndex::Wide(Vec::new()),
+                };
+            }
+            let mut offsets = vec![(0, 0)];
+            let mut width = 0;
+            for (byte, cluster) in line.grapheme_indices(true) {
+                if width >= offsets.last().unwrap().1 + PAGE {
+                    offsets.push((byte, width));
+                }
+                width += cluster_cols(cluster, width);
+            }
+            return Self {
+                width,
+                index: LineIndex::Wide(offsets),
+            };
+        }
+        let width = line_cols(line);
+        let index = if cols != 0 && width > cols {
+            LineIndex::Wrapped(wrap_line(line, cols))
+        } else {
+            LineIndex::Plain
+        };
+        Self { width, index }
+    }
+
+    fn starts(&self) -> &[usize] {
+        match &self.index {
+            LineIndex::Wrapped(starts) => starts,
+            _ => &[0],
+        }
+    }
+
+    fn slice(
+        &self,
+        bytes: Range<usize>,
+        mut columns: Range<usize>,
+        caret: Option<usize>,
+    ) -> RowSlice {
+        let LineIndex::Wide(index) = &self.index else {
+            return RowSlice {
+                start: bytes.start,
+                end: bytes.end,
+                column: 0,
+            };
+        };
+        // Snap to sparse grapheme boundaries, with one page of overscan so
+        // small pans reuse the exact same glyph layout and source map.
+        let at = |column: usize| {
+            if index.is_empty() {
+                let byte = column.min(self.width) / PAGE * PAGE;
+                (byte, byte)
+            } else {
+                index[index.partition_point(|&(_, col)| col <= column) - 1]
+            }
+        };
+        if let Some(byte) = caret {
+            let offset = byte - bytes.start;
+            let col = if index.is_empty() {
+                offset
+            } else {
+                index[index.partition_point(|&(b, _)| b <= offset) - 1].1
+            };
+            if col < columns.start.saturating_sub(PAGE) || col > columns.end {
+                columns = col..col;
+            }
+        }
+        let (start, column) = at(columns.start.saturating_sub(PAGE));
+        let right = columns.end.saturating_add(2 * PAGE);
+        let end = if right >= self.width {
+            bytes.end
+        } else {
+            bytes.start + at(right).0
+        };
+        RowSlice {
+            start: bytes.start + start,
+            end,
+            column,
+        }
+    }
 }
 
 impl Geometry {
@@ -84,16 +189,10 @@ impl Geometry {
                 }
                 let end = starts.get(line + 1).map_or(text.len(), |next| next - 1);
                 let line = &text[starts[line]..end];
-                let width = line_cols(line);
-                let starts = if cols != 0 && width > cols {
-                    wrap_line(line, cols)
-                } else {
-                    Vec::new()
-                };
-                LineGeometry { width, starts }
+                LineGeometry::measure(line, cols)
             });
             updated_max = updated_max.max(metrics.width);
-            rows += metrics.starts.len().max(1);
+            rows += metrics.starts().len();
             self.prefix[line + 1] = rows;
         }
         if let Some(previous_end) = previous_end {
@@ -124,33 +223,54 @@ impl Geometry {
     }
 
     pub fn row_starts(&self, line: usize) -> &[usize] {
-        let starts = &self.lines[line].as_ref().unwrap().starts;
-        if starts.is_empty() { &[0] } else { starts }
+        self.lines[line].as_ref().unwrap().starts()
+    }
+
+    pub(super) fn slice(
+        &self,
+        line: usize,
+        bytes: Range<usize>,
+        columns: Range<usize>,
+        caret: Option<usize>,
+    ) -> RowSlice {
+        self.lines[line]
+            .as_ref()
+            .unwrap()
+            .slice(bytes, columns, caret)
     }
 }
 
-/// Columns `c` takes when it starts at `column` of its row: a tab reaches the next tab stop.
-pub(super) fn char_cols(c: char, column: usize) -> usize {
-    let code = c as u32;
-    let wide = matches!(code,
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD);
-    if c == '\t' {
+pub(super) fn cluster_cols(cluster: &str, column: usize) -> usize {
+    if cluster == "\t" {
         TAB_WIDTH - column % TAB_WIDTH
-    } else if wide {
-        2
-    } else {
+    } else if cluster.len() == 1 {
         1
+    } else {
+        cluster.width()
     }
 }
 
 pub(super) fn line_cols(line: &str) -> usize {
-    if line.is_ascii() && !line.contains('\t') {
-        return line.len();
+    if !line.contains('\t') {
+        return if line.is_ascii() {
+            line.len()
+        } else {
+            line.width()
+        };
     }
-    line.chars()
-        .fold(0, |column, c| column + char_cols(c, column))
+    line.split('\t').enumerate().fold(0, |col, (i, run)| {
+        let start = if i == 0 {
+            0
+        } else {
+            col + cluster_cols("\t", col)
+        };
+        start
+            + if run.is_ascii() {
+                run.len()
+            } else {
+                run.width()
+            }
+    })
 }
 
 /// Row starts of `line` wrapped at `cols` columns, breaking after whitespace when possible.
@@ -162,8 +282,8 @@ pub(super) fn wrap_line(line: &str, cols: usize) -> Vec<usize> {
     let mut row_cols = 0;
     let mut last_break: Option<usize> = None;
     let mut row_start = 0;
-    for (index, c) in line.char_indices() {
-        let mut width = char_cols(c, row_cols);
+    let mut visit = |index: usize, cluster: &str| {
+        let mut width = cluster_cols(cluster, row_cols);
         if row_cols + width > cols && index > row_start {
             let start = match last_break {
                 Some(brk) if brk > row_start => brk,
@@ -173,11 +293,20 @@ pub(super) fn wrap_line(line: &str, cols: usize) -> Vec<usize> {
             row_start = start;
             row_cols = line_cols(&line[start..index]);
             last_break = None;
-            width = char_cols(c, row_cols);
+            width = cluster_cols(cluster, row_cols);
         }
         row_cols += width;
-        if c == ' ' || c == '\t' {
-            last_break = Some(index + c.len_utf8());
+        if matches!(cluster, " " | "\t") {
+            last_break = Some(index + 1);
+        }
+    };
+    if line.is_ascii() {
+        for index in 0..line.len() {
+            visit(index, &line[index..index + 1]);
+        }
+    } else {
+        for (index, cluster) in line.grapheme_indices(true) {
+            visit(index, cluster);
         }
     }
     starts
