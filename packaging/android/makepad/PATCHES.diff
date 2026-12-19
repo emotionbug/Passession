@@ -1279,7 +1279,7 @@
 +}
 --- /dev/null
 +++ b/java/dev/makepad/android/MakepadAccessibility.java
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,338 @@
 +package dev.makepad.android;
 +
 +import android.graphics.Rect;
@@ -1293,6 +1293,7 @@
 +import android.view.accessibility.AccessibilityEvent;
 +import android.view.accessibility.AccessibilityManager;
 +import android.view.accessibility.AccessibilityNodeInfo;
++import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 +import android.view.accessibility.AccessibilityNodeProvider;
 +
 +import java.nio.ByteBuffer;
@@ -1438,19 +1439,49 @@
 +        pendingScroll = NONE;
 +    }
 +
++    // Nodes and events were pooled until API 33. API 24–29 have no public constructors.
++    @SuppressWarnings("deprecation")
++    private AccessibilityNodeInfo newNode(int virtualId) {
++        if (Build.VERSION.SDK_INT >= 33) return new AccessibilityNodeInfo(host, virtualId);
++        return AccessibilityNodeInfo.obtain(host, virtualId);
++    }
++
++    @SuppressWarnings("deprecation")
++    private static AccessibilityEvent newEvent(int type) {
++        if (Build.VERSION.SDK_INT >= 33) return new AccessibilityEvent(type);
++        return AccessibilityEvent.obtain(type);
++    }
++
++    @SuppressWarnings("deprecation")
++    private static void setChecked(AccessibilityNodeInfo info, boolean checked) {
++        if (Build.VERSION.SDK_INT >= 36) {
++            info.setChecked(checked ? AccessibilityNodeInfo.CHECKED_STATE_TRUE
++                : AccessibilityNodeInfo.CHECKED_STATE_FALSE);
++        } else {
++            info.setChecked(checked);
++        }
++    }
++
++    @SuppressWarnings("deprecation")
++    private void setLegacyParentBounds(AccessibilityNodeInfo info, Node node, Rect bounds) {
++        Node parent = nodes.get(node.virtualParent);
++        if (parent != null) bounds.offset(-parent.bounds.left, -parent.bounds.top);
++        info.setBoundsInParent(bounds);
++        bounds.set(node.bounds);
++    }
++
 +    @Override
 +    public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualId) {
 +        if (!isActive()) return null;
 +        if (virtualId == HOST_VIEW_ID) {
-+            AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(host);
++            AccessibilityNodeInfo info = newNode(virtualId);
 +            host.onInitializeAccessibilityNodeInfo(info);
 +            addChildren(info, virtualId);
 +            return info;
 +        }
 +        Node node = nodes.get(virtualId);
 +        if (node == null) return null;
-+        AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
-+        info.setSource(host, virtualId);
++        AccessibilityNodeInfo info = newNode(virtualId);
 +        if (node.virtualParent == HOST_VIEW_ID) info.setParent(host);
 +        else info.setParent(host, node.virtualParent);
 +        info.setPackageName(host.getContext().getPackageName());
@@ -1461,25 +1492,22 @@
 +        info.setEnabled((node.state & ENABLED) != 0);
 +        info.setSelected((node.state & SELECTED) != 0);
 +        info.setCheckable(node.role == CHECKBOX || node.role == SWITCH);
-+        info.setChecked((node.state & CHECKED) != 0);
++        setChecked(info, (node.state & CHECKED) != 0);
 +        info.setEditable(node.role == TEXT_FIELD);
 +        info.setFocusable(true);
 +        info.setFocused((node.state & FOCUSED) != 0);
 +        info.setClickable((node.actions & CLICK) != 0);
 +        info.setScrollable((node.actions & (FORWARD | BACKWARD)) != 0);
-+        if ((node.actions & CLICK) != 0) info.addAction(AccessibilityNodeInfo.ACTION_CLICK);
++        if ((node.actions & CLICK) != 0) info.addAction(AccessibilityAction.ACTION_CLICK);
 +        if (node.previousSibling != NONE) info.setTraversalAfter(host, node.previousSibling);
-+        if ((node.actions & FOCUS) != 0) info.addAction(AccessibilityNodeInfo.ACTION_FOCUS);
-+        if ((node.actions & FORWARD) != 0) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
-+        if ((node.actions & BACKWARD) != 0) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
++        if ((node.actions & FOCUS) != 0) info.addAction(AccessibilityAction.ACTION_FOCUS);
++        if ((node.actions & FORWARD) != 0) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
++        if ((node.actions & BACKWARD) != 0) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
 +        info.setAccessibilityFocused(virtualId == accessibilityFocus);
-+        info.addAction(virtualId == accessibilityFocus ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
-+            : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
++        info.addAction(virtualId == accessibilityFocus ? AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
++            : AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
 +        Rect bounds = new Rect(node.bounds);
-+        Node parent = nodes.get(node.virtualParent);
-+        if (parent != null) bounds.offset(-parent.bounds.left, -parent.bounds.top);
-+        info.setBoundsInParent(bounds);
-+        bounds.set(node.bounds);
++        if (Build.VERSION.SDK_INT < 29) setLegacyParentBounds(info, node, bounds);
 +        info.setVisibleToUser(host.isShown() && host.getLocalVisibleRect(visible) && bounds.intersect(visible));
 +        host.getLocationOnScreen(location);
 +        bounds.offset(location[0], location[1]);
@@ -1571,7 +1599,7 @@
 +        if (id == NONE || !manager.isEnabled()) return;
 +        ViewParent parent = host.getParent();
 +        if (parent == null) return;
-+        AccessibilityEvent event = AccessibilityEvent.obtain(type);
++        AccessibilityEvent event = newEvent(type);
 +        event.setPackageName(host.getContext().getPackageName());
 +        Node node = nodes.get(id);
 +        if (node != null) {
