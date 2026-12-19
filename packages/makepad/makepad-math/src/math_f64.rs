@@ -33,9 +33,14 @@ impl Rect {
         Rect {pos: self.pos + pos, size: self.size}
     }
     
+    pub fn has_area(&self) -> bool {
+        self.size.x > 0.0 && self.size.y > 0.0
+    }
+
     pub fn contains(&self, pos: DVec2) -> bool {
-        pos.x >= self.pos.x && pos.x <= self.pos.x + self.size.x &&
-        pos.y >= self.pos.y && pos.y <= self.pos.y + self.size.y
+        self.has_area()
+            && pos.x >= self.pos.x && pos.x <= self.pos.x + self.size.x
+            && pos.y >= self.pos.y && pos.y <= self.pos.y + self.size.y
     }
     
     pub fn center(&self) -> DVec2 {
