@@ -2,6 +2,8 @@
 
 ## Toolchains
 
+- Python **3.11+**, standard library only, for `python3 xtask release` metadata, `cargo xtask release publish` and `python3 xtask maintenance acp-catalog`. Run `python3 xtask --help` for the available commands. No Python runtime is bundled with the app.
+
 - Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, Makepad 1.0.0), client/protocol/plugin/highlighting SDKs, relay and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
 - Zig **0.15.2** on every target. `psess-terminal` links Ghostty's VT library, which the vendored `libghostty-vt-sys` build script compiles with `zig build` (`packages/terminal/vendor/VENDORED.md`). Put `zig` on `PATH` or set `ZIG` to the executable; `xtask` build commands stop before compiling when it is missing or outside Ghostty's accepted range (0.15.x, patch 2 or newer). A cold build `git clone`s Ghostty at the pinned commit into Cargo's `OUT_DIR` and lets Zig fetch Ghostty's package dependencies, so it needs network access. Offline, set `GHOSTTY_SOURCE_DIR` to a checkout of that commit and `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-populated Zig package directory (passed to `zig build --system`).
 - Go **1.27.5** for native GUI bundles' embedded libtailscale engine; daemon-only builds do not require Go. Put it on `PATH` or set `GO` to its executable. `packages/tailnet/native/go.mod`, `go.sum` and `UPSTREAM.json` pin the toolchain, dependency graph and maintained upstream source; builds reject another Go version and never rewrite the module graph.
@@ -21,7 +23,9 @@ Default CI runs Rust workspace tests (including GUI crates) and isolated native 
 
 On a Unix build host, install the `wasm32-wasip1` standard library (`rustup target add wasm32-wasip1 --toolchain 1.100.1`) and Zig 0.15.2 for Ghostty and the C grammars. `cargo xtask build-web` sets `CC_wasm32_wasip1` and `AR_wasm32_wasip1` to Zig wrappers in `.dev/build/web-tools/bin/`; use the same wrappers for direct Cargo builds of the WASI target.
 
-`cargo xtask build-web` always builds release: debug wasm functions exceed browser engines' local-variable limits (V8 rejects the tree-sitter lexers). The bundle in `.dev/build/web` holds `index.html`, `boot.js` (the page's WASI shim and browser bridge), `app.wasm`, Makepad resources and notices. Compressible files of 16 KiB or more, except license and notice texts, are stored only as `<file>.gz`; the daemon serves them to browsers that accept gzip and decodes them for clients that do not. `.dev/build/web-build.json` records the bundle's version, source commit and digest; with `PSESS_NATIVE_RELEASE=1` and the release variables (`PSESS_BUILD_SOURCE_SHA`, `PSESS_RELEASE_CHANNEL`, `PSESS_UPDATE_REPOSITORY`) it carries the release identity that release daemon runtimes require. To try it, run a daemon with `PSESS_WEB_ENABLED=true PSESS_WEB_DIR=$PWD/.dev/build/web` and open its address. Panics appear in the browser console.
+`cargo xtask build-web` always uses the release profile: debug wasm functions exceed browser engines' local-variable limits (V8 rejects the tree-sitter lexers). The bundle in `.dev/build/web` holds `index.html`, `boot.js` (the page's WASI shim and browser bridge), `app.wasm`, Makepad resources and notices. Compressible files of 16 KiB or more, except license and notice texts, are stored only as `<file>.gz`; the daemon serves them to browsers that accept gzip and decodes them for clients that do not.
+
+To try the bundle, run `PSESS_WEB_ENABLED=true PSESS_WEB_DIR="$PWD/.dev/build/web" cargo xtask dev daemon` and open the daemon's address. Panics appear in the browser console. Staging a local desktop or `standalone-local` runtime copies the bundle if present. Native releases and containers never pick it up.
 
 ## Development commands
 

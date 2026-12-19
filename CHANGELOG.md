@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- Desktop and standalone daemon releases no longer bundle the browser client. The Web UI switch is no longer in host settings. Existing daemon settings are preserved; for a local browser build see [Browser client](docs/architecture.md#browser-client).
+- Release version, notes, F-Droid metadata and ACP catalog commands now use `python3 xtask` instead of `cargo xtask`.
+
 ### Fixed
 
 - Long replies and image-heavy conversations do less work off screen. Background image, syntax and font processing no longer wakes every tab.

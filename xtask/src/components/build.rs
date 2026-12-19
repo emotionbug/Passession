@@ -727,6 +727,9 @@ fn describe(
     id: ComponentId,
     identity: ComponentIdentity,
 ) -> Result<Descriptor> {
+    if id == ComponentId::Daemon {
+        daemon::ensure_native_only(root)?;
+    }
     let executable = image(id, target)?;
     let mut dependencies = BTreeMap::new();
     let mut licenses = Vec::new();
@@ -1207,6 +1210,20 @@ mod tests {
             &BTreeMap::from([(ComponentId::Daemon, object)]),
         )?;
         Ok((plan, output))
+    }
+
+    #[test]
+    fn stale_browser_assets_prevent_sealing_a_daemon_component() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let (plan, output) = handoff_fixture(work.path())?;
+        let target = &plan.targets[0];
+        let id = ComponentId::Daemon;
+        let identity = compiled_identity(&plan, target, id)?;
+        let runtime = output.join("objects/daemon");
+        describe(&runtime, &target.target, id, identity.clone())?;
+        text(&runtime.join("web/index.html"), "stale", 0o644)?;
+        assert!(describe(&runtime, &target.target, id, identity).is_err());
+        Ok(())
     }
 
     #[test]

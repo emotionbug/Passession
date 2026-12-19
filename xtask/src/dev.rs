@@ -1,5 +1,4 @@
 //! Native checkout workflows. Child-only environment overrides never mutate the caller.
-mod catalog;
 mod probes;
 mod titles;
 
@@ -33,11 +32,10 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
             "dev" => development(args, &cancel).await,
             "maintenance" => match args.first().map(String::as_str) {
                 Some("seed-dev-state") => { ensure!(args.len() == 1, "seed-dev-state takes environment configuration only"); seed_worktree() },
-                Some("acp-catalog") => catalog::run(&args[1..]).await,
                 Some("codex-titles") => titles::run(&args[1..], &cancel).await,
                 Some("relay-latency") => probes::run(false, &args[1..], &cancel).await,
                 Some("relay-prod") => probes::run(true, &args[1..], &cancel).await,
-                _ => bail!("Usage: cargo xtask maintenance <seed-dev-state|acp-catalog|codex-titles|relay-latency|relay-prod> [options]"),
+                _ => bail!("Usage: cargo xtask maintenance <seed-dev-state|codex-titles|relay-latency|relay-prod> [options]"),
             },
             _ => bail!("Unknown developer command {command}"),
         }

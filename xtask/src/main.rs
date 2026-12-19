@@ -11,7 +11,6 @@ mod gui;
 mod libraries;
 mod notices;
 mod package;
-mod relay_cloudflare;
 mod release;
 mod signing;
 mod tailnet;
@@ -31,7 +30,6 @@ fn dispatch() -> Result<()> {
             | "container-runtime"
             | "package-desktop"
             | "package-daemon"
-            | "relay-cloudflare"
     ) {
         Some(build_cache::acquire()?)
     } else {
@@ -69,7 +67,6 @@ fn dispatch() -> Result<()> {
         "cross-tools" => cross_tools::run(args),
         "cross-run" => cross_tools::run_command(args),
         "components" => components::run(args),
-        "relay-cloudflare" => relay_cloudflare::run(args),
         "housekeeping" => build_cache::housekeeping(args),
         "dev" | "maintenance" => dev::run(command, args),
         "help" | "--help" | "-h" => help(),
@@ -79,9 +76,26 @@ fn dispatch() -> Result<()> {
 
 fn help() -> Result<()> {
     println!(
-        "PSESS native build and release tooling\n\n  build-daemon [--release | --profile dev-fast|debug|release]\n  build-relay [--release]\n  build-gui [linux|macos|windows|android|ios] [--profile dev-fast|debug|release] [--debug] [--run [--device ID]] [--arch arm64|x64|universal] [--format apk|aab]\n  build-gui [linux|macos|windows] --smoke [--profile dev-fast|debug|release]\n  package-desktop [linux|macos|windows]\n  package-daemon\n  stage-runtime DESTINATION [--profile dev-fast|debug|release] [--kind desktop-bundled|standalone-archive|standalone-local|container]\n      standalone-local packages the existing local build without recompiling\n  container-runtime DESTINATION\n  appimage-tools\n  housekeeping [--apply] [--staging] [--max-bytes N]\n      dry-run by default; never deletes current, running or recently used build generations\n  release <plan|record|verify|stamp|publish|notes|version|fdroid|...>\n  dev <daemon|app|cli|home> …\n  maintenance <acp-catalog|codex-titles|...>"
+        "PSESS native build and release tooling
+
+  build-daemon [--release | --profile dev-fast|debug|release]
+  build-relay [--release]
+  build-gui [linux|macos|windows|android|ios] [--profile dev-fast|debug|release] [--debug] [--run [--device ID]] [--arch arm64|x64|universal] [--format apk|aab]
+  build-gui [linux|macos|windows] --smoke [--profile dev-fast|debug|release]
+  package-desktop [linux|macos|windows]
+  package-daemon
+  stage-runtime DESTINATION [--profile dev-fast|debug|release] [--kind desktop-bundled|standalone-archive|standalone-local|container]
+      standalone-local packages the existing local build without recompiling
+  container-runtime DESTINATION
+  appimage-tools
+  housekeeping [--apply] [--staging] [--max-bytes N]
+      dry-run by default; never deletes current, running or recently used build generations
+  release <plan|record|verify|manifests|stamp|publish|recovery|rollout>
+  dev <daemon|app|cli|home> …
+  maintenance <seed-dev-state|codex-titles|relay-latency|relay-prod>
+
+For release metadata and the ACP catalog, run python3 xtask --help."
     );
-    println!("  relay-cloudflare <build|deploy>");
     println!("  components <plan|build|ci-plan> [options]");
     println!("  build-daemon [--cross TARGET] [--release | --profile dev-fast|debug|release]");
     println!("  build-gui [PLATFORM] --cross TARGET [--profile dev-fast|debug|release]");

@@ -221,13 +221,9 @@ pub fn cargo_output(profile: &str) -> Result<PathBuf> {
 pub fn gui_output() -> Result<PathBuf> {
     Ok(root()?.join(".dev/build/gui"))
 }
-/// Checkout-local browser bundle shared by daemon runtime staging.
+/// Optional browser bundle for local development only.
 pub fn web_output() -> Result<PathBuf> {
     Ok(root()?.join(".dev/build/web"))
-}
-/// Provenance of the bundle in `web_output()`, kept outside the directory the daemon serves.
-pub fn web_build_identity() -> Result<PathBuf> {
-    Ok(root()?.join(".dev/build/web-build.json"))
 }
 pub fn release() -> Result<PathBuf> {
     Ok(root()?.join("artifacts/native"))

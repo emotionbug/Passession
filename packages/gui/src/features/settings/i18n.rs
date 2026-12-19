@@ -269,8 +269,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.overview.serverRemote",
-        "Pairing and relay, web UI, limits, restart, diagnostics",
-        "페어링과 릴레이, 웹 UI, 제한, 재시작, 진단",
+        "Pairing and relay, limits, restart, diagnostics",
+        "페어링과 릴레이, 제한, 재시작, 진단",
     ),
     (
         "settingsNative.overview.connections",
@@ -319,8 +319,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.server.advanced",
-        "Web UI, configuration and restart",
-        "웹 UI, 구성 및 재시작",
+        "Configuration and restart",
+        "설정 및 재시작",
     ),
     (
         "settingsNative.connectionsIntro",
@@ -477,11 +477,7 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "Only if the other daemon has a password.",
         "상대 데몬에 비밀번호가 설정된 경우에만 입력하세요.",
     ),
-    (
-        "settingsNative.peers.tls",
-        "Connect with TLS",
-        "TLS로 연결",
-    ),
+    ("settingsNative.peers.tls", "Connect with TLS", "TLS로 연결"),
     (
         "settingsNative.peers.tlsHint",
         "Only when a TLS proxy sits in front of the other daemon.",
@@ -513,11 +509,7 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "끄면 연결 정보는 남고 에이전트가 이 데몬에 접근할 수 없습니다.",
     ),
     ("settingsNative.peers.advanced", "Advanced", "고급"),
-    (
-        "settingsNative.peers.metadata",
-        "Metadata",
-        "메타데이터",
-    ),
+    ("settingsNative.peers.metadata", "Metadata", "메타데이터"),
     (
         "settingsNative.peers.metadataHint",
         "One key=value per line, for example role=build. Agents see it when they choose a daemon.",
@@ -640,11 +632,7 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "다시 확인",
     ),
     ("settingsNative.toolUpdate.update", "Update", "업데이트"),
-    (
-        "settingsNative.toolUpdate.showLog",
-        "Show log",
-        "기록 보기",
-    ),
+    ("settingsNative.toolUpdate.showLog", "Show log", "기록 보기"),
     (
         "settingsNative.toolUpdate.logTitle",
         "{{name}} update log",

@@ -1,5 +1,7 @@
 //! Native Rust GUI (`psess-gui`, Makepad) builds for desktop, Android and iOS.
 //! Mobile packages are remote-only clients and never contain the daemon.
+mod web;
+
 use crate::{assets, build, common::*, notices, tailnet};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -12,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use walkdir::WalkDir;
+pub use web::build_web;
 
 pub const DESKTOP_APP_ID: &str = "sh.paseo.sessions.desktop";
 pub const MOBILE_APP_ID: &str = "sh.paseo.sessions";
@@ -22,9 +25,6 @@ const IOS_SHARE: &str = "PlugIns/PassessionShare.appex";
 const IOS_SHARE_ID: &str = "sh.paseo.sessions.share";
 const IOS_SHARE_GROUP: &str = "group.sh.paseo.sessions";
 const CARGO_BIN: &str = "psess-sessions";
-/// The browser client's crate and Rust target; the daemon component ships its bundle.
-pub(crate) const WEB_PACKAGE: &str = "psess-gui-web";
-pub(crate) const WEB_TARGET: &str = "wasm32-wasip1";
 /// Supported Android floor (Android 7.0), the same as the Flutter client.
 /// The NDK linker for this API level has no stubs for newer system libraries.
 const ANDROID_API: u32 = 24;
@@ -276,7 +276,7 @@ fn stage_notices(
     native_notices: &str,
 ) -> Result<()> {
     let package = if platform == "web" {
-        WEB_PACKAGE
+        web::PACKAGE
     } else {
         "psess-gui"
     };
@@ -294,108 +294,6 @@ fn stage_notices(
         &root.join("LICENSE"),
     )?;
     chmod(&root.join("LICENSE"), 0o644)
-}
-
-pub fn build_web(args: &[String]) -> Result<()> {
-    ensure!(args.is_empty(), "Usage: cargo xtask build-web");
-    // A failed build must not leave the previous bundle's provenance behind.
-    remove_if_exists(&web_build_identity()?)?;
-    let mut identity = build::web_identity()?;
-    let mut cargo = command(cargo())?;
-    crate::cross_tools::configure_web(&mut cargo)?;
-    run(cargo.args([
-        "build",
-        "--locked",
-        "--release",
-        "--target",
-        WEB_TARGET,
-        "-p",
-        WEB_PACKAGE,
-        "--lib",
-    ]))?;
-    let metadata = notices::cargo_metadata(WEB_TARGET)?;
-    let dependencies = notices::dependency_closure(&metadata, WEB_PACKAGE)?;
-    let bridge = dependencies
-        .iter()
-        .find(|package| package["name"] == "makepad-wasm-bridge")
-        .context("Missing makepad-wasm-bridge dependency")?;
-    let bridge = Path::new(
-        bridge["manifest_path"]
-            .as_str()
-            .context("Missing makepad-wasm-bridge manifest path")?,
-    )
-    .parent()
-    .context("makepad-wasm-bridge manifest has no parent")?;
-
-    let output = web_output()?;
-    let temporary = tempfile::tempdir_in(output.parent().context("Missing web build directory")?)?;
-    let stage = temporary.path().join("web");
-    let workspace = root()?;
-    let page = workspace.join("packages/browser/web");
-    let platform = workspace.join("packages/gui-platform/vendor/makepad-platform/src/os/web");
-    copy_tree(
-        &target_root()?
-            .join(WEB_TARGET)
-            .join("release/psess_gui_web.wasm"),
-        &stage.join("app.wasm"),
-    )?;
-    chmod(&stage.join("app.wasm"), 0o644)?;
-    for file in ["index.html", "boot.js"] {
-        copy_tree(&page.join(file), &stage.join(file))?;
-    }
-    for file in ["web.js", "web_gl.js", "web_worker.js"] {
-        copy_tree(
-            &platform.join(file),
-            &stage.join("makepad_platform").join(file),
-        )?;
-    }
-    copy_tree(
-        &platform.join("full_canvas.css"),
-        &stage.join("full_canvas.css"),
-    )?;
-    copy_tree(
-        &bridge.join("src/wasm_bridge.js"),
-        &stage.join("makepad_wasm_bridge/wasm_bridge.js"),
-    )?;
-    let packaged = stage_resources(&metadata, WEB_PACKAGE, &stage)?;
-    stage_notices(&metadata, &packaged, "web", &stage, "")?;
-    precompress_web(&stage)?;
-    remove_if_exists(&output)?;
-    fs::rename(stage, &output)?;
-    identity["bundleSha256"] = json!(tree_digest(&output)?);
-    write_json(&web_build_identity()?, &identity)?;
-    println!("{}", output.display());
-    Ok(())
-}
-
-/// Replaces each compressible bundle file of at least 16 KiB with `<file>.gz`. The daemon
-/// serves it to clients that accept gzip and decodes it for the rest; storing one copy keeps
-/// release runtimes small (the module alone is tens of megabytes). License and notice texts
-/// (`.txt`) stay readable as shipped.
-fn precompress_web(stage: &Path) -> Result<()> {
-    use flate2::{Compression, write::GzEncoder};
-    for entry in WalkDir::new(stage).sort_by_file_name() {
-        let entry = entry?;
-        let path = entry.path();
-        let compressible = matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("wasm" | "js" | "css" | "html" | "json" | "ttf" | "otf" | "svg")
-        );
-        if !entry.file_type().is_file() || !compressible || entry.metadata()?.len() < 16 * 1024 {
-            continue;
-        }
-        let mut gzip = path.as_os_str().to_owned();
-        gzip.push(".gz");
-        let mut encoder = GzEncoder::new(
-            fs::File::create(&gzip).with_context(|| format!("create {gzip:?}"))?,
-            Compression::best(),
-        );
-        std::io::copy(&mut fs::File::open(path)?, &mut encoder)?;
-        encoder.finish()?;
-        chmod(Path::new(&gzip), 0o644)?;
-        fs::remove_file(path)?;
-    }
-    Ok(())
 }
 
 /// Replace `$(NAME)` placeholders; any unknown placeholder is an error.

@@ -29,7 +29,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
   REGISTRY: ghcr.io
   PLATFORMS: linux/amd64,linux/arm64
   # actions/checkout runs `git init`; a named default branch avoids git's hint.
@@ -50,8 +49,6 @@ jobs:
       native_release: ${{ steps.values.outputs.native_release }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
 
       - id: values
         env:
@@ -64,7 +61,7 @@ jobs:
 
           owner="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           image="ghcr.io/${owner}/psess"
-          package_version="$(cargo xtask release version --print)"
+          package_version="$(python3 xtask release version --print)"
           install_version="${INPUT_PSESS_VERSION:-${package_version}}"
           publish=false
           publish_latest=false

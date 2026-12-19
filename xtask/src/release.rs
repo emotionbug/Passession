@@ -1,12 +1,10 @@
-//! Native release operations. Network mutations are explicit `publish`, `notes --publish`,
-//! and `rollout` commands; plan/record/verify/manifests/stamp never publish.
+//! Native release operations. Only `publish` and `rollout` mutate releases.
 use crate::common;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{env, path::PathBuf};
 pub(crate) mod integrity;
-mod metadata;
 pub(crate) mod remote;
 
 pub(super) const REPOSITORY: &str = "emotionbug/Passession";
@@ -364,7 +362,9 @@ pub(super) fn expected() -> Result<Vec<Identity>> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let (command, rest) = args.split_first().context("release requires plan|record|verify|manifests|stamp|publish|notes|version|fdroid|recovery|rollout")?;
+    let (command, rest) = args
+        .split_first()
+        .context("release requires plan|record|verify|manifests|stamp|publish|recovery|rollout")?;
     match command.as_str() {
         "plan" => {
             ensure!(rest.is_empty(), "plan takes environment inputs only");
@@ -424,13 +424,6 @@ pub fn run(args: &[String]) -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             p["finalize"] = finalize_matrix(&matrix);
-            // One job builds the browser client bundle that every daemon component ships.
-            p["web"] = json!(matrix.iter().any(|entry: &Value| {
-                let daemon = psess_protocol::components::ComponentId::Daemon.as_str();
-                entry["components"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == daemon))
-            }));
             p["matrix"] = json!({"include":matrix});
             p["expected"] = json!(changed);
             p["recovery"] = json!(
@@ -459,11 +452,14 @@ pub fn run(args: &[String]) -> Result<()> {
             &Identity::environment(&required("TARGET_ID")?, &required("GITHUB_RUN_ID")?)?,
         ),
         "verify" => {
-            if integrity::component_plan()?.no_changes {
+            let plan = integrity::component_plan()?;
+            if plan.no_changes {
                 return Ok(());
             }
+            let mut origins = remote::Origins::default();
+            let dir = directory()?;
             for id in expected()? {
-                integrity::verify(&directory()?, &id)?;
+                integrity::verify(&dir, &id, &plan, &mut origins)?;
             }
             Ok(())
         }
@@ -472,9 +468,6 @@ pub fn run(args: &[String]) -> Result<()> {
         "publish" => remote::publish(),
         "recovery" => remote::recovery(rest),
         "rollout" => remote::rollout(),
-        "notes" => metadata::notes(rest),
-        "version" => metadata::set_version(rest),
-        "fdroid" => metadata::fdroid(rest),
         _ => bail!("Unknown release command {command}"),
     }
 }

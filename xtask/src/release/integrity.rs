@@ -1,8 +1,10 @@
 use super::*;
+use crate::components::plan::{Plan, TargetPlan};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use psess_protocol::components::{self, ReleaseInventory, TargetInventory};
 use sha2::{Digest, Sha512};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     path::Path,
@@ -136,16 +138,11 @@ pub(crate) fn artifact_name(artifact: &psess_protocol::components::ArtifactRef) 
     basename(name)?;
     Ok(name)
 }
-fn component_inventory(
+fn component_inventory<'a>(
     dir: &Path,
     id: &Identity,
-) -> Result<(
-    crate::components::plan::TargetPlan,
-    psess_protocol::components::TargetInventory,
-    BTreeSet<String>,
-)> {
-    use psess_protocol::components::{self, TargetInventory};
-    let plan = component_plan()?;
+    plan: &'a Plan,
+) -> Result<(&'a TargetPlan, TargetInventory, VerifiedFiles)> {
     ensure!(
         plan.version == id.version && plan.source_sha == id.sha && plan.channel == id.channel,
         "Collection/record identity mismatch"
@@ -154,14 +151,19 @@ fn component_inventory(
         .targets
         .iter()
         .find(|p| p.target == id.target)
-        .context("Target is outside component plan")?
-        .clone();
+        .context("Target is outside component plan")?;
     ensure!(
         decision.changed(),
         "No-change target must not produce native artifacts"
     );
     let name = format!("components-{}.json", id.target);
-    let inventory: TargetInventory = serde_json::from_value(common::read_json(&dir.join(&name))?)?;
+    let path = dir.join(&name);
+    ensure!(
+        fs::symlink_metadata(&path)?.is_file(),
+        "Expected a regular inventory file"
+    );
+    let bytes = fs::read(&path)?;
+    let inventory: TargetInventory = serde_json::from_slice(&bytes)?;
     components::validate_target_inventory(&inventory, &id.target, REPOSITORY)?;
     ensure!(
         inventory.atomic_groups == decision.atomic_groups,
@@ -171,7 +173,13 @@ fn component_inventory(
         inventory.components.len() == decision.inputs.len(),
         "Component inventory is incomplete"
     );
-    let mut files = BTreeSet::from([name]);
+    let mut files = VerifiedFiles::from([(
+        name,
+        (
+            bytes.len() as u64,
+            hex::encode(sha2::Sha256::digest(&bytes)),
+        ),
+    )]);
     for (component, reference) in &inventory.components {
         if let Some(reused) = decision.reuse.get(component) {
             if reference != reused {
@@ -187,8 +195,7 @@ fn component_inventory(
                         && reference.executable == reused.executable,
                     "Reused component provenance changed outside signed cohort: {component}"
                 );
-                verify_artifact(dir, &reference.artifact)?;
-                files.insert(artifact_name(&reference.artifact)?.to_owned());
+                verify_artifact(dir, &reference.artifact, &mut files)?;
             }
         } else {
             ensure!(
@@ -199,8 +206,7 @@ fn component_inventory(
                     && reference.artifact.origin_tag == format!("v{}", id.version),
                 "Built component identity mismatch: {component}"
             );
-            verify_artifact(dir, &reference.artifact)?;
-            files.insert(artifact_name(&reference.artifact)?.to_owned());
+            verify_artifact(dir, &reference.artifact, &mut files)?;
         }
     }
     if decision.package {
@@ -208,6 +214,7 @@ fn component_inventory(
             !inventory.packages.is_empty(),
             "Missing rebuilt bootstrap package"
         );
+        let platform = target(&id.target)?;
         for package in &inventory.packages {
             ensure!(
                 package.version == id.version
@@ -215,34 +222,32 @@ fn component_inventory(
                     && package.artifact.origin_tag == format!("v{}", id.version),
                 "Package source mismatch"
             );
-            let identities = inventory
-                .components
-                .iter()
-                .map(|(id, c)| (*id, c.identity.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let signed_cohort = inventory.atomic_groups.iter().any(|group| {
-                group.len() == package.components.len()
-                    && group.iter().all(|member| {
-                        package.components.get(member) == identities.get(member)
-                            && inventory
-                                .components
-                                .get(member)
-                                .is_some_and(|reference| reference.artifact == package.artifact)
-                    })
+            let identities_match = package.components.iter().all(|(member, identity)| {
+                inventory
+                    .components
+                    .get(member)
+                    .is_some_and(|entry| entry.identity == *identity)
             });
             ensure!(
-                package.components == identities || signed_cohort,
+                identities_match
+                    && (package.components.len() == inventory.components.len()
+                        || inventory.atomic_groups.iter().any(|group| {
+                            group.len() == package.components.len()
+                                && group.iter().all(|member| {
+                                    package.components.contains_key(member)
+                                        && inventory.components[member].artifact == package.artifact
+                                })
+                        })),
                 "Package component cohort mismatch"
             );
-            verify_artifact(dir, &package.artifact)?;
-            if target(&id.target)?.platform == "android" {
+            verify_artifact(dir, &package.artifact, &mut files)?;
+            if platform.platform == "android" {
                 validate_android(
                     &dir.join(artifact_name(&package.artifact)?),
-                    target(&id.target)?.arch,
+                    platform.arch,
                     &package.artifact.format,
                 )?;
             }
-            files.insert(artifact_name(&package.artifact)?.to_owned());
         }
     } else {
         ensure!(
@@ -252,39 +257,58 @@ fn component_inventory(
     }
     Ok((decision, inventory, files))
 }
-pub(crate) fn verify_artifact(
+// A signed package may carry several components. Share one observation of
+// each regular file within this target only, never across record and verify.
+type VerifiedFiles = BTreeMap<String, (u64, String)>;
+
+fn verify_artifact(
     dir: &Path,
     artifact: &psess_protocol::components::ArtifactRef,
+    files: &mut VerifiedFiles,
 ) -> Result<()> {
-    let path = dir.join(artifact_name(artifact)?);
+    let name = artifact_name(artifact)?;
+    if let Some((size, digest)) = files.get(name) {
+        ensure!(
+            *size == artifact.size && *digest == artifact.sha256,
+            "Conflicting artifact identity: {name}"
+        );
+        return Ok(());
+    }
+    let path = dir.join(name);
     let meta = fs::symlink_metadata(&path)?;
     ensure!(
-        meta.file_type().is_file()
+        meta.is_file()
+            && meta.len() > 0
             && meta.len() == artifact.size
             && common::sha256_file(&path)? == artifact.sha256,
         "Artifact digest/size mismatch: {}",
         path.display()
     );
+    files.insert(name.to_owned(), (meta.len(), artifact.sha256.clone()));
     Ok(())
 }
+
 pub(super) fn record(dir: &Path, id: &Identity) -> Result<()> {
-    let (decision, inventory, names) = component_inventory(dir, id)?;
-    let mut files = Vec::new();
-    for name in names {
-        let path = dir.join(&name);
-        files.push(json!({"name":name,"size":fs::metadata(&path)?.len(),"sha256":common::sha256_file(&path)?}));
-    }
+    let plan = component_plan()?;
+    let (decision, inventory, files) = component_inventory(dir, id, &plan)?;
     let mut record = serde_json::to_value(id)?;
     record["schemaVersion"] = json!(2);
     record["workflow"] = json!(WORKFLOW);
-    record["files"] = json!(files);
+    record["files"] = Value::Array(
+        files
+            .into_iter()
+            .map(|(name, (size, sha256))| json!({"name":name, "size":size, "sha256":sha256}))
+            .collect(),
+    );
     record["plan"] = serde_json::to_value(decision)?;
     record["components"] = serde_json::to_value(inventory.components)?;
     record["packages"] = serde_json::to_value(inventory.packages)?;
     common::write_json(&dir.join(format!("provenance-{}.json", id.target)), &record)
 }
-pub(super) fn verify(dir: &Path, id: &Identity) -> Result<Value> {
-    let record = common::read_json(&dir.join(format!("provenance-{}.json", id.target)))?;
+
+fn provenance(dir: &Path, id: &Identity) -> Result<(Value, String)> {
+    let bytes = fs::read(dir.join(format!("provenance-{}.json", id.target)))?;
+    let record: Value = serde_json::from_slice(&bytes)?;
     for (key, value) in serde_json::to_value(id)?.as_object().unwrap() {
         ensure!(
             record[key] == *value,
@@ -296,38 +320,55 @@ pub(super) fn verify(dir: &Path, id: &Identity) -> Result<Value> {
         record["schemaVersion"] == 2 && record["workflow"] == WORKFLOW,
         "Legacy or invalid component provenance; rebuild required"
     );
-    let (decision, inventory, required) = component_inventory(dir, id)?;
+    Ok((record, hex::encode(sha2::Sha256::digest(bytes))))
+}
+
+pub(super) struct VerifiedTarget {
+    pub inventory: TargetInventory,
+    pub provenance_hash: String,
+    pub names: Vec<String>,
+}
+
+pub(super) fn verify(
+    dir: &Path,
+    id: &Identity,
+    plan: &Plan,
+    origins: &mut remote::Origins,
+) -> Result<VerifiedTarget> {
+    let (record, provenance_hash) = provenance(dir, id)?;
+    let (decision, inventory, mut required) = component_inventory(dir, id, plan)?;
     ensure!(
-        record["plan"] == serde_json::to_value(&decision)?
+        record["plan"] == serde_json::to_value(decision)?
             && record["components"] == serde_json::to_value(&inventory.components)?
             && record["packages"] == serde_json::to_value(&inventory.packages)?,
         "Recorded component decisions differ from plan"
     );
-    remote::authenticate_reuse(&decision)?;
-    let mut actual = BTreeSet::new();
+    let mut names = Vec::with_capacity(required.len());
     for entry in record["files"]
         .as_array()
         .context("Missing artifact hashes")?
     {
         let name = entry["name"].as_str().context("Missing artifact name")?;
-        basename(name)?;
-        ensure!(actual.insert(name.to_owned()), "Duplicate artifact {name}");
-        let path = dir.join(name);
-        let meta = fs::symlink_metadata(&path)?;
+        let (path, (size, digest)) = required
+            .remove_entry(name)
+            .with_context(|| format!("Duplicate or unexpected artifact {name}"))?;
         ensure!(
-            meta.file_type().is_file()
-                && meta.len() > 0
-                && entry["size"] == meta.len()
-                && entry["sha256"] == common::sha256_file(&path)?,
+            entry["size"] == size && entry["sha256"] == digest,
             "Artifact integrity failure {name}"
         );
+        names.push(path);
     }
     ensure!(
-        actual == required,
+        required.is_empty(),
         "Provenance inventory is not exact for {}",
         id.target
     );
-    Ok(record)
+    origins.authenticate_reuse(decision)?;
+    Ok(VerifiedTarget {
+        inventory,
+        provenance_hash,
+        names,
+    })
 }
 #[cfg(test)]
 fn check_header(path: &Path, format: &str) -> Result<()> {
@@ -347,24 +388,23 @@ fn check_header(path: &Path, format: &str) -> Result<()> {
     ensure!(valid, "Not a real {format}: {}", path.display());
     Ok(())
 }
-pub(crate) fn assemble(dir: &Path) -> Result<psess_protocol::components::ReleaseInventory> {
-    use psess_protocol::components::{self, ReleaseInventory, TargetInventory};
-    let plan = component_plan()?;
-    let mut targets = plan.retained_targets.clone();
-    for decision in &plan.targets {
+pub(super) fn assemble(
+    plan: Plan,
+    mut changed: impl FnMut(&str) -> Result<TargetInventory>,
+) -> Result<ReleaseInventory> {
+    let mut targets = plan.retained_targets;
+    for decision in plan.targets {
         let inventory = if decision.changed() {
-            serde_json::from_value(common::read_json(
-                &dir.join(format!("components-{}.json", decision.target)),
-            )?)?
+            changed(&decision.target)?
         } else {
             TargetInventory {
-                components: decision.reuse.clone(),
-                packages: decision.packages.clone(),
-                atomic_groups: decision.atomic_groups.clone(),
+                components: decision.reuse,
+                packages: decision.packages,
+                atomic_groups: decision.atomic_groups,
             }
         };
         ensure!(
-            targets.insert(decision.target.clone(), inventory).is_none(),
+            targets.insert(decision.target, inventory).is_none(),
             "Duplicate collection target"
         );
     }
@@ -383,18 +423,33 @@ pub(super) fn manifests(dir: &Path) -> Result<()> {
         "PSESS_RELEASE_DATE",
         &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     );
-    manifests_at(dir, &date)
-}
-pub(crate) fn manifests_at(dir: &Path, date: &str) -> Result<()> {
-    use psess_protocol::components::ComponentId;
     let plan = component_plan()?;
     if plan.no_changes {
         return Ok(());
     }
-    let inventory = assemble(dir)?;
+    let inventory = assemble(plan, |target| {
+        Ok(serde_json::from_slice(&fs::read(
+            dir.join(format!("components-{target}.json")),
+        )?)?)
+    })?;
+    let name = write_inventory(dir, &inventory)?;
+    manifests_at(dir, &date, &inventory, &name)
+}
+
+pub(super) fn write_inventory(dir: &Path, inventory: &ReleaseInventory) -> Result<String> {
     let name = format!("components-{}.json", inventory.channel);
-    let inventory_path = dir.join(&name);
-    common::write_json(&inventory_path, &serde_json::to_value(&inventory)?)?;
+    common::write_json(&dir.join(&name), &serde_json::to_value(inventory)?)?;
+    Ok(name)
+}
+
+pub(super) fn manifests_at(
+    dir: &Path,
+    date: &str,
+    inventory: &ReleaseInventory,
+    name: &str,
+) -> Result<()> {
+    use psess_protocol::components::ComponentId;
+    let inventory_path = dir.join(name);
     let reference = json!({"url":format!("https://github.com/{REPOSITORY}/releases/download/v{}/{}",inventory.version,name),"size":fs::metadata(&inventory_path)?.len(),"sha512":digest512(&inventory_path)?});
     chrono::DateTime::parse_from_rfc3339(date)?;
     for (target_id, target_inventory) in &inventory.targets {
@@ -598,7 +653,14 @@ mod tests {
             url:"https://github.com/emotionbug/Passession/releases/download/v0.13.26/component.tar.gz".into(),
             sha256:common::sha256_file(&file).unwrap(),size:fs::metadata(&file).unwrap().len(),format:"tar.gz".into(),origin_tag:"v0.13.26".into(),
         };
-        verify_artifact(dir.path(), &artifact).unwrap();
+        let mut files = VerifiedFiles::new();
+        verify_artifact(dir.path(), &artifact, &mut files).unwrap();
+        let mut conflicting = artifact.clone();
+        conflicting.sha256 = "0".repeat(64);
+        assert!(verify_artifact(dir.path(), &conflicting, &mut files).is_err());
+        conflicting = artifact.clone();
+        conflicting.size += 1;
+        assert!(verify_artifact(dir.path(), &conflicting, &mut files).is_err());
         let mut record = serde_json::to_value(&id).unwrap();
         record["schemaVersion"] = json!(2);
         record["workflow"] = json!(WORKFLOW);
@@ -609,9 +671,14 @@ mod tests {
         .unwrap();
         let mut wrong = id.clone();
         wrong.run_id = "124".into();
-        assert!(verify(dir.path(), &wrong).is_err());
+        assert!(
+            provenance(dir.path(), &wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("runId")
+        );
         fs::write(file, b"corrupt archive").unwrap();
-        assert!(verify_artifact(dir.path(), &artifact).is_err());
+        assert!(verify_artifact(dir.path(), &artifact, &mut VerifiedFiles::new()).is_err());
     }
     #[test]
     fn installer_headers_match_their_formats() {
@@ -649,7 +716,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify(directory.path(), &id)
+            provenance(directory.path(), &id)
                 .unwrap_err()
                 .to_string()
                 .contains("Legacy")

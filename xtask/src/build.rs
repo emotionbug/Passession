@@ -63,43 +63,6 @@ pub fn release_identity() -> Result<Value> {
     )
 }
 
-/// Provenance `cargo xtask build-web` records beside its bundle. Under `PSESS_NATIVE_RELEASE=1`
-/// it carries the release identity, which release runtimes require of the bundle they ship.
-pub fn web_identity() -> Result<Value> {
-    let source = capture(command("git")?.args(["rev-parse", "HEAD"]))?;
-    let release = native_release_env();
-    let mut identity = json!({"schemaVersion":1,"version":version()?,"sourceSha":source,"release":release,"channel":null,"repository":null});
-    if release {
-        let expected = release_identity()?;
-        ensure!(
-            expected["sourceSha"] == source,
-            "PSESS_BUILD_SOURCE_SHA must identify the checked-out release source"
-        );
-        identity["channel"] = expected["channel"].clone();
-        identity["repository"] = expected["repository"].clone();
-    }
-    Ok(identity)
-}
-
-/// Release runtimes serve the web client, so they need the bundle built from their own source.
-fn verify_release_web(web: &Path, native: &Value) -> Result<()> {
-    let identity = read_json(&web_build_identity()?).context(
-        "Release runtimes include the web client: run cargo xtask build-web with the release environment first",
-    )?;
-    ensure!(
-        web.is_dir()
-            && identity["schemaVersion"] == 1
-            && identity["release"] == true
-            && ["version", "sourceSha", "channel", "repository"]
-                .iter()
-                .all(|key| identity[key] == native[key])
-            && identity["bundleSha256"] == tree_digest(web)?,
-        "The web client bundle in {} was not built from this release source; rebuild it with cargo xtask build-web",
-        web.display()
-    );
-    Ok(())
-}
-
 pub fn directory(profile: &str) -> Result<PathBuf> {
     ensure!(
         matches!(profile, "debug" | "dev-fast" | "release"),
@@ -368,6 +331,26 @@ pub fn bundle_runtime(destination: &Path, profile: &str, kind: &str) -> Result<(
     Ok(())
 }
 
+fn stage_local_web(web: &Path, destination: &Path, kind: &str, identity: &Value) -> Result<()> {
+    // A release build can be staged later, outside its original release environment.
+    if matches!(kind, "desktop-bundled" | STANDALONE_LOCAL)
+        && identity["release"] == false
+        && web.is_dir()
+    {
+        copy_tree(web, &destination.join("web"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_native_only(runtime: &Path) -> Result<()> {
+    ensure!(
+        !runtime.join("web").try_exists()?,
+        "Rebuild the daemon runtime without browser assets: {}",
+        runtime.display()
+    );
+    Ok(())
+}
+
 /// Stage target binaries and provenance without host-native dependency completion.
 pub fn bundle_raw_runtime(destination: &Path, profile: &str, kind: &str) -> Result<()> {
     ensure!(
@@ -411,14 +394,7 @@ pub fn bundle_raw_runtime(destination: &Path, profile: &str, kind: &str) -> Resu
     copy_tree(&build.executable, &destination.join(executable()))?;
     chmod(&destination.join(executable()), 0o755)?;
     copy_tree(&build.directory.join("skills"), &destination.join("skills"))?;
-    let web = web_output()?;
-    // Container images ship no web client.
-    if build.identity["release"] == true && kind != "container" {
-        verify_release_web(&web, &build.identity)?;
-    }
-    if web.is_dir() {
-        copy_tree(&web, &destination.join("web"))?;
-    }
+    stage_local_web(&web_output()?, &destination, kind, &build.identity)?;
     for name in [
         "RUST-THIRD-PARTY-NOTICES.json",
         "RUST-THIRD-PARTY-NOTICES.txt",
@@ -450,6 +426,9 @@ pub fn bundle_raw_runtime(destination: &Path, profile: &str, kind: &str) -> Resu
 
 pub fn validate_runtime(runtime: &Path, kind: &str, profile: &str) -> Result<Value> {
     let identity = read_json(&runtime.join("bundle-provenance.json"))?;
+    if identity["release"] == true {
+        ensure_native_only(runtime)?;
+    }
     ensure!(
         identity["runtime"] == "rust"
             && identity["version"] == version()?
@@ -619,6 +598,32 @@ mod tests {
             claimed[key] = value;
             assert!(ensure_local_identity(&claimed).is_err(), "{key}");
         }
+    }
+    #[test]
+    fn checkout_web_bundle_is_only_staged_for_local_desktop_and_standalone() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let web = work.path().join("web");
+        fs::create_dir(&web)?;
+        fs::write(web.join("index.html"), "local")?;
+        for (kind, release, expected) in [
+            ("desktop-bundled", true, false),
+            ("standalone-archive", true, false),
+            ("container", true, false),
+            ("container", false, false),
+            ("desktop-bundled", false, true),
+            (STANDALONE_LOCAL, false, true),
+        ] {
+            let runtime = work.path().join(format!("{kind}-{release}"));
+            fs::create_dir(&runtime)?;
+            stage_local_web(&web, &runtime, kind, &json!({"release":release}))?;
+            assert_eq!(
+                runtime.join("web/index.html").is_file(),
+                expected,
+                "{kind}-{release}"
+            );
+        }
+        assert_eq!(fs::read_to_string(web.join("index.html"))?, "local");
+        Ok(())
     }
     #[test]
     fn architecture_rejects_wrong_machine_and_truncated_headers() {

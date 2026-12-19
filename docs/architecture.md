@@ -97,9 +97,9 @@ A notification click or agent link raises the app and routes into the first wind
 
 ## Browser client
 
-Host Overview → Host Configuration → **Enable web UI** sets `daemon.web.enabled` (off by default). The daemon applies changes without restarting. `PSESS_WEB_ENABLED` overrides the persisted setting for the lifetime of the process.
+The browser client is an optional local build, not part of desktop releases, standalone daemon packages or Docker images. Build it with `cargo xtask build-web` and set `PSESS_WEB_DIR` to the absolute path of `.dev/build/web` on the daemon host.
 
-The daemon serves the Makepad WebAssembly client at `/` on its existing HTTP listener. `cargo xtask build-web` builds the release bundle in `.dev/build/web` and records its version, source commit and digest in `.dev/build/web-build.json`; daemon runtime staging copies the bundle to `web/` beside the executable. Release runtimes (the desktop apps' bundled daemon and the standalone daemon packages) accept only a bundle built from their own release source; the Docker image ships none. Set `PSESS_WEB_DIR` to an absolute bundle path for development. A daemon runtime without those assets still works; its web entry point returns 404 even if enabled.
+Set `daemon.web.enabled` in the daemon configuration (off by default) or override it with `PSESS_WEB_ENABLED` for the lifetime of the process. There is no toggle in the app. The daemon serves the client at `/` on its existing HTTP listener. Without a bundle the web entry point returns 404 even when enabled.
 
 The static bundle is public on allowed hosts. All browser control goes through the same-origin `/ws` connection with the existing `hello` authentication. For password-protected access, use TLS or a trusted network. See the [security policy](../SECURITY.md#browser-ui).
 

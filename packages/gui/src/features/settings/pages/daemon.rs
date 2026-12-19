@@ -583,33 +583,11 @@ pub fn draw_relay_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
     }
 }
 
-/// Web UI and the configuration file: rows of the open card.
 pub fn draw_advanced_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
     let d = data(s, &host.server_id).expect("drawn after load");
-    let busy = d.busy;
-    let manage = host.can_manage();
-    let id = host.server_id.clone();
-    if let Some(on) = d.config["web"]["enabled"].as_bool() {
-        let hint = on.then(|| match host.server_info["webUiUrl"].as_str() {
-            Some(url) => ta("settings.host.daemon.webUi.listenUrl", &[("url", url)]),
-            None => t("settings.host.daemon.webUi.noHttpListener"),
-        });
-        toggle(
-            ui,
-            s,
-            host,
-            ConfigSwitch {
-                group: Some("web"),
-                key: "enabled",
-                fallback: false,
-                confirm: None,
-            },
-            t("settings.host.daemon.webUi.enable"),
-            hint,
-        );
-    }
-    let reload_id = id.clone();
-    let reload = (manage && !busy).then(|| {
+    let id = &host.server_id;
+    let reload = (host.can_manage() && !d.busy).then(|| {
+        let reload_id = id.clone();
         handler(move |s, env| {
             if let Some(d) = s.daemon.get_mut(&reload_id) {
                 d.busy = true;
@@ -1688,7 +1666,8 @@ pub struct SkillsState {
     pub requested: bool,
 }
 
-const SKILLS_DOCS: &str = "https://github.com/emotionbug/Passession/blob/main/public-docs/skills.md";
+const SKILLS_DOCS: &str =
+    "https://github.com/emotionbug/Passession/blob/main/public-docs/skills.md";
 
 fn sk(key: &str) -> String {
     t(&format!("settings.host.skills.{key}"))

@@ -198,7 +198,7 @@ Without a matching configuration, build without `GOOGLE_SERVICES_FILE_SESSIONS` 
 
 ## Version codes
 
-`xtask/src/common.rs` resolves the build number from `PSESS_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then `packaging/android/version.properties` (`versionCode=`); empty variables count as unset. Android clamps it to at least `13000`. `cargo xtask release version` rewrites `version.properties` (it replaced the pubspec `+build` suffix). Set the next code against actual installed/store history before a distribution. Do not reuse the former Expo version-code formula or EAS remote counters.
+Android builds resolve the build number from `PSESS_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then `packaging/android/version.properties` (`versionCode=`); empty variables count as unset. Android clamps it to at least `13000`. `python3 xtask release version` rewrites `version.properties`. Set the next code against actual installed/store history before a distribution. Do not reuse the former Expo version-code formula or EAS remote counters.
 
 The repository's `fastlane/metadata/android` store text and changelog tooling are metadata, not evidence of an F-Droid/Play release. The old Expo source-only/F-Droid flags are not an Android build mode for this project. A source-distribution/store build needs its own completed dependency, signing and policy review; no such submission is claimed here.
 

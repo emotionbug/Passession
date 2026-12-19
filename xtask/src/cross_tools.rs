@@ -212,7 +212,7 @@ fn rust_linker() -> Result<(PathBuf, String)> {
     Ok((lld.canonicalize()?, version))
 }
 
-fn shell(path: &Path) -> Result<String> {
+pub(crate) fn shell(path: &Path) -> Result<String> {
     let path = path.to_str().context("Tool path is not UTF-8")?;
     ensure!(!path.contains(['\n', '\r', '\0']), "Invalid tool path");
     Ok(format!("'{}'", path.replace('\'', "'\\''")))
@@ -226,33 +226,10 @@ fn put(env: &mut BTreeMap<String, String>, name: &str, path: &Path) -> Result<()
     );
     Ok(())
 }
-fn wrapper(root: &Path, name: &str, body: &str) -> Result<PathBuf> {
+pub(crate) fn wrapper(root: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let path = root.join("bin").join(name);
     text(&path, format!("#!/bin/sh\nset -eu\n{body}\n"), 0o755)?;
     Ok(path)
-}
-
-/// Select Zig's WASI libc without requiring a separate WASI SDK.
-pub(crate) fn configure_web(command: &mut Command) -> Result<()> {
-    ensure!(cfg!(unix), "build-web requires a Unix build host");
-    require_zig()?;
-    let zig = which::which(env::var_os("ZIG").unwrap_or_else(|| "zig".into()))?.canonicalize()?;
-    let zig_path = shell(&zig)?;
-    let work = root()?.join(".dev/build/web-tools");
-    // cc-rs passes LLVM's spelling; Zig 0.15 uses wasm32-wasi for preview 1.
-    let cc = wrapper(
-        &work,
-        "wasip1-cc",
-        &format!(
-            "for arg do\n  shift\n  case \"$arg\" in --target=wasm32-wasip1) arg=--target=wasm32-wasi;; esac\n  set -- \"$@\" \"$arg\"\ndone\nexec {zig_path} cc -target wasm32-wasi \"$@\""
-        ),
-    )?;
-    let ar = wrapper(&work, "wasip1-ar", &format!("exec {zig_path} ar \"$@\""))?;
-    command
-        .env("ZIG", zig)
-        .env("CC_wasm32_wasip1", cc)
-        .env("AR_wasm32_wasip1", ar);
-    Ok(())
 }
 
 /// Legacy feasibility caches are accelerators only: authenticate before copying.

@@ -224,15 +224,13 @@ fn bind_mac_cohort(target: &str, inputs: &mut BTreeMap<ComponentId, String>) {
 fn component_fingerprints(
     root: &Path,
     all: &[String],
-    web: &WebGraph,
     target: &str,
 ) -> Result<BTreeMap<ComponentId, String>> {
     let graph = metadata(root, target)?;
     let mut inputs = BTreeMap::new();
     for id in supported(target) {
         let resolved = compilation_features(root, &graph, id)?;
-        let (paths, context) =
-            component_inputs(root, all, &graph, web, target, id, resolved.as_ref())?;
+        let (paths, context) = component_inputs(root, all, &graph, target, id, resolved.as_ref())?;
         inputs.insert(id, fingerprint(root, &paths, &context)?);
     }
     bind_mac_cohort(target, &mut inputs);
@@ -299,9 +297,6 @@ fn within(path: &str, directory: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 fn metadata(root: &Path, target: &str) -> Result<Value> {
-    triple_metadata(root, triple(target)?)
-}
-fn triple_metadata(root: &Path, triple: &str) -> Result<Value> {
     let out = common::host_cargo()?
         .args([
             "metadata",
@@ -309,7 +304,7 @@ fn triple_metadata(root: &Path, triple: &str) -> Result<Value> {
             "--format-version",
             "1",
             "--filter-platform",
-            triple,
+            triple(target)?,
         ])
         .current_dir(root)
         .output()?;
@@ -406,23 +401,20 @@ fn cargo_features(root: &Path, metadata: &Value, package: &str) -> Result<BTreeM
         .map(|(id, features)| (id, json!(features)))
         .collect())
 }
-/// The browser client's Cargo graph. The daemon component ships its bundle
-/// (`cargo xtask build-web`), so the daemon's fingerprint covers this closure too.
-pub(crate) struct WebGraph {
-    metadata: Value,
-    resolved: Option<BTreeMap<String, Value>>,
+// Cargo filters target-specific dependencies, but these wasm-only modules live
+// inside crates also compiled on native targets. The daemon's HTTP API is native.
+fn browser_module(path: &str) -> bool {
+    matches!(
+        path,
+        "packages/client/src/transport/browser.rs"
+            | "packages/gui-platform/src/web.rs"
+            | "packages/gui-platform/src/webview/web.rs"
+    ) || within(
+        path,
+        "packages/gui-platform/vendor/makepad-platform/src/os/web",
+    )
 }
-impl WebGraph {
-    fn load(root: &Path, resolve: bool) -> Result<Self> {
-        let metadata = triple_metadata(root, crate::gui::WEB_TARGET)?;
-        let resolved = if resolve {
-            Some(cargo_features(root, &metadata, crate::gui::WEB_PACKAGE)?)
-        } else {
-            None
-        };
-        Ok(Self { metadata, resolved })
-    }
-}
+
 /// Source files and locked dependency identities of one Cargo root's closure.
 fn crate_inputs(
     root: &Path,
@@ -464,6 +456,7 @@ fn crate_inputs(
                     .filter(|p| {
                         within(p, &relative)
                             && !documentation(p)
+                            && !browser_module(p)
                             && !within(p, "packages/tailnet/native")
                     })
                     .cloned(),
@@ -504,14 +497,12 @@ fn component_inputs(
     root: &Path,
     all: &[String],
     metadata: &Value,
-    web: &WebGraph,
     target: &str,
     id: ComponentId,
     resolved: Option<&BTreeMap<String, Value>>,
 ) -> Result<(BTreeSet<String>, Value)> {
     let mut selected = BTreeSet::new();
     let mut dependencies = Vec::new();
-    let mut web_dependencies = Vec::new();
     let rust_component = matches!(id, ComponentId::App | ComponentId::Daemon);
     if rust_component {
         let root_name = if id == ComponentId::App {
@@ -529,17 +520,6 @@ fn component_inputs(
             resolved,
             &mut selected,
         )?;
-        if id == ComponentId::Daemon {
-            web_dependencies = crate_inputs(
-                root,
-                all,
-                &lock,
-                &web.metadata,
-                crate::gui::WEB_PACKAGE,
-                web.resolved.as_ref(),
-                &mut selected,
-            )?;
-        }
     }
     for path in all {
         if documentation(path)
@@ -596,8 +576,6 @@ fn component_inputs(
             ComponentId::Daemon => {
                 path == "xtask/src/build.rs"
                     || path == "xtask/src/libraries.rs"
-                    // `cargo xtask build-web` recipe for the bundled browser client.
-                    || path == "xtask/src/gui.rs"
                     || path.starts_with("skills/")
                     || path.starts_with("packaging/cargo-notice-")
             }
@@ -660,7 +638,9 @@ fn component_inputs(
         .collect();
     let mut context = json!({"target":target,"triple":triple(target)?,"component":id,"abi":id.initial_abi_version(),"profile":"release","dependencies":dependencies,"environment":environment,"nativeRelease":true,"channel":release::channel(&release::version(&common::version()?)?),"repository":release::REPOSITORY});
     if id == ComponentId::Daemon {
-        context["web"] = json!({"triple":crate::gui::WEB_TARGET,"dependencies":web_dependencies});
+        // Invalidate older layouts, including builds that could copy an
+        // untracked checkout-local browser bundle without fingerprinting it.
+        context["runtimeLayout"] = json!(2);
     }
     Ok((selected, context))
 }
@@ -784,9 +764,8 @@ pub(crate) fn create(
         String::from_utf8(command(&root, &["rev-parse", "HEAD"])?)?.trim(),
     );
     let mut plans = Vec::new();
-    let web = WebGraph::load(&root, true)?;
     for target in targets {
-        let inputs = component_fingerprints(&root, &all, &web, target)?;
+        let inputs = component_fingerprints(&root, &all, target)?;
         plans.push(decide(
             target,
             inputs,
@@ -828,9 +807,8 @@ pub(crate) fn validate_inputs(plan: &Plan, target: &TargetPlan) -> Result<()> {
         sha.trim() == plan.source_sha && common::version()? == plan.version,
         "Plan checkout/collection mismatch"
     );
-    let web = WebGraph::load(&root, true)?;
     let all = files(&root)?;
-    for (id, hash) in component_fingerprints(&root, &all, &web, &target.target)? {
+    for (id, hash) in component_fingerprints(&root, &all, &target.target)? {
         ensure!(
             target.inputs.get(&id) == Some(&hash),
             "Component build inputs changed: {id}"
@@ -840,7 +818,7 @@ pub(crate) fn validate_inputs(plan: &Plan, target: &TargetPlan) -> Result<()> {
         package_hash(&root, &all, &target.target)? == target.package_input_hash,
         "Package inputs changed after planning"
     );
-    release::remote::authenticate_reuse(target)
+    release::remote::Origins::default().authenticate_reuse(target)
 }
 fn options(args: &[String]) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
@@ -936,7 +914,7 @@ fn ci_plan(options: &BTreeMap<String, String>) -> Result<()> {
 fn ci_decisions(root: &Path, changed: &BTreeSet<String>) -> Result<Value> {
     let effective: BTreeSet<_> = changed
         .iter()
-        .filter(|p| !documentation(p))
+        .filter(|p| !documentation(p) && !browser_module(p))
         .cloned()
         .collect();
     if effective.is_empty() {
@@ -945,21 +923,19 @@ fn ci_decisions(root: &Path, changed: &BTreeSet<String>) -> Result<Value> {
         );
     }
     let graph = metadata(root, "linux-x64")?;
-    let web = WebGraph::load(root, false)?;
     let all: Vec<_> = files(root)?
         .into_iter()
         .chain(effective.iter().cloned())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    ci_decisions_for_inputs(root, &effective, &graph, &web, &all)
+    ci_decisions_for_inputs(root, &effective, &graph, &all)
 }
 
 fn ci_decisions_for_inputs(
     root: &Path,
     effective: &BTreeSet<String>,
     graph: &Value,
-    web: &WebGraph,
     all: &[String],
 ) -> Result<Value> {
     let global = effective.iter().any(|p| {
@@ -1008,7 +984,7 @@ fn ci_decisions_for_inputs(
         }
     }
     let affects = |id| -> Result<bool> {
-        let (paths, _) = component_inputs(root, all, graph, web, "linux-x64", id, None)?;
+        let (paths, _) = component_inputs(root, all, graph, "linux-x64", id, None)?;
         Ok(
             (global && matches!(id, ComponentId::App | ComponentId::Daemon))
                 || !paths.is_disjoint(effective),
@@ -1029,7 +1005,9 @@ fn ci_decisions_for_inputs(
             p.starts_with("packages/tailnet/src/")
                 || p.starts_with("packages/protocol/src/components")
         });
-    let gui = packages.iter().any(|p| p.starts_with("psess-gui"));
+    let gui = packages
+        .iter()
+        .any(|p| p.starts_with("psess-gui") && p != "psess-gui-web");
     let native = affects(ComponentId::App)?
         || affects(ComponentId::Daemon)?
         || affects(ComponentId::Tailnet)?
@@ -1249,6 +1227,19 @@ mod tests {
         assert_eq!(plan["native"], false);
     }
     #[test]
+    fn wasm_only_modules_inside_native_crates_need_no_native_ci() {
+        let paths = BTreeSet::from([
+            "packages/client/src/transport/browser.rs".into(),
+            "packages/gui-platform/src/web.rs".into(),
+            "packages/gui-platform/src/webview/web.rs".into(),
+            "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js".into(),
+        ]);
+        let plan = ci_decisions(Path::new("/nonexistent"), &paths).unwrap();
+        assert_eq!(plan["gui"], false);
+        assert_eq!(plan["native"], false);
+        assert_eq!(plan["packages"], json!([]));
+    }
+    #[test]
     fn source_closure_fixtures_select_only_affected_artifacts() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1259,8 +1250,14 @@ mod tests {
             "packages/client/src/lib.rs",
             "packages/tailnet/src/lib.rs",
             "packages/gui-web/src/lib.rs",
+            "packages/browser/web/boot.js",
+            "packages/client/src/transport/browser.rs",
+            "packages/daemon/src/transport/http/web.rs",
+            "packages/gui-platform/src/web.rs",
+            "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js",
             "packages/gui-platform/ios/Info.plist",
             "xtask/src/gui.rs",
+            "xtask/src/gui/web.rs",
             "packages/tailnet/native/engine.go",
             "packages/tailnet/native/engine_test.go",
             "packages/app-updater/main.go",
@@ -1289,30 +1286,24 @@ mod tests {
             {"id":"daemon","name":"psess-daemon","source":null,"manifest_path":root.join("packages/daemon/Cargo.toml")},
             {"id":"client","name":"psess-client","source":null,"manifest_path":root.join("packages/client/Cargo.toml")},
             {"id":"tailnet","name":"psess-tailnet","source":null,"manifest_path":root.join("packages/tailnet/Cargo.toml")},
-            {"id":"platform","name":"psess-gui-platform","source":null,"manifest_path":root.join("packages/gui-platform/Cargo.toml")}
-        ],"workspace_members":["gui","daemon","client","tailnet","platform"],"resolve":{"nodes":[
+            {"id":"platform","name":"psess-gui-platform","source":null,"manifest_path":root.join("packages/gui-platform/Cargo.toml")},
+            {"id":"web","name":"psess-gui-web","source":null,"manifest_path":root.join("packages/gui-web/Cargo.toml")},
+            {"id":"browser","name":"psess-browser","source":null,"manifest_path":root.join("packages/browser/Cargo.toml")}
+        ],"workspace_members":["gui","daemon","client","tailnet","platform","web","browser"],"resolve":{"nodes":[
             {"id":"gui","features":[],"deps":[{"pkg":"client","dep_kinds":[{"kind":null}]},{"pkg":"platform","dep_kinds":[{"kind":null}]}]},
             {"id":"daemon","features":[],"deps":[{"pkg":"client","dep_kinds":[{"kind":"build"}]}]},
             {"id":"client","features":[],"deps":[{"pkg":"tailnet","dep_kinds":[{"kind":null}]}]},
             {"id":"tailnet","features":[],"deps":[]},
-            {"id":"platform","features":[],"deps":[]}
+            {"id":"platform","features":[],"deps":[]},
+            {"id":"web","features":[],"deps":[]},
+            {"id":"browser","features":[],"deps":[]}
         ]}});
-        // The browser client's own graph: `psess-gui-web` links the GUI only on wasm32.
-        let mut web = graph.clone();
-        web["packages"].as_array_mut().unwrap().push(json!({"id":"web","name":"psess-gui-web","source":null,"manifest_path":root.join("packages/gui-web/Cargo.toml")}));
-        web["resolve"]["nodes"].as_array_mut().unwrap().push(
-            json!({"id":"web","features":[],"deps":[{"pkg":"gui","dep_kinds":[{"kind":null}]}]}),
-        );
-        let web = WebGraph {
-            metadata: web,
-            resolved: None,
-        };
         let hashes = |target: &str| {
             supported(target)
                 .into_iter()
                 .map(|id| {
                     let (paths, context) =
-                        component_inputs(root, &all, &graph, &web, target, id, None).unwrap();
+                        component_inputs(root, &all, &graph, target, id, None).unwrap();
                     (id, fingerprint(root, &paths, &context).unwrap())
                 })
                 .collect::<BTreeMap<_, _>>()
@@ -1332,12 +1323,20 @@ mod tests {
                 vec![ComponentId::UpdateHelper],
             ),
             ("packages/app-updater/main_test.go", vec![]),
-            // The daemon ships the browser client built from the GUI.
+            ("packages/gui/src/main.rs", vec![ComponentId::App]),
+            ("packages/gui-web/src/lib.rs", vec![]),
+            ("packages/browser/web/boot.js", vec![]),
+            ("packages/client/src/transport/browser.rs", vec![]),
+            ("packages/gui-platform/src/web.rs", vec![]),
             (
-                "packages/gui/src/main.rs",
-                vec![ComponentId::App, ComponentId::Daemon],
+                "packages/gui-platform/vendor/makepad-platform/src/os/web/web.js",
+                vec![],
             ),
-            ("packages/gui-web/src/lib.rs", vec![ComponentId::Daemon]),
+            ("xtask/src/gui/web.rs", vec![]),
+            (
+                "packages/daemon/src/transport/http/web.rs",
+                vec![ComponentId::Daemon],
+            ),
             ("packages/daemon/src/main.rs", vec![ComponentId::Daemon]),
             (
                 "packages/client/src/lib.rs",
@@ -1374,8 +1373,6 @@ mod tests {
                     || (target.starts_with("android-") && path == "xtask/src/gui.rs");
                 let expected = if tailnet {
                     vec![ComponentId::App, ComponentId::Tailnet]
-                } else if target == "linux-x64" {
-                    vec![ComponentId::App, ComponentId::Daemon]
                 } else {
                     vec![ComponentId::App]
                 };
@@ -1390,7 +1387,7 @@ mod tests {
             ("packages/app-updater/main_test.go", false, true, false),
         ] {
             let changed = BTreeSet::from([path.to_owned()]);
-            let plan = ci_decisions_for_inputs(root, &changed, &graph, &web, &all).unwrap();
+            let plan = ci_decisions_for_inputs(root, &changed, &graph, &all).unwrap();
             assert_eq!(plan["packages"], json!([]), "{path}");
             assert_eq!(plan["rust"], false, "{path}");
             assert_eq!(plan["gui"], false, "{path}");
@@ -1399,8 +1396,16 @@ mod tests {
             assert_eq!(plan["abi"], tailnet, "{path}");
             assert_eq!(plan["native"], native, "{path}");
         }
+        let changed = BTreeSet::from([
+            "packages/gui-web/src/lib.rs".to_owned(),
+            "packages/browser/web/boot.js".to_owned(),
+        ]);
+        let plan = ci_decisions_for_inputs(root, &changed, &graph, &all).unwrap();
+        assert_eq!(plan["packages"], json!(["psess-browser", "psess-gui-web"]));
+        assert_eq!(plan["gui"], false);
+        assert_eq!(plan["native"], false);
         let changed = BTreeSet::from(["packages/tailnet/src/lib.rs".to_owned()]);
-        let plan = ci_decisions_for_inputs(root, &changed, &graph, &web, &all).unwrap();
+        let plan = ci_decisions_for_inputs(root, &changed, &graph, &all).unwrap();
         assert_eq!(
             plan["packages"],
             json!(["psess-client", "psess-daemon", "psess-gui", "psess-tailnet"])

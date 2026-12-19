@@ -18,7 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
   # actions/checkout runs `git init`; a named default branch avoids git's hint.
   GIT_CONFIG_COUNT: "1"
   GIT_CONFIG_KEY_0: init.defaultBranch
@@ -32,10 +31,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
 
       - name: Sync release body from changelog
         env:
@@ -57,4 +52,4 @@ jobs:
             args+=(--create-if-missing)
           fi
 
-          cargo xtask release notes "${args[@]}"
+          python3 xtask release notes "${args[@]}"

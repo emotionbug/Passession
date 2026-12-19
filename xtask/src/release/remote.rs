@@ -9,14 +9,14 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn repository() -> Result<()> {
+fn repository() -> Result<()> {
     ensure!(
         var("GITHUB_REPOSITORY", REPOSITORY) == REPOSITORY,
         "Release operations are restricted to {REPOSITORY}; never use gh's upstream default"
     );
     Ok(())
 }
-pub(super) fn gh(args: &[&str]) -> Result<Vec<u8>> {
+fn gh(args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("gh")
         .args(args)
         .stdin(Stdio::null())
@@ -34,23 +34,53 @@ pub(super) fn gh(args: &[&str]) -> Result<Vec<u8>> {
 fn api(path: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&gh(&["api", path])?)?)
 }
-pub(super) fn lookup(tag: &str) -> Result<Option<Value>> {
-    let pages: Value = serde_json::from_slice(&gh(&[
-        "api",
-        &format!("repos/{REPOSITORY}/releases?per_page=100"),
-        "--paginate",
-        "--slurp",
-    ])?)?;
-    let mut matches = Vec::new();
-    for page in pages.as_array().context("Invalid releases response")? {
-        for release in page.as_array().context("Invalid release page")? {
-            if release["tag_name"] == tag {
-                matches.push(release.clone());
-            }
+
+// Ask gh to discard bodies and asset arrays before returning the tag list.
+struct Releases(Vec<(String, u64, bool)>);
+
+impl Releases {
+    fn load() -> Result<Self> {
+        let rows = gh(&[
+            "api",
+            &format!("repos/{REPOSITORY}/releases?per_page=100"),
+            "--paginate",
+            "--jq",
+            "map([.tag_name, .id, .draft]) | @json",
+        ])?;
+        ensure!(!rows.is_empty(), "Missing releases response");
+        let mut index = Vec::new();
+        for page in serde_json::Deserializer::from_slice(&rows).into_iter::<Vec<_>>() {
+            index.append(&mut page?);
         }
+        Ok(Self(index))
     }
-    ensure!(matches.len() <= 1, "Ambiguous release tag {tag}");
-    Ok(matches.pop())
+
+    fn prior(&self, current: &semver::Version) -> Option<&str> {
+        self.0
+            .iter()
+            .filter(|(_, _, draft)| !draft)
+            .filter_map(|(tag, _, _)| {
+                let version = tag_version(tag).ok()?;
+                (&version <= current && channel(&version) == channel(current))
+                    .then_some((version, tag.as_str()))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, tag)| tag)
+    }
+
+    fn lookup(&self, tag: &str) -> Result<Option<Value>> {
+        let mut matches = self.0.iter().filter(|(name, _, _)| name == tag);
+        let Some((_, id, _)) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(matches.next().is_none(), "Ambiguous release tag {tag}");
+        let release = api(&format!("repos/{REPOSITORY}/releases/{id}"))?;
+        ensure!(
+            release["id"] == *id && release["tag_name"] == tag,
+            "Release identity changed for {tag}"
+        );
+        Ok(Some(release))
+    }
 }
 fn upload(tag: &str, path: &Path) -> Result<()> {
     for attempt in 0..4 {
@@ -74,17 +104,16 @@ fn upload(tag: &str, path: &Path) -> Result<()> {
     unreachable!()
 }
 fn asset<'a>(release: &'a Value, name: &str) -> Result<&'a Value> {
-    let matches: Vec<_> = release["assets"]
+    let mut matches = release["assets"]
         .as_array()
         .context("Missing release assets")?
         .iter()
-        .filter(|a| a["name"] == name)
-        .collect();
-    ensure!(
-        matches.len() == 1,
-        "Expected exactly one release asset {name}"
-    );
-    Ok(matches[0])
+        .filter(|a| a["name"] == name);
+    let asset = matches
+        .next()
+        .with_context(|| format!("Missing release asset {name}"))?;
+    ensure!(matches.next().is_none(), "Duplicate release asset {name}");
+    Ok(asset)
 }
 fn asset_bytes(asset: &Value) -> Result<Vec<u8>> {
     let id = asset["id"].as_u64().context("Invalid asset ID")?;
@@ -191,180 +220,227 @@ fn verify_remote_artifact(
     }
     Ok(())
 }
-fn authenticate_inventory(
-    tag: &str,
-    cache: &mut BTreeMap<String, psess_protocol::components::ReleaseInventory>,
-    visiting: &mut BTreeSet<String>,
+
+fn verify_origin_once<'a>(
+    release: &Value,
+    reference: &'a psess_protocol::components::ArtifactRef,
+    checked: &mut BTreeMap<&'a str, &'a psess_protocol::components::ArtifactRef>,
 ) -> Result<()> {
-    use psess_protocol::components;
-    use sha2::Digest;
-    if cache.contains_key(tag) {
-        return Ok(());
+    if let Some(previous) = checked.get(reference.url.as_str()) {
+        ensure!(
+            *previous == reference,
+            "Conflicting references to one release asset"
+        );
+    } else {
+        verify_remote_artifact(release, reference)?;
+        checked.insert(&reference.url, reference);
     }
-    ensure!(
-        visiting.len() < 32 && visiting.insert(tag.into()),
-        "Cyclic or excessive component origin chain"
-    );
-    let release = lookup(tag)?.context("Pinned origin release is missing")?;
-    ensure!(
-        release["draft"] == false && release["tag_name"] == tag,
-        "Origin release is not published"
-    );
-    trusted_publisher(&release, "author")?;
-    let version = tag_version(tag)?;
-    let channel = channel(&version);
-    let name = format!("components-{channel}.json");
-    let bytes = trusted_asset_bytes(&release, &name)?;
-    let inventory = components::parse_inventory(&bytes, REPOSITORY)?;
-    ensure!(
-        inventory.version == version.to_string()
-            && release["target_commitish"] == inventory.source_sha,
-        "Collection source does not match origin release"
-    );
-    let provenance: Value = serde_json::from_slice(&trusted_asset_bytes(
-        &release,
-        &format!("provenance-components-{channel}.json"),
-    )?)?;
-    ensure!(
-        provenance["schemaVersion"] == 2
-            && provenance["workflow"] == WORKFLOW
-            && provenance["version"] == inventory.version
-            && provenance["sourceSha"] == inventory.source_sha
-            && provenance["channel"] == inventory.channel,
-        "Invalid collection provenance"
-    );
-    ensure!(
-        provenance["inventory"]["name"] == name
-            && provenance["inventory"]["size"] == bytes.len() as u64
-            && provenance["inventory"]["sha256"] == hex::encode(sha2::Sha256::digest(&bytes)),
-        "Collection inventory hash mismatch"
-    );
-    let run = provenance["runId"]
-        .as_str()
-        .context("Missing collection provenance run")?;
-    ensure!(numeric_id(run), "Invalid collection run");
-    let workflow = api(&format!("repos/{REPOSITORY}/actions/runs/{run}"))?;
-    ensure!(
-        workflow["path"] == WORKFLOW
-            && workflow["event"] == "workflow_dispatch"
-            && workflow["status"] == "completed"
-            && workflow["conclusion"] == "success"
-            && workflow["head_repository"]["full_name"] == REPOSITORY,
-        "Origin was not produced by a successful canonical release workflow"
-    );
-    let mut checked_runs = BTreeSet::from([run.to_owned()]);
-    for (target, hash) in provenance["targets"]
-        .as_object()
-        .context("Missing provenance targets")?
-    {
-        super::target(target)?;
-        let record_bytes = trusted_asset_bytes(&release, &format!("provenance-{target}.json"))?;
+    Ok(())
+}
+
+/// Shared across the targets of one read-only verification, never across
+/// commands or a publication. Only fully verified origins enter the cache.
+#[derive(Default)]
+pub(crate) struct Origins {
+    releases: Option<Releases>,
+    inventories: BTreeMap<String, psess_protocol::components::ReleaseInventory>,
+    package_inputs: BTreeMap<String, BTreeMap<String, Option<String>>>,
+}
+
+impl Origins {
+    fn verify(&mut self, tag: &str, visiting: &mut BTreeSet<String>) -> Result<()> {
+        if !self.inventories.contains_key(tag) {
+            self.load(tag, visiting)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, tag: &str, visiting: &mut BTreeSet<String>) -> Result<(Value, Vec<u8>)> {
+        use psess_protocol::components;
+        use sha2::Digest;
         ensure!(
-            hash.as_str() == Some(hex::encode(sha2::Sha256::digest(&record_bytes)).as_str()),
-            "Target provenance digest mismatch"
+            visiting.len() < 32 && visiting.insert(tag.into()),
+            "Cyclic or excessive component origin chain"
         );
-        let record: Value = serde_json::from_slice(&record_bytes)?;
+        if self.releases.is_none() {
+            self.releases = Some(Releases::load()?);
+        }
+        let release = self
+            .releases
+            .as_ref()
+            .unwrap()
+            .lookup(tag)?
+            .context("Pinned origin release is missing")?;
         ensure!(
-            record["schemaVersion"] == 2
-                && record["workflow"] == WORKFLOW
-                && record["sha"] == inventory.source_sha
-                && record["version"] == inventory.version
-                && record["target"] == *target,
-            "Target provenance collection mismatch"
+            release["draft"] == false && release["tag_name"] == tag,
+            "Origin release is not published"
         );
-        let source_tag = record["sourceTag"]
+        trusted_publisher(&release, "author")?;
+        let version = tag_version(tag)?;
+        let channel = channel(&version);
+        let name = format!("components-{channel}.json");
+        let bytes = trusted_asset_bytes(&release, &name)?;
+        let inventory = components::parse_inventory(&bytes, REPOSITORY)?;
+        ensure!(
+            inventory.version == version.to_string()
+                && release["target_commitish"] == inventory.source_sha,
+            "Collection source does not match origin release"
+        );
+        let provenance: Value = serde_json::from_slice(&trusted_asset_bytes(
+            &release,
+            &format!("provenance-components-{channel}.json"),
+        )?)?;
+        ensure!(
+            provenance["schemaVersion"] == 2
+                && provenance["workflow"] == WORKFLOW
+                && provenance["version"] == inventory.version
+                && provenance["sourceSha"] == inventory.source_sha
+                && provenance["channel"] == inventory.channel,
+            "Invalid collection provenance"
+        );
+        ensure!(
+            provenance["inventory"]["name"] == name
+                && provenance["inventory"]["size"] == bytes.len() as u64
+                && provenance["inventory"]["sha256"] == hex::encode(sha2::Sha256::digest(&bytes)),
+            "Collection inventory hash mismatch"
+        );
+        let run = provenance["runId"]
             .as_str()
-            .context("Missing target source tag")?;
+            .context("Missing collection provenance run")?;
+        ensure!(numeric_id(run), "Invalid collection run");
+        let workflow = api(&format!("repos/{REPOSITORY}/actions/runs/{run}"))?;
         ensure!(
-            tag_version(source_tag)?.to_string() == inventory.version
-                && record["channel"] == inventory.channel,
-            "Target source tag/channel mismatch"
+            workflow["path"] == WORKFLOW
+                && workflow["event"] == "workflow_dispatch"
+                && workflow["status"] == "completed"
+                && workflow["conclusion"] == "success"
+                && workflow["head_repository"]["full_name"] == REPOSITORY,
+            "Origin was not produced by a successful canonical release workflow"
         );
-        let target_run = record["runId"]
-            .as_str()
-            .context("Missing target build run")?;
-        ensure!(numeric_id(target_run), "Invalid target build run");
-        if checked_runs.insert(target_run.into()) {
-            let workflow = api(&format!("repos/{REPOSITORY}/actions/runs/{target_run}"))?;
+        let mut checked_runs = BTreeSet::from([run.to_owned()]);
+        let mut inputs = BTreeMap::new();
+        for (target, hash) in provenance["targets"]
+            .as_object()
+            .context("Missing provenance targets")?
+        {
+            super::target(target)?;
+            let record_bytes = trusted_asset_bytes(&release, &format!("provenance-{target}.json"))?;
             ensure!(
-                workflow["path"] == WORKFLOW
-                    && workflow["event"] == "workflow_dispatch"
-                    && workflow["status"] == "completed"
-                    && workflow["head_repository"]["full_name"] == REPOSITORY,
-                "Recovered target came from a noncanonical workflow"
+                hash.as_str() == Some(hex::encode(sha2::Sha256::digest(&record_bytes)).as_str()),
+                "Target provenance digest mismatch"
+            );
+            let record: Value = serde_json::from_slice(&record_bytes)?;
+            ensure!(
+                record["schemaVersion"] == 2
+                    && record["workflow"] == WORKFLOW
+                    && record["sha"] == inventory.source_sha
+                    && record["version"] == inventory.version
+                    && record["target"] == *target,
+                "Target provenance collection mismatch"
+            );
+            let source_tag = record["sourceTag"]
+                .as_str()
+                .context("Missing target source tag")?;
+            ensure!(
+                tag_version(source_tag)?.to_string() == inventory.version
+                    && record["channel"] == inventory.channel,
+                "Target source tag/channel mismatch"
+            );
+            let target_run = record["runId"]
+                .as_str()
+                .context("Missing target build run")?;
+            ensure!(numeric_id(target_run), "Invalid target build run");
+            if checked_runs.insert(target_run.into()) {
+                let workflow = api(&format!("repos/{REPOSITORY}/actions/runs/{target_run}"))?;
+                ensure!(
+                    workflow["path"] == WORKFLOW
+                        && workflow["event"] == "workflow_dispatch"
+                        && workflow["status"] == "completed"
+                        && workflow["head_repository"]["full_name"] == REPOSITORY,
+                    "Recovered target came from a noncanonical workflow"
+                );
+            }
+            let target_inventory = inventory
+                .targets
+                .get(target)
+                .context("Provenance target outside inventory")?;
+            ensure!(
+                record["components"] == serde_json::to_value(&target_inventory.components)?
+                    && record["packages"] == serde_json::to_value(&target_inventory.packages)?,
+                "Target provenance component mismatch"
+            );
+            inputs.insert(
+                target.clone(),
+                record["plan"]["packageInputHash"]
+                    .as_str()
+                    .map(str::to_owned),
             );
         }
-        let target_inventory = inventory
-            .targets
-            .get(target)
-            .context("Provenance target outside inventory")?;
-        ensure!(
-            record["components"] == serde_json::to_value(&target_inventory.components)?
-                && record["packages"] == serde_json::to_value(&target_inventory.packages)?,
-            "Target provenance component mismatch"
-        );
-    }
-    let mut origins = BTreeSet::new();
-    let mut checked = BTreeSet::new();
-    for (target_id, target) in &inventory.targets {
-        for reference in target
-            .components
-            .values()
-            .map(|c| &c.artifact)
-            .chain(target.packages.iter().map(|p| &p.artifact))
-        {
-            if reference.origin_tag == tag {
-                ensure!(
-                    provenance["targets"].get(target_id).is_some(),
-                    "Current-origin artifact has no authenticated target proof"
-                );
-                if checked.insert(reference.url.clone()) {
-                    verify_remote_artifact(&release, reference)?;
+        let mut origins = BTreeSet::new();
+        let mut checked = BTreeMap::new();
+        for (target_id, target) in &inventory.targets {
+            for reference in target
+                .components
+                .values()
+                .map(|c| &c.artifact)
+                .chain(target.packages.iter().map(|p| &p.artifact))
+            {
+                if reference.origin_tag == tag {
+                    ensure!(
+                        provenance["targets"].get(target_id).is_some(),
+                        "Current-origin artifact has no authenticated target proof"
+                    );
+                    verify_origin_once(&release, reference, &mut checked)?;
+                } else {
+                    origins.insert(reference.origin_tag.as_str());
                 }
-            } else {
-                origins.insert(reference.origin_tag.clone());
             }
         }
+        for origin in origins {
+            self.verify(origin, visiting)?;
+        }
+        components::validate_inventory_provenance(&inventory, &self.inventories, REPOSITORY)?;
+        visiting.remove(tag);
+        self.package_inputs.insert(tag.into(), inputs);
+        self.inventories.insert(tag.into(), inventory);
+        Ok((release, bytes))
     }
-    for origin in origins {
-        authenticate_inventory(&origin, cache, visiting)?;
+
+    pub(crate) fn authenticate_reuse(
+        &mut self,
+        decision: &crate::components::plan::TargetPlan,
+    ) -> Result<()> {
+        for reference in decision
+            .reuse
+            .values()
+            .map(|c| &c.artifact)
+            .chain(decision.packages.iter().map(|p| &p.artifact))
+        {
+            self.verify(&reference.origin_tag, &mut BTreeSet::new())?;
+        }
+        for (id, reference) in &decision.reuse {
+            ensure!(
+                self.inventories
+                    .get(&reference.artifact.origin_tag)
+                    .and_then(|i| i.targets.get(&decision.target))
+                    .and_then(|t| t.components.get(id))
+                    == Some(reference),
+                "Reused component differs from authenticated origin"
+            );
+        }
+        for package in &decision.packages {
+            ensure!(
+                self.inventories
+                    .get(&package.artifact.origin_tag)
+                    .and_then(|i| i.targets.get(&decision.target))
+                    .is_some_and(|t| t.packages.contains(package)),
+                "Reused package differs from authenticated origin"
+            );
+        }
+        Ok(())
     }
-    components::validate_inventory_provenance(&inventory, cache, REPOSITORY)?;
-    visiting.remove(tag);
-    cache.insert(tag.into(), inventory);
-    Ok(())
 }
-pub(crate) fn authenticate_reuse(decision: &crate::components::plan::TargetPlan) -> Result<()> {
-    let mut cache = BTreeMap::new();
-    for reference in decision
-        .reuse
-        .values()
-        .map(|c| &c.artifact)
-        .chain(decision.packages.iter().map(|p| &p.artifact))
-    {
-        authenticate_inventory(&reference.origin_tag, &mut cache, &mut BTreeSet::new())?;
-    }
-    for (id, reference) in &decision.reuse {
-        ensure!(
-            cache
-                .get(&reference.artifact.origin_tag)
-                .and_then(|i| i.targets.get(&decision.target))
-                .and_then(|t| t.components.get(id))
-                == Some(reference),
-            "Reused component differs from authenticated origin"
-        );
-    }
-    for package in &decision.packages {
-        ensure!(
-            cache
-                .get(&package.artifact.origin_tag)
-                .and_then(|i| i.targets.get(&decision.target))
-                .is_some_and(|t| t.packages.contains(package)),
-            "Reused package differs from authenticated origin"
-        );
-    }
-    Ok(())
-}
+
 pub(crate) fn prior_inventory(
     explicit_tag: Option<&str>,
 ) -> Result<(
@@ -373,70 +449,41 @@ pub(crate) fn prior_inventory(
 )> {
     repository()?;
     let current = version(&common::version()?)?;
-    let selected = if let Some(tag) = explicit_tag {
-        Some(lookup(tag)?.context("Requested prior release does not exist")?)
-    } else {
-        let pages: Value = serde_json::from_slice(&gh(&[
-            "api",
-            &format!("repos/{REPOSITORY}/releases?per_page=100"),
-            "--paginate",
-            "--slurp",
-        ])?)?;
-        let mut releases = Vec::new();
-        for page in pages.as_array().context("Invalid release pages")? {
-            for candidate in page.as_array().context("Invalid release page")? {
-                let Some(tag) = candidate["tag_name"].as_str() else {
-                    continue;
-                };
-                if let Ok(v) = tag_version(tag)
-                    && candidate["draft"] == false
-                    && v <= current
-                    && channel(&v) == channel(&current)
-                {
-                    releases.push((v, candidate.clone()));
-                }
-            }
-        }
-        releases.sort_by(|a, b| a.0.cmp(&b.0));
-        releases.pop().map(|(_, release)| release)
-    };
-    let Some(selected) = selected else {
+    let releases = Releases::load()?;
+    let Some(tag) = explicit_tag.or_else(|| releases.prior(&current)) else {
         return Ok((None, BTreeMap::new()));
     };
-    let tag = selected["tag_name"]
-        .as_str()
-        .context("Missing prior release tag")?;
     let prior_version = tag_version(tag)?;
     ensure!(
         prior_version <= current && channel(&prior_version) == channel(&current),
         "Prior release is outside the collection channel/version"
     );
-    let mut cache = BTreeMap::new();
-    authenticate_inventory(tag, &mut cache, &mut BTreeSet::new())?;
-    let inventory = cache
-        .remove(tag)
+    let tag = tag.to_owned();
+    let mut origins = Origins {
+        releases: Some(releases),
+        ..Origins::default()
+    };
+    origins.verify(&tag, &mut BTreeSet::new())?;
+    let inventory = origins
+        .inventories
+        .remove(&tag)
         .context("Missing authenticated prior inventory")?;
     let mut hashes = BTreeMap::new();
-    let collection_provenance: Value = serde_json::from_slice(&trusted_asset_bytes(
-        &selected,
-        &format!("provenance-components-{}.json", inventory.channel),
-    )?)?;
     for (target, target_inventory) in &inventory.targets {
-        let record_name = format!("provenance-{target}.json");
-        let origin = if collection_provenance["targets"].get(target).is_some() {
-            selected.clone()
+        let hash = if let Some(hash) = origins.package_inputs[&tag].get(target) {
+            hash.as_ref()
         } else if let Some(package) = target_inventory.packages.first() {
-            lookup(&package.artifact.origin_tag)?.context("Missing package origin")?
+            origins
+                .package_inputs
+                .get(&package.artifact.origin_tag)
+                .and_then(|inputs| inputs.get(target))
+                .and_then(Option::as_ref)
         } else {
             continue;
-        };
-        let provenance: Value =
-            serde_json::from_slice(&trusted_asset_bytes(&origin, &record_name)?)?;
-        let hash = provenance["plan"]["packageInputHash"]
-            .as_str()
-            .context("Missing package fingerprint")?;
+        }
+        .context("Missing package fingerprint")?;
         psess_protocol::components::validate_sha256(hash)?;
-        hashes.insert(target.clone(), hash.into());
+        hashes.insert(target.clone(), hash.clone());
     }
     Ok((Some(inventory), hashes))
 }
@@ -563,22 +610,15 @@ pub(super) fn publish() -> Result<()> {
     let mut metadata_files = BTreeSet::new();
     let mut provenance_hashes = BTreeMap::new();
     // Every immutable input and every reused origin is verified before mutation.
+    let mut origins = Origins::default();
+    let mut verified = BTreeMap::new();
     for id in &ids {
-        let record = integrity::verify(&dir, id)?;
+        let record = integrity::verify(&dir, id, &plan, &mut origins)?;
         let provenance_name = format!("provenance-{}.json", id.target);
-        provenance_hashes.insert(
-            id.target.clone(),
-            common::sha256_file(&dir.join(&provenance_name))?,
-        );
+        provenance_hashes.insert(id.target.clone(), record.provenance_hash);
+        verified.insert(id.target.as_str(), record.inventory);
         metadata_files.insert(provenance_name);
-        for entry in record["files"]
-            .as_array()
-            .context("Missing recorded artifacts")?
-        {
-            let name = entry["name"]
-                .as_str()
-                .context("Invalid recorded artifact")?
-                .to_owned();
+        for name in record.names {
             if name.ends_with(".json") {
                 metadata_files.insert(name);
             } else {
@@ -586,8 +626,11 @@ pub(super) fn publish() -> Result<()> {
             }
         }
     }
-    let inventory = integrity::assemble(&dir)?;
-    let mut origins = BTreeMap::new();
+    let inventory = integrity::assemble(plan, |target| {
+        verified
+            .remove(target)
+            .context("Missing verified release target")
+    })?;
     for target in inventory.targets.values() {
         for reference in target
             .components
@@ -596,37 +639,42 @@ pub(super) fn publish() -> Result<()> {
             .chain(target.packages.iter().map(|p| &p.artifact))
         {
             if reference.origin_tag != tag {
-                authenticate_inventory(&reference.origin_tag, &mut origins, &mut BTreeSet::new())?;
+                origins.verify(&reference.origin_tag, &mut BTreeSet::new())?;
             }
         }
     }
-    psess_protocol::components::validate_inventory_provenance(&inventory, &origins, REPOSITORY)?;
-    common::write_json(
-        &dir.join(format!("components-{}.json", plan.channel)),
-        &serde_json::to_value(&inventory)?,
+    psess_protocol::components::validate_inventory_provenance(
+        &inventory,
+        &origins.inventories,
+        REPOSITORY,
     )?;
-    let inventory_name = format!("components-{}.json", plan.channel);
-    let provenance_name = format!("provenance-components-{}.json", plan.channel);
+    drop(origins);
+    let inventory_name = integrity::write_inventory(&dir, &inventory)?;
+    let provenance_name = format!("provenance-components-{}.json", inventory.channel);
     common::write_json(
         &dir.join(&provenance_name),
-        &json!({"schemaVersion":2,"workflow":WORKFLOW,"version":plan.version,"sourceSha":plan.source_sha,"channel":plan.channel,"runId":run,
+        &json!({"schemaVersion":2,"workflow":WORKFLOW,"version":inventory.version,"sourceSha":inventory.source_sha,"channel":inventory.channel,"runId":run,
         "inventory":{"name":inventory_name,"size":fs::metadata(dir.join(&inventory_name))?.len(),"sha256":common::sha256_file(&dir.join(&inventory_name))?},"targets":provenance_hashes}),
     )?;
     metadata_files.insert(provenance_name);
     let notes_directory = tempfile::tempdir()?;
     let notes_path = notes_directory.path().join("notes.txt");
+    let notes = common::capture(
+        Command::new("python3")
+            .current_dir(common::root()?)
+            .args(["-B", "xtask", "release", "notes", "--tag", &tag]),
+    )?;
     fs::write(
         &notes_path,
         format!(
-            "{}\n\nCollection source: [`{sha}`](https://github.com/{REPOSITORY}/commit/{sha}). Component build sources are retained in `{inventory_name}`.\n",
-            metadata::release_notes(&plan.version)?,
-            sha = plan.source_sha
+            "{notes}\n\nCollection source: [`{sha}`](https://github.com/{REPOSITORY}/commit/{sha}). Component build sources are retained in `{inventory_name}`.\n",
+            sha = inventory.source_sha
         ),
     )?;
-    let release = match lookup(&tag)? {
+    let release = match Releases::load()?.lookup(&tag)? {
         Some(release) => {
             ensure!(
-                release["target_commitish"] == plan.source_sha,
+                release["target_commitish"] == inventory.source_sha,
                 "Existing collection source mismatch"
             );
             release
@@ -644,7 +692,7 @@ pub(super) fn publish() -> Result<()> {
                 "-f",
                 &format!("tag_name={tag}"),
                 "-f",
-                &format!("target_commitish={}", plan.source_sha),
+                &format!("target_commitish={}", inventory.source_sha),
                 "-f",
                 &format!("name={tag}"),
                 "-F",
@@ -652,7 +700,10 @@ pub(super) fn publish() -> Result<()> {
                 "-F",
                 "draft=true",
                 "-F",
-                &format!("prerelease={}", !version(&plan.version)?.pre.is_empty()),
+                &format!(
+                    "prerelease={}",
+                    !version(&inventory.version)?.pre.is_empty()
+                ),
             ])?)?
         }
     };
@@ -661,7 +712,7 @@ pub(super) fn publish() -> Result<()> {
         .as_str()
         .or_else(|| release["created_at"].as_str())
         .context("Missing release date")?;
-    integrity::manifests_at(&dir, release_date)?;
+    integrity::manifests_at(&dir, release_date, &inventory, &inventory_name)?;
     // Never re-upload old component/package binaries. Inventory and feeds are last.
     for name in &binaries {
         upload_immutable(&tag, &release, &dir.join(name))?;
@@ -670,6 +721,7 @@ pub(super) fn publish() -> Result<()> {
         upload_metadata(&tag, &release, &dir.join(name))?;
     }
     let fresh = api(&format!("repos/{REPOSITORY}/releases/{release_id}"))?;
+    let mut checked = BTreeMap::new();
     for target in inventory.targets.values() {
         for reference in target
             .components
@@ -678,7 +730,7 @@ pub(super) fn publish() -> Result<()> {
             .chain(target.packages.iter().map(|p| &p.artifact))
         {
             if reference.origin_tag == tag {
-                verify_remote_artifact(&fresh, reference)?;
+                verify_origin_once(&fresh, reference, &mut checked)?;
             }
         }
     }
@@ -690,7 +742,7 @@ pub(super) fn publish() -> Result<()> {
         .filter(|id| super::target(id).is_ok_and(|t| t.desktop))
     {
         for prefix in [CLIENT, "daemon"] {
-            let name = format!("{prefix}-{}-{target}.json", plan.channel);
+            let name = format!("{prefix}-{}-{target}.json", inventory.channel);
             upload_metadata(&tag, &fresh, &dir.join(&name))?;
             feeds.insert(name);
         }
@@ -717,7 +769,10 @@ pub(super) fn publish() -> Result<()> {
         "-F",
         "draft=false",
         "-F",
-        &format!("prerelease={}", !version(&plan.version)?.pre.is_empty()),
+        &format!(
+            "prerelease={}",
+            !version(&inventory.version)?.pre.is_empty()
+        ),
     ])?;
     Ok(())
 }
@@ -791,10 +846,14 @@ pub(super) fn rollout() -> Result<()> {
     let v = tag_version(&tag)?;
     ensure!(tag == format!("v{v}"), "Canonical release tag required");
     let amount = hours(&required("NEW_HOURS")?)?;
-    let release = lookup(&tag)?.context("Release not found")?;
-    let mut authenticated = BTreeMap::new();
-    authenticate_inventory(&tag, &mut authenticated, &mut BTreeSet::new())?;
-    let inventory = authenticated
+    use base64::Engine;
+    use sha2::Digest;
+    let mut origins = Origins::default();
+    let (release, bytes) = origins.load(&tag, &mut BTreeSet::new())?;
+    let inventory_pin =
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes));
+    let inventory = origins
+        .inventories
         .get(&tag)
         .context("Missing authenticated rollout inventory")?;
     let targets: Vec<_> = inventory
@@ -828,13 +887,8 @@ pub(super) fn rollout() -> Result<()> {
                 && manifest["component"] == serde_json::to_value(expected)?,
             "Rollout feed does not reference authenticated component inventory"
         );
-        let bytes =
-            trusted_asset_bytes(&release, &format!("components-{}.json", inventory.channel))?;
-        use base64::Engine;
-        use sha2::Digest;
         ensure!(
-            manifest["inventory"]["sha512"]
-                == base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes)),
+            manifest["inventory"]["sha512"] == inventory_pin,
             "Rollout inventory pin mismatch"
         );
         let updated = integrity::restamp(manifest, amount)?;
@@ -851,6 +905,25 @@ pub(super) fn rollout() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prior_release_stays_in_channel_and_refuses_ambiguous_tags() {
+        let releases = Releases(vec![
+            ("v1.1.1".into(), 7, false),
+            ("v1.1.2".into(), 8, true),
+            ("v1.1.2-beta.1".into(), 9, false),
+            ("v1.2.0".into(), 10, false),
+            ("v1.1.1".into(), 11, true),
+            ("v1.0.1".into(), 12, false),
+        ]);
+        assert_eq!(releases.prior(&version("1.1.2").unwrap()), Some("v1.1.1"));
+        assert_eq!(
+            releases.prior(&version("1.1.2-beta.2").unwrap()),
+            Some("v1.1.2-beta.1")
+        );
+        assert!(releases.lookup("v1.1.1").is_err());
+        assert!(releases.lookup("v1.0.0").unwrap().is_none());
+    }
+
     #[test]
     fn origin_assets_require_exact_url_hash_size_and_publisher() {
         let reference = psess_protocol::components::ArtifactRef {
