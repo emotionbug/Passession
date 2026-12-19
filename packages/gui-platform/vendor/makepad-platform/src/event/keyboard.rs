@@ -373,6 +373,8 @@ pub struct TextImeSnapshot {
     pub selection_end: usize,
     pub composing: Option<(usize, usize)>,
     pub(crate) selection_bytes: (usize, usize),
+    /// UTF-8 start, previous end and current end of a known editor change.
+    pub(crate) delta: Option<(usize, usize, usize)>,
 }
 
 impl std::ops::Deref for TextImeEvent {
@@ -390,6 +392,7 @@ impl TextImeEvent {
         let selection_bytes = utf16_range_to_utf8(&text, selection);
         Self(Rc::new(TextImeSnapshot {
             session, revision, text, selection_start, selection_end, composing, selection_bytes,
+            delta: None,
         }))
     }
 
@@ -397,8 +400,19 @@ impl TextImeEvent {
         self.selection_bytes
     }
 
-    /// Smallest scalar-aligned replacement, keeping native history/selection.
+    /// Keep the original edit location even when adjacent characters repeat.
     pub fn replacement<'a>(&'a self, previous: &str) -> (usize, usize, &'a str) {
+        if let Some((start, old_end, end)) = self.delta {
+            // A widget may have filtered a prior snapshot. Verify unchanged
+            // runs with slice equality, not a second search for both boundaries.
+            if previous.len() == old_end + (self.text.len() - end)
+                && previous.as_bytes()[..start] == self.text.as_bytes()[..start]
+                && previous.as_bytes()[old_end..] == self.text.as_bytes()[end..]
+            {
+                let (from, to, text) = ime_replacement(&previous[start..old_end], &self.text[start..end]);
+                return (start + from, start + to, text);
+            }
+        }
         ime_replacement(previous, &self.text)
     }
 }

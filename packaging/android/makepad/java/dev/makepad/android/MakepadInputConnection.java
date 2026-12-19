@@ -17,6 +17,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputMethodManager;
+import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
 
 /** PSESS: a full editor, not BaseInputConnection's key-event fallback mode.
@@ -25,25 +26,28 @@ import java.util.function.BooleanSupplier;
  */
 final class MakepadInputConnection extends BaseInputConnection {
     private final MakepadSurface view;
-    private long session;
-    private final boolean singleLine;
+    private final long session;
+    private final boolean password, numeric, terminal, singleLine;
     private final Editable editable;
     private long revision;
     private int batchDepth;
     private boolean closed;
+    private boolean reconnecting;
     private boolean dirty;
-    private boolean corrected;
-    private Runnable deferredCorrection;
+    private ArrayList<Runnable> deferredUpdates;
     private final Changes changes = new Changes();
     private int sentStart, sentEnd, sentComposeStart = -1, sentComposeEnd = -1;
     private ExtractedTextRequest extractedRequest;
     private boolean extractedDuringEdit;
 
     MakepadInputConnection(MakepadSurface view, long session, String text, int start, int end,
-                           boolean singleLine) {
+                           boolean password, boolean numeric, boolean terminal, boolean singleLine) {
         super(view, true);
         this.view = view;
         this.session = session;
+        this.password = password;
+        this.numeric = numeric;
+        this.terminal = terminal;
         this.singleLine = singleLine;
         editable = new SpannableStringBuilder(text);
         Selection.setSelection(editable, start, end);
@@ -103,12 +107,15 @@ final class MakepadInputConnection extends BaseInputConnection {
     }
 
     MakepadInputConnection reconnect() {
+        // Draining a deferred no-op batch here must not restart IMM again.
+        reconnecting = true;
+        batchDepth = 0;
         publish();
         // A framework restart closes the old connection. Never hand it out again.
         MakepadInputConnection next = new MakepadInputConnection(view, session,
-            editable.toString(), Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable), singleLine);
+            editable.toString(), Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable),
+            password, numeric, terminal, singleLine);
         next.revision = revision;
-        next.corrected = corrected;
         int start = getComposingSpanStart(editable), end = getComposingSpanEnd(editable);
         if (!closed && start >= 0 && end >= start) next.restoreComposition(start, end);
         invalidate();
@@ -127,7 +134,7 @@ final class MakepadInputConnection extends BaseInputConnection {
         publish();
     }
 
-    void editorInfo(EditorInfo info, boolean password, boolean numeric, boolean terminal) {
+    void editorInfo(EditorInfo info) {
         // Terminal editors keep shell input literal: no auto-capitalization, suggestion strip or
         // autocorrect; composing input methods (Hangul) stay available.
         info.inputType = numeric
@@ -140,7 +147,7 @@ final class MakepadInputConnection extends BaseInputConnection {
             | (singleLine ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_NONE);
         info.initialSelStart = Selection.getSelectionStart(editable);
         info.initialSelEnd = Selection.getSelectionEnd(editable);
-        if (android.os.Build.VERSION.SDK_INT >= 30) info.setInitialSurroundingText(editable);
+        if (!password && android.os.Build.VERSION.SDK_INT >= 30) info.setInitialSurroundingText(editable);
     }
 
     @Override public Handler getHandler() { return view.getHandler(); }
@@ -207,7 +214,7 @@ final class MakepadInputConnection extends BaseInputConnection {
         return (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
     }
     private void publish() {
-        if (closed || (!dirty && changes.from < 0)) return;
+        if (closed || (!dirty && changes.from < 0 && deferredUpdates == null)) return;
         dirty = false;
         int start = Selection.getSelectionStart(editable), end = Selection.getSelectionEnd(editable);
         int composeStart = getComposingSpanStart(editable), composeEnd = getComposingSpanEnd(editable);
@@ -216,52 +223,41 @@ final class MakepadInputConnection extends BaseInputConnection {
         int to = changed ? from + changes.original.length() : 0;
         String replacement = changed ? TextUtils.substring(editable, from, changes.end) : null;
         changes.reset();
-        Runnable deferred = deferredCorrection;
-        deferredCorrection = null;
+        ArrayList<Runnable> deferred = deferredUpdates;
+        deferredUpdates = null;
         if (!changed && start == sentStart && end == sentEnd
                 && composeStart == sentComposeStart && composeEnd == sentComposeEnd) {
-            if (deferred != null) deferred.run();
-            else if (extractedDuringEdit) updateExtractedText(0, 0, null);
+            if (batchDepth > 0) {
+                deferredUpdates = deferred;
+            } else if (deferred != null) {
+                for (Runnable update : deferred) update.run();
+            } else if (extractedDuringEdit) updateExtractedText(0, 0, null);
             return;
         }
         sentStart = start;
         sentEnd = end;
         sentComposeStart = composeStart;
         sentComposeEnd = composeEnd;
-        MakepadNative.surfaceOnTextEdit(session, ++revision, corrected, from, to, replacement,
+        MakepadNative.surfaceOnTextEdit(session, ++revision, from, to, replacement,
             start, end, composeStart, composeEnd);
-        corrected = false;
         manager().updateSelection(view, start, end, composeStart, composeEnd);
         updateExtractedText(from, to, replacement);
     }
 
-    boolean hasBase(long baseRevision) {
-        return revision == baseRevision && deferredCorrection == null && !changes.changed(editable);
-    }
-
-    // Native cursor moves fence old callbacks without restarting the IME.
-    void synchronize(long session, int from, int to, String replacement, int start, int end) {
-        this.session = session;
-        revision = 0;
-        corrected = false;
-        applyNative(from, to, replacement, start, end);
-    }
-
-    void acknowledge(long acknowledgedRevision, int from, int to, String replacement, int start, int end) {
-        if (acknowledgedRevision != revision) return;
-        if (dirty || changes.from >= 0) {
-            // Do not clobber an unfinished batch. If it turns out to be a
-            // no-op, the correction is still valid at its outermost end.
-            deferredCorrection = () -> acknowledge(acknowledgedRevision, from, to, replacement, start, end);
+    void synchronize(long baseRevision, int from, int to, String replacement, int start, int end,
+                     int composeStart, int composeEnd) {
+        // Our newer edit is already queued in Rust. It will be rebased on the
+        // native state and any resulting correction will target that revision.
+        if (baseRevision != revision) return;
+        if (batchDepth > 0 || dirty || changes.from >= 0) {
+            // Do not overwrite an unfinished batch, including selection-only
+            // changes. Only a no-op batch still needs these patches, in order.
+            if (deferredUpdates == null) deferredUpdates = new ArrayList<>();
+            deferredUpdates.add(() -> view.synchronizeText(session, baseRevision, from, to,
+                replacement, start, end, composeStart, composeEnd));
             return;
         }
-        corrected = true;
-        applyNative(from, to, replacement, start, end);
-    }
-
-    private void applyNative(int from, int to, String replacement, int start, int end) {
-        dirty = false;
-        changes.reset();
+        boolean endedComposition = getComposingSpanStart(editable) >= 0 && composeStart < 0;
         removeComposingSpans(editable);
         if (replacement != null) {
             changes.applying = true;
@@ -272,9 +268,11 @@ final class MakepadInputConnection extends BaseInputConnection {
         sentStart = start;
         sentEnd = end;
         sentComposeStart = sentComposeEnd = -1;
-        manager().updateSelection(view, start, end, -1, -1);
+        if (composeStart >= 0) restoreComposition(composeStart, composeEnd);
+        MakepadNative.surfaceOnTextApplied(session, revision, endedComposition);
+        manager().updateSelection(view, start, end, composeStart, composeEnd);
         updateExtractedText(from, to, replacement);
-        if (replacement != null) {
+        if (replacement != null && !reconnecting) {
             if (android.os.Build.VERSION.SDK_INT >= 33) manager().invalidateInput(view);
             else manager().restartInput(view);
         }
@@ -301,7 +299,7 @@ final class MakepadInputConnection extends BaseInputConnection {
         return result;
     }
     @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
-        if (closed) return null;
+        if (closed || password) return null;
         if ((flags & GET_EXTRACTED_TEXT_MONITOR) != 0) {
             extractedRequest = request;
             extractedDuringEdit = changes.from >= 0;
@@ -310,30 +308,37 @@ final class MakepadInputConnection extends BaseInputConnection {
     }
     @Override public boolean performContextMenuAction(int id) {
         if (closed) return false;
-        if (id == android.R.id.selectAll) return setSelection(0, editable.length());
-        ClipboardManager clipboard = (ClipboardManager) view.getContext()
-            .getSystemService(Context.CLIPBOARD_SERVICE);
-        int start = Math.min(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
-        int end = Math.max(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
-        if (id == android.R.id.copy || id == android.R.id.cut) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("PSESS", editable.subSequence(start, end)));
-            if (id == android.R.id.cut) return edit(() -> {
-                removeComposingSpans(editable);
-                editable.delete(start, end);
-                Selection.setSelection(editable, start);
-                return true;
-            });
-            return true;
-        }
-        if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+        int action;
+        String text = null;
+        if (id == android.R.id.selectAll) {
+            action = MakepadSurface.ACTION_SELECT_ALL;
+        } else if (id == android.R.id.copy || id == android.R.id.cut) {
+            // The native selection (not a terminal's hidden editor) is the
+            // clipboard source. An empty selection must not clear the clip.
+            if (password || (terminal && id == android.R.id.cut)) return false;
+            action = id == android.R.id.copy ? MakepadSurface.ACTION_COPY : MakepadSurface.ACTION_CUT;
+        } else if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+            ClipboardManager clipboard = (ClipboardManager) view.getContext()
+                .getSystemService(Context.CLIPBOARD_SERVICE);
             ClipData clip = clipboard.getPrimaryClip();
-            return clip != null && clip.getItemCount() > 0
-                && commitText(clip.getItemAt(0).coerceToText(view.getContext()), 1);
+            if (clip == null || clip.getItemCount() == 0) return false;
+            CharSequence value = clip.getItemAt(0).coerceToText(view.getContext());
+            if (TextUtils.isEmpty(value)) return false;
+            action = MakepadSurface.ACTION_PASTE;
+            text = value.toString();
+        } else {
+            return false;
         }
-        return false;
+        flushBeforeNativeAction();
+        MakepadNative.surfaceOnEditorAction(session, revision, action, text);
+        return true;
     }
     @Override public boolean sendKeyEvent(KeyEvent event) {
         if (closed) return false;
+        String multiple = multipleCharacters(event);
+        if (multiple != null && !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
+            return commitText(multiple, 1);
+        }
         return view.onKey(view, event.getKeyCode(), event);
     }
     // Hardware text and IME-generated delete events update the same shadow so
@@ -341,24 +346,39 @@ final class MakepadInputConnection extends BaseInputConnection {
     boolean handleTextKey(KeyEvent event) {
         if (closed) return false;
         int key = event.getKeyCode();
-        if (event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
-            int action;
-            switch (key) {
-                case KeyEvent.KEYCODE_A: action = android.R.id.selectAll; break;
-                case KeyEvent.KEYCODE_C: action = android.R.id.copy; break;
-                case KeyEvent.KEYCODE_X: action = android.R.id.cut; break;
-                case KeyEvent.KEYCODE_V: action = android.R.id.paste; break;
-                default: return false;
+        if (!event.isAltPressed() && !event.isMetaPressed()) {
+            int action = 0;
+            if (event.isCtrlPressed()) {
+                // The terminal owns Ctrl+C (copy or interrupt), Ctrl+V (quoted
+                // insert), Ctrl+A, Ctrl+X etc. Only explicit paste reads a clip.
+                if (key == KeyEvent.KEYCODE_V && (!terminal || event.isShiftPressed())) {
+                    action = android.R.id.paste;
+                } else if (!terminal && !event.isShiftPressed()) {
+                    switch (key) {
+                        case KeyEvent.KEYCODE_A: action = android.R.id.selectAll; break;
+                        case KeyEvent.KEYCODE_C:
+                        case KeyEvent.KEYCODE_INSERT: action = android.R.id.copy; break;
+                        case KeyEvent.KEYCODE_X: action = android.R.id.cut; break;
+                    }
+                }
+            } else if (key == KeyEvent.KEYCODE_PASTE || (key == KeyEvent.KEYCODE_INSERT && event.isShiftPressed())) {
+                action = android.R.id.paste;
+            } else if (key == KeyEvent.KEYCODE_COPY) {
+                action = android.R.id.copy;
+            } else if (key == KeyEvent.KEYCODE_CUT) {
+                action = android.R.id.cut;
             }
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                finishComposingText();
-                performContextMenuAction(action);
+            if (action != 0) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    performContextMenuAction(action);
+                }
+                return true;
             }
-            return true;
         }
         if (event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()) return false;
         int character = event.getUnicodeChar();
         boolean delete = key == KeyEvent.KEYCODE_DEL || key == KeyEvent.KEYCODE_FORWARD_DEL;
+        if (terminal && delete) return false;
         String multiple = multipleCharacters(event);
         if (!delete && (character < 32 || character == 127) && multiple == null) return false;
         if (event.getAction() == KeyEvent.ACTION_UP) return true;
@@ -374,13 +394,12 @@ final class MakepadInputConnection extends BaseInputConnection {
             return super.deleteSurroundingTextInCodePoints(key == KeyEvent.KEYCODE_DEL ? 1 : 0,
                 key == KeyEvent.KEYCODE_FORWARD_DEL ? 1 : 0);
         });
-        if (multiple != null) return commitText(multiple, 1);
-        if (!Character.isValidCodePoint(character)) return false;
+        if (multiple == null && !Character.isValidCodePoint(character)) return false;
         return edit(() -> {
             // A hardware character inserts at the caret; it is not replacement
             // text for the IME's current composing word.
             removeComposingSpans(editable);
-            return super.commitText(new String(Character.toChars(character)), 1);
+            return super.commitText(multiple != null ? multiple : new String(Character.toChars(character)), 1);
         });
     }
     // Committed text from IMEs that call sendKeyEvent with a character string,

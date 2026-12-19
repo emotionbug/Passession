@@ -25,16 +25,17 @@ public class MakepadNative {
     public static native void surfaceOnLongClick(float x, float y, int pointerId, long timeMillis);
     public static native void surfaceOnTouch(MotionEvent event);
     public native static void surfaceOnSurfaceChanged(Surface surface, int width, int height);
-    public native static void surfaceOnKeyDown(int keycode, int meta_state);
+    public native static void surfaceOnKeyDown(int keycode, int meta_state, long session);
     public native static void surfaceOnKeyUp(int keycode, int meta_state);
     public native static void surfaceOnCharacter(int character);
     static native void setAccessibilityEnabled(boolean enabled);
     static native void performAccessibilityAction(long id, long revision, int action);
     // PSESS: positions are UTF-16 code units, not Rust UTF-8 byte offsets.
-    public native static void surfaceOnTextEdit(long session, long revision, boolean corrected,
+    public native static void surfaceOnTextEdit(long session, long revision,
         int from, int to, String replacement, int selectionStart, int selectionEnd,
         int composingStart, int composingEnd);
-    public native static void surfaceOnTextResync(long session);
+    public native static void surfaceOnTextApplied(long session, long revision, boolean endedComposition);
+    public native static void surfaceOnEditorAction(long session, long revision, int action, String text);
     public native static void surfaceOnTextSubmit(long session, long revision);
     // PSESS: token is the native selection owner, not the IME session.
     public native static void surfaceOnTextAction(long token, int action, String text);

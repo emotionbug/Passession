@@ -58,7 +58,8 @@ pub enum FromJavaMessage {
     },
     Touch { touches: Vec<TouchPoint>, cancelled: bool },
     TextEdit(Edit),
-    TextResync(u64),
+    TextApplied { session: u64, revision: u64, ended_composition: bool },
+    EditorAction { session: u64, revision: u64, action: u32, text: Option<String> },
     TextSubmit { session: u64, revision: u64 },
     TextAction { token: u64, action: u32, text: Option<String> },
     Character {
@@ -67,6 +68,7 @@ pub enum FromJavaMessage {
     KeyDown {
         keycode: u32,
         meta_state: u32,
+        session: u64,
     },
     KeyUp {
         keycode: u32,
@@ -150,6 +152,7 @@ pub const ANDROID_META_CTRL_MASK: u32 = 28672;
 pub const ANDROID_META_SHIFT_MASK: u32 = 193;
 // Defined in  https://developer.android.com/reference/android/view/KeyEvent#META_ALT_MASK
 pub const ANDROID_META_ALT_MASK: u32 = 50;
+pub const ANDROID_META_META_MASK: u32 = 0x70000;
 
 pub static mut SET_ACTIVITY_FN: unsafe fn(jni_sys::jobject) = |_| {};
 
@@ -465,8 +468,10 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnKeyDown(
     _: jni_sys::jobject,
     keycode: jni_sys::jint,
     meta_state: jni_sys::jint,
+    session: jni_sys::jlong,
 ) {
     send_from_java_message(FromJavaMessage::KeyDown {
+        session: session as u64,
         keycode: keycode as u32,
         meta_state: meta_state as u32,
     });
@@ -502,7 +507,6 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextEdit(
     _: jni_sys::jobject,
     session: jni_sys::jlong,
     revision: jni_sys::jlong,
-    corrected: jni_sys::jboolean,
     from: jni_sys::jint,
     to: jni_sys::jint,
     text: jni_sys::jstring,
@@ -516,7 +520,6 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextEdit(
     send_from_java_message(FromJavaMessage::TextEdit(Edit {
         session: session as u64,
         revision: revision as u64,
-        corrected: corrected != 0,
         range: (from as usize, to as usize),
         replacement,
         selection: (start.max(0) as usize, end.max(0) as usize),
@@ -526,12 +529,31 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextEdit(
 }
 
 #[no_mangle]
-extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextResync(
+extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnTextApplied(
     _: *mut jni_sys::JNIEnv,
     _: jni_sys::jobject,
     session: jni_sys::jlong,
+    revision: jni_sys::jlong,
+    ended_composition: jni_sys::jboolean,
 ) {
-    send_from_java_message(FromJavaMessage::TextResync(session as u64));
+    send_from_java_message(FromJavaMessage::TextApplied {
+        session: session as u64, revision: revision as u64, ended_composition: ended_composition != 0,
+    });
+}
+
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnEditorAction(
+    env: *mut jni_sys::JNIEnv,
+    _: jni_sys::jobject,
+    session: jni_sys::jlong,
+    revision: jni_sys::jlong,
+    action: jni_sys::jint,
+    text: jni_sys::jstring,
+) {
+    let text = if action == 3 { editor_text_from_java(env, text).map(|inserted| inserted.text) } else { None };
+    send_from_java_message(FromJavaMessage::EditorAction {
+        session: session as u64, revision: revision as u64, action: action as u32, text,
+    });
 }
 
 #[no_mangle]
@@ -661,10 +683,11 @@ pub(super) unsafe fn to_java_text_input(update: Update, traits: EditorTraits) {
     } else {
         std::ptr::null_mut()
     };
+    let (compose_start, compose_end) = update.composing.map_or((-1, -1), |(a, b)| (a as i32, b as i32));
     ndk_utils::call_void_method!(env, get_activity(), "updateTextInput",
-        "(JJIILjava/lang/String;IIZZZZZ)V", update.session as i64, update.revision as i64,
+        "(JJIILjava/lang/String;IIIIZZZZZ)V", update.session as i64, update.revision as i64,
         update.range.0 as i32, update.range.1 as i32, string,
-        update.selection.0 as i32, update.selection.1 as i32,
+        update.selection.0 as i32, update.selection.1 as i32, compose_start, compose_end,
         traits.password as i32, traits.numeric as i32, traits.terminal as i32,
         traits.single_line as i32, update.restart as i32);
     if !string.is_null() { (**env).DeleteLocalRef.unwrap()(env, string); }

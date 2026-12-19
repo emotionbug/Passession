@@ -383,6 +383,7 @@ pub(crate) fn android_to_makepad_key_code(key_code: u32) -> KeyCode {
         114 => KeyCode::Control,
         115 => KeyCode::Capslock,
         116 => KeyCode::ScrollLock,
+        117 | 118 => KeyCode::Logo,
 
         120 => KeyCode::PrintScreen,
         121 => KeyCode::Pause,

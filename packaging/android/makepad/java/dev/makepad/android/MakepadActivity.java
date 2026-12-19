@@ -84,11 +84,10 @@ class MakepadSurface
     // PSESS: native widgets share one SurfaceView but not one editing session.
     private long inputSession;
     private MakepadInputConnection inputConnection;
-    private boolean inputPassword, inputNumeric, inputTerminal;
     private final MakepadAccessibility accessibility;
 
     private static final int CAN_COPY = 1, CAN_CUT = 2, CAN_PASTE = 4, CAN_SELECT_ALL = 8;
-    private static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
+    static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
         ACTION_PASTE = 3, ACTION_SELECT_ALL = 4;
     private final Handler textActionHandler = new Handler(Looper.getMainLooper());
     private final Object textActionLock = new Object();
@@ -454,35 +453,29 @@ class MakepadSurface
         }
     }
 
+    void synchronizeText(long session, long revision, int from, int to, String replacement,
+                         int start, int end, int composeStart, int composeEnd) {
+        if (session == inputSession && inputConnection != null) {
+            inputConnection.synchronize(revision, from, to, replacement, start, end, composeStart, composeEnd);
+        }
+    }
+
     void updateTextInput(long session, long revision, int from, int to, String replacement, int start, int end,
-                         boolean password, boolean numeric, boolean terminal, boolean singleLine, boolean restart) {
-        if (session < inputSession) return;
-        if (session == inputSession) {
-            if (inputConnection != null && !restart) {
-                inputConnection.acknowledge(revision, from, to, replacement, start, end);
-            }
-            return;
-        }
+                         int composeStart, int composeEnd, boolean password, boolean numeric,
+                         boolean terminal, boolean singleLine, boolean restart) {
         if (!restart) {
-            // A native cursor move or replacement must not patch a newer local edit.
-            if (session != inputSession + 1 || inputConnection == null || !inputConnection.hasBase(revision)) {
-                MakepadNative.surfaceOnTextResync(session);
-                return;
-            }
-            inputSession = session;
-            inputConnection.synchronize(session, from, to, replacement, start, end);
+            synchronizeText(session, revision, from, to, replacement, start, end, composeStart, composeEnd);
             return;
         }
+        if (session <= inputSession) return;
         inputSession = session;
-        inputPassword = password;
-        inputNumeric = numeric;
-        inputTerminal = terminal;
         if (inputConnection != null) inputConnection.invalidate();
         if (replacement == null) {
             // Do not restart IMM with TYPE_NULL between native fields.
             inputConnection = null;
         } else {
-            inputConnection = new MakepadInputConnection(this, session, replacement, start, end, singleLine);
+            inputConnection = new MakepadInputConnection(this, session, replacement, start, end,
+                password, numeric, terminal, singleLine);
             ((InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE)).restartInput(this);
         }
     }
@@ -664,7 +657,8 @@ class MakepadSurface
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode != 0) {
             int metaState = event.getMetaState();
-            MakepadNative.surfaceOnKeyDown(keyCode, metaState);
+            MakepadNative.surfaceOnKeyDown(keyCode, metaState,
+                inputConnection == null || keyCode == KeyEvent.KEYCODE_BACK ? 0 : inputSession);
         }
 
         if (event.getAction() == KeyEvent.ACTION_UP && keyCode != 0) {
@@ -701,7 +695,7 @@ class MakepadSurface
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         if (inputConnection != null) inputConnection = inputConnection.reconnect();
-        if (inputConnection != null) inputConnection.editorInfo(outAttrs, inputPassword, inputNumeric, inputTerminal);
+        if (inputConnection != null) inputConnection.editorInfo(outAttrs);
         return inputConnection;
     }
 
@@ -932,10 +926,11 @@ public class MakepadActivity
     
     // PSESS: JNI runs on Makepad's render thread; Editable and IMM stay on UI.
     public void updateTextInput(long session, long revision, int from, int to, String replacement, int start, int end,
-                                boolean password, boolean numeric, boolean terminal, boolean singleLine, boolean restart) {
+                                int composeStart, int composeEnd, boolean password, boolean numeric,
+                                boolean terminal, boolean singleLine, boolean restart) {
         runOnUiThread(() -> {
             if (isLiveActivity()) view.updateTextInput(session, revision, from, to, replacement, start, end,
-                password, numeric, terminal, singleLine, restart);
+                composeStart, composeEnd, password, numeric, terminal, singleLine, restart);
         });
     }
 

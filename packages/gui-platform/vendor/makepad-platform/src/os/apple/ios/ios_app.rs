@@ -1,9 +1,10 @@
 use super::{ios_accessibility, ios_surface::{DisplayLink, SurfaceMetrics}, ios_text_input, ios_wake};
+use super::ios_state::TouchTracker;
 use std::collections::VecDeque;
 
 use {
     crate::{
-        area::Area, event::{
+        event::{
             KeyModifiers, LongPressEvent, TimerEvent, TouchPoint, TouchState, TouchUpdateEvent, WindowGeom, WindowGeomChangeEvent
         }, makepad_math::*, os::{
             apple::{apple_sys::*, apple_util::str_to_nsstring}, cx_native::EventFlow, ios::{
@@ -12,7 +13,7 @@ use {
             }
         }, window::{CxWindowPool, WindowId}
     }, std::{
-        cell::{Cell,RefCell},
+        cell::RefCell,
         time::Instant,
     }
 };
@@ -88,7 +89,7 @@ pub struct IosApp {
     pub timer_delegate_instance: ObjcId,
     timers: Vec<IosTimer>,
     executor_timer: ObjcId,
-    touches: Vec<TouchPoint>,
+    touches: TouchTracker,
     pub last_window_geom: WindowGeom,
     pub(super) view: ObjcId,
     pub(super) surface_active: bool,
@@ -108,7 +109,7 @@ impl IosApp {
         unsafe {
             let pasteboard: ObjcId = msg_send![class!(UIPasteboard), generalPasteboard];
             IosApp {
-                touches: Vec::new(),
+                touches: TouchTracker::default(),
                 last_window_geom: WindowGeom::default(),
                 view: nil,
                 surface_active: false,
@@ -149,7 +150,7 @@ impl IosApp {
             let gesture_recognizer_obj: ObjcId = msg_send![
                 gesture_recognizer_obj,
                 initWithTarget: gesture_recognizer_handler_obj
-                action: sel!(handleLongPressGesture: gestureRecognizer:)
+                action: sel!(handleLongPressGesture:)
             ];
             // Set `cancelsTouchesInView` to NO so that the gesture recognizer doesn't prevent
             // later touch events from being sent to the view after recognizing its gesture.
@@ -221,6 +222,13 @@ impl IosApp {
         });
         if changed {
             ios_wake::set_active(active);
+            if !active {
+                let (time, touches) = with_ios_app(|app| {
+                    let time = app.time_now();
+                    (time, app.touches.cancel_all(time))
+                });
+                Self::send_touch_update(time, touches, true);
+            }
             if active && with_ios_app(|app| std::mem::take(&mut app.background)) {
                 Self::do_callback(IosEvent::Visibility(true));
             }
@@ -284,42 +292,25 @@ impl IosApp {
         }
     }
     
-    pub fn update_touch(&mut self, uid: u64, abs: DVec2, state: TouchState) {
-        if let Some(touch) = self.touches.iter_mut().find( | v | v.uid == uid) {
-            touch.state = state;
-            touch.abs = abs;
-        }
-        else {
-            self.touches.push(TouchPoint {
-                state,
-                abs,
-                uid,
-                time: self.time_now(),
-                rotation_angle: 0.0,
-                force: 0.0,
-                radius: dvec2(0.0, 0.0),
-                handled: Cell::new(Area::Empty),
-                sweep_lock: Cell::new(Area::Empty)
-            })
-        }
-    }
-    
-    pub fn send_touch_update() {
-        let time_now = with_ios_app(|app| app.time_now());
-        let touches = with_ios_app(|app| app.touches.clone());
-        IosApp::do_callback(IosEvent::TouchUpdate(TouchUpdateEvent {
-            time: time_now,
-            cancelled: false,
-            window_id: CxWindowPool::id_zero(),
-            modifiers: KeyModifiers::default(),
-            touches
-        }));
-        // remove the stopped touches
-        with_ios_app(|app| app.touches.retain( | v | if let TouchState::Stop = v.state {false}else {true}));
+    pub(super) fn changed_touches(state: TouchState, cancelled: bool,
+        changed: impl Iterator<Item = (u64, DVec2)>) {
+        let (time, touches) = with_ios_app(|app| {
+            let time = app.time_now();
+            (time, app.touches.update(state, time, changed))
+        });
+        Self::send_touch_update(time, touches, cancelled);
     }
 
-    pub fn send_long_press(abs: NSPoint, uid: u64) {
-        let time_now = with_ios_app(|app| app.time_now());
+    fn send_touch_update(time: f64, touches: Vec<TouchPoint>, cancelled: bool) {
+        if touches.is_empty() { return; }
+        Self::do_callback(IosEvent::TouchUpdate(TouchUpdateEvent {
+            time, cancelled, window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(), touches,
+        }));
+    }
+
+    pub(super) fn send_long_press(abs: NSPoint) {
+        let (time_now, Some(uid)) = with_ios_app(|app| (app.time_now(), app.touches.take_long_press())) else { return };
         IosApp::do_callback(IosEvent::LongPress(LongPressEvent {
             abs: dvec2(abs.x, abs.y),
             time: time_now,

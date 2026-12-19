@@ -500,7 +500,7 @@ impl CxFingers {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub (crate) fn cancel_touch_update(&mut self, touches: &[TouchPoint]) {
         for touch in touches {
             let digit_id = live_id_num!(touch, touch.uid).into();
@@ -1017,7 +1017,7 @@ impl Event {
                     match t.state {
                         TouchState::Start => {
                             // someone did a second call on our area
-                            if cx.fingers.find_digit_for_captured_area(area).is_some() {
+                            if cx.fingers.find_digit_for_captured_area(area) == Some(digit_id) {
                                 let rect = area.clipped_rect(&cx);
                                 return Hit::FingerDown(FingerDownEvent {
                                     window_id: e.window_id,
@@ -1065,7 +1065,7 @@ impl Event {
                         TouchState::Stop => {
                             let tap_count = cx.fingers.tap_count();
                             let rect = area.clipped_rect(&cx);
-                            if let Some(capture) = cx.fingers.find_area_capture(area) {
+                            if let Some(capture) = cx.fingers.find_area_capture(area).filter(|c| c.digit_id == digit_id) {
                                 return Hit::FingerUp(FingerUpEvent {
                                     abs_start: capture.abs_start,
                                     rect,
@@ -1079,7 +1079,7 @@ impl Event {
                                     capture_time: capture.time,
                                     modifiers: e.modifiers,
                                     time: e.time,
-                                    is_over: rect.contains(t.abs),
+                                    is_over: !e.cancelled && rect.contains(t.abs),
                                     is_sweep: false,
                                 });
                             }
@@ -1151,7 +1151,7 @@ impl Event {
                                     }
                                 }
                             }
-                            else if let Some(capture) = cx.fingers.find_area_capture(area) {
+                            else if let Some(capture) = cx.fingers.find_area_capture(area).filter(|c| c.digit_id == digit_id) {
                                 return Hit::FingerMove(FingerMoveEvent {
                                     window_id: e.window_id,
                                     abs: t.abs,
@@ -1441,7 +1441,8 @@ impl Event {
 
                 let rect = area.clipped_rect(&cx);
                 if let Some(capture) = cx.fingers.find_area_capture(area) {
-                    if capture.tap_cancelled {
+                    let digit_id = live_id_num!(touch, e.uid).into();
+                    if capture.tap_cancelled || capture.digit_id != digit_id {
                         return Hit::Nothing
                     }
                     capture.has_long_press_occurred = true;
@@ -1449,7 +1450,6 @@ impl Event {
                     // FingerDown `capture` event that started the long press.
                     // Also, there is no need to include the starting position (`abs_start`)
                     // since it will always be identical to the `abs` position of the original capture.
-                    let digit_id = live_id_num!(touch, e.uid).into();
                     let device = DigitDevice::Touch {
                         uid: e.uid,
                     };
@@ -1627,6 +1627,29 @@ mod psess_touch_tests {
         let nested = rect_area(&mut cx, &lists[2], 45.0, 5.0);
         cx.set_pointer_shields(vec![popover]);
         Shielded { cx, content, popover, nested, _lists: lists }
+    }
+
+    #[test]
+    fn one_contact_cannot_press_drag_or_release_another_contacts_widget() {
+        let Shielded { mut cx, content, popover, _lists, .. } = shielded();
+        assert!(matches!(touches(1, 12., TouchState::Start).hits(&mut cx, content), Hit::FingerDown(_)));
+        let second = touches(2, 55., TouchState::Start);
+        assert!(matches!(second.hits(&mut cx, content), Hit::Nothing));
+        assert!(matches!(second.hits(&mut cx, popover), Hit::FingerDown(_)));
+        let press = Event::LongPress(LongPressEvent {
+            window_id: crate::window::CxWindowPool::id_zero(), uid: 2, abs: dvec2(55., 0.), time: 0.8,
+        });
+        assert!(matches!(press.hits(&mut cx, content), Hit::Nothing));
+        assert!(matches!(press.hits(&mut cx, popover), Hit::FingerLongPress(_)));
+        assert!(matches!(touches(2, 15., TouchState::Move).hits(&mut cx, content), Hit::Nothing));
+        let mut cancel = touches(2, 55., TouchState::Stop);
+        let Event::TouchUpdate(update) = &mut cancel else { unreachable!() };
+        update.cancelled = true;
+        cx.fingers.cancel_touch_update(&update.touches);
+        assert!(matches!(cancel.hits(&mut cx, content), Hit::Nothing));
+        assert!(matches!(cancel.hits(&mut cx, popover), Hit::FingerUp(up) if !up.is_over && up.tap_cancelled));
+        end_touches(&mut cx, &cancel);
+        assert!(matches!(touches(1, 12., TouchState::Stop).hits(&mut cx, content), Hit::FingerUp(up) if !up.tap_cancelled));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use {
 
     crate::{
         area::Area,
-        makepad_math::{dvec2, Rect},
+        makepad_math::{dvec2, DVec2, Rect},
         AccessibilityAction,
         makepad_live_id::*,
         os::{
@@ -218,6 +218,7 @@ impl Cx {
                 }
             }
             IosEvent::SurfaceSuspended => {
+                self.ios_text_magnifier(None);
                 if let Some(edit) = self.os.text_input.end_composition() {
                     self.ios_deliver_text_ime(edit);
                 }
@@ -262,6 +263,9 @@ impl Cx {
                 }
             }
             IosEvent::TouchUpdate(e)=>{
+                if e.cancelled {
+                    self.fingers.cancel_touch_update(&e.touches);
+                }
                 self.fingers.process_touch_update_start(e.time, &e.touches);
                 let e = Event::TouchUpdate(e);
                 self.call_event_handler(&e);
@@ -350,6 +354,34 @@ impl Cx {
         if !area.is_valid(self) || !self.has_key_focus(area) { return; }
         if let Some(edit) = self.os.text_input.publish(area, editor, text, selection, traits) {
             IosApp::defer_callback(IosEvent::TextCompositionEnded(edit));
+        }
+    }
+
+    /// UITextLoupeSession is optional (iOS 17+). Both UIKit and Makepad
+    /// express positions relative to the rendering view in logical points.
+    pub(crate) fn ios_text_magnifier(&mut self, source: Option<(DVec2, Rect)>) {
+        use crate::os::apple::apple_sys::*;
+        let source = source.filter(|(_, clip)| clip.size.x > 0. && clip.size.y > 0.);
+        let Some((point, clip)) = source else {
+            self.os.loupe = None;
+            return;
+        };
+        let point = NSPoint {
+            x: point.x.clamp(clip.pos.x, clip.pos.x + clip.size.x),
+            y: point.y.clamp(clip.pos.y, clip.pos.y + clip.size.y),
+        };
+        unsafe {
+            if self.os.loupe.is_none() {
+                let Some(class) = Class::get("UITextLoupeSession") else { return };
+                let Some(view) = with_ios_app(|app| app.surface_active.then_some(app.view)) else { return };
+                let session: ObjcId = msg_send![class, beginLoupeSessionAtPoint: point
+                    fromSelectionWidgetView: nil inView: view];
+                if session == nil { return; }
+                self.os.loupe = Some(TextLoupe(msg_send![session, retain]));
+            }
+            let caret = NSRect { origin: point, size: NSSize { width: 0., height: 0. } };
+            let () = msg_send![self.os.loupe.as_ref().unwrap().0, moveToPoint: point
+                withCaretRect: caret trackingCaret: NO];
         }
     }
 
@@ -481,6 +513,18 @@ impl CxOsApi for Cx {
 }
 
 
+struct TextLoupe(crate::os::apple::apple_sys::ObjcId);
+
+impl Drop for TextLoupe {
+    fn drop(&mut self) {
+        use crate::os::apple::apple_sys::*;
+        unsafe {
+            let () = msg_send![self.0, invalidate];
+            let () = msg_send![self.0, release];
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CxOs {
     pub (crate) start_time: Option<Instant>,
@@ -490,6 +534,7 @@ pub struct CxOs {
     pub (crate) network_response: NetworkResponseChannel,
     pub (crate) http_requests: AppleHttpRequests,
     text_input: TextInput,
+    loupe: Option<TextLoupe>,
     accessibility: Accessibility,
     spawner_requested: Cell<bool>,
     surface: Option<SurfacePresenter>,

@@ -198,6 +198,7 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
             selection_end: units(self.selection.1),
             composing: self.composing.map(|(start, end)| (units(start), units(end))),
             selection_bytes: self.selection,
+            delta: None,
         }.into())
     }
 }

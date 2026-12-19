@@ -107,47 +107,35 @@ pub fn define_ios_view() -> *const Class {
         IosApp::surface_frame(false);
     }
     
-    fn on_touch(this: &Object, event: ObjcId, state: TouchState) {
+    fn on_touch(this: &Object, touches: ObjcId, state: TouchState, cancelled: bool) {
         unsafe {
-            let enumerator: ObjcId = msg_send![event, allTouches];
-            let size: u64 = msg_send![enumerator, count];
-            let enumerator: ObjcId = msg_send![enumerator, objectEnumerator];
-            
-            for touch_id in 0..size {
-                let ios_touch: ObjcId = msg_send![enumerator, nextObject];
-                let uid_obj: ObjcId = msg_send![ios_touch, estimationUpdateIndex];
-                let uid: u64 = if uid_obj != nil {
-                    msg_send![uid_obj, intValue]
-                }
-                else {
-                    touch_id as u64
-                };
-                let p: NSPoint = msg_send![ios_touch, locationInView: this];
-                with_ios_app(|app| app.update_touch(uid, dvec2(p.x, p.y), state));
-            }
+            let enumerator: ObjcId = msg_send![touches, objectEnumerator];
+            let changed = std::iter::from_fn(|| {
+                let touch: ObjcId = msg_send![enumerator, nextObject];
+                if touch == nil { return None; }
+                let p: NSPoint = msg_send![touch, locationInView: this];
+                Some((touch as u64, dvec2(p.x, p.y)))
+            });
+            IosApp::changed_touches(state, cancelled, changed);
         }
     }
-    
-    extern "C" fn touches_began(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchState::Start);
-        IosApp::send_touch_update();
+
+    extern "C" fn touches_began(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchState::Start, false);
     }
-    
-    extern "C" fn touches_moved(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchState::Move);
-        IosApp::send_touch_update();
+
+    extern "C" fn touches_moved(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchState::Move, false);
     }
-    
-    extern "C" fn touches_ended(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchState::Stop);
-        IosApp::send_touch_update();
+
+    extern "C" fn touches_ended(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchState::Stop, false);
     }
-    
-    extern "C" fn touches_canceled(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchState::Stop);
-        IosApp::send_touch_update();
+
+    extern "C" fn touches_cancelled(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchState::Stop, true);
     }
-    
+
     unsafe {
         decl.add_method(sel!(isOpaque), yes as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(layoutSubviews), layout_subviews as extern "C" fn(&Object, Sel));
@@ -167,8 +155,8 @@ pub fn define_ios_view() -> *const Class {
             touches_ended as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
         );
         decl.add_method(
-            sel!(touchesCanceled: withEvent:),
-            touches_canceled as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
+            sel!(touchesCancelled: withEvent:),
+            touches_cancelled as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
         );
     }
     
@@ -179,7 +167,7 @@ pub fn define_ios_view() -> *const Class {
 pub fn define_gesture_recognizer_handler() -> *const Class {
     let mut decl = ClassDecl::new("LongPressGestureRecognizerHandler", class!(NSObject)).unwrap();
 
-    extern "C" fn handle_long_press_gesture(_this: &Object, _: Sel, gesture_recognizer: ObjcId, _: ObjcId) {
+    extern "C" fn handle_long_press_gesture(_this: &Object, _: Sel, gesture_recognizer: ObjcId) {
         unsafe {
             let state: i64 = msg_send![gesture_recognizer, state];
             // One might expect that we want to trigger on the "Recognized" or "Ended" state,
@@ -189,11 +177,7 @@ pub fn define_gesture_recognizer_handler() -> *const Class {
             if state == 1 { // UIGestureRecognizerStateBegan
                 let view: ObjcId = msg_send![gesture_recognizer, view];
                 let location_in_view: NSPoint = msg_send![gesture_recognizer, locationInView: view];
-                // There's no way to get the touch event's UID from within a default gesture recognizer
-                // (we'd have to fully implement our own). Since UID isn't used for long presses,
-                // this isn't worth the effort.
-                let uid = 0;
-                IosApp::send_long_press(location_in_view, uid);
+                IosApp::send_long_press(location_in_view);
             }
             // Note: in `did_finish_launching_with_options()`, we set gesture recognizer's `cancelTouchesInView` property
             // to `NO`, so the content view continues receiving touch events.
@@ -204,8 +188,8 @@ pub fn define_gesture_recognizer_handler() -> *const Class {
 
     unsafe {
         decl.add_method(
-            sel!(handleLongPressGesture: gestureRecognizer:),
-            handle_long_press_gesture as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
+            sel!(handleLongPressGesture:),
+            handle_long_press_gesture as extern "C" fn(&Object, Sel, ObjcId),
         );
     }
 

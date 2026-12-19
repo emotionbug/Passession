@@ -189,10 +189,7 @@ impl Cx {
                 self.set_android_window(egl_sys::null_mut());
                 self.os.activity_thread_id = Some(activity_thread_id);
                 self.os.accessibility_sent = None;
-                let input = &mut self.os.text_input;
-                if input.area != crate::area::Area::Empty {
-                    unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
-                }
+                self.android_resync_input();
                 if self.os.in_xr_mode{
                     if let Err(e) = self.os.openxr.create_instance(activity_handle){
                         crate::error!("OpenXR init failed: {}", e);
@@ -256,7 +253,6 @@ impl Cx {
                 }
                 self.redraw_all();
                 self.os.first_after_resize = true;
-                self.call_event_handler(&Event::ClearAtlasses);
             }
             FromJavaMessage::LongClick { abs, pointer_id, time } => {
                 let window = &mut self.windows[CxWindowPool::id_zero()];
@@ -301,29 +297,31 @@ impl Cx {
                 if self.has_key_focus(self.os.text_input.area) {
                     match self.os.text_input.mirror.receive(edit) {
                         Admission::Stale => {}
-                        Admission::Resync => {
-                            let input = &mut self.os.text_input;
-                            unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
-                        }
-                        Admission::Dispatch(edit) => {
-                            self.call_event_handler(&Event::TextIme(edit));
-                            let input = &mut self.os.text_input;
-                            if let Some(update) = input.mirror.finish() {
-                                unsafe { to_java_text_input(update, input.traits); }
-                            }
-                        }
+                        Admission::Resync => self.android_resync_input(),
+                        Admission::Dispatch(edit) => self.android_dispatch_ime(edit),
                     }
                 }
             }
-            FromJavaMessage::TextResync(session) => {
-                let input = &mut self.os.text_input;
-                if session == input.mirror.session() && input.area != crate::area::Area::Empty {
-                    unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
+            FromJavaMessage::TextApplied { session, revision, ended_composition } => {
+                if self.has_key_focus(self.os.text_input.area) {
+                    if let Some(edit) = self.os.text_input.mirror.applied(session, revision, ended_composition) {
+                        self.android_dispatch_ime(edit);
+                    }
+                }
+            }
+            FromJavaMessage::EditorAction { session, revision, action, text } => {
+                let input = &self.os.text_input;
+                if session == input.mirror.session() && revision == input.mirror.revision()
+                    && self.has_key_focus(input.area)
+                    && !(input.traits.password && matches!(action, 1 | 2))
+                    && !(input.traits.terminal && action == 2)
+                {
+                    self.android_dispatch_text_action(input.area, action, text);
                 }
             }
             FromJavaMessage::TextSubmit { session, revision } => {
                 // The UI thread queues the final composition snapshot first. A delayed
-                // action must not submit another editor or a newer native selection.
+                // action must not submit another editor or a later Java revision.
                 if self.os.text_input.traits.single_line
                     && session == self.os.text_input.mirror.session()
                     && revision == self.os.text_input.mirror.revision()
@@ -352,7 +350,9 @@ impl Cx {
                     self.call_event_handler(&e);
                 }
             }
-            FromJavaMessage::KeyDown {keycode, meta_state} => {
+            FromJavaMessage::KeyDown {keycode, meta_state, session} => {
+                if session != 0 && (session != self.os.text_input.mirror.session()
+                    || !self.has_key_focus(self.os.text_input.area)) { return; }
                 let e: Event;
                 let makepad_keycode = android_to_makepad_key_code(keycode);
                 if !makepad_keycode.is_unknown() {
@@ -367,7 +367,7 @@ impl Cx {
                         KeyEvent {
                             key_code: makepad_keycode,
                             is_repeat: false,
-                            modifiers: KeyModifiers {shift, control, alt, ..Default::default()},
+                            modifiers: KeyModifiers {shift, control, alt, logo: meta_state & ANDROID_META_META_MASK != 0},
                             time: self.os.timers.time_now()
                         }
                     );
@@ -384,7 +384,7 @@ impl Cx {
                     KeyEvent {
                         key_code: makepad_keycode,
                         is_repeat: false,
-                        modifiers: KeyModifiers {shift, control, alt, ..Default::default()},
+                        modifiers: KeyModifiers {shift, control, alt, logo: meta_state & ANDROID_META_META_MASK != 0},
                         time: self.os.timers.time_now()
                     }
                 );
@@ -593,6 +593,9 @@ impl Cx {
             }
         }
         self.invalidate_gl_resources();
+        // Icon render targets have no CPU pixel copy. Invalidate their UVs
+        // on every context loss, including swap failures without a resize.
+        self.call_event_handler(&Event::ClearAtlasses);
     }
 
     fn restore_android_surface(&mut self) {
@@ -927,33 +930,6 @@ impl Cx {
         });*/
     }
 
-    /*
-    pub fn from_java_on_paste_from_clipboard(&mut self, content: Option<String>, to_java: AndroidToJava) {
-        if let Some(text) = content {
-            let e = Event::TextInput(
-                TextInputEvent {
-                    input: text,
-                    replace_last: false,
-                    was_paste: true,
-                }
-            );
-            self.call_event_handler(&e);
-            self.after_every_event(&to_java);
-        }
-    }
-
-    pub fn from_java_on_cut_to_clipboard(&mut self, to_java: AndroidToJava) {
-        let e = Event::TextCut(
-            TextClipboardEvent {
-                response: Rc::new(RefCell::new(None))
-            }
-        );
-        self.call_event_handler(&e);
-        self.after_every_event(&to_java);
-    }
-   */
-
-
     pub fn android_load_dependencies(&mut self) {
         for (path, dep) in &mut self.dependencies {
             if let Some(data) = unsafe {to_java_load_asset(path)} {
@@ -1199,6 +1175,18 @@ mod android_ime_submit_tests {
     use crate::area::{Area, RectArea};
     use super::super::super::android_input::{Edit, Inserted};
 
+    fn android_os() -> OsType {
+        OsType::Android(crate::cx::AndroidParams {
+            cache_path: String::new(),
+            density: 1.0,
+            is_emulator: true,
+            has_xr_mode: false,
+            android_version: String::new(),
+            build_number: String::new(),
+            kernel_version: String::new(),
+        })
+    }
+
     #[test]
     fn submit_requires_current_single_line_editor_and_flushed_revision() {
         let received = Rc::new(RefCell::new(Vec::new()));
@@ -1212,15 +1200,7 @@ mod android_ime_submit_tests {
                 _ => {}
             }
         }));
-        cx.os_type = OsType::Android(crate::cx::AndroidParams {
-            cache_path: String::new(),
-            density: 1.0,
-            is_emulator: true,
-            has_xr_mode: false,
-            android_version: String::new(),
-            build_number: String::new(),
-            kernel_version: String::new(),
-        });
+        cx.os_type = android_os();
         let list = cx.draw_lists.alloc();
         let area = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: 1 });
         cx.keyboard.set_key_focus(area);
@@ -1233,7 +1213,7 @@ mod android_ime_submit_tests {
         cx.handle_message(submit(1, 1));
         assert!(received.borrow().is_empty());
         cx.handle_message(FromJavaMessage::TextEdit(Edit {
-            session: 1, revision: 1, corrected: false, range: (0, 0),
+            session: 1, revision: 1, range: (0, 0),
             replacement: Some(Inserted { text: "/home/한".into(), units: 7 }),
             selection: (7, 7), composing: None,
         }));
@@ -1250,6 +1230,51 @@ mod android_ime_submit_tests {
         cx.keyboard.cycle_key_focus_changed();
         cx.handle_message(submit(1, 1));
         assert_eq!(&*received.borrow(), &["/home/한", "submit"]);
+    }
+
+    #[test]
+    fn editor_clipboard_actions_respect_owner_password_and_native_paste() {
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let events = received.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            let mut events = events.borrow_mut();
+            match event {
+                Event::TextInput(text) => {
+                    assert!(text.was_paste && !text.replace_last);
+                    events.push(text.input.clone());
+                }
+                Event::TextCopy(_) => events.push("copy".into()),
+                Event::TextCut(_) => events.push("cut".into()),
+                Event::KeyDown(key) if key.modifiers.control => events.push(format!("{:?}", key.key_code)),
+                _ => {}
+            }
+        }));
+        cx.os_type = android_os();
+        let list = cx.draw_lists.alloc();
+        let area = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: 1 });
+        cx.keyboard.set_key_focus(area);
+        cx.keyboard.cycle_key_focus_changed();
+        cx.os.text_input.area = area;
+        cx.os.text_input.mirror.publish("", (0, 0), true);
+        let action = |session, revision, action| FromJavaMessage::EditorAction {
+            session, revision, action, text: (action == 3).then(|| "한😀\n".into()),
+        };
+        cx.os.text_input.traits.password = true;
+        cx.handle_message(action(1, 0, 1));
+        cx.handle_message(action(1, 0, 2));
+        cx.handle_message(action(1, 1, 3));
+        cx.os.text_input.traits.password = false;
+        cx.os.text_input.traits.terminal = true;
+        cx.os.text_input.mirror.publish("", (0, 0), true);
+        cx.handle_message(action(1, 0, 3));
+        cx.handle_message(action(2, 0, 2));
+        let control = |session, keycode| FromJavaMessage::KeyDown { session, keycode, meta_state: 0x1000 };
+        cx.handle_message(control(1, 31));
+        assert!(received.borrow().is_empty());
+        cx.handle_message(control(2, 31));
+        cx.handle_message(control(2, 50));
+        cx.handle_message(action(2, 0, 3));
+        assert_eq!(&*received.borrow(), &["KeyC", "KeyV", "한😀\n"]);
     }
 }
 
@@ -1324,9 +1349,42 @@ impl Cx {
                 && request.area.is_valid(self) && self.has_key_focus(request.area)
         }) else { return; };
         let caps = request.capabilities;
+        let allowed = match action {
+            0 => true,
+            1 => caps.copy,
+            2 => caps.cut,
+            3 => caps.paste,
+            4 => caps.select_all,
+            _ => false,
+        };
+        if allowed { self.android_dispatch_text_action(request.area, action, text); }
+    }
+
+    fn android_resync_input(&mut self) {
+        // A replaced connection cannot send finishComposingText for us.
+        if self.has_key_focus(self.os.text_input.area) {
+            if let Some(edit) = self.os.text_input.mirror.unmark() {
+                self.android_dispatch_ime(edit);
+            }
+        }
+        let input = &mut self.os.text_input;
+        if input.area != crate::area::Area::Empty {
+            unsafe { to_java_text_input(input.mirror.resync(), input.traits); }
+        }
+    }
+
+    fn android_dispatch_ime(&mut self, edit: crate::event::TextImeEvent) {
+        self.call_event_handler(&Event::TextIme(edit));
+        let input = &mut self.os.text_input;
+        if let Some(update) = input.mirror.finish() {
+            unsafe { to_java_text_input(update, input.traits); }
+        }
+    }
+
+    fn android_dispatch_text_action(&mut self, area: crate::area::Area, action: u32, text: Option<String>) {
         match action {
-            0 => self.hide_text_actions(request.area),
-            1 | 2 if if action == 1 { caps.copy } else { caps.cut } => {
+            0 => {}
+            1 | 2 => {
                 let response = Rc::new(RefCell::new(None));
                 let clipboard = TextClipboardEvent { response: response.clone() };
                 self.call_event_handler(&if action == 1 {
@@ -1334,22 +1392,22 @@ impl Cx {
                 } else {
                     Event::TextCut(clipboard)
                 });
-                if let Some(text) = response.borrow_mut().take() {
+                let selected = response.borrow_mut().take();
+                if let Some(text) = selected.filter(|text| !text.is_empty()) {
                     unsafe { android_jni::to_java_copy_to_clipboard(text); }
                 }
-                self.hide_text_actions(request.area);
             }
-            3 if caps.paste => {
-                if let Some(input) = text {
+            3 => {
+                if let Some(input) = text.filter(|text| !text.is_empty()) {
                     self.call_event_handler(&Event::TextInput(TextInputEvent {
                         input, replace_last: false, was_paste: true,
                     }));
                 }
-                self.hide_text_actions(request.area);
             }
-            4 if caps.select_all => self.call_event_handler(&Event::TextSelectAll),
-            _ => {}
+            4 => return self.call_event_handler(&Event::TextSelectAll),
+            _ => return,
         }
+        if self.text_actions_active(area) { self.hide_text_actions(area); }
     }
 
     pub(crate) fn android_update_text_input(&mut self, area: crate::area::Area,

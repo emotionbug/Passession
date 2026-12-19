@@ -33,18 +33,17 @@
  
  import java.io.BufferedReader;
  import java.io.IOException;
-@@ -77,9 +81,418 @@
+@@ -77,9 +81,411 @@
      private float latestTouchY;
      private int latestTouchPointerId;
  
 +    // PSESS: native widgets share one SurfaceView but not one editing session.
 +    private long inputSession;
 +    private MakepadInputConnection inputConnection;
-+    private boolean inputPassword, inputNumeric, inputTerminal;
 +    private final MakepadAccessibility accessibility;
- 
++
 +    private static final int CAN_COPY = 1, CAN_CUT = 2, CAN_PASTE = 4, CAN_SELECT_ALL = 8;
-+    private static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
++    static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
 +        ACTION_PASTE = 3, ACTION_SELECT_ALL = 4;
 +    private final Handler textActionHandler = new Handler(Looper.getMainLooper());
 +    private final Object textActionLock = new Object();
@@ -410,40 +409,34 @@
 +        }
 +    }
 +
++    void synchronizeText(long session, long revision, int from, int to, String replacement,
++                         int start, int end, int composeStart, int composeEnd) {
++        if (session == inputSession && inputConnection != null) {
++            inputConnection.synchronize(revision, from, to, replacement, start, end, composeStart, composeEnd);
++        }
++    }
++
 +    void updateTextInput(long session, long revision, int from, int to, String replacement, int start, int end,
-+                         boolean password, boolean numeric, boolean terminal, boolean singleLine, boolean restart) {
-+        if (session < inputSession) return;
-+        if (session == inputSession) {
-+            if (inputConnection != null && !restart) {
-+                inputConnection.acknowledge(revision, from, to, replacement, start, end);
-+            }
-+            return;
-+        }
++                         int composeStart, int composeEnd, boolean password, boolean numeric,
++                         boolean terminal, boolean singleLine, boolean restart) {
 +        if (!restart) {
-+            // A native cursor move or replacement must not patch a newer local edit.
-+            if (session != inputSession + 1 || inputConnection == null || !inputConnection.hasBase(revision)) {
-+                MakepadNative.surfaceOnTextResync(session);
-+                return;
-+            }
-+            inputSession = session;
-+            inputConnection.synchronize(session, from, to, replacement, start, end);
++            synchronizeText(session, revision, from, to, replacement, start, end, composeStart, composeEnd);
 +            return;
 +        }
++        if (session <= inputSession) return;
 +        inputSession = session;
-+        inputPassword = password;
-+        inputNumeric = numeric;
-+        inputTerminal = terminal;
 +        if (inputConnection != null) inputConnection.invalidate();
 +        if (replacement == null) {
 +            // Do not restart IMM with TYPE_NULL between native fields.
 +            inputConnection = null;
 +        } else {
-+            inputConnection = new MakepadInputConnection(this, session, replacement, start, end, singleLine);
++            inputConnection = new MakepadInputConnection(this, session, replacement, start, end,
++                password, numeric, terminal, singleLine);
 +            ((InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE)).restartInput(this);
 +        }
 +    }
 +
-+
+ 
      public MakepadSurface(Context context){
          super(context);
 +        accessibility = new MakepadAccessibility(this);
@@ -452,7 +445,7 @@
          getHolder().addCallback(this);
  
          setFocusable(true);
-@@ -95,6 +508,10 @@
+@@ -95,6 +501,10 @@
      @Override
      public void surfaceCreated(SurfaceHolder holder) {
          Log.i("SAPP", "surfaceCreated");
@@ -463,7 +456,7 @@
          Surface surface = holder.getSurface();
          //surface.setFrameRate(120f,0);
          MakepadNative.surfaceOnSurfaceCreated(surface);
-@@ -103,6 +520,10 @@
+@@ -103,6 +513,10 @@
      @Override
      public void surfaceDestroyed(SurfaceHolder holder) {
          Log.i("SAPP", "surfaceDestroyed");
@@ -474,7 +467,7 @@
          Surface surface = holder.getSurface();
          MakepadNative.surfaceOnSurfaceDestroyed(surface);
      }
-@@ -113,6 +534,7 @@
+@@ -113,6 +527,7 @@
                                 int width,
                                 int height) {
          Log.i("SAPP", "surfaceChanged");
@@ -482,7 +475,7 @@
          Surface surface = holder.getSurface();
          //surface.setFrameRate(120f,0);
          MakepadNative.surfaceOnSurfaceChanged(surface, width, height);
-@@ -131,10 +553,15 @@
+@@ -131,10 +546,15 @@
          // Save the details of the latest touch-down event,
          // such that we can use them in the `onLongClick` method.
          if (actionMasked == MotionEvent.ACTION_DOWN) {
@@ -499,7 +492,7 @@
          }
          else if (actionMasked == MotionEvent.ACTION_MOVE) {
              latestTouchX = event.getX(index);
-@@ -142,6 +569,7 @@
+@@ -142,6 +562,7 @@
              latestTouchPointerId = pointerId;
              if (pointerId == latestDownTouchPointerId) {
                  if (isTouchBeyondSlopDistance(view)) {
@@ -507,7 +500,7 @@
                      retval = true;
                  }
              }
-@@ -204,7 +632,13 @@
+@@ -204,7 +625,13 @@
          int visibleHeight = r.height();
          int keyboardHeight = screenHeight - visibleHeight;
  
@@ -522,7 +515,7 @@
      }
  
      // docs says getCharacters are deprecated
-@@ -213,6 +647,21 @@
+@@ -213,9 +640,25 @@
      @SuppressWarnings("deprecation")
      @Override
      public boolean onKey(View v, int keyCode, KeyEvent event) {
@@ -543,8 +536,13 @@
 +        }
          if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode != 0) {
              int metaState = event.getMetaState();
-             MakepadNative.surfaceOnKeyDown(keyCode, metaState);
-@@ -223,18 +672,16 @@
+-            MakepadNative.surfaceOnKeyDown(keyCode, metaState);
++            MakepadNative.surfaceOnKeyDown(keyCode, metaState,
++                inputConnection == null || keyCode == KeyEvent.KEYCODE_BACK ? 0 : inputSession);
+         }
+ 
+         if (event.getAction() == KeyEvent.ACTION_UP && keyCode != 0) {
+@@ -223,17 +666,15 @@
              MakepadNative.surfaceOnKeyUp(keyCode, metaState);
          }
  
@@ -555,6 +553,10 @@
 -                if (characters != null && characters.length() >= 0) {
 -                    character = characters.charAt(0);
 -                }
+-            }
+-
+-            if (character != 0) {
+-                MakepadNative.surfaceOnCharacter(character);
 +        if (!event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()
 +                && (event.getAction() == KeyEvent.ACTION_UP || event.getAction() == KeyEvent.ACTION_MULTIPLE)) {
 +            String characters = event.getCharacters();
@@ -565,14 +567,9 @@
 +                int character = event.getUnicodeChar();
 +                if (character >= 32 && character != 127) MakepadNative.surfaceOnCharacter(character);
              }
--
--            if (character != 0) {
--                MakepadNative.surfaceOnCharacter(character);
--            }
          }
  
-         // if ((keyCode == KeyEvent.KEYCODE_BACK)) {
-@@ -248,16 +695,14 @@
+@@ -248,16 +689,14 @@
          return true;
      }
  
@@ -581,21 +578,21 @@
 -    // This code is a workaround which fixes the bug.
 -    // See https://groups.google.com/g/android-developers/c/50XcWooqk7I
 -    // For some reason it only works if placed here and not in the parent layout.
-     @Override
++    @Override
 +    public boolean onCheckIsTextEditor() { return inputConnection != null; }
 +
-+    @Override
+     @Override
      public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
 -        InputConnection connection = super.onCreateInputConnection(outAttrs);
 -        outAttrs.imeOptions |= EditorInfo.IME_FLAG_NO_FULLSCREEN;
 -        return connection;
 +        if (inputConnection != null) inputConnection = inputConnection.reconnect();
-+        if (inputConnection != null) inputConnection.editorInfo(outAttrs, inputPassword, inputNumeric, inputTerminal);
++        if (inputConnection != null) inputConnection.editorInfo(outAttrs);
 +        return inputConnection;
      }
  
      public Surface getNativeSurface() {
-@@ -280,9 +725,14 @@
+@@ -280,9 +719,14 @@
      }
  
      @Override
@@ -612,7 +609,7 @@
          return insets;
      }
  }
-@@ -296,14 +746,33 @@
+@@ -296,14 +740,33 @@
      private MakepadSurface view;
      Handler mHandler;
  
@@ -624,7 +621,7 @@
 +    // (destroyed or stopped after its replacement was created) must not pause,
 +    // stop, resize or quit it. Main-thread owned.
 +    private static MakepadActivity sLive;
- 
++
 +    static boolean isLive(Context context) { return context != null && context == sLive; }
 +
 +    protected final boolean isLiveActivity() { return sLive == this; }
@@ -643,7 +640,7 @@
 +    }
 +
 +    private final HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables = new HashMap<>();
-+
+ 
      // networking, make these static because of activity switching
 -    static Handler mWebSocketsHandler;
      static HashMap<Long, MakepadWebSocket> mActiveWebsockets = new HashMap<>();
@@ -651,7 +648,7 @@
  
      static {
          System.loadLibrary("makepad");
-@@ -311,15 +780,11 @@
+@@ -311,15 +774,11 @@
  
      @Override
      public void onCreate(Bundle savedInstanceState) {
@@ -668,7 +665,7 @@
          view = new MakepadSurface(this);
          // Put it inside a parent layout which can resize it using padding
          ResizingLayout layout = new ResizingLayout(this);
-@@ -328,13 +793,6 @@
+@@ -328,13 +787,6 @@
  
          MakepadNative.activityOnCreate(this);
  
@@ -682,7 +679,7 @@
          String cache_path = this.getCacheDir().getAbsolutePath();
          float density = getResources().getDisplayMetrics().density;
          boolean isEmulator = this.isEmulator();
-@@ -373,47 +831,60 @@
+@@ -373,47 +825,60 @@
              }
          }
  */      
@@ -750,7 +747,7 @@
      }
  
      @Override
-@@ -430,7 +901,10 @@
+@@ -430,7 +895,10 @@
  
                      if (fullscreen) {
                          getWindow().setFlags(LayoutParams.FLAG_LAYOUT_NO_LIMITS, LayoutParams.FLAG_LAYOUT_NO_LIMITS);
@@ -762,16 +759,17 @@
                          if (Build.VERSION.SDK_INT >= 30) {
                              getWindow().setDecorFitsSystemWindows(false);
                          } else {
-@@ -456,6 +930,40 @@
+@@ -456,6 +924,41 @@
          finish();
      }
      
 +    // PSESS: JNI runs on Makepad's render thread; Editable and IMM stay on UI.
 +    public void updateTextInput(long session, long revision, int from, int to, String replacement, int start, int end,
-+                                boolean password, boolean numeric, boolean terminal, boolean singleLine, boolean restart) {
++                                int composeStart, int composeEnd, boolean password, boolean numeric,
++                                boolean terminal, boolean singleLine, boolean restart) {
 +        runOnUiThread(() -> {
 +            if (isLiveActivity()) view.updateTextInput(session, revision, from, to, replacement, start, end,
-+                password, numeric, terminal, singleLine, restart);
++                composeStart, composeEnd, password, numeric, terminal, singleLine, restart);
 +        });
 +    }
 +
@@ -803,7 +801,7 @@
      public void showKeyboard(final boolean show) {
          runOnUiThread(new Runnable() {
              @Override
-@@ -509,9 +1017,9 @@
+@@ -509,9 +1012,9 @@
          webSocket.connect();
  
          if (webSocket.isConnected()) {
@@ -816,7 +814,7 @@
          }
      }
  
-@@ -529,12 +1037,6 @@
+@@ -529,12 +1032,6 @@
          if (socket != null) {
              socket.closeSocketAndClearCallback();
          }
@@ -829,7 +827,7 @@
          mActiveWebsockets.remove(id);
      }
  
-@@ -640,7 +1142,7 @@
+@@ -640,7 +1137,7 @@
          VideoPlayerRunnable runnable = new VideoPlayerRunnable(VideoPlayer);
  
          mVideoPlayerRunnables.put(videoId, runnable);
@@ -840,17 +838,22 @@
      public void beginVideoPlayback(long videoId) {
 --- a/java/dev/makepad/android/MakepadNative.java
 +++ b/java/dev/makepad/android/MakepadNative.java
-@@ -28,6 +28,16 @@
-     public native static void surfaceOnKeyDown(int keycode, int meta_state);
+@@ -25,9 +25,20 @@
+     public static native void surfaceOnLongClick(float x, float y, int pointerId, long timeMillis);
+     public static native void surfaceOnTouch(MotionEvent event);
+     public native static void surfaceOnSurfaceChanged(Surface surface, int width, int height);
+-    public native static void surfaceOnKeyDown(int keycode, int meta_state);
++    public native static void surfaceOnKeyDown(int keycode, int meta_state, long session);
      public native static void surfaceOnKeyUp(int keycode, int meta_state);
      public native static void surfaceOnCharacter(int character);
 +    static native void setAccessibilityEnabled(boolean enabled);
 +    static native void performAccessibilityAction(long id, long revision, int action);
 +    // PSESS: positions are UTF-16 code units, not Rust UTF-8 byte offsets.
-+    public native static void surfaceOnTextEdit(long session, long revision, boolean corrected,
++    public native static void surfaceOnTextEdit(long session, long revision,
 +        int from, int to, String replacement, int selectionStart, int selectionEnd,
 +        int composingStart, int composingEnd);
-+    public native static void surfaceOnTextResync(long session);
++    public native static void surfaceOnTextApplied(long session, long revision, boolean endedComposition);
++    public native static void surfaceOnEditorAction(long session, long revision, int action, String text);
 +    public native static void surfaceOnTextSubmit(long session, long revision);
 +    // PSESS: token is the native selection owner, not the IME session.
 +    public native static void surfaceOnTextAction(long token, int action, String text);
@@ -859,7 +862,7 @@
      // networking
 --- /dev/null
 +++ b/java/dev/makepad/android/MakepadInputConnection.java
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,414 @@
 +package dev.makepad.android;
 +
 +import android.content.ClipData;
@@ -879,6 +882,7 @@
 +import android.view.inputmethod.ExtractedText;
 +import android.view.inputmethod.ExtractedTextRequest;
 +import android.view.inputmethod.InputMethodManager;
++import java.util.ArrayList;
 +import java.util.function.BooleanSupplier;
 +
 +/** PSESS: a full editor, not BaseInputConnection's key-event fallback mode.
@@ -887,25 +891,28 @@
 + */
 +final class MakepadInputConnection extends BaseInputConnection {
 +    private final MakepadSurface view;
-+    private long session;
-+    private final boolean singleLine;
++    private final long session;
++    private final boolean password, numeric, terminal, singleLine;
 +    private final Editable editable;
 +    private long revision;
 +    private int batchDepth;
 +    private boolean closed;
++    private boolean reconnecting;
 +    private boolean dirty;
-+    private boolean corrected;
-+    private Runnable deferredCorrection;
++    private ArrayList<Runnable> deferredUpdates;
 +    private final Changes changes = new Changes();
 +    private int sentStart, sentEnd, sentComposeStart = -1, sentComposeEnd = -1;
 +    private ExtractedTextRequest extractedRequest;
 +    private boolean extractedDuringEdit;
 +
 +    MakepadInputConnection(MakepadSurface view, long session, String text, int start, int end,
-+                           boolean singleLine) {
++                           boolean password, boolean numeric, boolean terminal, boolean singleLine) {
 +        super(view, true);
 +        this.view = view;
 +        this.session = session;
++        this.password = password;
++        this.numeric = numeric;
++        this.terminal = terminal;
 +        this.singleLine = singleLine;
 +        editable = new SpannableStringBuilder(text);
 +        Selection.setSelection(editable, start, end);
@@ -965,12 +972,15 @@
 +    }
 +
 +    MakepadInputConnection reconnect() {
++        // Draining a deferred no-op batch here must not restart IMM again.
++        reconnecting = true;
++        batchDepth = 0;
 +        publish();
 +        // A framework restart closes the old connection. Never hand it out again.
 +        MakepadInputConnection next = new MakepadInputConnection(view, session,
-+            editable.toString(), Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable), singleLine);
++            editable.toString(), Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable),
++            password, numeric, terminal, singleLine);
 +        next.revision = revision;
-+        next.corrected = corrected;
 +        int start = getComposingSpanStart(editable), end = getComposingSpanEnd(editable);
 +        if (!closed && start >= 0 && end >= start) next.restoreComposition(start, end);
 +        invalidate();
@@ -989,7 +999,7 @@
 +        publish();
 +    }
 +
-+    void editorInfo(EditorInfo info, boolean password, boolean numeric, boolean terminal) {
++    void editorInfo(EditorInfo info) {
 +        // Terminal editors keep shell input literal: no auto-capitalization, suggestion strip or
 +        // autocorrect; composing input methods (Hangul) stay available.
 +        info.inputType = numeric
@@ -1002,7 +1012,7 @@
 +            | (singleLine ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_NONE);
 +        info.initialSelStart = Selection.getSelectionStart(editable);
 +        info.initialSelEnd = Selection.getSelectionEnd(editable);
-+        if (android.os.Build.VERSION.SDK_INT >= 30) info.setInitialSurroundingText(editable);
++        if (!password && android.os.Build.VERSION.SDK_INT >= 30) info.setInitialSurroundingText(editable);
 +    }
 +
 +    @Override public Handler getHandler() { return view.getHandler(); }
@@ -1069,7 +1079,7 @@
 +        return (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
 +    }
 +    private void publish() {
-+        if (closed || (!dirty && changes.from < 0)) return;
++        if (closed || (!dirty && changes.from < 0 && deferredUpdates == null)) return;
 +        dirty = false;
 +        int start = Selection.getSelectionStart(editable), end = Selection.getSelectionEnd(editable);
 +        int composeStart = getComposingSpanStart(editable), composeEnd = getComposingSpanEnd(editable);
@@ -1078,52 +1088,41 @@
 +        int to = changed ? from + changes.original.length() : 0;
 +        String replacement = changed ? TextUtils.substring(editable, from, changes.end) : null;
 +        changes.reset();
-+        Runnable deferred = deferredCorrection;
-+        deferredCorrection = null;
++        ArrayList<Runnable> deferred = deferredUpdates;
++        deferredUpdates = null;
 +        if (!changed && start == sentStart && end == sentEnd
 +                && composeStart == sentComposeStart && composeEnd == sentComposeEnd) {
-+            if (deferred != null) deferred.run();
-+            else if (extractedDuringEdit) updateExtractedText(0, 0, null);
++            if (batchDepth > 0) {
++                deferredUpdates = deferred;
++            } else if (deferred != null) {
++                for (Runnable update : deferred) update.run();
++            } else if (extractedDuringEdit) updateExtractedText(0, 0, null);
 +            return;
 +        }
 +        sentStart = start;
 +        sentEnd = end;
 +        sentComposeStart = composeStart;
 +        sentComposeEnd = composeEnd;
-+        MakepadNative.surfaceOnTextEdit(session, ++revision, corrected, from, to, replacement,
++        MakepadNative.surfaceOnTextEdit(session, ++revision, from, to, replacement,
 +            start, end, composeStart, composeEnd);
-+        corrected = false;
 +        manager().updateSelection(view, start, end, composeStart, composeEnd);
 +        updateExtractedText(from, to, replacement);
 +    }
 +
-+    boolean hasBase(long baseRevision) {
-+        return revision == baseRevision && deferredCorrection == null && !changes.changed(editable);
-+    }
-+
-+    // Native cursor moves fence old callbacks without restarting the IME.
-+    void synchronize(long session, int from, int to, String replacement, int start, int end) {
-+        this.session = session;
-+        revision = 0;
-+        corrected = false;
-+        applyNative(from, to, replacement, start, end);
-+    }
-+
-+    void acknowledge(long acknowledgedRevision, int from, int to, String replacement, int start, int end) {
-+        if (acknowledgedRevision != revision) return;
-+        if (dirty || changes.from >= 0) {
-+            // Do not clobber an unfinished batch. If it turns out to be a
-+            // no-op, the correction is still valid at its outermost end.
-+            deferredCorrection = () -> acknowledge(acknowledgedRevision, from, to, replacement, start, end);
++    void synchronize(long baseRevision, int from, int to, String replacement, int start, int end,
++                     int composeStart, int composeEnd) {
++        // Our newer edit is already queued in Rust. It will be rebased on the
++        // native state and any resulting correction will target that revision.
++        if (baseRevision != revision) return;
++        if (batchDepth > 0 || dirty || changes.from >= 0) {
++            // Do not overwrite an unfinished batch, including selection-only
++            // changes. Only a no-op batch still needs these patches, in order.
++            if (deferredUpdates == null) deferredUpdates = new ArrayList<>();
++            deferredUpdates.add(() -> view.synchronizeText(session, baseRevision, from, to,
++                replacement, start, end, composeStart, composeEnd));
 +            return;
 +        }
-+        corrected = true;
-+        applyNative(from, to, replacement, start, end);
-+    }
-+
-+    private void applyNative(int from, int to, String replacement, int start, int end) {
-+        dirty = false;
-+        changes.reset();
++        boolean endedComposition = getComposingSpanStart(editable) >= 0 && composeStart < 0;
 +        removeComposingSpans(editable);
 +        if (replacement != null) {
 +            changes.applying = true;
@@ -1134,9 +1133,11 @@
 +        sentStart = start;
 +        sentEnd = end;
 +        sentComposeStart = sentComposeEnd = -1;
-+        manager().updateSelection(view, start, end, -1, -1);
++        if (composeStart >= 0) restoreComposition(composeStart, composeEnd);
++        MakepadNative.surfaceOnTextApplied(session, revision, endedComposition);
++        manager().updateSelection(view, start, end, composeStart, composeEnd);
 +        updateExtractedText(from, to, replacement);
-+        if (replacement != null) {
++        if (replacement != null && !reconnecting) {
 +            if (android.os.Build.VERSION.SDK_INT >= 33) manager().invalidateInput(view);
 +            else manager().restartInput(view);
 +        }
@@ -1163,7 +1164,7 @@
 +        return result;
 +    }
 +    @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
-+        if (closed) return null;
++        if (closed || password) return null;
 +        if ((flags & GET_EXTRACTED_TEXT_MONITOR) != 0) {
 +            extractedRequest = request;
 +            extractedDuringEdit = changes.from >= 0;
@@ -1172,30 +1173,37 @@
 +    }
 +    @Override public boolean performContextMenuAction(int id) {
 +        if (closed) return false;
-+        if (id == android.R.id.selectAll) return setSelection(0, editable.length());
-+        ClipboardManager clipboard = (ClipboardManager) view.getContext()
-+            .getSystemService(Context.CLIPBOARD_SERVICE);
-+        int start = Math.min(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
-+        int end = Math.max(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
-+        if (id == android.R.id.copy || id == android.R.id.cut) {
-+            clipboard.setPrimaryClip(ClipData.newPlainText("PSESS", editable.subSequence(start, end)));
-+            if (id == android.R.id.cut) return edit(() -> {
-+                removeComposingSpans(editable);
-+                editable.delete(start, end);
-+                Selection.setSelection(editable, start);
-+                return true;
-+            });
-+            return true;
-+        }
-+        if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
++        int action;
++        String text = null;
++        if (id == android.R.id.selectAll) {
++            action = MakepadSurface.ACTION_SELECT_ALL;
++        } else if (id == android.R.id.copy || id == android.R.id.cut) {
++            // The native selection (not a terminal's hidden editor) is the
++            // clipboard source. An empty selection must not clear the clip.
++            if (password || (terminal && id == android.R.id.cut)) return false;
++            action = id == android.R.id.copy ? MakepadSurface.ACTION_COPY : MakepadSurface.ACTION_CUT;
++        } else if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
++            ClipboardManager clipboard = (ClipboardManager) view.getContext()
++                .getSystemService(Context.CLIPBOARD_SERVICE);
 +            ClipData clip = clipboard.getPrimaryClip();
-+            return clip != null && clip.getItemCount() > 0
-+                && commitText(clip.getItemAt(0).coerceToText(view.getContext()), 1);
++            if (clip == null || clip.getItemCount() == 0) return false;
++            CharSequence value = clip.getItemAt(0).coerceToText(view.getContext());
++            if (TextUtils.isEmpty(value)) return false;
++            action = MakepadSurface.ACTION_PASTE;
++            text = value.toString();
++        } else {
++            return false;
 +        }
-+        return false;
++        flushBeforeNativeAction();
++        MakepadNative.surfaceOnEditorAction(session, revision, action, text);
++        return true;
 +    }
 +    @Override public boolean sendKeyEvent(KeyEvent event) {
 +        if (closed) return false;
++        String multiple = multipleCharacters(event);
++        if (multiple != null && !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
++            return commitText(multiple, 1);
++        }
 +        return view.onKey(view, event.getKeyCode(), event);
 +    }
 +    // Hardware text and IME-generated delete events update the same shadow so
@@ -1203,24 +1211,39 @@
 +    boolean handleTextKey(KeyEvent event) {
 +        if (closed) return false;
 +        int key = event.getKeyCode();
-+        if (event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
-+            int action;
-+            switch (key) {
-+                case KeyEvent.KEYCODE_A: action = android.R.id.selectAll; break;
-+                case KeyEvent.KEYCODE_C: action = android.R.id.copy; break;
-+                case KeyEvent.KEYCODE_X: action = android.R.id.cut; break;
-+                case KeyEvent.KEYCODE_V: action = android.R.id.paste; break;
-+                default: return false;
++        if (!event.isAltPressed() && !event.isMetaPressed()) {
++            int action = 0;
++            if (event.isCtrlPressed()) {
++                // The terminal owns Ctrl+C (copy or interrupt), Ctrl+V (quoted
++                // insert), Ctrl+A, Ctrl+X etc. Only explicit paste reads a clip.
++                if (key == KeyEvent.KEYCODE_V && (!terminal || event.isShiftPressed())) {
++                    action = android.R.id.paste;
++                } else if (!terminal && !event.isShiftPressed()) {
++                    switch (key) {
++                        case KeyEvent.KEYCODE_A: action = android.R.id.selectAll; break;
++                        case KeyEvent.KEYCODE_C:
++                        case KeyEvent.KEYCODE_INSERT: action = android.R.id.copy; break;
++                        case KeyEvent.KEYCODE_X: action = android.R.id.cut; break;
++                    }
++                }
++            } else if (key == KeyEvent.KEYCODE_PASTE || (key == KeyEvent.KEYCODE_INSERT && event.isShiftPressed())) {
++                action = android.R.id.paste;
++            } else if (key == KeyEvent.KEYCODE_COPY) {
++                action = android.R.id.copy;
++            } else if (key == KeyEvent.KEYCODE_CUT) {
++                action = android.R.id.cut;
 +            }
-+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-+                finishComposingText();
-+                performContextMenuAction(action);
++            if (action != 0) {
++                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
++                    performContextMenuAction(action);
++                }
++                return true;
 +            }
-+            return true;
 +        }
 +        if (event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()) return false;
 +        int character = event.getUnicodeChar();
 +        boolean delete = key == KeyEvent.KEYCODE_DEL || key == KeyEvent.KEYCODE_FORWARD_DEL;
++        if (terminal && delete) return false;
 +        String multiple = multipleCharacters(event);
 +        if (!delete && (character < 32 || character == 127) && multiple == null) return false;
 +        if (event.getAction() == KeyEvent.ACTION_UP) return true;
@@ -1236,13 +1259,12 @@
 +            return super.deleteSurroundingTextInCodePoints(key == KeyEvent.KEYCODE_DEL ? 1 : 0,
 +                key == KeyEvent.KEYCODE_FORWARD_DEL ? 1 : 0);
 +        });
-+        if (multiple != null) return commitText(multiple, 1);
-+        if (!Character.isValidCodePoint(character)) return false;
++        if (multiple == null && !Character.isValidCodePoint(character)) return false;
 +        return edit(() -> {
 +            // A hardware character inserts at the caret; it is not replacement
 +            // text for the IME's current composing word.
 +            removeComposingSpans(editable);
-+            return super.commitText(new String(Character.toChars(character)), 1);
++            return super.commitText(multiple != null ? multiple : new String(Character.toChars(character)), 1);
 +        });
 +    }
 +    // Committed text from IMEs that call sendKeyEvent with a character string,

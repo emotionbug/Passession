@@ -153,6 +153,11 @@ unmark, cancellation, editor switches and supplementary Unicode ranges.
 
 ## iOS input-method composition
 
+The touch bridge preserves the UIKit contact identity across moves and delivers
+only changed contacts. Cancellation, including suspension, releases capture
+without a tap. Long presses target the originating contact. The system loupe
+is available on iOS 17 and newer and is dismissed when its source disappears.
+
 The old hidden `UITextField` held a sentinel and rejected each native change,
 so it could neither retain marked text nor name the affected selection.
 `ios_text_input.rs` keeps a native `UITextView` as the focused Rust editor's
@@ -388,8 +393,11 @@ the bridge transfers changed UTF-16 ranges, or just the selection and compositio
 Revision gaps trigger a full resync. Native event snapshots share unchanged text
 and cache UTF-8 selection offsets. Editor identities distinguish multiple fields
 sharing one drawn area.
-Session changes fence stale connections; revision acknowledgements cannot replace
-newer IME text. Focused custom editors must publish via `update_text_input` after
+Session changes fence stale connections. Within one session an acknowledgement
+must not overwrite newer native edits. Rust shares the changed range across
+editor consumers, including selection-only updates. Hardware clipboard shortcuts
+stay distinct from terminal control keys.
+Focused custom editors must publish via `update_text_input` after
 edits and during drawing, declare whether they are single-line, and handle
 `Hit::TextIme` through their own undo model. Single-line editors request Android's
 Done action; it flushes composition before a session/revision-fenced native Enter.

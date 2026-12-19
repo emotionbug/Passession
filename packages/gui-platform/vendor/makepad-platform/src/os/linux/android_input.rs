@@ -1,14 +1,13 @@
-//! The render thread keeps the last published Editable as the next patch base.
-//! Widget corrections are asynchronous: an IME that typed ahead will not have
-//! applied them, so the next Java revision identifies which base it used.
+//! A session identifies one editor. Within it, Java revisions order local
+//! edits. Java applies native patches for that revision in FIFO order and
+//! acknowledges each before sending any edit based on it.
 use crate::event::{keyboard::ime_replacement, TextImeEvent, TextImeSnapshot};
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 #[derive(Debug)]
 pub struct Edit {
     pub session: u64,
     pub revision: u64,
-    pub corrected: bool,
     pub range: (usize, usize),
     pub replacement: Option<Inserted>,
     pub selection: (usize, usize),
@@ -30,12 +29,13 @@ pub(super) enum Admission {
 #[derive(Debug)]
 pub(super) struct Update {
     pub session: u64,
-    /// A correction targets this local revision; a new session replaces it.
+    /// Only apply to this Java revision.
     pub revision: u64,
     pub range: (usize, usize),
     /// None moves the selection, or clears the owner when restarting.
     pub replacement: Option<Vec<u16>>,
     pub selection: (usize, usize),
+    pub composing: Option<(usize, usize)>,
     pub restart: bool,
 }
 
@@ -104,9 +104,29 @@ impl Change {
         ];
     }
 
+    fn between<'a>(old: &str, positions: [Position; 3], text: &'a str, selection: (usize, usize))
+        -> (Self, Option<&'a str>, Option<Vec<u16>>) {
+        let mut change = Self { positions, ..Default::default() };
+        let (replacement, transfer) = if old == text {
+            (None, None)
+        } else {
+            let (from, to, inserted) = ime_replacement(old, text);
+            let start = at_byte(old, from, &positions);
+            let end = at_byte(old, to, &[start, positions[0], positions[1], positions[2]]);
+            let transfer: Vec<u16> = inserted.encode_utf16().collect();
+            change.replace(start, end, inserted.len(), transfer.len());
+            (Some(inserted), Some(transfer))
+        };
+        let [a, b, length] = change.positions;
+        let anchor = at_byte(text, selection.0, &change.positions);
+        let caret = at_byte(text, selection.1, &[anchor, a, b, length]);
+        change.positions = [anchor, caret, length];
+        (change, replacement, transfer)
+    }
+
     fn update(self, session: u64, revision: u64, replacement: Option<Vec<u16>>) -> Update {
         Update {
-            session, revision, replacement, restart: false,
+            session, revision, replacement, composing: None, restart: false,
             range: (self.start.unit, self.end.unit),
             selection: (self.positions[0].unit, self.positions[1].unit),
         }
@@ -119,16 +139,62 @@ struct Correction {
     transfer: Option<Vec<u16>>,
 }
 
-impl Correction {
-    fn matches(&self, base: &str, text: &str, selection: (usize, usize)) -> bool {
-        let [anchor, caret, length] = self.change.positions;
-        if selection != (anchor.byte, caret.byte) || length.byte != text.len() { return false; }
-        let Some(inserted) = &self.replacement else { return base == text };
-        let start = self.change.start.byte;
-        let end = self.change.end.byte;
-        text.starts_with(&base[..start]) && text[start..].starts_with(inserted.as_str())
-            && text.ends_with(&base[end..])
+struct Pending {
+    change: Change,
+    removed: String,
+    old_end: usize,
+}
+
+impl Pending {
+    // Only the replaced run is retained until the UI thread accepts a patch.
+    fn inverse(old: &str, positions: [Position; 3], change: Change) -> Self {
+        let start = change.start;
+        let len = change.positions[2];
+        let end = Position {
+            byte: len.byte - (positions[2].byte - change.end.byte),
+            unit: len.unit - (positions[2].unit - change.end.unit),
+        };
+        Self {
+            change: Change { start, end, positions },
+            removed: old[start.byte..change.end.byte].to_owned(),
+            old_end: change.end.unit,
+        }
     }
+
+    // Map a Java offset forward through this inverse patch.
+    fn forward(&self, unit: usize) -> usize {
+        let change = self.change;
+        if unit < change.start.unit { unit }
+        else if unit >= self.old_end { change.end.unit + (unit - self.old_end) }
+        else { change.start.unit }
+    }
+}
+
+struct JavaBase {
+    text: String,
+    positions: [Position; 3],
+    selection: (usize, usize),
+    composing: Option<(usize, usize)>,
+}
+
+fn apply_edit(text: &mut String, positions: &mut [Position; 3], edit: &Edit)
+    -> Option<(usize, usize, usize)> {
+    let mut change = Change { positions: *positions, ..Default::default() };
+    let mut delta = (0, 0, 0);
+    if let Some(replacement) = &edit.replacement {
+        let (from, to) = edit.range;
+        let start = at_unit(text, from, positions);
+        let end = at_unit(text, to, &[start, positions[0], positions[1], positions[2]]);
+        if from > to || start.unit != from || end.unit != to { return None; }
+        change.replace(start, end, replacement.text.len(), replacement.units);
+        text.replace_range(start.byte..end.byte, &replacement.text);
+        delta = (start.byte, end.byte, start.byte + replacement.text.len());
+    }
+    let [a, b, length] = change.positions;
+    let anchor = at_unit(text, edit.selection.0, &change.positions);
+    let caret = at_unit(text, edit.selection.1, &[anchor, a, b, length]);
+    *positions = [anchor, caret, length];
+    Some(delta)
 }
 
 #[derive(Default)]
@@ -137,6 +203,9 @@ pub(super) struct Mirror {
     positions: [Position; 3],
     dispatching: bool,
     correction: Option<Correction>,
+    pending: VecDeque<Pending>,
+    // A second buffer is needed only when the two threads actually raced.
+    concurrent: Option<JavaBase>,
 }
 
 impl Mirror {
@@ -153,43 +222,116 @@ impl Mirror {
         snapshot.selection_bytes = (anchor.byte, caret.byte);
         snapshot.selection_start = anchor.unit;
         snapshot.selection_end = caret.unit;
+        snapshot.delta = None;
+    }
+
+    pub fn applied(&mut self, session: u64, revision: u64, ended_composition: bool) -> Option<TextImeEvent> {
+        if session != self.session() || revision != self.revision() { return None; }
+        self.pending.pop_front()?;
+        if !ended_composition { return None; }
+        self.unmark()
+    }
+
+    pub fn unmark(&mut self) -> Option<TextImeEvent> {
+        self.event.composing?;
+        // Native filtering may have removed the marked text. The editor must
+        // see the unmark even if Java's text and selection now match exactly.
+        let snapshot = Rc::make_mut(&mut self.event.0);
         snapshot.composing = None;
+        snapshot.delta = Some((0, 0, 0));
+        self.dispatching = true;
+        Some(self.event.clone())
     }
 
-    fn accept_correction(&mut self) {
-        if let Some(correction) = self.correction.take() {
-            self.apply(correction.change, correction.replacement.as_deref());
+    fn rebase(&mut self, edit: &mut Edit) -> Option<()> {
+        let before = self.pending.front()?.change.positions;
+        let mut java = JavaBase {
+            text: self.event.text.clone(), positions: before,
+            selection: edit.selection, composing: edit.composing,
+        };
+        for patch in self.pending.iter().rev() {
+            let change = patch.change;
+            if change.start.byte != change.end.byte || !patch.removed.is_empty() {
+                java.text.replace_range(change.start.byte..change.end.byte, &patch.removed);
+            }
         }
+        let (from, to) = edit.range;
+        if from > to || to > before[2].unit { return None; }
+        let forward = |unit| self.pending.iter().fold(unit, |u, patch| patch.forward(u));
+        let selection = |[a, b, _]: [Position; 3]| (a.unit.min(b.unit), a.unit.max(b.unit));
+        let (left, right) = selection(before);
+        let (anchor, caret) = selection(self.positions);
+        let range = if let Some(inserted) = &edit.replacement {
+            // Typing (including a batched commit) replaces the *current*
+            // selection, not the obsolete one Java still had before Left etc.
+            let (new_from, new_to) = if (from, to) == (left, right) {
+                (anchor, caret)
+            } else if left == right && anchor == caret && to == left && from < to {
+                // A subsequent IME revision can replace the run just typed
+                // ahead. Follow that run if it moved with the caret.
+                let count = to - from;
+                let prior = at_unit(&self.event.text, caret.saturating_sub(count), &self.positions);
+                let old = at_unit(&java.text, from, &before);
+                let same_run = caret - prior.unit == count
+                    && self.event.text[prior.byte..self.positions[1].byte] == java.text[old.byte..before[1].byte];
+                // Backspacing a rejected character must not delete the
+                // accepted character immediately before it.
+                if same_run || (inserted.text.is_empty() && forward(from) != forward(to)) {
+                    (prior.unit, caret)
+                } else {
+                    (forward(from), forward(to))
+                }
+            } else if left == right && anchor == caret && from == left && inserted.text.is_empty() {
+                let mut next = at_unit(&self.event.text, caret + (to - from), &self.positions);
+                if next.unit == caret && caret < self.positions[2].unit {
+                    next.unit += self.event.text[next.byte..].chars().next()?.len_utf16();
+                }
+                (caret, next.unit)
+            } else {
+                (forward(from), forward(to))
+            };
+            Some((new_from, new_to))
+        } else { None };
+        apply_edit(&mut java.text, &mut java.positions, edit)?;
+        if let (Some((new_from, new_to)), Some(inserted)) = (range, &edit.replacement) {
+            edit.range = (new_from, new_to);
+            let map = |unit: usize| {
+                if (from..=from + inserted.units).contains(&unit) {
+                    return new_from + (unit - from);
+                }
+                if unit < from { return forward(unit).min(new_from); }
+                let old = unit - inserted.units + (to - from);
+                new_from + inserted.units + forward(old).saturating_sub(new_to)
+            };
+            edit.selection = (map(edit.selection.0), map(edit.selection.1));
+            edit.composing = edit.composing.map(|(a, b)| (map(a), map(b)));
+        } else {
+            edit.selection = if edit.selection == (before[0].unit, before[1].unit) {
+                (self.positions[0].unit, self.positions[1].unit)
+            } else {
+                (forward(edit.selection.0), forward(edit.selection.1))
+            };
+            edit.composing = edit.composing.map(|(a, b)| (forward(a), forward(b)));
+        }
+        self.pending.clear();
+        self.concurrent = Some(java);
+        Some(())
     }
 
-    pub fn receive(&mut self, edit: Edit) -> Admission {
+    pub fn receive(&mut self, mut edit: Edit) -> Admission {
         if edit.session != self.session() || edit.revision <= self.revision() {
             return Admission::Stale;
         }
-        if edit.revision != self.revision() + 1 || (edit.corrected && self.correction.is_none()) {
+        if edit.revision != self.revision() + 1 || (!self.pending.is_empty() && self.rebase(&mut edit).is_none()) {
             return Admission::Resync;
         }
-        if edit.corrected { self.accept_correction(); }
-        let mut change = Change { positions: self.positions, ..Default::default() };
-        let old = &self.event.text;
-        if let Some(replacement) = &edit.replacement {
-            let (from, to) = edit.range;
-            let start = at_unit(old, from, &self.positions);
-            let end = at_unit(old, to, &[start, self.positions[0], self.positions[1], self.positions[2]]);
-            if from > to || start.unit != from || end.unit != to { return Admission::Resync; }
-            change.replace(start, end, replacement.text.len(), replacement.units);
-        }
-        self.correction = None;
         let snapshot = Rc::make_mut(&mut self.event.0);
-        if let Some(replacement) = edit.replacement {
-            snapshot.text.replace_range(change.start.byte..change.end.byte, &replacement.text);
-        }
-        let [a, b, length] = change.positions;
-        let anchor = at_unit(&snapshot.text, edit.selection.0, &change.positions);
-        let caret = at_unit(&snapshot.text, edit.selection.1, &[anchor, a, b, length]);
-        self.positions = [anchor, caret, length];
+        let Some(delta) = apply_edit(&mut snapshot.text, &mut self.positions, &edit) else {
+            return Admission::Resync;
+        };
+        snapshot.delta = Some(delta);
         snapshot.revision = edit.revision;
-        snapshot.selection_bytes = (anchor.byte, caret.byte);
+        snapshot.selection_bytes = (self.positions[0].byte, self.positions[1].byte);
         (snapshot.selection_start, snapshot.selection_end) = edit.selection;
         snapshot.composing = edit.composing;
         self.dispatching = true;
@@ -198,14 +340,35 @@ impl Mirror {
 
     pub fn finish(&mut self) -> Option<Update> {
         self.dispatching = false;
-        let correction = self.correction.as_mut()?;
-        Some(correction.change.update(self.event.session, self.event.revision, correction.transfer.take()))
+        let corrected = self.correction.is_some();
+        if let Some(patch) = self.correction.take() {
+            if self.concurrent.is_none() {
+                return Some(self.send(patch.change, patch.replacement.as_deref(), patch.transfer));
+            }
+            self.apply(patch.change, patch.replacement.as_deref());
+        }
+        let java = self.concurrent.take()?;
+        let (change, _, transfer) = Change::between(&java.text, java.positions,
+            &self.event.text, self.event.selection_bytes);
+        let composing = if corrected { None } else { self.event.composing };
+        if transfer.is_none() && java.selection == (self.positions[0].unit, self.positions[1].unit)
+            && composing == java.composing { return None; }
+        self.pending.push_back(Pending::inverse(&java.text, java.positions, change));
+        Some(Update { composing, ..change.update(self.session(), self.revision(), transfer) })
+    }
+
+    fn send(&mut self, change: Change, replacement: Option<&str>, transfer: Option<Vec<u16>>) -> Update {
+        self.pending.push_back(Pending::inverse(&self.event.text, self.positions, change));
+        self.apply(change, replacement);
+        change.update(self.session(), self.revision(), transfer)
     }
 
     fn reset(&mut self) {
         let session = self.session() + 1;
         self.dispatching = false;
         self.correction = None;
+        self.concurrent = None;
+        self.pending.clear();
         self.positions = Default::default();
         let snapshot = TextImeSnapshot { session, ..Default::default() };
         if let Some(current) = Rc::get_mut(&mut self.event.0) {
@@ -218,56 +381,33 @@ impl Mirror {
     pub fn publish(&mut self, text: &str, selection: (usize, usize), restart: bool) -> Option<Update> {
         if restart {
             self.reset();
-        } else if self.dispatching {
-            // Multiple widget publications in one event have a single Java base.
-            self.correction = None;
-        } else if let Some(correction) = &self.correction {
-            if correction.matches(&self.event.text, text, selection) { return None; }
-            // Java applies posted updates in order. A newer local revision will
-            // reject this base and request a complete snapshot instead.
-            self.accept_correction();
+            let (change, _, transfer) = Change::between("", self.positions, text, selection);
+            self.apply(change, Some(text));
+            return Some(Update { restart: true, ..change.update(self.session(), 0, Some(transfer.unwrap_or_default())) });
         }
-        let mut change = Change { positions: self.positions, ..Default::default() };
-        let old = &self.event.text;
-        let (replacement, transfer) = if !restart && old == text {
-            if self.event.selection_bytes == selection
-                && self.positions[0].unit == self.event.selection_start
-                && self.positions[1].unit == self.event.selection_end { return None; }
-            (None, None)
-        } else {
-            let (from, to, inserted) = ime_replacement(old, text);
-            let start = at_byte(old, from, &self.positions);
-            let end = at_byte(old, to, &[start, self.positions[0], self.positions[1], self.positions[2]]);
-            let encoded: Vec<u16> = inserted.encode_utf16().collect();
-            change.replace(start, end, inserted.len(), encoded.len());
-            (Some(inserted), Some(encoded))
-        };
-        let [a, b, length] = change.positions;
-        let anchor = at_byte(text, selection.0, &change.positions);
-        let caret = at_byte(text, selection.1, &[anchor, a, b, length]);
-        change.positions = [anchor, caret, length];
+        // Multiple publications during one dispatch share a single Java base.
+        self.correction = None;
+        let (change, replacement, transfer) = Change::between(&self.event.text, self.positions, text, selection);
+        if replacement.is_none() && self.event.selection_bytes == selection
+            && self.positions[0].unit == self.event.selection_start
+            && self.positions[1].unit == self.event.selection_end { return None; }
         if self.dispatching {
             self.correction = Some(Correction { change, replacement: replacement.map(str::to_owned), transfer });
             return None;
         }
-        let revision = self.revision();
-        self.apply(change, replacement);
-        if !restart {
-            let snapshot = Rc::make_mut(&mut self.event.0);
-            snapshot.session += 1;
-            snapshot.revision = 0;
-        }
-        Some(Update { restart, ..change.update(self.session(), revision, transfer) })
+        Some(self.send(change, replacement, transfer))
     }
 
     pub fn resync(&mut self) -> Update {
-        self.accept_correction();
+        self.pending.clear();
+        self.concurrent = None;
         let snapshot = Rc::make_mut(&mut self.event.0);
         snapshot.session += 1;
         snapshot.revision = 0;
+        snapshot.delta = None;
         snapshot.composing = None;
         Update {
-            session: snapshot.session, revision: 0, restart: true,
+            session: snapshot.session, revision: 0, restart: true, composing: None,
             range: (0, 0), replacement: Some(snapshot.text.encode_utf16().collect()),
             selection: (self.positions[0].unit, self.positions[1].unit),
         }
@@ -275,7 +415,8 @@ impl Mirror {
 
     pub fn clear(&mut self) -> Update {
         self.reset();
-        Update { session: self.session(), revision: 0, range: (0, 0), replacement: None, selection: (0, 0), restart: true }
+        Update { session: self.session(), revision: 0, range: (0, 0), replacement: None,
+            selection: (0, 0), composing: None, restart: true }
     }
 }
 
@@ -287,7 +428,7 @@ mod tests {
         let replacement = replacement.map(|text| Inserted {
             text: text.to_owned(), units: text.encode_utf16().count(),
         });
-        Edit { session: 1, revision, corrected: false, range, replacement, selection, composing: None }
+        Edit { session: 1, revision, range, replacement, selection, composing: None }
     }
 
     fn encoded(text: &str) -> Option<Vec<u16>> {
@@ -300,7 +441,7 @@ mod tests {
         let first = mirror.publish("A😀하Z", (8, 5), true).unwrap();
         assert_eq!((first.restart, first.replacement, first.selection), (true, encoded("A😀하Z"), (4, 3)));
         let moved = mirror.publish("A😀하Z", (5, 1), false).unwrap();
-        assert_eq!((moved.session, moved.replacement, moved.selection), (2, None, (3, 1)));
+        assert_eq!((moved.session, moved.replacement, moved.selection), (1, None, (3, 1)));
         let update = mirror.publish("A😀한\0𐐷Z", (13, 8), false).unwrap();
         assert_eq!((update.range, update.replacement, update.selection), ((3, 4), encoded("한\0𐐷"), (7, 4)));
         let delete = mirror.publish("AZ", (1, 1), false).unwrap();
@@ -339,10 +480,14 @@ mod tests {
             assert_eq!((correction.session, correction.revision, correction.range, correction.replacement), (1, 1, (2, 3), encoded("")));
             assert!(mirror.publish("12", (2, 2), false).is_none());
             let end = if corrected { 2 } else { 3 };
-            let mut next = edit(2, (end, end), Some("3"), (end + 1, end + 1));
-            next.corrected = corrected;
+            if corrected { mirror.applied(1, 1, false); }
+            let next = edit(2, (end, end), Some("3"), (end + 1, end + 1));
             let Admission::Dispatch(next) = mirror.receive(next) else { panic!() };
-            assert_eq!(next.text, if corrected { "123" } else { "12x3" });
+            assert_eq!(next.text, "123");
+            assert_eq!(next.selection_utf8(), (3, 3));
+            let fix = mirror.finish();
+            if corrected { assert!(fix.is_none()); }
+            else { assert_eq!(fix.unwrap().range, (2, 3)); }
         }
     }
 
@@ -357,10 +502,126 @@ mod tests {
         let correction = mirror.finish().unwrap();
         assert_eq!((correction.range, correction.replacement), ((4, 5), encoded(" ")));
         let moved = mirror.publish("A😀한 글Z", (1, 5), false).unwrap();
-        assert_eq!((moved.session, moved.revision, moved.selection), (2, 1, (1, 3)));
+        assert_eq!((moved.session, moved.revision, moved.selection), (1, 1, (1, 3)));
         assert!(moved.replacement.is_none());
-        assert!(matches!(mirror.receive(edit(2, (6, 6), Some("x"), (7, 7))), Admission::Stale));
-        assert_eq!(mirror.resync().replacement, encoded("A😀한 글Z"));
+        let Admission::Dispatch(next) = mirror.receive(edit(2, (6, 6), Some("x"), (7, 7))) else { panic!() };
+        assert_eq!(next.text, "Ax한 글Z");
+        assert_eq!(next.selection_utf8(), (2, 2));
+        let fix = mirror.finish().unwrap();
+        assert_eq!((fix.range, fix.replacement), ((1, 7), encoded("x한 글")));
+    }
+
+    #[test]
+    fn typing_ahead_tracks_native_cursor_and_reconciles_only_the_latest_revision() {
+        let mut mirror = Mirror::default();
+        mirror.publish("a😀b", (6, 6), true);
+        mirror.publish("a😀b", (5, 5), false);
+        let Admission::Dispatch(first) = mirror.receive(edit(1, (4, 4), Some("한"), (5, 5))) else { panic!() };
+        assert_eq!(first.text, "a😀한b");
+        let fix = mirror.finish().unwrap();
+        assert_eq!((fix.range, fix.replacement), ((3, 5), encoded("한b")));
+        let Admission::Dispatch(next) = mirror.receive(edit(2, (5, 5), Some("글"), (6, 6))) else { panic!() };
+        assert_eq!(next.text, "a😀한글b");
+        assert_eq!(next.selection_utf8(), (11, 11));
+        let fix = mirror.finish().unwrap();
+        assert_eq!((fix.range, fix.replacement), ((3, 6), encoded("한글b")));
+        mirror.applied(1, 2, false);
+        assert!(matches!(mirror.receive(edit(2, (5, 5), Some("글"), (6, 6))), Admission::Stale));
+        let Admission::Dispatch(next) = mirror.receive(edit(3, (5, 5), Some("!"), (6, 6))) else { panic!() };
+        assert_eq!(next.text, "a😀한글!b");
+        assert!(mirror.finish().is_none());
+    }
+
+    #[test]
+    fn acknowledged_prefix_and_unfinished_batch_use_the_right_selection_and_owner() {
+        let mut mirror = Mirror::default();
+        mirror.publish("abc", (3, 3), true);
+        mirror.publish("axc", (2, 2), false);
+        mirror.publish("axc", (2, 1), false);
+        mirror.applied(1, 0, false);
+        let mut batch = edit(1, (2, 2), Some("h😀"), (5, 3));
+        batch.composing = Some((2, 5));
+        let Admission::Dispatch(next) = mirror.receive(batch) else { panic!() };
+        assert_eq!(next.text, "ah😀c");
+        assert_eq!(next.selection_utf8(), (6, 2));
+        let fix = mirror.finish().unwrap();
+        assert_eq!((fix.selection, fix.composing), ((4, 2), Some((1, 4))));
+        mirror.publish("other", (5, 5), true);
+        assert!(mirror.applied(1, 1, true).is_none());
+        assert!(matches!(mirror.receive(edit(2, (0, 1), Some("x"), (1, 1))), Admission::Stale));
+        assert_eq!(mirror.resync().replacement, encoded("other"));
+    }
+
+    #[test]
+    fn composing_correction_unmarks_once_and_keeps_the_filtered_widget_text() {
+        let mut mirror = Mirror::default();
+        mirror.publish("12", (2, 2), true);
+        let mut input = edit(1, (2, 2), Some("x"), (3, 3));
+        input.composing = Some((2, 3));
+        assert!(matches!(mirror.receive(input), Admission::Dispatch(_)));
+        mirror.publish("12", (2, 2), false);
+        let update = mirror.finish().unwrap();
+        let unmark = mirror.applied(update.session, update.revision, true).unwrap();
+        assert_eq!((unmark.text.as_str(), unmark.composing), ("12", None));
+        assert!(mirror.publish("12", (2, 2), false).is_none());
+        assert!(mirror.finish().is_none());
+        assert!(mirror.applied(1, 1, true).is_none());
+    }
+
+    #[test]
+    fn delta_preserves_repeated_edit_position_and_checks_different_widget_bases() {
+        let mut mirror = Mirror::default();
+        mirror.publish("aa😀", (1, 1), true);
+        let Admission::Dispatch(edit) = mirror.receive(edit(1, (1, 1), Some("a"), (2, 2))) else { panic!() };
+        assert_eq!(edit.replacement("aa😀"), (1, 1, "a"));
+        for previous in ["aaa😀", "ba😀", "aa😁", "é😀", "a"] {
+            let (from, to, text) = edit.replacement(previous);
+            let mut widget = previous.to_owned();
+            widget.replace_range(from..to, text);
+            assert_eq!(widget, edit.text);
+        }
+    }
+
+    #[test]
+    fn typing_after_native_paste_and_composing_rewrite_never_replays_the_old_document() {
+        let mut mirror = Mirror::default();
+        mirror.publish("ab", (2, 2), true);
+        mirror.publish("a😀b", (5, 5), false);
+        let mut first = edit(1, (2, 2), Some("ㅎ"), (3, 3));
+        first.composing = Some((2, 3));
+        let Admission::Dispatch(first) = mirror.receive(first) else { panic!() };
+        assert_eq!(first.text, "a😀ㅎb");
+        assert_eq!(mirror.finish().unwrap().composing, Some((3, 4)));
+        let mut next = edit(2, (2, 3), Some("하"), (3, 3));
+        next.composing = Some((2, 3));
+        let Admission::Dispatch(next) = mirror.receive(next) else { panic!() };
+        assert_eq!(next.text, "a😀하b");
+        assert_eq!(next.composing, Some((3, 4)));
+        assert_eq!(next.selection_utf8(), (8, 8));
+        let fix = mirror.finish().unwrap();
+        assert_eq!((fix.range, fix.replacement), ((1, 3), encoded("😀하b")));
+    }
+
+    #[test]
+    fn backspace_of_a_filtered_character_does_not_delete_an_accepted_digit() {
+        let mut mirror = Mirror::default();
+        mirror.publish("12", (2, 2), true);
+        assert!(matches!(mirror.receive(edit(1, (2, 2), Some("x"), (3, 3))), Admission::Dispatch(_)));
+        mirror.publish("12", (2, 2), false);
+        mirror.finish();
+        let Admission::Dispatch(next) = mirror.receive(edit(2, (2, 3), Some(""), (2, 2))) else { panic!() };
+        assert_eq!(next.text, "12");
+        assert!(mirror.finish().is_none());
+    }
+
+    #[test]
+    fn selection_only_batch_supersedes_an_unacknowledged_cursor_move() {
+        let mut mirror = Mirror::default();
+        mirror.publish("abc", (3, 3), true);
+        mirror.publish("abc", (1, 1), false);
+        let Admission::Dispatch(next) = mirror.receive(edit(1, (0, 0), None, (2, 0))) else { panic!() };
+        assert_eq!(next.selection_utf8(), (2, 0));
+        assert!(mirror.finish().is_none());
     }
 
     #[test]
