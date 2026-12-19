@@ -243,16 +243,21 @@ pub struct FromWasmReleaseTexture {
     pub texture_id: usize
 }
 
-#[derive(FromWasm, Default)]
+#[derive(FromWasm)]
 pub struct WColorTarget {
     pub texture_id: usize,
+    pub width: usize,
+    pub height: usize,
+    pub component_bits: usize,
     pub init_only: bool,
     pub clear_color: WColor
 }
 
-#[derive(FromWasm, Default)]
+#[derive(FromWasm)]
 pub struct WDepthTarget {
     pub texture_id: usize,
+    pub width: usize,
+    pub height: usize,
     pub init_only: bool,
     pub clear_depth: f32
 }
@@ -261,8 +266,8 @@ pub struct WDepthTarget {
 pub struct FromWasmBeginRenderTexture {
     pub width: usize,
     pub height: usize,
-    pub color_targets: [WColorTarget;1],
-    pub depth_target: WDepthTarget
+    pub color_target: Option<WColorTarget>,
+    pub depth_target: Option<WDepthTarget>
 }
 
 #[derive(FromWasm)]

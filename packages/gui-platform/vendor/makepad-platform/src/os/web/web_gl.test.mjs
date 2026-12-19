@@ -64,13 +64,113 @@ for (const webgl2 of [false, true]) {
         upload(false, 1, 0, 1, 2, 4, 12, 84);
         assert.deepEqual([...bound.pixels], [40,41,42,43, 84,85,86,87, 48,49,50,51, 52,53,54,55, 96,97,98,99, 60,61,62,63]);
         assert.deepEqual(uploads, [[0,0,3,3,1], [1,1,2,2,1], [0,0,3,2,4], [1,0,1,2,4]]);
-        app.FromWasmBeginRenderTexture({width: 3, height: 2, color_targets: [{...slot, clear_color: {}}]});
-        const texture = bound;
+        const uploaded = bound;
+        const color_target = {...slot, width: 3, height: 2, component_bits: 8, clear_color: {}};
+        app.FromWasmBeginRenderTexture({width: 3, height: 2, color_target});
+        const texture = bound, framebuffer = app.render_framebuffer;
+        assert.notEqual(texture, uploaded);
         app.FromWasmReleaseTexture(slot);
-        assert.deepEqual(deleted, [texture._framebuffer, texture]);
+        app.FromWasmReleaseTexture(slot);
+        assert.deepEqual(deleted, [uploaded, framebuffer, texture]);
         upload(true, 0, 0, 3, 2, 1, 3, 2);
         assert.notEqual(bound, texture);
         assert.deepEqual([...bound.pixels], [2, 3, 4, 5, 6, 7]);
+        app.FromWasmBeginRenderTexture({width: 3, height: 2, color_target});
+        const second = bound, secondFbo = app.render_framebuffer;
+        upload(true, 0, 0, 3, 2, 1, 3, 9);
+        assert.deepEqual(deleted.slice(-2), [secondFbo, second]);
+        assert.deepEqual([...bound.pixels], [9, 10, 11, 12, 13, 14]);
+    });
+
+    test(`WebGL ${version}: offscreen attachments survive rebinding but not resize, format change or retirement`, () => {
+        const app = new module.namespace.WasmWebGL();
+        let framebuffer, texture, depth, viewport, depthValue;
+        const deleted = new Set(), clears = [];
+        const destroy = object => {
+            assert.ok(object && !deleted.has(object));
+            deleted.add(object);
+        };
+        app.webgl2 = webgl2;
+        app.textures = [];
+        app.gl = {
+            RGBA: 4, UNSIGNED_BYTE: 8, HALF_FLOAT: 16, FLOAT: 32, RGBA16F: 116, RGBA32F: 132,
+            DEPTH_COMPONENT16: 216, DEPTH_COMPONENT32F: 232, COLOR_BUFFER_BIT: 1, DEPTH_BUFFER_BIT: 2,
+            createTexture() { return {}; }, createRenderbuffer() { return {}; }, createFramebuffer() { return {}; },
+            deleteTexture: destroy, deleteRenderbuffer: destroy, deleteFramebuffer: destroy,
+            bindTexture(_, value) { texture = value; },
+            bindRenderbuffer(_, value) { depth = value; },
+            bindFramebuffer(_, value) { framebuffer = value; },
+            framebufferTexture2D(_, __, ___, value) { framebuffer.color = value; },
+            framebufferRenderbuffer(_, __, ___, value) { framebuffer.depth = value; },
+            getExtension() { return {HALF_FLOAT_OES: 17}; },
+            texParameteri() {},
+            texImage2D(_, level, internal, width, height, border, format, type) {
+                texture.storage = {internal, width, height, type};
+            },
+            renderbufferStorage(_, format, width, height) { depth.storage = {format, width, height}; },
+            viewport(...rect) { viewport = rect; },
+            clearColor() {}, clearDepth(value) { depthValue = value; },
+            clear(flags) {
+                if (flags & 1) assert.ok(framebuffer.color && !deleted.has(framebuffer.color));
+                if (flags & 2) assert.ok(framebuffer.depth && !deleted.has(framebuffer.depth));
+                clears.push(flags);
+            }
+        };
+        const color = {texture_id: 0, width: 8, height: 6, component_bits: 8, init_only: true, clear_color: {}};
+        const z = {texture_id: 1, width: 8, height: 6, init_only: true, clear_depth: 0.25};
+        const draw = (color_target, depth_target) =>
+            app.FromWasmBeginRenderTexture({width: 4, height: 3, color_target, depth_target});
+        draw(color, z);
+        const a = framebuffer.color, b = framebuffer.depth;
+        assert.deepEqual(viewport, [0, 3, 4, 3]);
+        assert.deepEqual(a.storage, {internal: 4, width: 8, height: 6, type: 8});
+        assert.deepEqual(b.storage, {format: webgl2 ? 232 : 216, width: 8, height: 6});
+        assert.equal(depthValue, 0.25);
+        draw(color, z);
+        draw(color);
+        assert.equal(framebuffer.depth, null);
+        draw({...color, texture_id: 2}, z);
+        const other = framebuffer.color;
+        assert.equal(framebuffer.depth, b);
+        app.FromWasmReleaseTexture(color);
+        assert.ok(deleted.has(a) && !deleted.has(framebuffer) && !deleted.has(b));
+        draw({...color, texture_id: 2}, {...z, init_only: false});
+        assert.deepEqual(clears, [3, 1, 2]);
+
+        draw({...color, texture_id: 2, width: 9}, {...z, width: 9});
+        assert.equal(framebuffer.color.storage.width, 9);
+        assert.equal(framebuffer.depth.storage.width, 9);
+        assert.deepEqual(clears, [3, 1, 2, 3]);
+        draw({...color, texture_id: 2, width: 9, component_bits: 16}, {...z, width: 9});
+        assert.ok(deleted.has(other));
+        assert.equal(framebuffer.color.storage.type, webgl2 ? 16 : 17);
+        const half = framebuffer.color;
+        draw({...color, texture_id: 2, width: 9, component_bits: 32}, {...z, width: 9});
+        assert.ok(deleted.has(half));
+        assert.equal(framebuffer.color.storage.type, 32);
+        assert.deepEqual(clears, [3, 1, 2, 3, 1, 1]);
+
+        const floating = framebuffer.color, fbo = framebuffer;
+        const xr = {};
+        app.gl.bindFramebuffer(null, xr);
+        app.FromWasmReleaseTexture(z);
+        assert.ok(deleted.has(fbo) && deleted.has(b));
+        assert.ok(!deleted.has(floating) && !deleted.has(xr));
+        assert.equal(framebuffer, xr);
+        draw({...color, texture_id: 1}, {...z, texture_id: 2});
+        assert.ok(deleted.has(floating));
+        assert.notEqual(framebuffer, fbo);
+        assert.notEqual(framebuffer.depth, b);
+        assert.equal(framebuffer.color.storage.type, 8);
+        assert.equal(clears.at(-1), 3);
+        const lastColor = framebuffer.color, lastDepth = framebuffer.depth;
+        draw(undefined, {...z, texture_id: 2});
+        assert.equal(framebuffer.color, null);
+        assert.equal(framebuffer.depth, lastDepth);
+        app.FromWasmReleaseTexture({texture_id: 1});
+        assert.ok(deleted.has(lastColor) && !deleted.has(framebuffer));
+        app.FromWasmReleaseTexture({texture_id: 2});
+        assert.ok(deleted.has(lastDepth) && deleted.has(framebuffer));
     });
 
     test(`WebGL ${version}: only active uniform prefixes reach the linked program`, () => {

@@ -31,10 +31,24 @@ impl Pass {
 }
 
 #[derive(Default)]
-pub struct CxPassPool(pub (crate) IdPool<CxPass>);
+pub struct CxPassPool(
+    pub(crate) IdPool<CxPass>,
+    #[cfg(any(target_os = "linux", target_os = "android"))] pub(crate) Vec<CxOsPass>,
+);
 impl CxPassPool {
     fn alloc(&mut self) -> Pass {
+        self.release_unused();
         Pass(self.0.alloc())
+    }
+
+    pub(crate) fn release_unused(&mut self) {
+        self.0.for_each_newly_freed(|pass| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if pass.os.has_resources() {
+                self.1.push(std::mem::take(&mut pass.os));
+            }
+            *pass = CxPass::default();
+        });
     }
     
     pub fn id_iter(&self) -> PassIterator {

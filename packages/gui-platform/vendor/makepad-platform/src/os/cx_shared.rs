@@ -145,6 +145,8 @@ impl Cx {
     
     pub (crate) fn compute_pass_repaint_order(&mut self, passes_todo: &mut Vec<PassId>) {
         passes_todo.clear();
+        // Repaints can run without Draw, including after a pass was dropped.
+        self.release_idle_textures();
         
         // we need this because we don't mark the entire deptree of passes dirty every small paint
         loop { // loop untill we don't propagate anymore
@@ -163,7 +165,7 @@ impl Cx {
                         _ => None
                     };
                     if let Some(other) = other {
-                        if !self.passes[other].paint_dirty {
+                        if !self.passes[other].paint_dirty && self.passes[other].main_draw_list_id.is_some() {
                             self.passes[other].paint_dirty = true;
                             altered = true;
                         }
@@ -427,8 +429,6 @@ impl Cx {
         self.call_event_handler(&Event::Draw(draw_event));
         self.in_draw_event = false;
         self.draw_lists.release_unused();
-        // GL releases are deferred until setup_render_pass has a current context.
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         self.release_idle_textures();
         self.frame_trace_texture_memory();
         // PSESS: what the frame moved under a still pointer is hovered (`crate::pointer`).

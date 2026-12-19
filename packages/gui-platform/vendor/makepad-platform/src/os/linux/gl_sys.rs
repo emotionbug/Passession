@@ -94,12 +94,15 @@ pub const DEBUG_OUTPUT: GLenum = 0x92E0;
 
 pub const RGBA: GLenum = 0x1908;
 pub const RGBA8: GLenum = 0x8058;
+pub const RGBA16F: GLenum = 0x881A;
+pub const RGBA32F: GLenum = 0x8814;
 pub const BGRA: GLenum = 0x80E1;
 pub const RED: GLenum = 0x1903;
 pub const RG: GLenum =  0x8227;
 pub const R8: GLenum =  0x8229;
 pub const UNSIGNED_BYTE: GLenum = 0x1401;
 pub const HALF_FLOAT: GLenum =  0x140B;
+pub const HALF_FLOAT_OES: GLenum = 0x8D61;
 pub const FLOAT: GLenum = 0x1406;
 pub const SRGB8_ALPHA8L: GLenum =  0x8C43;
 

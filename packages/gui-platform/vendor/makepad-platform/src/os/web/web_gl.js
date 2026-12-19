@@ -3,6 +3,7 @@ import {WasmWebBrowser} from "./web.js";
 export class WasmWebGL extends WasmWebBrowser {
     constructor(wasm, dispatch, canvas) {
         super (wasm, dispatch, canvas);
+        this.depth_buffers = [];
         if (wasm === undefined) {
             return
         }
@@ -418,7 +419,7 @@ export class WasmWebGL extends WasmWebBrowser {
     }
     
     
-    bind_texture(texture_id) {
+    bind_texture(texture_id, filter = this.gl.LINEAR) {
         const gl = this.gl;
         let texture = this.textures[texture_id];
         if (texture) {
@@ -427,8 +428,8 @@ export class WasmWebGL extends WasmWebBrowser {
         }
         texture = this.textures[texture_id] = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         return texture;
@@ -436,11 +437,10 @@ export class WasmWebGL extends WasmWebBrowser {
 
     FromWasmUploadTextureImage2D(args) {
         const gl = this.gl;
-        const texture = this.bind_texture(args.texture_id);
-        if (texture._framebuffer) {
-            gl.deleteFramebuffer(texture._framebuffer);
-            texture._framebuffer = undefined;
+        if (this.depth_buffers[args.texture_id] || this.textures[args.texture_id]?._component_bits) {
+            this.FromWasmReleaseTexture(args);
         }
+        this.bind_texture(args.texture_id);
         const {x, y, width, height, bytes_per_pixel, row_stride} = args;
         // sample2d swizzles BGRA in the shader; LUMINANCE replicates into RGB.
         const format = bytes_per_pixel === 1 ? gl.LUMINANCE : gl.RGBA;
@@ -473,45 +473,110 @@ export class WasmWebGL extends WasmWebBrowser {
         if (unaligned) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     }
 
-    FromWasmReleaseTexture(args) {
-        const texture = this.textures[args.texture_id];
-        if (!texture) return;
-        if (texture._framebuffer) this.gl.deleteFramebuffer(texture._framebuffer);
-        this.gl.deleteTexture(texture);
-        this.textures[args.texture_id] = undefined;
+    FromWasmReleaseTexture({texture_id}) {
+        const texture = this.textures[texture_id];
+        const depth = this.depth_buffers[texture_id];
+        const fbo = this.render_framebuffer;
+        // GL only automatically detaches deleted objects from the *bound*
+        // framebuffer. The canvas or an XR framebuffer may be bound instead.
+        if (fbo && ((texture && fbo._color === texture) || (depth && fbo._depth === depth))) {
+            this.gl.deleteFramebuffer(fbo);
+            this.render_framebuffer = undefined;
+        }
+        if (texture) {
+            this.gl.deleteTexture(texture);
+            this.textures[texture_id] = undefined;
+        }
+        if (depth) {
+            this.gl.deleteRenderbuffer(depth);
+            this.depth_buffers[texture_id] = undefined;
+        }
+    }
+
+    allocate_render_color(target) {
+        const gl = this.gl;
+        const {texture_id, width, height, component_bits} = target;
+        let internal = gl.RGBA, type = gl.UNSIGNED_BYTE;
+        if (component_bits !== 8) {
+            const half = component_bits === 16;
+            if (this.webgl2) {
+                if (!gl.getExtension("EXT_color_buffer_float") &&
+                    !(half && gl.getExtension("EXT_color_buffer_half_float"))) {
+                    throw new Error("Floating-point color targets unavailable");
+                }
+                internal = half ? gl.RGBA16F : gl.RGBA32F;
+                type = half ? gl.HALF_FLOAT : gl.FLOAT;
+            } else {
+                const ext = gl.getExtension(half ? "OES_texture_half_float" : "OES_texture_float");
+                if (!ext || !gl.getExtension(half ? "EXT_color_buffer_half_float" : "WEBGL_color_buffer_float")) {
+                    throw new Error("Floating-point color targets unavailable");
+                }
+                type = half ? ext.HALF_FLOAT_OES : gl.FLOAT;
+            }
+        }
+        const texture = this.bind_texture(texture_id, component_bits === 8 ? gl.LINEAR : gl.NEAREST);
+        texture._component_bits = component_bits;
+        texture._width = width;
+        texture._height = height;
+        gl.texImage2D(gl.TEXTURE_2D, 0, internal, width, height, 0, gl.RGBA, type, null);
+        return texture;
     }
 
     FromWasmBeginRenderTexture(args) {
-        if (this.xr !== undefined) {
-            this.xr.in_xr_pass = false;
-        }
+        if (this.xr !== undefined) this.xr.in_xr_pass = false;
 
         const gl = this.gl;
-        // Each WebGL pass has one color attachment. Keep the FBO with its texture
-        // so an unbound framebuffer cannot retain the pixels after deleteTexture.
-        const target = args.color_targets[0];
-        let texture = this.textures[target.texture_id];
-        const allocate = !texture || !texture._framebuffer
-            || texture._width !== args.width || texture._height !== args.height;
-        if (allocate) {
-            texture = this.bind_texture(target.texture_id);
-            texture._width = args.width;
-            texture._height = args.height;
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, args.width, args.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        const color = args.color_target, depth = args.depth_target;
+        let texture, buffer, clear = 0;
+        if (color) {
+            const id = color.texture_id;
+            texture = this.textures[id];
+            if (this.depth_buffers[id] || (texture && texture._component_bits !== color.component_bits)) {
+                this.FromWasmReleaseTexture(color);
+                texture = undefined;
+            }
+            const allocate = !texture || texture._width !== color.width || texture._height !== color.height;
+            if (allocate) texture = this.allocate_render_color(color);
+            if (allocate || !color.init_only) {
+                const c = color.clear_color;
+                gl.clearColor(c.r, c.g, c.b, c.a);
+                clear |= gl.COLOR_BUFFER_BIT;
+            }
         }
-        if (!texture._framebuffer) {
-            texture._framebuffer = gl.createFramebuffer();
-            gl.bindFramebuffer(gl.FRAMEBUFFER, texture._framebuffer);
-            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-        } else {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, texture._framebuffer);
+        if (depth) {
+            const id = depth.texture_id;
+            if (this.textures[id]) this.FromWasmReleaseTexture(depth);
+            buffer = this.depth_buffers[id] ??= gl.createRenderbuffer();
+            const allocate = buffer._width !== depth.width || buffer._height !== depth.height;
+            if (allocate) {
+                buffer._width = depth.width;
+                buffer._height = depth.height;
+                gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+                gl.renderbufferStorage(gl.RENDERBUFFER, this.webgl2 ? gl.DEPTH_COMPONENT32F : gl.DEPTH_COMPONENT16,
+                    depth.width, depth.height);
+                gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+            }
+            if (allocate || !depth.init_only) {
+                gl.clearDepth(depth.clear_depth);
+                clear |= gl.DEPTH_BUFFER_BIT;
+            }
         }
-        gl.viewport(0, 0, args.width, args.height);
-        if (allocate || !target.init_only) {
-            const color = target.clear_color;
-            gl.clearColor(color.r, color.g, color.b, color.a);
-            gl.clear(gl.COLOR_BUFFER_BIT);
+
+        // One private FBO per context: switching passes replaces both bindings,
+        // even when a depth buffer is shared by multiple color targets.
+        const fbo = this.render_framebuffer ??= gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        if (fbo._color !== texture) {
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture ?? null, 0);
+            fbo._color = texture;
         }
+        if (fbo._depth !== buffer) {
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, buffer ?? null);
+            fbo._depth = buffer;
+        }
+        const height = (color ?? depth).height;
+        gl.viewport(0, Math.max(height - args.height, 0), args.width, args.height);
+        if (clear) gl.clear(clear);
     }
 
     FromWasmBeginRenderCanvas(args) {
@@ -529,7 +594,7 @@ export class WasmWebGL extends WasmWebBrowser {
         }
         let c = args.clear_color;
         gl.clearColor(c.r, c.g, c.b, c.a);
-        gl.clearDepth(args.depth);
+        gl.clearDepth(args.clear_depth);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     }
     

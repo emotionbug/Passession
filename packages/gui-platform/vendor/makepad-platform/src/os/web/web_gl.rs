@@ -14,7 +14,7 @@ use {
         draw_vars::DRAW_CALL_TEXTURE_SLOTS,
         cx::Cx,
         draw_list::DrawListId,
-        texture::{CxTexture, TextureFormat},
+        texture::{CxTexture, TextureFormat, TexturePixel},
         pass::{PassId, PassClearColor, PassClearDepth},
     },
 };
@@ -181,6 +181,9 @@ impl Cx {
     }
     
     pub fn setup_render_pass(&mut self, pass_id: PassId)->DVec2{
+        // Direct pass renders must release the old slot before JS sees a new
+        // allocation with the same numeric ID, even outside a Draw event.
+        self.flush_retired_web_textures();
         self.passes[pass_id].paint_dirty = false;
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
@@ -234,66 +237,57 @@ impl Cx {
         let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
         
         let pass_size = self.setup_render_pass(pass_id);
-        let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
-        /*
-        self.platform.from_wasm(FromWasmBeginRenderTargets {
-            pass_id,
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize
-        });*/
-        
-        let mut color_targets = [WColorTarget::default()];
-        let mut depth_target = WDepthTarget::default();
-        
-        for (index, color_texture) in self.passes[pass_id].color_textures.iter().enumerate() {
-            let size = pass_size * dpi_factor;
-            let allocate = self.textures[color_texture.texture.texture_id()].alloc_render(size.x as usize, size.y as usize);
-            match color_texture.clear_color {
-                PassClearColor::InitWith(clear_color) => {
-                    color_targets[index] = WColorTarget{
-                        texture_id: color_texture.texture.texture_id().0,
-                        init_only: !allocate,
-                        clear_color: clear_color.into()
-                    };
-                },
-                PassClearColor::ClearWith(clear_color) => {
-                    color_targets[index] = WColorTarget{
-                        texture_id: color_texture.texture.texture_id().0,
-                        init_only: false,
-                        clear_color: clear_color.into()
-                    };
-                }
-            }
+        let pass = &self.passes[pass_id];
+        let size = pass_size * pass.dpi_factor.unwrap();
+        let (width, height) = (size.x as usize, size.y as usize);
+        if width == 0 || height == 0 || (pass.color_textures.is_empty() && pass.depth_texture.is_none()) {
+            return;
         }
-        
-        // attach/clear depth buffers, if any
-        if let Some(depth_texture) = &self.passes[pass_id].depth_texture {
-            let size = pass_size * dpi_factor;
-            self.textures[depth_texture.texture_id()].alloc_depth(size.x as usize, size.y as usize);
-            match self.passes[pass_id].clear_depth {
-                PassClearDepth::InitWith(clear_depth) => {
-                    depth_target = WDepthTarget{
-                        texture_id: depth_texture.texture_id().0,
-                        init_only: true,
-                        clear_depth
-                    };
+        assert!(pass.color_textures.len() <= 1, "WebGL supports one color attachment");
+        let color_target = pass.color_textures.first().map(|color| {
+            let id = color.texture.texture_id();
+            let texture = &mut self.textures[id];
+            texture.alloc_render(width, height);
+            let initial = texture.take_initial();
+            let alloc = texture.alloc.as_ref().unwrap();
+            let (init_only, clear_color) = match color.clear_color {
+                PassClearColor::InitWith(color) => (!initial, color),
+                PassClearColor::ClearWith(color) => (false, color),
+            };
+            WColorTarget {
+                texture_id: id.0,
+                width: alloc.width,
+                height: alloc.height,
+                component_bits: match alloc.pixel {
+                    TexturePixel::BGRAu8 => 8,
+                    TexturePixel::RGBAf16 => 16,
+                    TexturePixel::RGBAf32 => 32,
+                    _ => unreachable!(),
                 },
-                PassClearDepth::ClearWith(clear_depth) => {
-                    depth_target = WDepthTarget{
-                        texture_id: depth_texture.texture_id().0,
-                        init_only: false,
-                        clear_depth
-                    };
-                }
+                init_only,
+                clear_color: clear_color.into(),
             }
-        }
-        
-        self.os.from_wasm(FromWasmBeginRenderTexture {
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize,
-            color_targets,
-            depth_target
         });
+        let depth_target = pass.depth_texture.as_ref().map(|depth| {
+            let id = depth.texture_id();
+            let texture = &mut self.textures[id];
+            texture.alloc_depth(width, height);
+            let initial = texture.take_initial();
+            let alloc = texture.alloc.as_ref().unwrap();
+            let (init_only, clear_depth) = match pass.clear_depth {
+                PassClearDepth::InitWith(value) => (!initial, value),
+                PassClearDepth::ClearWith(value) => (false, value),
+            };
+            WDepthTarget {
+                texture_id: id.0,
+                width: alloc.width,
+                height: alloc.height,
+                init_only,
+                clear_depth,
+            }
+        });
+
+        self.os.from_wasm(FromWasmBeginRenderTexture { width, height, color_target, depth_target });
         
         // set the default depth and blendmode
         self.os.from_wasm(FromWasmSetDefaultDepthAndBlendMode {});

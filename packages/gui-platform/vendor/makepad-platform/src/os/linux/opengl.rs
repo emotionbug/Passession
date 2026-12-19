@@ -99,6 +99,8 @@ impl Cx {
     /// their destruction and the new context may reuse the same numeric names.
     #[cfg(target_os = "android")]
     pub(crate) fn invalidate_gl_resources(&mut self) {
+        self.textures.1.clear();
+        self.passes.1.clear();
         for texture in &mut self.textures.0.pool {
             texture.os = Default::default();
             texture.previous_platform_resource = None;
@@ -426,8 +428,22 @@ impl Cx {
         }
     }
     
+    // Only called by a renderer with the owning GL context current.
+    pub(crate) fn flush_retired_gl_resources(&mut self) {
+        if self.passes.1.is_empty() && self.textures.1.is_empty() {
+            return;
+        }
+        let gl = self.os.gl();
+        for mut pass in self.passes.1.drain(..) {
+            pass.free_resources(gl);
+        }
+        for mut texture in self.textures.1.drain(..) {
+            texture.release_idle(gl);
+        }
+    }
+
     pub fn setup_render_pass(&mut self, pass_id: PassId,) -> Option<(DVec2,f64)> {
-        self.release_idle_textures();
+        self.flush_retired_gl_resources();
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
         let pass = &mut self.passes[pass_id];
@@ -530,79 +546,44 @@ impl Cx {
         let color_textures = color_textures_from_fb_texture
             .as_ref().map_or(&self.passes[pass_id].color_textures[..], |xs| &xs[..]);
 
+        let size = dpi_factor * pass_size;
+        let color_count = color_textures.len();
         for (index, color_texture) in color_textures.iter().enumerate() {
+            let texture = &mut self.textures[color_texture.texture.texture_id()];
+            texture.update_render_target(gl, size.x as usize, size.y as usize);
+            texture.mark_content_changed();
+            let initial = texture.take_initial();
             match color_texture.clear_color {
-                PassClearColor::InitWith(_clear_color) => {
-                    let cxtexture = &mut self.textures[color_texture.texture.texture_id()];
-                    let size = dpi_factor * pass_size;
-                    cxtexture.update_render_target(gl, size.x as usize, size.y as usize);
-                    if cxtexture.take_initial(){
-                       clear_color = _clear_color;
-                       clear_flags |= gl_sys::COLOR_BUFFER_BIT;
-                    }
-                },
-                PassClearColor::ClearWith(_clear_color) => {
-                    let cxtexture = &mut self.textures[color_texture.texture.texture_id()];
-                    let size = dpi_factor * pass_size;
-                    cxtexture.update_render_target(gl, size.x as usize, size.y as usize);
-                    clear_color = _clear_color;
+                PassClearColor::InitWith(_) if !initial => {}
+                PassClearColor::InitWith(color) | PassClearColor::ClearWith(color) => {
+                    clear_color = color;
                     clear_flags |= gl_sys::COLOR_BUFFER_BIT;
                 }
             }
-            self.textures[color_texture.texture.texture_id()].mark_content_changed();
-            if let Some(gl_texture) = self.textures[color_texture.texture.texture_id()].os.gl_texture {
+            if let Some(name) = texture.os.gl_texture {
                 unsafe {
-                    (gl.glFramebufferTexture2D)(gl_sys::FRAMEBUFFER, gl_sys::COLOR_ATTACHMENT0 + index as u32, gl_sys::TEXTURE_2D, gl_texture, 0);
+                    (gl.glFramebufferTexture2D)(gl_sys::FRAMEBUFFER, gl_sys::COLOR_ATTACHMENT0 + index as u32, gl_sys::TEXTURE_2D, name, 0);
                 }
             }
         }
-        
-        // attach/clear depth buffers, if any
-        if let Some(depth_texture) = &self.passes[pass_id].depth_texture {
+
+        let depth = self.passes[pass_id].depth_texture.as_ref();
+        let has_depth = depth.is_some();
+        if let Some(depth) = depth {
+            let texture = &mut self.textures[depth.texture_id()];
+            texture.update_depth_stencil(gl, size.x as usize, size.y as usize);
+            let initial = texture.take_initial();
             match self.passes[pass_id].clear_depth {
-                PassClearDepth::InitWith(_clear_depth) => {
-                    let cxtexture = &mut self.textures[depth_texture.texture_id()];
-                    let size = dpi_factor * pass_size;
-                    cxtexture.update_depth_stencil(gl, size.x as usize, size.y as usize);
-                    if cxtexture.take_initial(){
-                        clear_depth = _clear_depth;
-                        clear_flags |= gl_sys::DEPTH_BUFFER_BIT;
-                    }
-                },
-                PassClearDepth::ClearWith(_clear_depth) => {
-                    let cxtexture = &mut self.textures[depth_texture.texture_id()];
-                    let size = dpi_factor * pass_size;
-                    cxtexture.update_depth_stencil(gl, size.x as usize, size.y as usize);
-                    clear_depth = _clear_depth;
+                PassClearDepth::InitWith(_) if !initial => {}
+                PassClearDepth::InitWith(value) | PassClearDepth::ClearWith(value) => {
+                    clear_depth = value;
                     clear_flags |= gl_sys::DEPTH_BUFFER_BIT;
                 }
             }
+            unsafe {
+                (gl.glFramebufferRenderbuffer)(gl_sys::FRAMEBUFFER, gl_sys::DEPTH_ATTACHMENT, gl_sys::RENDERBUFFER, texture.os.gl_renderbuffer.unwrap());
+            }
         }
-        else {
-            /* unsafe { // BUGFIX. we have to create a depthbuffer for rtt without depthbuffer use otherwise it fails if there is another pass with depth
-                if self.passes[pass_id].os.gl_bugfix_depthbuffer.is_none() {
-                    let mut gl_renderbuf = std::mem::MaybeUninit::uninit();
-                    (gl.glGenRenderbuffers)(1, gl_renderbuf.as_mut_ptr());
-                    let gl_renderbuffer = gl_renderbuf.assume_init();
-                    (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, gl_renderbuffer);
-                    (gl.glRenderbufferStorage)(
-                        gl_sys::RENDERBUFFER,
-                        gl_sys::DEPTH_COMPONENT16,
-                        (pass_size.x * dpi_factor) as i32,
-                        (pass_size.y * dpi_factor) as i32
-                    );
-                    (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, 0);
-                    self.passes[pass_id].os.gl_bugfix_depthbuffer = Some(gl_renderbuffer);
-                }
-                clear_depth = 1.0;
-                clear_flags |= gl_sys::DEPTH_BUFFER_BIT;
-                (gl.glDisable)(gl_sys::DEPTH_TEST);
-                (gl.glFramebufferRenderbuffer)(gl_sys::FRAMEBUFFER, gl_sys::DEPTH_ATTACHMENT, gl_sys::RENDERBUFFER, self.passes[pass_id].os.gl_bugfix_depthbuffer.unwrap());
-            }*/
-        }
-
-        // HACK(eddyb) drain error queue, so that we can check erors below.
-        //while unsafe { (gl.glGetError)() } != 0 {}
 
         unsafe {
             let (x, mut y) = (0, 0);
@@ -647,9 +628,17 @@ impl Cx {
             zbias_step,
         );
         
+        // Deleting a texture does not detach it from an unbound FBO. A live
+        // pass may replace or discard its attachments without rendering again.
+        let gl = self.os.gl();
         unsafe {
-            (self.os.gl().glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
-            //(gl.glFinish)();
+            for index in 0..color_count {
+                (gl.glFramebufferTexture2D)(gl_sys::FRAMEBUFFER, gl_sys::COLOR_ATTACHMENT0 + index as u32, gl_sys::TEXTURE_2D, 0, 0);
+            }
+            if has_depth {
+                (gl.glFramebufferRenderbuffer)(gl_sys::FRAMEBUFFER, gl_sys::DEPTH_ATTACHMENT, gl_sys::RENDERBUFFER, 0);
+            }
+            (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
         }
     }
     
@@ -1504,6 +1493,20 @@ impl CxOsTexture {
     }
 }
 
+fn supports_es3_storage(gl: &LibGl) -> bool {
+    *gl.version_supports_row_length.get_or_init(|| {
+        let version = unsafe { (gl.glGetString)(gl_sys::VERSION) }.cast::<c_char>();
+        if version.is_null() {
+            return false;
+        }
+        let version = unsafe { CStr::from_ptr(version) }.to_bytes();
+        // EGL can return a newer context than requested, and symbols may be
+        // exported even when the current context doesn't support their enums.
+        !version.starts_with(b"OpenGL ES 2.")
+            && !version.starts_with(b"OpenGL ES-CM ") && !version.starts_with(b"OpenGL ES-CL ")
+    })
+}
+
 impl CxTexture {
 
     fn update_vec_texture(&mut self, gl: &LibGl, trace: Option<&crate::frame_trace::FrameTrace>) -> bool {
@@ -1522,17 +1525,7 @@ impl CxTexture {
             || self.os.vec_mip_level.is_some() != mip_level.is_some();
         let Some(upload) = self.format.vec_upload(updated, reallocate) else { return false };
         let rect = upload.rect;
-        let supports_row_length = *gl.version_supports_row_length.get_or_init(|| {
-            let version = unsafe { (gl.glGetString)(gl_sys::VERSION) }.cast::<c_char>();
-            if version.is_null() {
-                return false;
-            }
-            let version = unsafe { CStr::from_ptr(version) }.to_bytes();
-            // EGL can return a newer context than requested, and symbols may be
-            // exported even when the current context doesn't support their enums.
-            !version.starts_with(b"OpenGL ES 2.")
-                && !version.starts_with(b"OpenGL ES-CM ") && !version.starts_with(b"OpenGL ES-CL ")
-        });
+        let supports_row_length = supports_es3_storage(gl);
         let swap_bgra = cfg!(ohos_sim) && alloc.pixel == TexturePixel::BGRAu8;
         let (internal_format, format, data_type) = match alloc.pixel {
             TexturePixel::BGRAu8 if swap_bgra => (gl_sys::RGBA, gl_sys::RGBA, gl_sys::UNSIGNED_BYTE),
@@ -1572,14 +1565,9 @@ impl CxTexture {
 
         unsafe {
             if self.os.gl_texture.is_none() {
-                if let Some(previous) = self.previous_platform_resource.take() {
-                    self.os = previous;
-                }
-                if self.os.gl_texture.is_none() {
-                    let mut texture = 0;
-                    (gl.glGenTextures)(1, &mut texture);
-                    self.os.gl_texture = Some(texture);
-                }
+                let mut texture = 0;
+                (gl.glGenTextures)(1, &mut texture);
+                self.os.gl_texture = Some(texture);
             }
             (gl.glBindTexture)(gl_sys::TEXTURE_2D, self.os.gl_texture.unwrap());
 
@@ -1644,16 +1632,10 @@ impl CxTexture {
 
         if self.alloc_video() {
             self.free_previous_resources(gl);
-            if self.os.gl_texture.is_none() { 
-                unsafe {
-                    let mut gl_texture = std::mem::MaybeUninit::uninit();
-                    (gl.glGenTextures)(1, gl_texture.as_mut_ptr());
-                    self.os.gl_texture = Some(gl_texture.assume_init());
-                }
-            }
-        }
-        if self.take_initial() {
-            unsafe{
+            unsafe {
+                let mut name = 0;
+                (gl.glGenTextures)(1, &mut name);
+                self.os.gl_texture = Some(name);
                                 
                 let gpu_renderer = get_gl_string(gl, gl_sys::RENDERER);
                 if gpu_renderer.contains("Adreno") {
@@ -1680,105 +1662,58 @@ impl CxTexture {
     }
     
     pub fn update_render_target(&mut self, gl: &LibGl, width: usize, height: usize) {
-        if self.alloc_render(width, height){
-            self.free_previous_resources(gl);
-            let alloc = self.alloc.as_ref().unwrap();
-            if self.os.gl_texture.is_none() {
-                let mut gl_texture = std::mem::MaybeUninit::uninit();
-                unsafe{
-                    (gl.glGenTextures)(1, gl_texture.as_mut_ptr());
-                    self.os.gl_texture = Some(gl_texture.assume_init());
-                }
-            }
-            unsafe{(gl.glBindTexture)(gl_sys::TEXTURE_2D, self.os.gl_texture.unwrap())};
-            match &alloc.pixel {
-                TexturePixel::BGRAu8 => unsafe{
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MIN_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MAG_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexImage2D)(
-                        gl_sys::TEXTURE_2D,
-                        0,
-                        gl_sys::RGBA as i32,
-                        width as i32,
-                        height as i32,
-                        0,
-                        gl_sys::RGBA,
-                        gl_sys::UNSIGNED_BYTE,
-                        ptr::null()
-                    );
-                },
-                TexturePixel::RGBAf16 => unsafe{
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MIN_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MAG_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexImage2D)(
-                        gl_sys::TEXTURE_2D,
-                        0,
-                        gl_sys::RGBA as i32,
-                        width as i32,
-                        height as i32,
-                        0,
-                        gl_sys::RGBA,
-                        gl_sys::HALF_FLOAT,
-                        ptr::null()
-                    );
-                }
-                TexturePixel::RGBAf32 => unsafe{
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MIN_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MAG_FILTER, gl_sys::NEAREST as i32);
-                    (gl.glTexImage2D)(
-                        gl_sys::TEXTURE_2D,
-                        0,
-                        gl_sys::RGBA as i32,
-                        width as i32,
-                        height as i32,
-                        0,
-                        gl_sys::RGBA,
-                        gl_sys::FLOAT,
-                        ptr::null()
-                    );
-                }
-                _ => panic!()
-            }
-            unsafe{
-                (gl.glBindTexture)(gl_sys::TEXTURE_2D, 0);
-            }
+        if !self.alloc_render(width, height) {
+            return;
+        }
+        let alloc = self.alloc.as_ref().unwrap();
+        let (internal, ty) = match alloc.pixel {
+            TexturePixel::BGRAu8 => (gl_sys::RGBA, gl_sys::UNSIGNED_BYTE),
+            TexturePixel::RGBAf16 if supports_es3_storage(gl) => (gl_sys::RGBA16F, gl_sys::HALF_FLOAT),
+            TexturePixel::RGBAf32 if supports_es3_storage(gl) => (gl_sys::RGBA32F, gl_sys::FLOAT),
+            TexturePixel::RGBAf16 => (gl_sys::RGBA, gl_sys::HALF_FLOAT_OES),
+            TexturePixel::RGBAf32 => (gl_sys::RGBA, gl_sys::FLOAT),
+            _ => unreachable!(),
+        };
+        unsafe {
+            let name = *self.os.gl_texture.get_or_insert_with(|| {
+                let mut name = 0;
+                (gl.glGenTextures)(1, &mut name);
+                name
+            });
+            (gl.glBindTexture)(gl_sys::TEXTURE_2D, name);
+            (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MIN_FILTER, gl_sys::NEAREST as i32);
+            (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_MAG_FILTER, gl_sys::NEAREST as i32);
+            (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_WRAP_S, gl_sys::CLAMP_TO_EDGE as i32);
+            (gl.glTexParameteri)(gl_sys::TEXTURE_2D, gl_sys::TEXTURE_WRAP_T, gl_sys::CLAMP_TO_EDGE as i32);
+            (gl.glTexImage2D)(
+                gl_sys::TEXTURE_2D, 0, internal as i32,
+                alloc.width as i32, alloc.height as i32, 0, gl_sys::RGBA, ty, ptr::null(),
+            );
+            (gl.glBindTexture)(gl_sys::TEXTURE_2D, 0);
         }
     }
-    
-    fn update_depth_stencil(
-        &mut self,
-        gl: &LibGl,
-        width: usize,
-        height: usize
-    ) {
-        if self.alloc_depth(width, height){
-            self.free_previous_resources(gl);
-            let alloc = self.alloc.as_ref().unwrap();
-            match &alloc.pixel {
-                TexturePixel::D32 => unsafe{
-                    if self.os.gl_renderbuffer.is_none() {
-                        let mut gl_renderbuf = std::mem::MaybeUninit::uninit();
-                        (gl.glGenRenderbuffers)(1, gl_renderbuf.as_mut_ptr());
-                        let gl_renderbuffer = gl_renderbuf.assume_init();
-                        self.os.gl_renderbuffer = Some(gl_renderbuffer);
-                    }
-                        
-                    (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, self.os.gl_renderbuffer.unwrap());
-                    (gl.glRenderbufferStorage)(
-                        gl_sys::RENDERBUFFER,
-                        gl_sys::DEPTH_COMPONENT32F,
-                        width as i32,
-                        height as i32
-                    );
-                    (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, 0);
-                },
-                _ => {
-                    println!("update_platform_render_targete unsupported texture format");
-                }
-            }
+
+    fn update_depth_stencil(&mut self, gl: &LibGl, width: usize, height: usize) {
+        if !self.alloc_depth(width, height) {
+            return;
+        }
+        let alloc = self.alloc.as_ref().unwrap();
+        unsafe {
+            let name = *self.os.gl_renderbuffer.get_or_insert_with(|| {
+                let mut name = 0;
+                (gl.glGenRenderbuffers)(1, &mut name);
+                name
+            });
+            (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, name);
+            let format = if supports_es3_storage(gl) { gl_sys::DEPTH_COMPONENT32F } else { gl_sys::DEPTH_COMPONENT16 };
+            (gl.glRenderbufferStorage)(
+                gl_sys::RENDERBUFFER, format,
+                alloc.width as i32, alloc.height as i32,
+            );
+            (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, 0);
         }
     }
-    
+
     pub fn free_previous_resources(&mut self, gl: &LibGl){
         if let Some(mut old_os) = self.previous_platform_resource.take(){
             old_os.release_idle(gl);
@@ -1795,6 +1730,13 @@ pub struct CxOsPass {
 }
 
 impl CxOsPass{
+    pub(crate) fn has_resources(&self) -> bool {
+        #[cfg(use_gles_3)]
+        if self.pass_uniforms.buffer.gl_buffer.is_some() {
+            return true;
+        }
+        self.gl_framebuffer.is_some()
+    }
     
     pub fn free_resources(&mut self, gl: &LibGl){
         #[cfg(use_gles_3)]

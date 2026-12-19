@@ -106,6 +106,7 @@ impl Cx{
     
         
     pub(crate) fn openxr_draw_pass_to_multiview(&mut self, pass_id:PassId, frame:&CxOpenXrFrame){
+        self.flush_retired_gl_resources();
         let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
         let session =  &self.os.openxr.session.as_ref().unwrap();
         let gl = &self.os.display.as_ref().unwrap().libgl;

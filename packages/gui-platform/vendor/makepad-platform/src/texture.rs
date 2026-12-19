@@ -23,65 +23,69 @@ impl Texture {
 }
 
 #[derive(Default)]
-pub struct CxTexturePool(pub (crate) IdPool<CxTexture>);
+pub struct CxTexturePool(
+    pub(crate) IdPool<CxTexture>,
+    #[cfg(any(target_os = "linux", target_os = "android"))] pub(crate) Vec<CxOsTexture>,
+    #[cfg(target_arch = "wasm32")] Vec<usize>,
+);
 
 impl CxTexturePool {
-    // Allocates a new texture in the pool, potentially reusing an existing texture slot.
-    ///
-    /// This method attempts to find a compatible texture slot for reuse. If found, it preserves
-    /// the old os-specific resources for proper cleanup. If not, it allocates a new slot.
-    ///
-    /// # Arguments
-    /// * `requested_format` - The format of the texture to be allocated.
-    ///
-    /// # Returns
-    /// A `Texture` instance representing the allocated or reused texture.
-    ///
-    /// # Note
-    /// GL objects must survive until a context is current. Other native
-    /// backends have reference-counted handles and can drop them on reuse.
-    pub fn alloc(&mut self, requested_format: TextureFormat) -> Texture {
-        let is_video = requested_format.is_video();
-        let cx_texture = CxTexture {
-            format: requested_format,
-            alloc: None,
-            visual_revision: crate::damage::next_resource_revision(),
-            ..Default::default()
-        };
+    // A slot can change hands several times before the next render. Move the
+    // old allocation out *before* reuse, even if the next owner never uploads.
+    fn release_unused(&mut self) {
+        self.0.for_each_newly_freed_slot(|_index, texture| {
+            if !(texture.format.is_vec() || texture.format.is_render() || texture.format.is_depth()) {
+                return;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if texture.os.gl_texture.is_some() || texture.os.gl_renderbuffer.is_some() {
+                self.1.push(std::mem::take(&mut texture.os));
+            }
+            #[cfg(target_arch = "wasm32")]
+            if texture.alloc.is_some() {
+                self.1.push(_index);
+            }
+            *texture = CxTexture::default();
+        });
+    }
 
-        let (new_id, _previous_item) = self.0.alloc_with_reuse_filter(|item| {
-            // Check for compatibility, intentionally not using `is_compatible_with` to avoid passing the whole format and cloning vec contents    
-            is_video == item.item.format.is_video()
-        }, cx_texture);
-
+    pub fn alloc(&mut self, format: TextureFormat) -> Texture {
+        self.release_unused();
+        let video = format.is_video();
+        let shared = format.is_shared();
+        let (id, _previous) = self.0.alloc_with_reuse_filter(
+            |item| item.format.is_video() == video && item.format.is_shared() == shared,
+            CxTexture {
+                format,
+                visual_revision: crate::damage::next_resource_revision(),
+                ..Default::default()
+            },
+        );
+        // External textures have a separate producer lifecycle. Only that
+        // producer's setup path can reuse or replace its GL wrapper.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(old) = _previous_item {
-            // A slot may have changed hands repeatedly before its next upload.
-            self.0.pool[new_id.id].item.previous_platform_resource = old.previous_platform_resource.or(Some(old.os));
+        if let Some(old) = _previous.filter(|_| video || shared) {
+            self.0.pool[id.id].previous_platform_resource = old.previous_platform_resource.or(Some(old.os));
         }
-
-        Texture(Rc::new(new_id))
+        Texture(Rc::new(id))
     }
 }
 
 impl Cx {
     pub(crate) fn release_idle_textures(&mut self) {
-        // Keep the index/generation available for reuse, not its CPU image or
-        // driver allocation. A retained draw call still owns its Texture.
-        self.textures.0.for_each_newly_freed_slot(|_index, texture| {
-            if !texture.format.is_vec() { return; }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                let gl = self.os.gl();
-                texture.os.release_idle(gl);
-                if let Some(previous) = &mut texture.previous_platform_resource {
-                    previous.release_idle(gl);
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            self.os.release_web_texture(_index);
-            *texture = CxTexture::default();
-        });
+        // Drop the pass's strong references first. Draw calls and other passes
+        // that still sample the same image keep it out of the free list.
+        self.passes.release_unused();
+        self.textures.release_unused();
+        #[cfg(target_arch = "wasm32")]
+        self.flush_retired_web_textures();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn flush_retired_web_textures(&mut self) {
+        for index in self.textures.1.drain(..) {
+            self.os.release_web_texture(index);
+        }
     }
 }
 
@@ -369,6 +373,10 @@ impl CxTexture{
     pub(crate) fn alloc_shared(&mut self)->bool{
         if let Some(alloc) = self.format.as_shared_alloc(){
             if self.alloc.is_none() || self.alloc.as_ref().unwrap() != &alloc{
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(wrapper) = self.previous_platform_resource.take() {
+                    self.os = wrapper;
+                }
                 self.alloc = Some(alloc);
                 return true;
             }
@@ -376,24 +384,23 @@ impl CxTexture{
         false
     }
     
-    pub(crate) fn alloc_render(&mut self, width:usize, height: usize)->bool{
-        if let Some(alloc) = self.format.as_render_alloc(width, height){
-            if self.alloc.is_none() || self.alloc.as_ref().unwrap() != &alloc{
-                self.alloc = Some(alloc);
-                return true;
-            }
+    fn alloc_attachment(&mut self, alloc: Option<TextureAlloc>) -> bool {
+        let Some(alloc) = alloc else { return false };
+        if self.alloc.as_ref() == Some(&alloc) {
+            return false;
         }
-        false
+        self.alloc = Some(alloc);
+        // InitWith applies to the backing store, not the lifetime of its slot.
+        self.set_initial(true);
+        true
     }
-    
-    pub(crate) fn alloc_depth(&mut self, width:usize, height: usize)->bool{
-        if let Some(alloc) = self.format.as_depth_alloc(width, height){
-            if self.alloc.is_none() || self.alloc.as_ref().unwrap() != &alloc{
-                self.alloc = Some(alloc);
-                return true;
-            }
-        }
-        false
+
+    pub(crate) fn alloc_render(&mut self, width: usize, height: usize) -> bool {
+        self.alloc_attachment(self.format.as_render_alloc(width, height))
+    }
+
+    pub(crate) fn alloc_depth(&mut self, width: usize, height: usize) -> bool {
+        self.alloc_attachment(self.format.as_depth_alloc(width, height))
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -585,14 +592,6 @@ impl TextureFormat{
         }
     }
 
-    #[allow(unused)]
-    fn is_compatible_with(&self, other: &Self) -> bool {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        {
-            return !(self.is_video() ^ other.is_video());
-        }
-        true
-    }
 }
 
 impl Default for TextureFormat {
@@ -750,6 +749,136 @@ pub struct CxTexture {
 impl CxTexture {
     pub(crate) fn mark_content_changed(&mut self) {
         self.visual_revision = crate::damage::next_resource_revision();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod attachment_tests {
+    use super::*;
+    use crate::pass::{Pass, PassClearColor, PassClearDepth};
+
+    fn color() -> TextureFormat {
+        TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true }
+    }
+
+    fn depth() -> TextureFormat {
+        TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true }
+    }
+
+    #[test]
+    fn dropped_pass_releases_only_its_last_references_even_without_another_draw() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = Pass::new_with_name(&mut cx, "temporary");
+        let target = cx.textures.alloc(color());
+        let z = cx.textures.alloc(depth());
+        let (id, depth_id) = (target.texture_id(), z.texture_id());
+        pass.set_color_texture(&mut cx, &target, PassClearColor::default());
+        pass.set_depth_texture(&mut cx, &z, PassClearDepth::ClearWith(1.0));
+        cx.textures[id].alloc_render(8, 4);
+        cx.textures[depth_id].alloc_depth(8, 4);
+        drop(z);
+        cx.release_idle_textures();
+        assert!(cx.textures[depth_id].alloc.is_some());
+        assert!(!target.is_unique());
+
+        cx.passes[pass.pass_id()].paint_dirty = true;
+        drop(pass);
+        let mut repaint = Vec::new();
+        cx.compute_pass_repaint_order(&mut repaint);
+        assert!(repaint.is_empty());
+        assert!(cx.textures[depth_id].alloc.is_none());
+        assert!(target.is_unique());
+        assert!(cx.textures[id].alloc.is_some());
+        drop(target);
+        cx.release_idle_textures();
+        assert!(cx.textures[id].alloc.is_none());
+    }
+
+    #[test]
+    fn recycled_pass_does_not_inherit_attachments_or_repaint_state() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = Pass::new_with_name(&mut cx, "old");
+        let id = pass.pass_id();
+        let target = cx.textures.alloc(color());
+        let z = cx.textures.alloc(depth());
+        pass.set_color_texture(&mut cx, &target, PassClearColor::default());
+        pass.set_depth_texture(&mut cx, &z, PassClearDepth::ClearWith(1.0));
+        pass.set_as_xr_pass(&mut cx);
+        cx.passes[id].paint_dirty = true;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        { cx.passes[id].os.gl_framebuffer = Some(37); }
+        drop(pass);
+        let next = Pass::new_with_name(&mut cx, "new");
+        assert_eq!(next.pass_id(), id);
+        assert!(target.is_unique() && z.is_unique());
+        assert!(!cx.passes[id].paint_dirty);
+        assert!(matches!(cx.passes[id].parent, crate::pass::CxPassParent::None));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(cx.passes[id].os.gl_framebuffer.is_none());
+            assert_eq!(cx.passes.1[0].gl_framebuffer, Some(37));
+        }
+    }
+
+    #[test]
+    fn init_with_tracks_backing_store_not_viewport_or_handle() {
+        let mut texture = CxTexture { format: color(), ..Default::default() };
+        assert!(texture.alloc_render(8, 4));
+        assert!(texture.take_initial());
+        assert!(!texture.alloc_render(8, 4));
+        assert!(!texture.take_initial());
+        assert!(texture.alloc_render(8, 5));
+        assert!(texture.take_initial());
+        texture.format = TextureFormat::RenderRGBAf16 { size: TextureSize::Auto, initial: false };
+        assert!(texture.alloc_render(8, 5));
+        assert!(texture.take_initial());
+        texture.format = TextureFormat::DepthD32 {
+            size: TextureSize::Fixed { width: 8, height: 5 }, initial: false,
+        };
+        assert!(texture.alloc_depth(2, 3));
+        assert!(texture.take_initial());
+        assert!(!texture.alloc_depth(5, 4));
+        assert!(!texture.take_initial());
+        let alloc = texture.alloc.as_ref().unwrap();
+        assert_eq!((alloc.width, alloc.height), (8, 5));
+        texture.alloc = None;
+        assert!(texture.alloc_depth(5, 4));
+        assert!(texture.take_initial());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn private_gl_names_retire_once_across_reuse_before_render_without_touching_external_names() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let target = cx.textures.alloc(color());
+        let slot = target.texture_id();
+        cx.textures[slot].os.gl_texture = Some(11);
+        drop(target);
+        let z = cx.textures.alloc(depth());
+        assert_eq!(z.texture_id().0, slot.0);
+        assert_ne!(z.texture_id(), slot);
+        assert!(cx.textures[z.texture_id()].os.gl_texture.is_none());
+        cx.textures[z.texture_id()].os.gl_renderbuffer = Some(12);
+        drop(z);
+        let shared = cx.textures.alloc(TextureFormat::SharedBGRAu8 {
+            id: crate::cx_stdin::PresentableImageId::alloc(), width: 4, height: 4, initial: true,
+        });
+        let video = cx.textures.alloc(TextureFormat::VideoRGB);
+        let (shared_id, video_id) = (shared.texture_id(), video.texture_id());
+        cx.textures[shared_id].os.gl_texture = Some(13);
+        cx.textures[video_id].os.gl_texture = Some(14);
+        drop((shared, video));
+        let next = cx.textures.alloc(color());
+        assert_eq!(next.texture_id().0, slot.0);
+        cx.textures[next.texture_id()].os.gl_texture = Some(15);
+        cx.release_idle_textures();
+        cx.release_idle_textures();
+        assert_eq!(cx.textures.1.len(), 2);
+        assert_eq!(cx.textures.1[0].gl_texture, Some(11));
+        assert_eq!(cx.textures.1[1].gl_renderbuffer, Some(12));
+        assert_eq!(cx.textures[shared_id].os.gl_texture, Some(13));
+        assert_eq!(cx.textures[video_id].os.gl_texture, Some(14));
+        assert_eq!(cx.textures[next.texture_id()].os.gl_texture, Some(15));
     }
 }
 

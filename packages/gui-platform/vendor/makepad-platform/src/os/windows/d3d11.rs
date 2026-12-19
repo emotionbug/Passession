@@ -62,7 +62,6 @@ use crate::{
                     D3D11_DEPTH_STENCIL_VIEW_DESC,
                     D3D11_DSV_DIMENSION_TEXTURE2D,
                     D3D11_CLEAR_DEPTH,
-                    D3D11_CLEAR_STENCIL,
                     D3D11_BLEND_DESC,
                     D3D11_RENDER_TARGET_BLEND_DESC,
                     D3D11_BLEND_ONE,
@@ -418,7 +417,7 @@ impl Cx {
                     if is_initial {
                         unsafe {d3d11_cx.context.ClearDepthStencilView(
                             cxtexture.os.depth_stencil_view.as_ref().unwrap(),
-                            D3D11_CLEAR_DEPTH.0 as u32 | D3D11_CLEAR_STENCIL.0 as u32,
+                            D3D11_CLEAR_DEPTH.0 as u32,
                             depth_clear,
                             0
                         )}
@@ -427,7 +426,7 @@ impl Cx {
                 PassClearDepth::ClearWith(depth_clear) => {
                     unsafe {d3d11_cx.context.ClearDepthStencilView(
                         cxtexture.os.depth_stencil_view.as_ref().unwrap(),
-                        D3D11_CLEAR_DEPTH.0 as u32 | D3D11_CLEAR_STENCIL.0 as u32,
+                        D3D11_CLEAR_DEPTH.0 as u32,
                         depth_clear,
                         0
                     )}
@@ -509,6 +508,7 @@ impl Cx {
         if let Some(damage) = &mut d3d11_window.damage {
             if eligible && !d3d11_window.occluded { damage.frame.commit(); }
         }
+        d3d11_cx.unbind_shader_textures();
         if d3d11_window.first_draw {
             d3d11_window.win32_window.show();
             d3d11_window.first_draw = false;
@@ -539,6 +539,10 @@ impl Cx {
             &d3d11_cx,
             &mut None,
         );
+        // Unlike a flip-model swap chain, an offscreen pass has no Present
+        // to release the output merger's render target references.
+        unsafe { d3d11_cx.context.OMSetRenderTargets(None, None); }
+        d3d11_cx.unbind_shader_textures();
     }
     
     pub (crate) fn hlsl_compile_shaders(&mut self, d3d11_cx: &D3d11Cx) {
@@ -824,6 +828,15 @@ pub struct D3d11Cx {
 }
 
 impl D3d11Cx {
+    fn unbind_shader_textures(&self) {
+        // The immediate context owns references to bound views, even after
+        // the pass and its last draw call have been retired from their pools.
+        let empty = [const { None }; crate::draw_vars::DRAW_CALL_TEXTURE_SLOTS];
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&empty));
+            self.context.VSSetShaderResources(0, Some(&empty));
+        }
+    }
     
     pub fn new(info: &mut crate::gpu_info::GpuInfo) -> crate::windows::core::Result<Self> {
         unsafe {
@@ -1129,8 +1142,8 @@ impl CxTexture {
             let format = texture_pixel_to_dx11_pixel(&alloc.pixel);
             
             let texture_desc = D3D11_TEXTURE2D_DESC {
-                Width: width as u32,
-                Height: height as u32,
+                Width: alloc.width as u32,
+                Height: alloc.height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: format,
@@ -1149,9 +1162,7 @@ impl CxTexture {
             let mut render_target_view = None;
             unsafe {d3d11_cx.device.CreateRenderTargetView(&resource, None, Some(&mut render_target_view)).unwrap()};
             
-            self.os.texture = texture;
-            self.os.shader_resource_view = shader_resource_view;
-            self.os.render_target_view = render_target_view;
+            self.os = CxOsTexture { texture, shader_resource_view, render_target_view, ..Default::default() };
         }
     }
     
@@ -1173,8 +1184,8 @@ impl CxTexture {
                 }
             }
             let texture_desc = D3D11_TEXTURE2D_DESC {
-                Width: width as u32,
-                Height: height as u32,
+                Width: alloc.width as u32,
+                Height: alloc.height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: format,
@@ -1200,9 +1211,7 @@ impl CxTexture {
             let mut depth_stencil_view = None;
             unsafe {d3d11_cx.device.CreateDepthStencilView(&resource, Some(&dsv_desc), Some(&mut depth_stencil_view)).unwrap()};
             
-            self.os.depth_stencil_view = depth_stencil_view;
-            self.os.texture = texture;
-            self.os.shader_resource_view = None; //Some(shader_resource_view);
+            self.os = CxOsTexture { texture, depth_stencil_view, ..Default::default() };
         }
     }
     

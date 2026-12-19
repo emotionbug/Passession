@@ -424,8 +424,8 @@ impl Cx {
         let command_buffer: ObjcId = unsafe {msg_send![metal_cx.command_queue, commandBuffer]};
         let encoder: ObjcId = unsafe {msg_send![command_buffer, renderCommandEncoderWithDescriptor: render_pass_descriptor]};
         
-        if let Some(depth_state) = self.passes[pass_id].os.mtl_depth_state {
-            let () = unsafe {msg_send![encoder, setDepthStencilState: depth_state]};
+        if let Some(depth_state) = &self.passes[pass_id].os.mtl_depth_state {
+            let () = unsafe {msg_send![encoder, setDepthStencilState: depth_state.as_id()]};
         }
         
         let pass_width = dpi_factor * pass_rect.size.x;
@@ -633,14 +633,14 @@ impl Cx {
     }
 
     fn metal_depth_state(&mut self, pass_id: PassId, metal_cx: &MetalCx) -> ObjcId {
-        *self.passes[pass_id].os.mtl_depth_state.get_or_insert_with(|| unsafe {
+        self.passes[pass_id].os.mtl_depth_state.get_or_insert_with(|| unsafe {
             let desc: ObjcId = msg_send![class!(MTLDepthStencilDescriptor), new];
             let () = msg_send![desc, setDepthCompareFunction: MTLCompareFunction::LessEqual];
             let () = msg_send![desc, setDepthWriteEnabled: YES];
-            let state = msg_send![metal_cx.device, newDepthStencilStateWithDescriptor: desc];
+            let state: ObjcId = msg_send![metal_cx.device, newDepthStencilStateWithDescriptor: desc];
             let () = msg_send![desc, release];
-            state
-        })
+            RcObjcId::from_owned(NonNull::new(state).unwrap())
+        }).as_id()
     }
     
     fn build_screenshot_struct(&mut self, metal_cx:&MetalCx, command_buffer:ObjcId, kind_id: usize, width: usize, height: usize, in_texture:ObjcId, alloc:Option<TextureAlloc>)->Option<ScreenshotInfo>{
@@ -863,7 +863,7 @@ pub struct CxOsDrawList {
 
 #[derive(Default, Clone)]
 pub struct CxOsPass {
-    mtl_depth_state: Option<ObjcId>
+    mtl_depth_state: Option<RcObjcId>
 }
 
 pub enum PackType {
@@ -1352,7 +1352,8 @@ impl CxTexture {
             let _: () = unsafe{msg_send![descriptor.as_id(), setHeight: alloc.height as u64]};
             let _: () = unsafe{msg_send![descriptor.as_id(), setDepth: 1u64]};
             let _: () = unsafe{msg_send![descriptor.as_id(), setStorageMode: MTLStorageMode::Private]};
-            let _: () = unsafe{msg_send![descriptor.as_id(), setUsage: MTLTextureUsage::RenderTarget]};
+            let usage = MTLTextureUsage::RenderTarget as u64 | MTLTextureUsage::ShaderRead as u64;
+            let _: () = unsafe{msg_send![descriptor.as_id(), setUsage: usage]};
             let _: () = unsafe{msg_send![descriptor.as_id(),setPixelFormat: texture_pixel_to_mtl_pixel(&alloc.pixel)]};
             let texture = RcObjcId::from_owned(NonNull::new(unsafe {
                 msg_send![metal_cx.device, newTextureWithDescriptor: descriptor]
@@ -1388,6 +1389,9 @@ impl CxTexture {
             ]};
             self.os.texture = NonNull::new(unsafe { msg_send![metal_cx.device, newTextureWithDescriptor: descriptor] })
                 .map(RcObjcId::from_owned);
+            if self.os.texture.is_none() {
+                self.alloc = None;
+            }
         }
         self.os.texture.is_some()
     }    
