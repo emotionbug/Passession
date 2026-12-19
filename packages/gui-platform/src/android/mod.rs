@@ -15,7 +15,7 @@ use crate::{
     platform::Completion,
 };
 use jni::{
-    JNIEnv, JavaVM,
+    JNIEnv,
     objects::{JClass, JObject, JString, JValue},
     sys::jlong,
 };
@@ -38,33 +38,19 @@ static PENDING: LazyLock<Mutex<HashMap<i64, Pending>>> =
 /// Channel requests use negative ids so they never collide with request ids.
 static NEXT_CHANNEL: AtomicI64 = AtomicI64::new(-1);
 
-fn vm() -> Result<JavaVM, PlatformError> {
-    let raw = makepad_android_state::get_java_vm();
-    if raw.is_null() {
-        return Err(PlatformError::native("The Java VM is not available yet."));
-    }
-    unsafe { JavaVM::from_raw(raw as *mut jni::sys::JavaVM) }
-        .map_err(|e| PlatformError::native(e.to_string()))
-}
-
 pub(crate) fn with_activity<R>(
     f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
 ) -> Result<R, PlatformError> {
-    let vm = vm()?;
+    let vm = makepad_android_state::get_java_vm()
+        .ok_or_else(|| PlatformError::native("The Java VM is not available yet."))?;
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| PlatformError::native(e.to_string()))?;
-    let raw = makepad_android_state::get_activity();
-    if raw.is_null() {
-        return Err(PlatformError::native(
-            "The Android activity is not available.",
-        ));
-    }
-    // A global reference owned by Makepad; never deleted here.
-    let activity = unsafe { JObject::from_raw(raw as jni::sys::jobject) };
+    let activity = makepad_android_state::get_activity()
+        .ok_or_else(|| PlatformError::native("The Android activity is not available."))?;
     // The render thread stays attached between calls. There is no return to
     // Java to free local strings, replies or audio arrays on that thread.
-    let result = env.with_local_frame(16, |env| f(env, &activity));
+    let result = env.with_local_frame(16, |env| f(env, activity.as_obj()));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();

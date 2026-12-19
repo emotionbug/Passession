@@ -1,9 +1,6 @@
 use super::{Result, decode_key};
-use anyhow::{Context, ensure};
-use jni::{
-    JavaVM,
-    objects::{JByteArray, JObject, JValue},
-};
+use anyhow::Context;
+use jni::objects::{JByteArray, JValue};
 
 pub(super) fn load_or_create(identity: &str, has_state: bool) -> Result<[u8; 32]> {
     decode_key(call(identity, false, has_state)?)
@@ -14,30 +11,20 @@ pub(super) fn delete(identity: &str) -> Result<()> {
 }
 
 fn call(identity: &str, delete: bool, has_state: bool) -> Result<Vec<u8>> {
-    let raw_vm = makepad_android_state::get_java_vm();
-    ensure!(
-        !raw_vm.is_null(),
-        "Android Java VM is not available for secure storage"
-    );
-    let vm = unsafe { JavaVM::from_raw(raw_vm as *mut jni::sys::JavaVM) }
-        .context("Cannot access Android Java VM for secure storage")?;
+    let vm = makepad_android_state::get_java_vm()
+        .context("Android Java VM is not available for secure storage")?;
     // A guard detaches threads we attach; no permanent JVM attachment leaks on
     // Tokio's blocking pool. Local refs are released even on a Java exception.
     let mut env = vm
         .attach_current_thread()
         .context("Cannot attach Android secure storage worker")?;
     let result = env.with_local_frame(16, |env| -> jni::errors::Result<Vec<u8>> {
-        let raw_activity = makepad_android_state::get_activity();
-        if raw_activity.is_null() {
-            return Err(jni::errors::Error::NullPtr("Android activity"));
-        }
-        // Makepad owns this global ref. JObject is a borrowed wrapper, not a
-        // GlobalRef/AutoLocal, so dropping it never deletes the activity ref.
-        let activity = unsafe { JObject::from_raw(raw_activity as jni::sys::jobject) };
+        let activity = makepad_android_state::get_activity()
+            .ok_or(jni::errors::Error::NullPtr("Android activity"))?;
         let namespace = env.new_string(identity)?;
         let value = env
             .call_method(
-                &activity,
+                activity.as_obj(),
                 "psessTailnetKey",
                 "(Ljava/lang/String;ZZ)[B",
                 &[

@@ -74,11 +74,11 @@ macro_rules!app_main {
         #[cfg(target_os = "android")]
         #[no_mangle]
         pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnCreate(
+            env: *mut std::ffi::c_void,
             _: *const std::ffi::c_void,
-            _: *const std::ffi::c_void,
-            activity: *const std::ffi::c_void,
+            activity: *mut std::ffi::c_void,
         ) {
-            Cx::android_entry(activity, ||{
+            let startup = || {
                 let app = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let mut cx = Box::new(Cx::new(Box::new(move | cx, event | {
                     if let Event::Startup = event {
@@ -96,7 +96,8 @@ macro_rules!app_main {
                 live_design(&mut cx);
                 cx.init_cx_os();
                 cx
-            })
+            };
+            unsafe { Cx::android_entry(env, activity, startup) };
         }
 
         #[cfg(target_env = "ohos")]

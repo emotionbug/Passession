@@ -20,5 +20,8 @@ categories = ["gui"]
 license = "MIT"
 repository = "https://github.com/makepad/makepad/"
 
+[dependencies.jni]
+version = "0.21"
+
 [dependencies.makepad-jni-sys]
 path = "../makepad-jni-sys"

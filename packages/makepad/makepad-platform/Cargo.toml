@@ -66,6 +66,9 @@ version = "0.1.3"
 version = "0.2.1"
 features = ["xcomponent"]
 
+[target.'cfg(target_os = "android")'.dependencies.jni]
+version = "0.21"
+
 [target.'cfg(target_os = "android")'.dependencies.makepad-android-state]
 path = "../makepad-android-state"
 

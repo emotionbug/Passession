@@ -53,6 +53,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 // note: //% is a special miniquad's pre-processor for plugins
 // when there are no plugins - //% whatever will be replaced to an empty string
@@ -781,8 +782,9 @@ public class MakepadActivity
 
     private final HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables = new HashMap<>();
 
-    // networking, make these static because of activity switching
-    static HashMap<Long, MakepadWebSocket> mActiveWebsockets = new HashMap<>();
+    // Readers and pending network callbacks must not pin a destroyed Activity.
+    static final Handler NETWORK_CALLBACKS = new Handler(Looper.getMainLooper());
+    private static final ConcurrentHashMap<Long, MakepadWebSocket> mActiveWebsockets = new ConcurrentHashMap<>();
 
     static {
         System.loadLibrary("makepad");
@@ -880,7 +882,7 @@ public class MakepadActivity
         // for the next instance, which attaches through SwitchedActivity.
         if (sLive != this) return;
         sLive = null;
-        if (isFinishing()) MakepadNative.activityOnDestroy();
+        MakepadNative.activityOnDestroy(this, isFinishing());
     }
 
     @Override
@@ -907,6 +909,7 @@ public class MakepadActivity
         runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    if (!isLiveActivity()) return;
                     View decorView = getWindow().getDecorView();
 
                     if (fullscreen) {
@@ -979,6 +982,7 @@ public class MakepadActivity
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (!isLiveActivity()) return;
                 if (show) {
                     InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
                     imm.showSoftInput(view, 0);
@@ -1004,16 +1008,16 @@ public class MakepadActivity
         return appName.toString();
     }
 
-    public void requestHttp(long id, long metadataId, String url, String method, String headers, byte[] body) {
+    public static void requestHttp(long id, long metadataId, String url, String method, String headers, byte[] body) {
         try {
             MakepadNetwork network = new MakepadNetwork();
 
             CompletableFuture<HttpResponse> future = network.performHttpRequest(url, method, headers, body);
 
             future.thenAccept(response -> {
-                runOnUiThread(() -> MakepadNative.onHttpResponse(id, metadataId, response.getStatusCode(), response.getHeaders(), response.getBody()));
+                NETWORK_CALLBACKS.post(() -> MakepadNative.onHttpResponse(id, metadataId, response.getStatusCode(), response.getHeaders(), response.getBody()));
             }).exceptionally(ex -> {
-                runOnUiThread(() -> MakepadNative.onHttpRequestError(id, metadataId, ex.toString()));
+                NETWORK_CALLBACKS.post(() -> MakepadNative.onHttpRequestError(id, metadataId, ex.toString()));
                 return null;
             });
         } catch (Exception e) {
@@ -1021,20 +1025,20 @@ public class MakepadActivity
         }
     }
 
-    public void openWebSocket(long id, String url, long callback) {
+    public static void openWebSocket(long id, String url, long callback) {
         
         MakepadWebSocket webSocket = new MakepadWebSocket(id, url, callback);
         mActiveWebsockets.put(id, webSocket);
         webSocket.connect();
 
         if (webSocket.isConnected()) {
-            // readMessages blocks until socket close. A shared looper would
+            // Reading blocks until socket close. A shared looper would
             // strand later readers behind a connection surviving recreation.
-            new Thread(new MakepadWebSocketReader(this, webSocket), "WebSocketsThread").start();
+            new Thread(new MakepadWebSocketReader(webSocket), "WebSocketsThread").start();
         }
     }
 
-    public void sendWebSocketMessage(long id, byte[] message) {
+    public static void sendWebSocketMessage(long id, byte[] message) {
       
         MakepadWebSocket webSocket = mActiveWebsockets.get(id);
         if (webSocket != null) {
@@ -1042,18 +1046,18 @@ public class MakepadActivity
         }
     }
 
-    public void closeWebSocket(long id) {
-        
-        MakepadWebSocket socket = mActiveWebsockets.get(id);
+    public static void closeWebSocket(long id) {
+        MakepadWebSocket socket = mActiveWebsockets.remove(id);
         if (socket != null) {
-            socket.closeSocketAndClearCallback();
+            synchronized (socket) {
+                socket.closeSocketAndClearCallback();
+            }
         }
-        mActiveWebsockets.remove(id);
     }
 
-    public void webSocketConnectionDone(long id, long callback) {
-        mActiveWebsockets.remove(id);
+    static void webSocketConnectionDone(long id, long callback) {
         MakepadNative.onWebSocketClosed(callback);
+        mActiveWebsockets.remove(id);
     }
 
     public String[] getAudioDevices(long flag){

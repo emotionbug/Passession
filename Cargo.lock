@@ -2994,6 +2994,7 @@ dependencies = [
 name = "makepad-android-state"
 version = "0.1.0"
 dependencies = [
+ "jni 0.21.1",
  "makepad-jni-sys",
 ]
 
@@ -3162,6 +3163,7 @@ version = "1.0.0"
 dependencies = [
  "bitflags 2.13.2",
  "hilog-sys",
+ "jni 0.21.1",
  "makepad-android-state",
  "makepad-derive-live",
  "makepad-futures",

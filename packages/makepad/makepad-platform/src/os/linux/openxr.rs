@@ -21,7 +21,7 @@ use{
     std::sync::{mpsc},
     std::ptr,
 };
-use makepad_jni_sys as jni_sys;
+use jni::objects::GlobalRef;
 
 
 impl Cx{
@@ -280,7 +280,7 @@ impl CxOpenXr{
         }
     }
     
-    pub fn create_instance(&mut self, activity_handle: jni_sys::jobject)->Result<(),String>{
+    pub fn create_instance(&mut self, activity: &GlobalRef)->Result<(),String>{
         self.loader = Some(LibOpenXrLoader::try_load()?);
                 
         // lets load em up!
@@ -288,8 +288,8 @@ impl CxOpenXr{
         let loader_info = XrLoaderInitInfoAndroidKHR {
             ty: XrStructureType::LOADER_INIT_INFO_ANDROID_KHR,
             next: ptr::null(),
-            application_vm: makepad_android_state::get_java_vm() as *mut _,
-            application_context: activity_handle as *mut _,
+            application_vm: makepad_android_state::get_java_vm().unwrap().get_java_vm_pointer().cast(),
+            application_context: activity.as_raw().cast(),
         };
                 
         unsafe{(loader.xrInitializeLoaderKHR)(&loader_info as *const _ as _,)}.to_result("xrInitializeLoaderKHR")?;

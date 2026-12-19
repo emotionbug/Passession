@@ -10,7 +10,7 @@ public class MakepadNative {
     public native static void activityOnResume();
     public native static void activityOnPause();
     public native static void activityOnStop();
-    public native static void activityOnDestroy();
+    public native static void activityOnDestroy(Object activity, boolean finishing);
     public native static void activityOnWindowFocusChanged(boolean has_focus);
     public static native void onAndroidParams(String cache_path, float dentify, boolean isEmulator, String androidVersion, String buildNumber,
         String kernelVersion);

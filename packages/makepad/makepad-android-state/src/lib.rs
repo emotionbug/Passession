@@ -1,92 +1,80 @@
-//! The crate responsible for holding Makepad's Android-specific context states.
-//!
-//! These two states are:
-//! 1. The JavaVM instance initialized by the JNI layer.
-//!   * This cannot be set by foreign code outside this crate,
-//!     as it is only ever set once during the lifetime of the app process.
-//! 2. The current Makepad Activity instance.
-//!   * This *can* be set by foreign code outside this crate,
-//!     as the underlying Android platform may tear down and reconstruct
-//!     the activity instance multiple times during the app's lifetime.
-//!   * However, for safety reasons, we only permit a single caller
-//!     to obtain the private "set_activity" function, which ensures that
-//!     only the internal Makepad framework can set the activity instance.
-//!
-//! ## Usage
-//! You probably want to use the [`robius-android-env`] crate instead of
-//! using this crate directly.
-//!
-//! External users of this crate should only care about two functions:
-//! 1. [`get_java_vm()`]: returns a pointer to the JavaVM instance,
-//!    through which you can obtain the JNI environment.
-//! 2. [`get_activity()`]: returns a pointer to the current Makepad Activity instance.
-//!
-//! The other functions are intended for Makepad-internal use only,
-//! and will not be useful for external users.
-//!
-//! [`robius-android-env`]: https://github.com/project-robius/robius-android-env
+//! The process VM and the current Makepad Activity.
 
-use std::sync::Mutex;
-use makepad_jni_sys as jni_sys;
+mod activity_slot;
 
-static mut ACTIVITY: jni_sys::jobject = std::ptr::null_mut();
-static mut VM: *mut jni_sys::JavaVM = std::ptr::null_mut();
-
-static SET_ACTIVITY_FN: Mutex<Option<unsafe fn(jni_sys::jobject)>> = {
-    unsafe fn set_activity(activity: jni_sys::jobject) {
-        ACTIVITY = activity;
-    }
-
-    std::sync::Mutex::new(Some(set_activity))
+use activity_slot::ActivitySlot;
+use jni::{
+    objects::{GlobalRef, JObject},
+    JNIEnv, JavaVM,
 };
+use makepad_jni_sys as jni_sys;
+use std::sync::{Mutex, OnceLock};
 
-/// Returns a function that can be used to set the current Makepad Activity instance.
-///
-/// This will return `Some` only once, which guarantees that only the
-/// internal Makepad framework can obtain the function to set the activity instance.
-#[doc(hidden)]
-pub fn get_activity_setter_fn() -> Option<unsafe fn(jni_sys::jobject)> {
-    SET_ACTIVITY_FN.lock().unwrap().take()
-}
+static VM: OnceLock<JavaVM> = OnceLock::new();
+static ACTIVITY: ActivitySlot<GlobalRef> = ActivitySlot::new();
 
+/// # Safety
+/// Android supplies the process VM, which outlives all native callers.
 #[no_mangle]
 #[doc(hidden)]
-pub unsafe extern "C" fn JNI_OnLoad(
+pub unsafe extern "system" fn JNI_OnLoad(
     vm: *mut jni_sys::JavaVM,
-    _: std::ffi::c_void,
+    _: *mut std::ffi::c_void,
 ) -> jni_sys::jint {
-    VM = vm as *mut _ as _;
-
-    jni_sys::JNI_VERSION_1_6 as _
+    jni_on_load(vm.cast());
+    jni_sys::JNI_VERSION_1_6
 }
 
 #[no_mangle]
-extern "C" fn jni_on_load(vm: *mut std::ffi::c_void) {
-    unsafe {
-        VM = vm as _;
+unsafe extern "C" fn jni_on_load(vm: *mut std::ffi::c_void) {
+    let _ = VM.set(JavaVM::from_raw(vm.cast()).expect("invalid Android VM"));
+}
+
+pub fn get_java_vm() -> Option<&'static JavaVM> {
+    VM.get()
+}
+
+/// Hold this reference through the entire JNI operation, including any use of
+/// its raw handle. Between activities there is no current reference.
+pub fn get_activity() -> Option<GlobalRef> {
+    ACTIVITY.snapshot()
+}
+
+#[doc(hidden)]
+pub struct ActivityOwner(());
+
+impl ActivityOwner {
+    /// Only the framework handling the Activity callbacks owns publication.
+    pub fn take() -> Option<Self> {
+        static OWNER: Mutex<Option<ActivityOwner>> = Mutex::new(Some(ActivityOwner(())));
+        OWNER.lock().unwrap().take()
     }
-}
 
-/// Returns a raw pointer to the JavaVM instance initialized by the JNI layer.
-///
-/// If the JavaVM instance has not been initialized, this returns a null pointer.
-#[inline(always)]
-pub fn get_java_vm() -> *mut jni_sys::JavaVM {
-    // SAFETY: just returning a raw pointer.
-    unsafe { VM }
-}
+    /// # Safety
+    /// Pass the environment and local `this` reference from activityOnCreate.
+    pub unsafe fn install(
+        &self,
+        env: *mut jni_sys::JNIEnv,
+        activity: jni_sys::jobject,
+    ) -> Option<GlobalRef> {
+        let env = JNIEnv::from_raw(env.cast()).unwrap();
+        let local = JObject::from_raw(activity.cast());
+        let global = env.new_global_ref(local).unwrap();
+        // NewGlobalRef can return null with a pending OutOfMemoryError.
+        let current = (!global.is_null()).then_some(global);
+        ACTIVITY.replace(current.clone());
+        current
+    }
 
-/// Returns a raw pointer to the main Makepad Activity instance.
-///
-/// Note that the caller should not cache or re-use the returned activity pointer,
-/// but should instead re-call this function whenever the activity instance is needed.
-/// This is because the activity instance may be destroyed and recreated behind the scenes
-/// upon certain system actions, e.g., when the device is rotated,
-/// the app is put into split screen, resized/moved, etc.
-///
-/// If the Activity instance has not been initialized, this returns a null pointer.
-#[inline(always)]
-pub fn get_activity() -> jni_sys::jobject {
-    // SAFETY: just returning a raw pointer.
-    unsafe { ACTIVITY }
+    /// # Safety
+    /// Pass the environment and local `this` reference from activityOnDestroy.
+    pub unsafe fn clear(
+        &self,
+        env: *mut jni_sys::JNIEnv,
+        activity: jni_sys::jobject,
+    ) -> bool {
+        let env = JNIEnv::from_raw(env.cast()).unwrap();
+        let local = JObject::from_raw(activity.cast());
+        ACTIVITY.clear_if(|current| env.is_same_object(current, &local).unwrap())
+    }
 }

@@ -156,7 +156,6 @@ impl Cx {
         self.os.openxr.destroy_instance(
             &self.os.display.as_ref().unwrap().libgl
         ).ok();
-        from_java_messages_clear()
     }
     
     fn android_model_delay(&self, now: Instant, interval: Option<Duration>) -> Option<Duration> {
@@ -192,19 +191,19 @@ impl Cx {
 
     pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
         match msg {
-            FromJavaMessage::SwitchedActivity(activity_handle, activity_thread_id)=>{
+            FromJavaMessage::SwitchedActivity(activity_thread_id) => {
                 self.os.frame_clock.resumed = false;
+                self.os.ignore_destroy = false;
+                if self.os.openxr.instance.is_some() {
+                    let _ = self.os.openxr.destroy_instance(&self.os.display.as_ref().unwrap().libgl);
+                }
                 // Java no longer forwards the old activity's SurfaceDestroyed.
                 // Do not present to its retained window on the new Resume.
                 self.set_android_window(egl_sys::null_mut());
                 self.os.activity_thread_id = Some(activity_thread_id);
                 self.os.accessibility_sent = None;
+                self.os.text_actions_sent = None;
                 self.android_resync_input();
-                if self.os.in_xr_mode{
-                    if let Err(e) = self.os.openxr.create_instance(activity_handle){
-                        crate::error!("OpenXR init failed: {}", e);
-                    }
-                }
             },
             FromJavaMessage::FrameSource(source) => self.os.frame_source = Some(source),
             FromJavaMessage::RenderLoop | FromJavaMessage::Wake => {}
@@ -635,8 +634,10 @@ impl Cx {
         super::super::opengl::record_gl_renderer(&mut self.gpu_info, &display.libgl, &display.libegl, display.egl_display);
         if self.os.in_xr_mode && self.os.openxr.session.is_none() {
             if self.os.openxr.instance.is_none() {
-                let activity = makepad_android_state::get_activity();
-                if let Err(error) = self.os.openxr.create_instance(activity) {
+                // Multiple switches may be queued. Acquire the live Activity
+                // for this surface, never a handle from a previous message.
+                let Some(activity) = makepad_android_state::get_activity() else { return };
+                if let Err(error) = self.os.openxr.create_instance(&activity) {
                     crate::error!("OpenXR init failed: {error}");
                     return;
                 }
@@ -788,38 +789,27 @@ impl Cx {
         videos_to_update
     }
 
-    pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F: FnOnce() -> Box<Cx> + Send + 'static {
-        let activity_thread_id = unsafe { libc_sys::gettid() as u64 };
-        let activity_handle = unsafe {android_jni::fetch_activity_handle(activity)};
-        
-        let already_running = android_jni::from_java_messages_already_set();
-        
-        if already_running{
-            android_jni::jni_update_activity(activity_handle);
-            // maybe send activity update?
-            android_jni::send_from_java_message(FromJavaMessage::SwitchedActivity(
-                activity_handle, activity_thread_id
-            ));
-            
-            return
-        }
-        
-        let (from_java_tx, from_java_rx) = mpsc::channel();
+    /// # Safety
+    /// `env` and `activity` must be the live arguments to activityOnCreate.
+    pub unsafe fn android_entry<F>(env: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, startup: F)
+    where F: FnOnce() -> Box<Cx> + Send + 'static {
+        let activity_thread_id = libc_sys::gettid() as u64;
+        let Some(activity) = ACTIVITY_OWNER.install(env.cast(), activity.cast()) else { return };
+        let Some(from_java_rx) = start_message_loop(env.cast()) else {
+            send_from_java_message(FromJavaMessage::SwitchedActivity(activity_thread_id));
+            return;
+        };
         
         std::panic::set_hook(Box::new(|info| {
             crate::log!("Custom panic hook: {}", info);
         }));
         
-        android_jni::jni_set_activity(activity_handle);
-        android_jni::jni_set_from_java_tx(from_java_tx);
-                        
-        // lets start a thread
         std::thread::spawn(move || {
-                        
-            // SAFETY: This attaches the current thread to the JVM. It's safe as long as we're in the correct thread.
-            unsafe {attach_jni_env()};
+            unsafe { attach_jni_env() };
             let mut cx = startup();
-            cx.android_load_dependencies();
+            // A recreation during cold start must not interrupt asset loading.
+            cx.android_load_dependencies(&activity);
+            drop(activity);
             let libegl = LibEgl::try_load().expect("Cant load LibEGL");
             
             cx.os.activity_thread_id = Some(activity_thread_id);
@@ -837,6 +827,15 @@ impl Cx {
                     }
                     Ok(FromJavaMessage::AccessibilityEnabled(enabled)) => {
                         cx.set_accessibility_enabled(enabled);
+                    }
+                    Ok(FromJavaMessage::SwitchedActivity(id)) => {
+                        cx.os.activity_thread_id = Some(id);
+                        cx.os.frame_clock.resumed = false;
+                    }
+                    Ok(FromJavaMessage::Destroy) => {
+                        // The activity finished before its first surface.
+                        drop(cx);
+                        std::process::exit(0);
                     }
                     // onResume and clock initialization normally precede the
                     // very first SurfaceChanged, before the app has started.
@@ -944,9 +943,9 @@ impl Cx {
         });*/
     }
 
-    pub fn android_load_dependencies(&mut self) {
+    fn android_load_dependencies(&mut self, activity: &jni::objects::GlobalRef) {
         for (path, dep) in &mut self.dependencies {
-            if let Some(data) = unsafe {to_java_load_asset(path)} {
+            if let Some(data) = unsafe { to_java_load_asset(activity, path) } {
                 dep.data = Some(Ok(Arc::new(data)))
             }
             else {
