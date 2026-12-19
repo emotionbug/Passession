@@ -1709,6 +1709,14 @@ impl ChatPanel {
                     self.redraw_session(cx);
                 } else {
                     self.redraw_chrome_part(cx, TOAST);
+                    // Resuming can restore Send without changing any row or agent field.
+                    if self
+                        .snap
+                        .as_ref()
+                        .is_some_and(|old| old.authorized != snap.authorized)
+                    {
+                        self.composer_list.redraw(cx);
+                    }
                     let chrome_changed = self.snap.as_ref().is_none_or(|old| {
                         old.sync != snap.sync
                             || old.error != snap.error
@@ -9061,6 +9069,75 @@ mod reading_hold_tests {
             assert!(!panel.aside.busy());
             assert_eq!(panel.aside_field.text(), "next question");
             assert!(!panel.aside.open && panel.aside.unread);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compact_composer_explains_a_blocked_send_and_keeps_the_draft_until_ready() {
+        use crate::features::composer::{service, ui::panel::Item};
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            ui.compact = true;
+            ui.state = Arc::new(psess_gui_core::CoreState::new(json!({
+                "hosts":[{"serverId":"host","status":"connected"}]
+            })));
+            service::with(|svc| {
+                svc.drafts.load(&json!({}));
+                svc.handle_core_events(&mut cx, &mut ui);
+            });
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "return".into(),
+                    ..Default::default()
+                },
+            );
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            let update = |panel: &ChatPanel, cx: &mut Cx, ui: &mut UiContext, agent: Value| {
+                panel.with_session(cx, ui, |session, io| {
+                    session.on_event(io, &json!({"type":"agent_update","payload":{"kind":"upsert","agent":agent}}));
+                    session.project();
+                }).unwrap();
+            };
+            update(
+                &panel,
+                &mut cx,
+                &mut ui,
+                json!({
+                    "id":"return","provider":"omp","status":"idle","snapshotAvailability":"last_persisted"
+                }),
+            );
+            let mut paint = painter(&mut cx);
+            paint(&mut cx, &mut panel, &mut ui);
+            let composer = panel.composer.as_composer_panel();
+            composer.insert_quote(&mut cx, &mut ui, "이어서 진행해".into());
+            paint(&mut cx, &mut panel, &mut ui);
+            let waiting_height = panel.composer.area().rect(&cx).size.y;
+            assert!(
+                composer
+                    .borrow()
+                    .unwrap()
+                    .st
+                    .hits
+                    .rect_of(&Item::Send)
+                    .is_none()
+            );
+
+            update(
+                &panel,
+                &mut cx,
+                &mut ui,
+                json!({"id":"return","provider":"omp","status":"idle"}),
+            );
+            paint(&mut cx, &mut panel, &mut ui);
+            let inner = composer.borrow().unwrap();
+            assert_eq!(inner.input.text_ref(), "이어서 진행해");
+            assert!(inner.st.hits.rect_of(&Item::Send).is_some());
+            assert!(panel.composer.area().rect(&cx).size.y < waiting_height);
             with_store(|store| store.release_view(&mut cx, panel.uid));
         });
     }

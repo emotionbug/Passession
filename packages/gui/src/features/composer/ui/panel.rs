@@ -787,10 +787,6 @@ impl ComposerPanel {
             let was_blocked = self.ctl().execution_blocked();
             let was_running = self.ctl().agent.running;
             self.ctl().agent = agent;
-            if was_blocked && !self.ctl().execution_blocked() {
-                // A ready agent clears the not-ready notice.
-                self.ctl().not_ready_notice = false;
-            }
             let ctl = self.ctl_ref();
             // An empty list is normal for some providers. Only a lifecycle
             // transition or provider change warrants another command probe.

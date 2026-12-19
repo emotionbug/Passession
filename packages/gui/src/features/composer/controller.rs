@@ -205,7 +205,6 @@ pub struct Controller {
     pub forge_auto: ForgeAutoAttach,
     /// Transient failure (Flutter `error` / `_showFailure`).
     pub error: Option<String>,
-    pub not_ready_notice: bool,
     pub checking: bool,
     /// The name of the file uploading now (Flutter `uploadName`), shown on one pending pill.
     pub uploading: Vec<String>,
@@ -277,7 +276,6 @@ impl Controller {
             autocomplete: ComposerAutocomplete::new(),
             forge_auto: ForgeAutoAttach::default(),
             error: None,
-            not_ready_notice: false,
             checking: false,
             uploading: Vec::new(),
             upload_request: None,
@@ -1677,21 +1675,18 @@ impl Controller {
             redraw: true,
             ..Default::default()
         };
-        if self.is_subagent() || !self.initialized || self.uploading() || self.cancelling() {
-            return out;
-        }
-        if self.execution_blocked() {
-            // Nothing is sent or cleared: the draft stays for a ready agent.
-            self.not_ready_notice = true;
+        if self.is_subagent()
+            || !self.initialized
+            || self.uploading()
+            || self.cancelling()
+            || self.execution_blocked()
+        {
             return out;
         }
         let current = self.draft();
         let stale = retry.is_none() && self.editor_text.as_ref() != current.text();
         let draft = current.fields;
-        let empty = self.editor_text.trim().is_empty()
-            && !non_empty_list(get(&draft, "attachments"))
-            && !non_empty_list(get(&draft, "images"));
-        if retry.is_none() && empty {
+        if retry.is_none() && !self.has_message(&draft) {
             return out;
         }
         if stale {
@@ -1756,7 +1751,6 @@ impl Controller {
             message
         });
         self.error = None;
-        self.not_ready_notice = false;
         if self.running() && !retrying && (choice == "queue" || self.can_follow_send(&draft)) {
             let queue = enqueue(&draft, message, choice != "queue");
             drop(draft);
@@ -1851,12 +1845,9 @@ impl Controller {
             || self.cancelling()
             || !self.connected()
             || self.checking
+            || self.execution_blocked()
             || non_empty_obj(&self.draft_fields()["pending"])
         {
-            return out;
-        }
-        if self.execution_blocked() {
-            self.not_ready_notice = true;
             return out;
         }
         let id = owned(get(message, "messageId"));
@@ -2014,7 +2005,6 @@ impl Controller {
         let config = self.config();
         self.update_draft(json!({"text": "", "attachments": [], "images": []}));
         self.sync_editor(&mut out);
-        self.not_ready_notice = false;
         self.request(
             ui,
             json!({"type": "archive_agent_request", "agentId": self.target.id}),
@@ -2648,11 +2638,10 @@ impl Controller {
     }
 
     /// Whether the composer has content to send (input.tsx hasLiveText or attachments).
-    pub fn has_message(&self) -> bool {
-        let draft = self.draft_fields();
+    pub(super) fn has_message(&self, draft: &Value) -> bool {
         !self.editor_text.trim().is_empty()
-            || non_empty_list(get(&draft, "attachments"))
-            || non_empty_list(get(&draft, "images"))
+            || non_empty_list(get(draft, "attachments"))
+            || non_empty_list(get(draft, "images"))
     }
 
     /// Whether the composer may refuse closing its tab (sends, uploads, fullscreen).

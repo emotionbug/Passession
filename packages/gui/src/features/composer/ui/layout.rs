@@ -275,7 +275,13 @@ impl ComposerPanel {
                 false,
             ));
         }
-        if ctl.not_ready_notice && ctl.execution_blocked() {
+        // Disabled Send has no tap target. Explain the wait before a submit,
+        // unless the timeline already shows a connection or preparation callout.
+        if ctl.execution_blocked()
+            && ctl.connected()
+            && !ctl.agent.agent["preparation"].is_object()
+            && (ctl.has_message(draft) || !queue.is_empty())
+        {
             blocks.push(Block::Muted(t("composer.delivery.agentNotReady")));
         }
         let pending = get(draft, "pending");
@@ -309,9 +315,8 @@ impl ComposerPanel {
                 }
                 h
             }
-            Block::Error(text, _) | Block::Muted(text) => {
-                self.painter.paragraph_height(cx, width - 24.0, body, text)
-            }
+            Block::Error(text, _) => self.painter.paragraph_height(cx, width - 24.0, body, text),
+            Block::Muted(text) => self.painter.paragraph_height(cx, width, body, text),
             Block::Pending(_) => self.painter.line_height(cx, small) + 4.0 + 32.0,
             Block::Failed(message) => {
                 let text = t_args(
@@ -1322,7 +1327,8 @@ impl ComposerPanel {
         let running = ctl.running();
         let connected = ctl.connected();
         let cancelling = ctl.cancelling();
-        let has_message = ctl.has_message();
+        let draft = ctl.draft_fields();
+        let has_message = ctl.has_message(&draft);
         let loading = ctl.uploading() || (ctl.sending() && (!running || !has_message));
         let behavior = ctl.behavior(ui);
         let (icon, label) = match (running, behavior.as_str()) {
@@ -1331,7 +1337,7 @@ impl ComposerPanel {
             (true, "steer") => ("corner-up-right", "composer.input.sendAndSteer"),
             _ => ("arrow-up", "composer.input.send"),
         };
-        let disabled = !has_message || ctl.submission_blocked(ui, &ctl.draft_fields());
+        let disabled = !has_message || ctl.submission_blocked(ui, &draft);
         // Never turn a second press on Send into Stop while admission is pending.
         // Keep the two targets distinct even when the editor has just cleared.
         if running {

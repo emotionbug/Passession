@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Returning to a chat could leave Send disabled until another message arrived. The app now explains the wait, keeps your draft, and rechecks the session automatically.
+
 ## 0.13.81 - 2026-12-19
 
 ### Added

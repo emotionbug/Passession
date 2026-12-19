@@ -147,6 +147,15 @@ enum CatchUp {
     Unavailable,
 }
 
+/// Authority observed during this membership, independent of the displayed
+/// agent. A turn event can update that display without supplying a snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotSource {
+    Unknown,
+    Persisted,
+    Live,
+}
+
 #[derive(PartialEq, Eq)]
 enum PageOutcome {
     Accepted,
@@ -424,7 +433,7 @@ pub struct ChatSession {
     pub history_saved: bool,
     preparation_retry: bool,
     live_refresh_done: bool,
-    live_observed: bool,
+    snapshot_source: SnapshotSource,
     refresh_pending: bool,
     child_refresh: Value,
     generation: u64,
@@ -495,7 +504,7 @@ impl ChatSession {
             history_saved: false,
             preparation_retry: false,
             live_refresh_done: false,
-            live_observed: false,
+            snapshot_source: SnapshotSource::Unknown,
             refresh_pending: false,
             child_refresh: Value::Null,
             generation: 0,
@@ -594,7 +603,7 @@ impl ChatSession {
             && ((self.agent["snapshotAvailability"] != "last_persisted"
                 && (self.agent["status"] == "running" || !self.agent["activeTurn"].is_null()))
                 || (create_handoff
-                    && !self.live_observed
+                    && self.snapshot_source != SnapshotSource::Live
                     && (map(&self.agent).is_empty() || self.agent["status"] == "idle")))
     }
 
@@ -603,7 +612,7 @@ impl ChatSession {
         self.connected
             && self.catch_up != Some(CatchUp::Unavailable)
             && self.execution() == ExecutionStatus::Ready
-            && (self.live_observed || create_handoff)
+            && (self.snapshot_source == SnapshotSource::Live || create_handoff)
     }
 
     pub fn child_refreshing(&self) -> bool {
@@ -933,9 +942,9 @@ impl ChatSession {
         if self.catch_up_retry.is_event(event).is_some() {
             self.catch_up_retry = Timer::empty();
             hit = true;
-            if self.catch_up == Some(CatchUp::Error) {
-                self.start_catch_up(io, false, false);
-            }
+            // Both a failed page and a readable page without a live snapshot
+            // retry from the last accepted cursor, never by resending a draft.
+            self.start_catch_up(io, false, false);
         }
         hit
     }
@@ -972,7 +981,7 @@ impl ChatSession {
             // Reconnect establishes a bounded tail, even if the old socket
             // ended mid-gap. A queued snapshot cannot authorize the new link.
             self.gap_pending = false;
-            self.live_observed = false;
+            self.snapshot_source = SnapshotSource::Unknown;
             let agent = Arc::make_mut(&mut self.agent);
             if let Some(fields) = agent.as_object_mut() {
                 fields.remove("liveProviderTasks");
@@ -1056,7 +1065,7 @@ impl ChatSession {
         self.membership_generation += 1;
         self.subscribed = false;
         self.membership_needs_retry = false;
-        self.live_observed = false;
+        self.snapshot_source = SnapshotSource::Unknown;
         io.stop_timer(self.membership_retry);
         self.membership_retry = Timer::empty();
         io.stop_timer(self.catch_up_retry);
@@ -1237,8 +1246,16 @@ impl ChatSession {
         self.start_catch_up(io, false, true);
     }
 
-    /// viewed-timeline-sync.ts startCatchUp/decideCatchUp.
-    pub fn start_catch_up(&mut self, io: &mut Io, gap: bool, supersede: bool) {
+    fn schedule_catch_up_retry(&mut self, io: &mut Io) {
+        if !self.visibility.suspended && self.catch_up_retry.is_empty() {
+            let delay = next_retry_delay(self.catch_up_delay);
+            self.catch_up_delay = Some(delay);
+            self.catch_up_retry = io.start_timeout(&self.key, delay);
+        }
+    }
+
+    /// Explicit refreshes restart backoff; a timer continues the existing series.
+    fn start_catch_up(&mut self, io: &mut Io, gap: bool, reset_backoff: bool) {
         if !self.can_catch_up() {
             if gap {
                 self.gap_pending = true;
@@ -1246,20 +1263,14 @@ impl ChatSession {
             return;
         }
         let gap = gap || self.gap_pending;
-        match self.catch_up {
-            Some(CatchUp::Running) => {
-                // keep-and-park: the running fetch owns the request; the gap runs next.
-                if gap {
-                    self.gap_pending = true;
-                }
-                return;
-            }
-            Some(CatchUp::Complete) if !supersede && !gap => return,
-            _ => {}
+        if self.catch_up == Some(CatchUp::Running) {
+            // The running fetch owns the request; the gap runs next.
+            self.gap_pending |= gap;
+            return;
         }
         io.stop_timer(self.catch_up_retry);
         self.catch_up_retry = Timer::empty();
-        if supersede || self.catch_up != Some(CatchUp::Error) {
+        if reset_backoff {
             self.catch_up_delay = None;
         }
         self.catch_up_generation += 1;
@@ -1558,14 +1569,10 @@ impl ChatSession {
                     if omp_history_unavailable(&message) {
                         self.catch_up = Some(CatchUp::Unavailable);
                         self.catch_up_delay = None;
-                        self.live_observed = false;
+                        self.snapshot_source = SnapshotSource::Unknown;
                     } else {
                         self.catch_up = Some(CatchUp::Error);
-                        let delay = next_retry_delay(self.catch_up_delay);
-                        self.catch_up_delay = Some(delay);
-                        if !self.visibility.suspended {
-                            self.catch_up_retry = io.start_timeout(&self.key, delay);
-                        }
+                        self.schedule_catch_up_retry(io);
                     }
                     self.set_error(message);
                 }
@@ -1583,7 +1590,6 @@ impl ChatSession {
 
     fn catch_up_complete(&mut self, io: &mut Io) {
         self.catch_up = Some(CatchUp::Complete);
-        self.catch_up_delay = None;
         // The final buffered event can itself expose a gap or finish provider
         // preparation. Don't publish Ready or release a handoff before replay.
         self.finish_load(io);
@@ -1846,18 +1852,36 @@ impl ChatSession {
     /// Live delivery and buffered replay share one recovery decision. A gap
     /// also satisfies a parked resume or saved-to-live refresh, never vice versa.
     fn recover_if_needed(&mut self, io: &mut Io) {
-        if !self.can_catch_up()
-            || self.catch_up == Some(CatchUp::Error)
-            || self.needs_manual_retry()
-        {
+        if !self.can_catch_up() || self.catch_up == Some(CatchUp::Error) {
             return;
         }
-        if self.history_saved && self.live_observed && !self.live_refresh_done {
+        let recheck = self.catch_up == Some(CatchUp::Complete)
+            && self.snapshot_source == SnapshotSource::Persisted
+            && !self.is_subagent()
+            && !self.archived();
+        if !recheck
+            && self.catch_up == Some(CatchUp::Complete)
+            && self.catch_up_delay.take().is_some()
+        {
+            io.stop_timer(self.catch_up_retry);
+            self.catch_up_retry = Timer::empty();
+        }
+        if self.needs_manual_retry() {
+            return;
+        }
+        if self.history_saved
+            && self.snapshot_source == SnapshotSource::Live
+            && !self.live_refresh_done
+        {
             self.live_refresh_done = true;
             self.refresh_pending = true;
         }
         if self.gap_pending || self.refresh_pending {
             self.start_catch_up(io, self.gap_pending, true);
+        } else if recheck {
+            // A contended host may return last_persisted even for live history.
+            // An idle agent need not publish another event when the lock clears.
+            self.schedule_catch_up_retry(io);
         }
     }
 
@@ -2070,7 +2094,7 @@ impl ChatSession {
     /// permissions. A preparing/failed provider has neither, and a
     /// last-persisted observation cannot revoke or grant what live events reported.
     fn set_agent(&mut self, value: Value) {
-        if self.live_observed
+        if self.snapshot_source == SnapshotSource::Live
             && value["snapshotAvailability"] == "last_persisted"
             && !value["preparation"].is_object()
         {
@@ -2080,13 +2104,14 @@ impl ChatSession {
         if get(&self.agent, "preparation").is_object() {
             self.permissions = Rc::default();
             self.live_refresh_done = false;
-            self.live_observed = false;
+            self.snapshot_source = SnapshotSource::Unknown;
             return;
         }
         if get(&self.agent, "snapshotAvailability") == "last_persisted" {
+            self.snapshot_source = SnapshotSource::Persisted;
             return;
         }
-        self.live_observed = true;
+        self.snapshot_source = SnapshotSource::Live;
         let active = get(&self.agent, "activeTurn");
         if let Some(turn_id) = active.get("turnId").and_then(Value::as_str) {
             let known = self.turns.get(turn_id).map(|t| get(t, "startedAt").clone());
@@ -3070,6 +3095,105 @@ mod replica_tests {
                 2000
             );
             assert_eq!(session.agent["features"][0]["id"], "omp_plan_mode");
+        });
+    }
+
+    #[test]
+    fn returning_to_an_idle_chat_rechecks_a_contended_snapshot_without_new_messages() {
+        with_io(|io| {
+            let mut session = open(io);
+            let ready = json!({"id":"parent","status":"idle"});
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({
+                    "epoch":"e","agent":ready,"entries":[
+                        {"seqStart":1,"item":{"type":"user_message","text":"keep"}}
+                    ]
+                }),
+            );
+            session.enter_background(io);
+            assert!(session.visibility.expire());
+            session.suspend_membership(io);
+            session.set_visible(io, true);
+            acknowledge(&mut session, io);
+
+            for delay in [1.0, 2.0] {
+                page(
+                    &mut session,
+                    io,
+                    "after",
+                    json!({
+                        "epoch":"e","historySource":"live","entries":[],
+                        "agent":{"id":"parent","status":"idle","snapshotAvailability":"last_persisted"}
+                    }),
+                );
+                assert!(!session.execution_authorized(false));
+                assert_eq!(session.timeline[0]["item"]["text"], "keep");
+                assert!(io.requests.is_empty());
+                assert_eq!(session.catch_up_delay, Some(delay));
+                let timer_id = session.catch_up_retry.0;
+                assert_eq!(
+                    io.timer_sessions.remove(&timer_id),
+                    Some(session.key.clone())
+                );
+                let event = makepad_widgets::Event::Timer(makepad_widgets::event::TimerEvent {
+                    timer_id,
+                    time: None,
+                });
+                assert!(session.on_timer(io, &event));
+            }
+
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","agent":ready,"entries":[]}),
+            );
+            assert!(session.execution_authorized(false));
+            assert!(io.requests.is_empty() && io.timer_sessions.is_empty());
+        });
+    }
+
+    #[test]
+    fn snapshot_recheck_yields_to_live_state_preparation_and_suspension() {
+        with_io(|io| {
+            let mut session = open(io);
+            let stored =
+                json!({"id":"parent","status":"idle","snapshotAvailability":"last_persisted"});
+            let live = json!({"id":"parent","status":"idle"});
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","agent":stored,"entries":[]}),
+            );
+            assert_eq!(io.timer_sessions.len(), 1);
+            session.on_event(io, &update(live));
+            session.on_event(io, &update(stored.clone()));
+            assert!(session.execution_authorized(false));
+            assert!(io.requests.is_empty() && io.timer_sessions.is_empty());
+
+            session.on_event(
+                io,
+                &update(json!({"id":"parent","preparation":{"status":"preparing"}})),
+            );
+            assert!(!session.execution_authorized(false));
+            assert!(io.timer_sessions.is_empty());
+            session.on_event(io, &update(stored.clone()));
+            assert_eq!(io.timer_sessions.len(), 1);
+            session.on_event(
+                io,
+                &update(json!({"id":"parent","preparation":{"status":"failed","error":"stopped"}})),
+            );
+            assert_eq!(session.execution(), ExecutionStatus::Failed);
+            assert!(io.requests.is_empty() && io.timer_sessions.is_empty());
+
+            session.on_event(io, &update(stored));
+            assert_eq!(io.timer_sessions.len(), 1);
+            session.suspend_membership(io);
+            assert!(io.requests.is_empty() && io.timer_sessions.is_empty());
         });
     }
 

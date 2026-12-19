@@ -1711,21 +1711,21 @@ impl ComposerPanel {
         }
         self.painter.icon(cx, minimize, "minimize-2", 16.0, p.muted);
         self.st.ohits.push(minimize, OItem::Close);
-        let error = get(&self.ctl_ref().draft_fields(), "sendError")
-            .as_str()
-            .map(str::to_owned);
-        let error_h = match &error {
-            Some(text) => {
-                self.painter.paragraph_height(
-                    cx,
-                    width,
-                    TextSpec::new(Font::Regular, look.body(), look.red500()),
-                    text,
-                ) + 12.0
+        let ctl = self.ctl_ref();
+        let draft = ctl.draft_fields();
+        let notice = match get(&draft, "sendError").as_str().filter(|s| !s.is_empty()) {
+            Some(error) => Some((error.to_owned(), look.red500())),
+            None if ctl.execution_blocked() && ctl.has_message(&draft) => {
+                Some((t("composer.delivery.agentNotReady"), p.muted))
             }
-            None => 0.0,
+            None => None,
         };
-        let bottom = 16.0 + 28.0 + 12.0 + error_h;
+        let notice =
+            notice.map(|(text, color)| (text, TextSpec::new(Font::Regular, look.body(), color)));
+        let notice_h = notice.as_ref().map_or(0.0, |(text, spec)| {
+            self.painter.paragraph_height(cx, width, *spec, text) + 12.0
+        });
+        let bottom = 16.0 + 28.0 + 12.0 + notice_h;
         let editor_top = top + 28.0 + 12.0;
         let editor = rect(
             left,
@@ -1734,12 +1734,12 @@ impl ComposerPanel {
             (vp.pos.y + vp.size.y - bottom - editor_top).max(0.0),
         );
         self.draw_input(cx, look, editor, 0.0, 0.0, editor.size.y);
-        if let Some(text) = error {
+        if let Some((text, spec)) = notice {
             self.painter.paragraph(
                 cx,
                 dvec2(left, editor.pos.y + editor.size.y + 12.0),
                 width,
-                TextSpec::new(Font::Regular, look.body(), look.red500()),
+                spec,
                 &text,
             );
         }

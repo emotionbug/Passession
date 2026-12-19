@@ -160,6 +160,9 @@ observation does not revoke that. While `preparation` is present the client show
 error with Retry inline (Retry is an ordinary resume fetch) and treats the snapshot's pending
 permissions and running turn as absent. A `last_persisted` snapshot neither grants nor revokes
 permissions or turns.
+If the host returns only `last_persisted` without a preparation status, the open chat
+rechecks from its current cursor with backoff, even when no new messages arrive.
+The draft stays in the composer and is not sent automatically.
 
 ## Presence is not delivery
 
