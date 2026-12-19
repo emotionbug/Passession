@@ -331,7 +331,8 @@ pub struct ComposerPanel {
 
 impl Drop for ComposerPanel {
     fn drop(&mut self) {
-        if let Some(ctl) = &self.st.ctl {
+        if let Some(ctl) = &mut self.st.ctl {
+            ctl.cancel_uploads();
             let panel = ctl.panel;
             service::with(|svc| svc.release_panel(panel));
         }
@@ -532,6 +533,19 @@ impl Widget for ComposerPanel {
                 && !self.st.hidden
             {
                 swallow = self.key_down(cx, ke, ui, &path, uid);
+            }
+            if let Event::TextInput(text) = event
+                && text.was_paste
+                && !swallow
+                && input_allowed
+                && !self.st.hidden
+                && !self.input.is_read_only()
+                && cx.has_key_focus(self.input.area())
+                && self.input.area().is_valid(cx)
+                && self.ctl().paste_text(ui, text)
+            {
+                swallow = true;
+                self.draw_bg.redraw(cx);
             }
             if !swallow && input_allowed {
                 let actions = cx.capture_actions(|cx| {

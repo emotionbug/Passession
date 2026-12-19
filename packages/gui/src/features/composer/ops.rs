@@ -14,10 +14,13 @@ use std::sync::Arc;
 use super::attachments::{SelectedFile, file_too_large, mime_type_for_path};
 use crate::common::UiContext;
 
-#[cfg(not(target_arch = "wasm32"))]
-type UploadSource = PathBuf;
-#[cfg(target_arch = "wasm32")]
-type UploadSource = Arc<Vec<u8>>;
+enum UploadSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    Path(PathBuf),
+    #[cfg(target_arch = "wasm32")]
+    Bytes(Arc<Vec<u8>>),
+    Paste(Arc<str>),
+}
 
 pub(crate) struct UploadFile {
     pub name: String,
@@ -29,11 +32,11 @@ pub(crate) struct UploadFile {
 impl From<SelectedFile> for UploadFile {
     fn from(file: SelectedFile) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let (source, size) = (file.path, file.size);
+        let (source, size) = (UploadSource::Path(file.path), file.size);
         #[cfg(target_arch = "wasm32")]
         let (source, size) = {
             let size = file.bytes.len() as u64;
-            (file.bytes, size)
+            (UploadSource::Bytes(file.bytes), size)
         };
         let mime = file
             .mime_type
@@ -54,7 +57,37 @@ impl UploadFile {
             name,
             mime,
             size,
-            source: path,
+            source: UploadSource::Path(path),
+        }
+    }
+
+    /// OMP counts `split("\n")` segments, including the empty one after a
+    /// trailing newline. Only native paste events can bypass editor insertion.
+    pub(crate) fn from_paste(
+        event: &makepad_widgets::TextInputEvent,
+        threshold: Option<u64>,
+    ) -> Option<Self> {
+        let lines = usize::try_from(threshold?).ok()?;
+        if !event.was_paste
+            || event.replace_last
+            || lines == 0
+            || event.input.split('\n').nth(lines).is_none()
+            || event.input.len() as u64 > psess_protocol::FILE_UPLOAD_MAX_BYTES
+        {
+            return None;
+        }
+        Some(Self {
+            name: "paste.md".into(),
+            mime: "text/plain".into(),
+            size: event.input.len() as u64,
+            source: UploadSource::Paste(Arc::from(event.input.as_str())),
+        })
+    }
+
+    pub(crate) fn paste_text(&self) -> Option<Arc<str>> {
+        match &self.source {
+            UploadSource::Paste(text) => Some(text.clone()),
+            _ => None,
         }
     }
 }
@@ -230,32 +263,42 @@ async fn upload_one(
         timeout: std::time::Duration::ZERO,
         ..RequestOptions::default()
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let result = {
-        // A selection can wait in the queue. Measure the open file, not the old picker path.
-        let io_error = |err: std::io::Error| local_failure(err.to_string());
-        let file = tokio::fs::File::open(source).await.map_err(io_error)?;
-        let metadata = file.metadata().await.map_err(io_error)?;
-        if metadata.len() > psess_protocol::FILE_UPLOAD_MAX_BYTES {
-            return Err(json!({"code": "FILE_TOO_LARGE", "message": name}));
+    let paste = matches!(&source, UploadSource::Paste(_));
+    let result = match source {
+        UploadSource::Paste(text) => {
+            client
+                .upload_file(name, mime, &now_rfc3339(), text.as_bytes(), options)
+                .await
         }
-        let modified = metadata
-            .modified()
-            .map(chrono_like_rfc3339)
-            .unwrap_or_else(|_| now_rfc3339());
-        let reader =
-            tokio::io::BufReader::with_capacity(psess_protocol::FILE_UPLOAD_CHUNK_BYTES, file);
-        client
-            .upload_reader(name, mime, &modified, metadata.len(), reader, options)
-            .await
+        #[cfg(target_arch = "wasm32")]
+        UploadSource::Bytes(bytes) => {
+            client
+                .upload_file(name, mime, &now_rfc3339(), &bytes, options)
+                .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        UploadSource::Path(path) => {
+            // A selection can wait in the queue. Measure the open file, not the old picker path.
+            let io_error = |err: std::io::Error| local_failure(err.to_string());
+            let file = tokio::fs::File::open(path).await.map_err(io_error)?;
+            let metadata = file.metadata().await.map_err(io_error)?;
+            if metadata.len() > psess_protocol::FILE_UPLOAD_MAX_BYTES {
+                return Err(json!({"code": "FILE_TOO_LARGE", "message": name}));
+            }
+            let modified = metadata
+                .modified()
+                .map(chrono_like_rfc3339)
+                .unwrap_or_else(|_| now_rfc3339());
+            let reader =
+                tokio::io::BufReader::with_capacity(psess_protocol::FILE_UPLOAD_CHUNK_BYTES, file);
+            client
+                .upload_reader(name, mime, &modified, metadata.len(), reader, options)
+                .await
+        }
     };
-    #[cfg(target_arch = "wasm32")]
-    let result = client
-        .upload_file(name, mime, &now_rfc3339(), &source, options)
-        .await;
     match result {
         Ok(mut response) => {
-            let file = response
+            let mut file = response
                 .get_mut("file")
                 .map(Value::take)
                 .unwrap_or_default();
@@ -266,6 +309,9 @@ async fn upload_one(
                     .unwrap_or("Upload was not acknowledged")
                     .to_owned();
                 return Err(local_failure(message));
+            }
+            if paste {
+                file["ompPaste"] = Value::Bool(true);
             }
             Ok(file)
         }
@@ -315,6 +361,32 @@ pub fn open_envelope(value: &Value) -> Result<Value, Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_paste_uses_strict_line_cutoff_and_skips_ime_and_empty_clipboards() {
+        let mut input = makepad_widgets::TextInputEvent {
+            input: "한글\r\n".repeat(1999),
+            was_paste: true,
+            replace_last: false,
+        };
+        assert!(UploadFile::from_paste(&input, Some(2000)).is_none());
+        input.input.push('\n');
+        let file = UploadFile::from_paste(&input, Some(2000)).unwrap();
+        assert_eq!(file.paste_text().as_deref(), Some(input.input.as_str()));
+        assert_eq!(file.size, input.input.len() as u64);
+        assert!(UploadFile::from_paste(&input, Some(0)).is_none());
+        assert!(UploadFile::from_paste(&input, None).is_none());
+        input.input = "a\nb\nc".to_owned();
+        assert!(UploadFile::from_paste(&input, Some(2)).is_some());
+        input.was_paste = false;
+        assert!(UploadFile::from_paste(&input, Some(2)).is_none());
+        input.was_paste = true;
+        input.replace_last = true;
+        assert!(UploadFile::from_paste(&input, Some(2)).is_none());
+        input.replace_last = false;
+        input.input.clear();
+        assert!(UploadFile::from_paste(&input, Some(1)).is_none());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn markup_sends_only_the_edited_pixels_not_the_local_original() {

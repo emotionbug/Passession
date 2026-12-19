@@ -23,16 +23,75 @@ pub fn session_capabilities(omp: bool, mcp: bool, replayable: bool) -> Value {
 pub(super) fn modes(omp: bool) -> &'static [ProviderMode] {
     if omp { &omp_definition().modes } else { &[] }
 }
+// COMPAT(ompFastSupport): added in v0.13.81, remove after 2027-06-19 once the OMP floor is 19.8.3.
+// Older OMP versions don't report support. Even an unsupported model can
+// inherit an enabled preference, which the operator must be able to clear.
+pub(super) fn can_set_fast(state: &Value, enabled: bool) -> bool {
+    state["fastModeEnabled"].is_boolean()
+        && state["fastModeActive"].is_boolean()
+        && (!enabled || state["fastModeSupported"] != false)
+}
+
 pub fn features(state: &Value) -> Vec<Value> {
-    if !state["fastModeEnabled"].is_boolean() || !state["fastModeActive"].is_boolean() {
-        return vec![];
+    let mut features = Vec::new();
+    if can_set_fast(state, state["fastModeEnabled"] != true) {
+        let mut feature = json!({"type":"toggle","id":"fast_mode","label":"Fast","icon":"zap","value":state["fastModeEnabled"]});
+        if state["fastModeEnabled"] == true && state["fastModeActive"] != true {
+            feature["description"] = json!("Fast is enabled but is not active for this model.");
+            feature["tooltip"] = feature["description"].clone();
+        } else if state["fastModeSupported"] == false {
+            feature["tooltip"] = json!("This model uses Fast independently of the setting.");
+        }
+        features.push(feature);
     }
-    let mut feature = json!({"type":"toggle","id":"fast_mode","label":"Fast","icon":"zap","value":state["fastModeEnabled"] == true});
-    if state["fastModeEnabled"] == true && state["fastModeActive"] != true {
-        feature["description"] = json!("Fast is enabled but does not apply to this model.");
-        feature["tooltip"] = feature["description"].clone();
+    if let Some(enabled) = state["planModeEnabled"].as_bool() {
+        features.push(json!({"type":"toggle","id":"omp_plan_mode","label":"Plan mode","icon":"list-todo","value":enabled}));
     }
-    vec![feature]
+    features
+}
+
+const SESSION_FLAGS: &[&str] = &[
+    "fastModeSupported",
+    "fastModeActive",
+    "extendedContextEnabled",
+    "computerActive",
+    "dictationAvailable",
+    "advisorEnabled",
+];
+
+pub(super) fn session_changed(before: &Value, after: &Value) -> bool {
+    SESSION_FLAGS
+        .iter()
+        .copied()
+        .chain(["fastModeEnabled", "planModeEnabled", "advisors"])
+        .any(|key| before[key] != after[key])
+}
+
+pub(super) fn add_session_info(info: &mut Value, state: &Value) {
+    let mut status = Value::Null;
+    for &key in SESSION_FLAGS {
+        if let Some(value) = state[key].as_bool() {
+            status[key] = Value::Bool(value);
+        }
+    }
+    if let Some(advisors) = state["advisors"].as_array() {
+        status["advisors"] = Value::Array(
+            advisors
+                .iter()
+                .filter_map(|row| {
+                    let mut advisor =
+                        json!({"name":row["name"].as_str()?,"status":row["status"].as_str()?});
+                    if let Some(id) = model_id(&row["model"]) {
+                        advisor["model"] = Value::String(id);
+                    }
+                    Some(advisor)
+                })
+                .collect(),
+        );
+    }
+    if !status.is_null() {
+        info["extra"]["ompSession"] = status;
+    }
 }
 pub fn model_id(model: &Value) -> Option<String> {
     Some(format!(
@@ -320,6 +379,43 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_support_limits_enabling_not_disabling_or_legacy_models() {
+        let mut state = json!({"fastModeEnabled":false,"fastModeActive":false});
+        assert!(can_set_fast(&state, true));
+        assert_eq!(features(&state)[0]["id"], "fast_mode");
+        state["fastModeSupported"] = json!(false);
+        for active in [false, true] {
+            state["fastModeActive"] = json!(active);
+            state["fastModeEnabled"] = json!(false);
+            assert!(!can_set_fast(&state, true));
+            assert!(features(&state).is_empty());
+            state["fastModeEnabled"] = json!(true);
+            assert!(can_set_fast(&state, false));
+            assert_eq!(features(&state)[0]["value"], true);
+            assert!(features(&state)[0]["tooltip"].is_string());
+        }
+    }
+
+    #[test]
+    fn session_status_exposes_only_attached_advisor_models_and_known_fields() {
+        let state = json!({"advisorEnabled":true, "computerActive":false, "dictationAvailable":true,
+            "extendedContextEnabled":true, "advisors":[
+                {"name":"review","status":"quota_exhausted","model":{"provider":"p","id":"m","headers":"private"}},
+                {"name":"second","status":"no_model","configuration":"private"}]});
+        let mut info = json!({});
+        add_session_info(&mut info, &json!({}));
+        assert!(info.get("extra").is_none());
+        add_session_info(&mut info, &state);
+        assert_eq!(
+            info["extra"]["ompSession"],
+            json!({"advisorEnabled":true,
+            "computerActive":false,"dictationAvailable":true,"extendedContextEnabled":true,
+            "advisors":[{"name":"review","status":"quota_exhausted","model":"p/m"},
+                {"name":"second","status":"no_model"}]})
+        );
+    }
 
     #[test]
     fn only_omp_offers_side_questions_including_for_history_only_sessions() {

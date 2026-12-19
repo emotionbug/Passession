@@ -132,7 +132,9 @@ impl Inner {
 
     pub(super) async fn ask_btw(&self, args: &str, reply: bool) -> Result<()> {
         let _gate = self.lock_operation().await?;
-        let mut command = json!({"type":"btw"});
+        // OMP 19.8.3 defaults an omitted `inject` to the host setting. The
+        // operator chooses what to send to the main agent, also on replies.
+        let mut command = json!({"type":"btw","inject":false});
         let mut question = args;
         if reply {
             let id = if let Some(topic) = args.strip_prefix('@') {
@@ -161,7 +163,6 @@ impl Inner {
             command["recordId"] = Value::String(id);
         }
         command["question"] = Value::String(question.to_owned());
-        // No `inject`: the operator must choose what reaches the main agent.
         // The ACK follows the running record, not the entire model turn.
         self.runtime()?.request(command).await?;
         Ok(())

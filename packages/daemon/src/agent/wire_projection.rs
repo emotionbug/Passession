@@ -33,10 +33,13 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
             "extra",
         ],
     );
-    if (!session || stored)
-        && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut)
-    {
+    let live = !stored && agent["status"] != "closed" && agent["lifecycle"] != "closed";
+    // Live directory upserts replace the open chat's agent, including its
+    // composer settings. Only closed or stored agents lack those controls.
+    if !live && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut) {
         extra.remove("ompThinkingOptions");
+        extra.remove("ompSession");
+        extra.remove("ompPasteAutoFileThreshold");
     }
     // Use the existing optional provider extension map. History/saved snapshots
     // cannot grant live chrome, and older clients can ignore this extra key.
@@ -94,6 +97,9 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
+        if !live && let Some(features) = out["features"].as_array_mut() {
+            features.retain(|feature| feature["id"] != "omp_plan_mode");
+        }
         if session
             && live_jobs
             && let Some(tasks) = agent.get("liveProviderTasks").filter(|v| v.is_array())
@@ -337,6 +343,24 @@ mod tests {
         assert!(result["persistence"].is_null());
         assert!(result.get("features").is_none());
         assert!(result.get("activeTurn").is_none());
+    }
+
+    #[test]
+    fn omp_directory_updates_keep_live_composer_settings_but_not_stored_ones() {
+        let mut agent = json!({"lifecycle":"idle", "features":[{"id":"omp_plan_mode","value":true}],
+            "runtimeInfo":{"model":"p/m","extra":{"ompSession":{"computerActive":true},
+                "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000}}});
+        let updated = directory_payload(&agent);
+        assert_eq!(updated["runtimeInfo"], agent["runtimeInfo"]);
+        assert_eq!(updated["features"][0]["value"], true);
+        agent["_live"] = json!(false);
+        assert_eq!(directory_payload(&agent)["runtimeInfo"]["extra"], json!({}));
+        agent["_live"] = json!(true);
+        agent["lifecycle"] = json!("closed");
+        for closed in [snapshot_payload(&agent), directory_payload(&agent)] {
+            assert_eq!(closed["runtimeInfo"]["extra"], json!({}));
+            assert_eq!(closed["features"], json!([]));
+        }
     }
 
     #[test]

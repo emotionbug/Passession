@@ -99,7 +99,7 @@ pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSp
 /// Whether the session may load Passession's account and background job controls.
 /// `--no-tools` rules it out since OMP 19.2: that flag loads no extension and refuses to start
 /// together with `--extension`.
-fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
+pub(crate) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
     !spec.command.iter().skip(1).any(|arg| {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
         matches!(

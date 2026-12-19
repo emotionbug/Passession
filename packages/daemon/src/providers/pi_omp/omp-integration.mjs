@@ -89,6 +89,7 @@ const registry = typeof omp.Settings?.prototype?.onEffectiveChange === "function
   ? await import("@oh-my-pi/pi-coding-agent/config/registry").catch(() => undefined)
   : undefined;
 const textToolCalls = registry?.lookup?.("tools.textToolCalls");
+const pasteThreshold = registry?.lookup?.("paste.autoFileThreshold");
 const supportsTextToolCalls = session => textToolCalls?.type === "boolean" &&
   typeof textToolCalls.get === "function" && typeof textToolCalls.override === "function" &&
   typeof session?.settings?.onEffectiveChange === "function";
@@ -238,6 +239,10 @@ export default function psessOmp(pi) {
     return {
       ...(supportsPrecise(session) ? { precise_mode: !!session.getPreciseModeState()?.enabled } : {}),
       ...(supportsTextToolCalls(session) ? { text_tool_calls: textToolCalls.get(session) } : {}),
+      ...(typeof ctx.sessionManager.getArtifactManager === "function" ? {
+        pasteFiles: true,
+        pasteAutoFileThreshold: settings && pasteThreshold?.get(settings),
+      } : {}),
       ...(typeof ctx.getAsyncJobSnapshot === "function" ? { wait_watchdog: watchdog } : {}),
       ...(canCancelCompaction(session) ? { cancelCompaction: true } : {}),
       ...(typeof preset === "string" ? { preset } : {}),
@@ -534,7 +539,7 @@ export default function psessOmp(pi) {
     description: "Passession internal session control",
     async handler(args, ctx) {
       const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks,
-        control, enabled, cancelCompaction } = JSON.parse(
+        control, enabled, cancelCompaction, pasteRoot } = JSON.parse(
         Buffer.from(args, "base64url").toString("utf8"),
       );
       if (typeof requestId !== "string") return;
@@ -576,6 +581,12 @@ export default function psessOmp(pi) {
       }
       if (ctx.agent.kind !== "main" || !sessionId || ctx.sessionManager.getSessionId() !== sessionId) {
         return fail("The current OMP session changed.");
+      }
+      if (pasteRoot === true) {
+        // Ask at delivery, not startup: OMP can move a session's artifacts,
+        // and temporary sessions and long Windows paths use a different root.
+        const root = ctx.sessionManager.getArtifactManager?.()?.dir;
+        return root ? reply(root) : fail("OMP cannot locate this session's local:// store.");
       }
       const session = ownedSession(ctx);
       restorePrecise(ctx, session);

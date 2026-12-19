@@ -162,6 +162,7 @@ impl Kind {
 /// preset as a whole, not by deep-merging the same name from another layer.
 #[derive(Default)]
 pub(super) struct Layer {
+    paste_threshold: Option<u64>,
     preset: Option<Yaml>,
     presets: Mapping,
     roles: Mapping,
@@ -182,6 +183,14 @@ fn merge(map: &mut Mapping, source: Mapping) {
 impl Layer {
     pub(super) fn add(&mut self, raw: &str) -> Result<()> {
         let mut doc = parse(raw)?;
+        if let Some(value) = doc
+            .get("paste.autoFileThreshold")
+            .or_else(|| doc.get("paste")?.get("autoFileThreshold"))
+        {
+            self.paste_threshold = value
+                .as_u64()
+                .filter(|n| *n <= psess_protocol::MAX_SAFE_INTEGER);
+        }
         if let Some(preset) = doc.remove("modelPreset") {
             self.preset = Some(preset);
         }
@@ -216,6 +225,14 @@ pub(super) struct RoleLayers {
 }
 
 impl RoleLayers {
+    pub(super) fn paste_threshold(&self) -> u64 {
+        self.overlay
+            .paste_threshold
+            .or(self.project.paste_threshold)
+            .or(self.global.paste_threshold)
+            .unwrap_or(crate::providers::pi_omp::DEFAULT_PASTE_THRESHOLD)
+    }
+
     pub(super) fn resolve(&self, recorded: Option<&Value>) -> BTreeMap<String, String> {
         let Self {
             global,

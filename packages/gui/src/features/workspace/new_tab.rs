@@ -8,7 +8,7 @@
 //! the composer module (`crate::features::composer::{agent_form, attachments, ops, forge,
 //! controls_model}`); the remote folder picker from the files module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::kit::WaModalWidgetExt;
 use makepad_widgets::makepad_draw::text::layouter::EditorChange;
@@ -635,6 +635,8 @@ pub struct WaNewTabView {
     #[rust]
     feature_config: Value,
     #[rust]
+    paste_threshold: Option<u64>,
+    #[rust]
     feature_generation: u64,
     #[rust]
     repository_status_cwd: Option<String>,
@@ -664,6 +666,10 @@ pub struct WaNewTabView {
     attachment_forge_scope: Option<(String, String)>,
     #[rust]
     upload_name: Option<String>,
+    #[rust]
+    upload_paste: Option<std::sync::Arc<str>>,
+    #[rust]
+    upload_queue: VecDeque<Vec<ops::UploadFile>>,
     /// new-workspace-screen.tsx `FileDropZone`: the whole screen takes dropped files for
     /// the composer card.
     #[live]
@@ -856,8 +862,12 @@ impl WaNewTabView {
                     | Req::CreateTerminal { .. }
                     | Req::Features(_)
                     | Req::Providers(_)
+                    | Req::Upload
             )
         });
+        self.upload_name = None;
+        self.upload_paste = None;
+        self.upload_queue.clear();
         self.config_touched = false;
         self.platform_requests.clear();
         self.busy = false;
@@ -997,6 +1007,7 @@ impl WaNewTabView {
 
     fn clear_features(&mut self) {
         self.feature_generation += 1;
+        self.paste_threshold = None;
         self.feature_config = Value::Null;
         self.features.clear();
     }
@@ -1021,6 +1032,7 @@ impl WaNewTabView {
     // Failures, reconnects and a change to the selected provider invalidate it.
     fn request_features(&mut self, ctx: &UiContext, effective: Value) {
         self.feature_config = effective;
+        self.paste_threshold = None;
         self.features.clear();
         self.feature_generation += 1;
         self.pending.send(
@@ -1770,6 +1782,7 @@ impl WaNewTabView {
                         return;
                     }
                 };
+                self.paste_threshold = body["ompPasteAutoFileThreshold"].as_u64();
                 let offered = array_of(&body, "features");
                 let remembered = agent_form::remembered_feature_values(
                     &Self::form_preferences(ctx),
@@ -1950,8 +1963,12 @@ impl WaNewTabView {
             }
             Req::Upload => {
                 self.upload_name = None;
-                match result.map(|v| ops::open_envelope(&v)) {
-                    Ok(Ok(body)) => {
+                let paste = self.upload_paste.take();
+                let outcome = result.map_err(|error| error.to_string()).and_then(|v| {
+                    ops::open_envelope(&v).map_err(|e| str_of(&e, "message").to_owned())
+                });
+                match outcome {
+                    Ok(body) => {
                         let files = array_of(&body, "files");
                         if !files.is_empty() {
                             self.attachments.extend(files.iter().cloned());
@@ -1959,8 +1976,22 @@ impl WaNewTabView {
                         }
                         self.report_attachment_errors(ctx, &body);
                     }
-                    Ok(Err(error)) => self.toast_upload_error(ctx, str_of(&error, "message")),
-                    Err(error) => self.toast_upload_error(ctx, &error.to_string()),
+                    Err(error) => {
+                        if let Some(text) = paste {
+                            if !self.prompt.is_empty() && !self.prompt.ends_with('\n') {
+                                self.prompt.push('\n');
+                            }
+                            self.prompt.push_str(&text);
+                            sync_input(cx, &self.root().wa_input(id!(prompt)), &self.prompt);
+                            self.prompt_reveal = true;
+                            self.sync_forge(cx, ctx, None);
+                            ctx.toast(t("composer.errors.pasteRestored"), true);
+                        }
+                        self.toast_upload_error(ctx, &error);
+                    }
+                }
+                if let Some(files) = self.upload_queue.pop_front() {
+                    self.start_upload(ctx, files);
                 }
             }
             Req::CreateTerminal { workspace_id, cwd } => {
@@ -2454,6 +2485,15 @@ impl WaNewTabView {
             });
             return;
         }
+        if self.upload_name.is_some() {
+            self.upload_queue.push_back(files);
+        } else {
+            self.start_upload(ctx, files);
+        }
+    }
+
+    fn start_upload(&mut self, ctx: &UiContext, files: Vec<ops::UploadFile>) {
+        self.upload_paste = files.first().and_then(ops::UploadFile::paste_text);
         self.upload_name = files.last().map(|f| f.name.clone());
         let id = ctx.core.operation(&self.target.host_id, move |client| {
             ops::upload_files(client, files)
@@ -3120,6 +3160,7 @@ impl WaNewTabView {
 
     fn can_create(&self) -> bool {
         !self.busy
+            && self.upload_name.is_none()
             && self.intent.is_none()
             && (self.existing || !matches!(self.source.as_str(), "clone" | "new-directory"))
             // waitForForgeAutoAttachOnSubmit: pasted forge links resolve first.
@@ -4001,8 +4042,26 @@ mod prompt_viewport_tests {
 
 impl Widget for WaNewTabView {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let mut pasted_file = false;
         if let Some(ctx) = scope.data.get_mut::<UiContext>() {
             self.handle_core(cx, ctx);
+            if let Event::TextInput(text) = event
+                && text.was_paste
+                && !self.terminal()
+                && !self.add_project()
+                && !self.busy
+                && self.intent.is_none()
+                && self.connected
+                && self.root().wa_input(id!(prompt)).key_focus(cx)
+                && self
+                    .host(ctx)
+                    .is_some_and(|host| host.supports("ompPasteFiles"))
+                && let Some(file) = ops::UploadFile::from_paste(text, self.paste_threshold)
+            {
+                self.upload_files(ctx, vec![file]);
+                self.presentation_dirty = true;
+                pasted_file = true;
+            }
             let owner = overlay::widget_owner(self.widget_uid());
             for (id, answer) in overlay::take_answers(&owner) {
                 if self.attachment_menu == Some(id) {
@@ -4036,7 +4095,9 @@ impl Widget for WaNewTabView {
                 self.presentation_dirty = true;
             }
         }
-        self.view.handle_event(cx, event, scope);
+        if !pasted_file {
+            self.view.handle_event(cx, event, scope);
+        }
         if matches!(event, Event::KeyFocus(_) | Event::KeyFocusLost(_)) {
             let view = self.root();
             let border = if view.wa_input(id!(prompt)).key_focus(cx) {
@@ -4279,6 +4340,22 @@ mod completion_tests {
             drop(self.core.take());
             std::fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn omp_paste_blocks_workspace_creation_and_restores_text_after_upload_failure() {
+        let mut h = Harness::ready_chat();
+        h.view.upload_name = Some("paste.md".into());
+        h.view.upload_paste = Some("original\npaste\n".into());
+        assert!(!h.view.can_create());
+        h.view.prompt.push_str(" and more");
+        h.deliver_operation(
+            Req::Upload,
+            json!({"ok": false, "error": {"message": "Disk full"}}),
+        );
+        assert_eq!(h.view.prompt, "Keep my prompt and more\noriginal\npaste\n");
+        assert!(h.view.attachments.is_empty());
+        assert!(h.view.can_create());
     }
 
     #[test]

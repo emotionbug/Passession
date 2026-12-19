@@ -188,7 +188,15 @@ pub(super) async fn handle(
                     if let Some(value) = draft.get(field).filter(|value| value.as_str().is_some_and(|value| !value.is_empty())) { config[field] = value.clone(); }
                 }
                 if let Some(value) = draft.get("featureValues").filter(|value| !value.is_null()) { config["featureValues"] = value.clone(); }
-                app.agents.list_draft_features(&config).await
+                let features = app.agents.list_draft_features(&config).await?;
+                // A missing or unreadable OMP setting must not block other
+                // draft controls or cause a paste to leave the editor.
+                match app.agents.omp_draft_paste_threshold(&config).await {
+                    Ok(Some(lines)) => payload["ompPasteAutoFileThreshold"] = json!(lines),
+                    Ok(None) => {}
+                    Err(error) => tracing::debug!(%error, "OMP draft paste setting unavailable"),
+                }
+                Ok::<_, anyhow::Error>(features)
             }.await;
             match result {
                 Ok(features) => {

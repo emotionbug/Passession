@@ -25,6 +25,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 pub use transfer::FileDownload;
+pub(crate) use transfer::is_upload_id;
 
 pub struct FileService {
     app: Weak<AppState>,

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- OMP sessions can switch to plan mode, open the full plan before approval, and show each advisor's status and model. The model picker also shows extended context, computer use and dictation availability.
+- OMP Read results can open the original image, including SVGs, for a closer look.
+- Large text pastes in OMP can be attached as files. Set `paste.autoFileThreshold` to `0` to keep them inline.
+
+### Fixed
+
+- A saved Fast preference no longer blocks reopening an OMP session on a model that can't enable it.
+- OMP side questions and replies stay out of the main conversation. `/handoff --local` can save a brief during a turn without calling a model.
+
 ## 0.13.80 - 2026-12-19
 
 ### Changed

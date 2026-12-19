@@ -15,6 +15,7 @@ pub(super) struct SessionControls {
     precise: Option<bool>,
     text_tool_calls: Option<bool>,
     watchdog: Option<bool>,
+    paste_threshold: Option<u64>,
     cancel_compaction: bool,
     preset: Option<String>,
     roles: Value,
@@ -34,6 +35,11 @@ impl SessionControls {
             precise: data["precise_mode"].as_bool(),
             text_tool_calls: data["text_tool_calls"].as_bool(),
             watchdog: data["wait_watchdog"].as_bool(),
+            paste_threshold: (data["pasteFiles"] == true).then(|| {
+                data["pasteAutoFileThreshold"]
+                    .as_u64()
+                    .unwrap_or(super::super::DEFAULT_PASTE_THRESHOLD)
+            }),
             cancel_compaction: data["cancelCompaction"] == true,
             preset: data["preset"]
                 .as_str()
@@ -76,6 +82,9 @@ impl SessionControls {
     }
 
     pub(super) fn add_info(&self, info: &mut Value) {
+        if let Some(threshold) = self.paste_threshold {
+            info["extra"]["ompPasteAutoFileThreshold"] = json!(threshold);
+        }
         if let Some(preset) = &self.preset {
             info["extra"]["ompModelPreset"] = json!(preset);
         }
@@ -251,10 +260,14 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
     }
 }
 
-/// OMP 19.5 `/handoff --local` writes a brief from the transcript without a model call or a
-/// compaction. OMP runs it as an ordinary prompt; the handoff request has no such option.
-pub(super) fn local_handoff(name: &str, args: &str) -> bool {
-    name.eq_ignore_ascii_case("handoff") && args == "--local"
+// Reserve the flag even when mixed with instructions. Passing those through
+// as a normal handoff would call a model and replace the conversation context.
+fn local_handoff(name: &str, args: &str) -> bool {
+    name.eq_ignore_ascii_case("handoff")
+        && args.split_whitespace().any(|word| {
+            let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+            flag.eq_ignore_ascii_case("--local")
+        })
 }
 
 pub(super) fn todo_edit(name: &str, args: &str) -> bool {
@@ -265,16 +278,14 @@ pub(super) fn todo_edit(name: &str, args: &str) -> bool {
             .is_some_and(|verb| verb.eq_ignore_ascii_case("edit"))
 }
 
-pub(super) fn side_command(name: &str) -> bool {
-    ["btw", "btw-reply", "btw-history", "btw-stop"]
-        .iter()
-        .any(|cmd| name.eq_ignore_ascii_case(cmd))
+pub(super) fn side_command(name: &str, args: &str) -> bool {
+    local_handoff(name, args)
+        || ["btw", "btw-reply", "btw-history", "btw-stop"]
+            .iter()
+            .any(|cmd| name.eq_ignore_ascii_case(cmd))
 }
 
 pub(super) fn is_control(name: &str, args: &str) -> bool {
-    if local_handoff(name, args) {
-        return false;
-    }
     identity_block(name, args).is_some()
         || name == "compact-cancel"
         || COMMANDS.iter().any(|(command, _, _)| *command == name)
@@ -284,7 +295,16 @@ pub(super) fn is_control(name: &str, args: &str) -> bool {
 pub(super) fn refresh_after_command(name: &str, args: &str) -> bool {
     matches!(
         name,
-        "kiro-accounts" | "kiro-profile" | "kiro-profiles" | "kiro-model" | "kiro-models"
+        "kiro-accounts"
+            | "kiro-profile"
+            | "kiro-profiles"
+            | "kiro-model"
+            | "kiro-models"
+            | "plan"
+            | "advisor"
+            | "extended-context"
+            | "computer"
+            | "fast"
     ) || name == "session" && args.split_whitespace().next() == Some("pin")
 }
 
@@ -368,6 +388,49 @@ impl State {
 }
 
 impl Inner {
+    pub(super) async fn prepare_omp_pastes(&self, mut prompt: Value) -> Result<Value> {
+        use super::super::prompt::{is_paste, save_paste};
+
+        if self.spec.family != "omp" || !prompt.as_array().is_some_and(|a| a.iter().any(is_paste)) {
+            return Ok(prompt);
+        }
+        let session = {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                state.account_command_available && state.controls.paste_threshold.is_some(),
+                "This OMP session cannot save pasted files."
+            );
+            state.native["sessionId"].clone()
+        };
+        let command = self
+            .account_command()
+            .context("OMP extension is unavailable")?;
+        let reply = self
+            .extension(&command, json!({"sessionId":session, "pasteRoot":true}))
+            .await?;
+        let root = reply["result"]
+            .as_str()
+            .map(Path::new)
+            .filter(|dir| dir.is_absolute())
+            .context("OMP did not return its local:// directory")?
+            .to_owned();
+        let home = self.context.home.clone();
+        tokio::task::spawn_blocking(move || {
+            for block in prompt
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter(|b| is_paste(b))
+            {
+                let reference = save_paste(&home, &root, block)
+                    .context("Could not save the pasted text to OMP's local:// directory")?;
+                *block = json!({"type":"text","mimeType":"text/plain","text":reference});
+            }
+            Ok(prompt)
+        })
+        .await?
+    }
+
     pub(super) fn account_command(&self) -> Option<String> {
         self.assets
             .lock()
@@ -761,7 +824,7 @@ impl Inner {
         Ok(())
     }
 
-    fn require_idle(&self, native: &Value, action: &str) -> Result<()> {
+    pub(super) fn require_idle(&self, native: &Value, action: &str) -> Result<()> {
         self.require_no_long_control()?;
         ensure!(
             self.state.lock().unwrap().active.is_none()
@@ -790,6 +853,17 @@ impl Drop for LongControl<'_> {
 }
 
 impl Session {
+    // COMPAT(ompLocalHandoff): added in v0.13.81, remove after 2027-06-19 once the OMP floor is 19.8.3.
+    // That release introduced both this state bit and the local RPC. Earlier
+    // runtimes silently ignore `local` and compact instead.
+    fn has_local_handoff_rpc(&self) -> bool {
+        self.inner.state.lock().unwrap().native["planModeEnabled"].is_boolean()
+    }
+
+    pub(super) fn legacy_local_handoff(&self, name: &str, args: &str) -> bool {
+        name.eq_ignore_ascii_case("handoff") && args == "--local" && !self.has_local_handoff_rpc()
+    }
+
     pub(super) async fn command(&self, name: &str, args: &str) -> Result<()> {
         if let Some(reason) = identity_block(name, args) {
             bail!("{reason}");
@@ -1128,6 +1202,8 @@ impl Session {
                     None => bail!("OMP did not confirm whether compaction was cancelled"),
                 }
             }
+            ("handoff", ["--local"]) => self.save_local_handoff().await?,
+            ("handoff", _) if local_handoff(name, args) => return Err(usage()),
             ("handoff", _) => return self.native_handoff(args).await,
             ("clear", []) => return self.native_clear().await,
             ("fork", [] | [_]) => return self.native_fork(words.first().copied()).await,
@@ -1162,6 +1238,29 @@ impl Session {
         self.inner.publish_control_state(&after).await?;
         self.inner.poll_usage(None).await;
         Ok(())
+    }
+
+    async fn save_local_handoff(&self) -> Result<String> {
+        let _gate = self.inner.lock_operation().await?;
+        // A queued command may have crossed a runtime replacement.
+        ensure!(
+            self.has_local_handoff_rpc(),
+            "This OMP runtime does not support the local handoff RPC."
+        );
+        let result = self
+            .inner
+            .runtime()?
+            .request(json!({"type":"handoff","local":true}))
+            .await
+            .context("Failed to save the local OMP handoff")?;
+        if result.is_null() {
+            return Ok("No recorded task to hand off.".into());
+        }
+        let path = result["savedPath"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty() && !path.contains(char::is_control))
+            .context("OMP did not report a valid local handoff path")?;
+        Ok(format!("Local handoff: {path}"))
     }
 
     async fn native_handoff(&self, instructions: &str) -> Result<()> {

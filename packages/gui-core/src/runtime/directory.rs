@@ -623,10 +623,14 @@ fn agent_row(mut entry: Value) -> Value {
     }
     if let Some(runtime) = row.get_mut("runtimeInfo").and_then(Value::as_object_mut)
         && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut)
-        && extra.remove("ompExtensionUi").is_some()
-        && extra.is_empty()
     {
-        runtime.remove("extra");
+        let before = extra.len();
+        for key in ["ompExtensionUi", "ompSession", "ompPasteAutoFileThreshold"] {
+            extra.remove(key);
+        }
+        if before != 0 && extra.is_empty() {
+            runtime.remove("extra");
+        }
     }
     row
 }
@@ -1566,7 +1570,8 @@ mod tests {
     #[test]
     fn omp_extension_ui_does_not_enter_the_directory_replica() {
         let update = json!({"agent":{"id":"a","runtimeInfo":{"provider":"omp","sessionId":"s",
-            "extra":{"otherRuntimeField":"keep","ompExtensionUi":{"statuses":{"x":"live only"}}}
+            "extra":{"otherRuntimeField":"keep","ompExtensionUi":{"statuses":{"x":"live only"}},
+                "ompSession":{"computerActive":true},"ompPasteAutoFileThreshold":2000}
         }},"project":{"p":1},"syncSeq":4});
         let row = agent_row(update.clone());
         assert_eq!(

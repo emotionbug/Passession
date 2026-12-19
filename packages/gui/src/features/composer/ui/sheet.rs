@@ -307,6 +307,14 @@ impl SheetState {
         };
         let runtime = &ctl.agent.agent["runtimeInfo"];
         let mut config = pending.clone();
+        // The transcript owns plan mode. Never replay a rejected selection
+        // or re-enable it after approval when changing another setting.
+        if let Some(values) = config
+            .get_mut("featureValues")
+            .and_then(Value::as_object_mut)
+        {
+            values.remove("omp_plan_mode");
+        }
         // A sheet can outlive the model change. Do not import options or
         // reasoning from the previous model while the switch is pending.
         if runtime["model"] == pending["model"] {
@@ -460,6 +468,12 @@ impl SheetState {
                     rows.push(Row::divider());
                 }
                 settings_rows(&mut rows, &model);
+                if !ctl.is_draft() && !recovery {
+                    let runtime = &ctl.agent.agent["runtimeInfo"];
+                    if runtime["model"] == config["model"] {
+                        omp_session_rows(&mut rows, &runtime["extra"]["ompSession"], &features);
+                    }
+                }
                 // With no profiles yet, creating one stays offered below the controls.
                 if profiles == 0 && profiles_supported {
                     rows.push(Row::divider());
@@ -684,6 +698,64 @@ impl SheetState {
     }
 }
 
+/// These are observations, not settings. In particular, an inactive computer
+/// doesn't imply it can be loaded, and a failed advisor can still have a model.
+fn omp_session_rows(rows: &mut Vec<Row>, status: &Value, features: &[Value]) {
+    if !status.is_object() {
+        return;
+    }
+    let start = rows.len();
+    let mut add = |row: Row| {
+        if rows.len() == start {
+            rows.push(Row::divider());
+            rows.push(Row::heading(t("agentControls.omp.session")));
+        }
+        rows.push(row);
+    };
+    if status["fastModeSupported"] == false && !features.iter().any(|f| f["id"] == "fast_mode") {
+        let mut row = Row::new("Fast");
+        row.leading = Leading::Icon("zap");
+        row.value = t(if status["fastModeActive"] == true {
+            "agentControls.omp.alwaysOn"
+        } else {
+            "agentControls.omp.unavailable"
+        });
+        add(row);
+    }
+    for (field, label) in [
+        ("extendedContextEnabled", "agentControls.omp.extended"),
+        ("computerActive", "agentControls.omp.computer"),
+        ("dictationAvailable", "agentControls.omp.dictation"),
+        ("advisorEnabled", "agentControls.omp.advisor"),
+    ] {
+        let Some(active) = status[field].as_bool() else {
+            continue;
+        };
+        let mut row = Row::new(t(label));
+        row.value = t(match (field, active) {
+            ("dictationAvailable", true) => "agentControls.omp.available",
+            ("dictationAvailable", false) => "agentControls.omp.unavailable",
+            (_, true) => "agentControls.features.on",
+            (_, false) => "agentControls.features.off",
+        });
+        add(row);
+    }
+    for advisor in list_ref(&status["advisors"]) {
+        let mut row = Row::new(s(&advisor["name"]));
+        row.leading = Leading::Icon("bot");
+        row.description = owned(&advisor["model"]);
+        row.value = match s(&advisor["status"]) {
+            "running" => t("agentControls.omp.running"),
+            "paused" => t("agentControls.omp.paused"),
+            "quota_exhausted" => t("agentControls.omp.quota"),
+            "error" => t("agentControls.omp.error"),
+            "no_model" => t("agentControls.omp.noModel"),
+            other => other.to_owned(),
+        };
+        add(row);
+    }
+}
+
 /// The root page's control rows: model (opens the full list), thinking, mode, features.
 fn settings_rows(rows: &mut Vec<Row>, model: &ControlsModel) {
     let (select_model, loading_label, error_label, unknown, extra_high) = labels();
@@ -872,6 +944,41 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::rc::Rc;
+
+    #[test]
+    fn omp_session_keeps_attached_advisors_visible_without_offering_unavailable_controls() {
+        let mut ctl = Controller::new(0);
+        ctl.agent.agent = json!({"provider":"custom","model":"p/m",
+            "features":[{"id":"omp_plan_mode","type":"toggle","value":false}],
+            "runtimeInfo":{"model":"p/m","extra":{"ompSession":{
+                "fastModeSupported":false,"fastModeActive":true,"computerActive":false,
+                "dictationAvailable":true,"advisorEnabled":true,
+                "advisors":[{"name":"critic","model":"p/reviewer","status":"error"},
+                    {"name":"other","status":"no_model"}]}}}})
+        .into();
+        let mut sheet = SheetState::new(&ctl);
+        sheet.config =
+            Some(json!({"provider":"custom","model":"p/m","featureValues":{"omp_plan_mode":true}}));
+        sheet.build(&ctl, "", false, ModelPicks::default());
+        let row = |label: &str| sheet.rows.iter().find(|r| r.label == label).unwrap();
+        assert_eq!(
+            row(&t("agentControls.omp.plan")).value,
+            t("agentControls.features.off")
+        );
+        assert_eq!(row("Fast").value, t("agentControls.omp.alwaysOn"));
+        assert!(row("Fast").action.is_none());
+        assert_eq!(row("critic").description, "p/reviewer");
+        assert_eq!(row("critic").value, t("agentControls.omp.error"));
+        assert!(row("other").description.is_empty());
+        assert_eq!(
+            row(&t("agentControls.omp.dictation")).value,
+            t("agentControls.omp.available")
+        );
+        assert!(row(&t("agentControls.omp.computer")).action.is_none());
+        sheet.config.as_mut().unwrap()["model"] = json!("p/next");
+        sheet.build(&ctl, "", false, ModelPicks::default());
+        assert!(sheet.rows.iter().all(|r| r.label != "critic"));
+    }
 
     #[test]
     fn omp_session_chooser_uses_the_current_ceiling_even_while_the_catalog_is_stale() {

@@ -195,6 +195,7 @@ pub struct Controller {
     pub(super) command_provider: String,
     pub draft_features: Vec<Value>,
     draft_feature_config: Value,
+    draft_paste_threshold: Option<u64>,
     pub command_generation: u64,
     pub feature_generation: u64,
     pub remote_url: Option<String>,
@@ -212,7 +213,7 @@ pub struct Controller {
     /// Files of the selection still to upload, the outcomes so far and the draft they
     /// attach to.
     upload_queue: VecDeque<UploadFile>,
-    uploaded: Vec<Value>,
+    upload_paste: Option<Arc<str>>,
     upload_errors: Vec<String>,
     upload_key: String,
     pub requests: HashMap<String, Tag>,
@@ -267,6 +268,7 @@ impl Controller {
             command_provider: String::new(),
             draft_features: Vec::new(),
             draft_feature_config: Value::Null,
+            draft_paste_threshold: None,
             command_generation: 0,
             feature_generation: 0,
             remote_url: None,
@@ -280,7 +282,7 @@ impl Controller {
             uploading: Vec::new(),
             upload_request: None,
             upload_queue: VecDeque::new(),
-            uploaded: Vec::new(),
+            upload_paste: None,
             upload_errors: Vec::new(),
             upload_key: String::new(),
             requests: HashMap::new(),
@@ -587,15 +589,7 @@ impl Controller {
         // A picker or pending drop must never deliver client paths to another host.
         self.platform_requests.clear();
         self.blob_tokens.clear();
-        // An upload belongs to the previous draft; stop it rather than attach elsewhere.
-        if let Some(id) = self.upload_request.take() {
-            ui.core.cancel_request(&id);
-            self.requests.remove(&id);
-            self.uploading.clear();
-            self.upload_queue.clear();
-            self.uploaded.clear();
-            self.upload_errors.clear();
-        }
+        self.cancel_uploads();
         self.initialized = false;
         self.autocomplete = ComposerAutocomplete::new();
         self.autocomplete.is_draft = self.is_draft();
@@ -835,6 +829,19 @@ impl Controller {
             let mut features = maps(get(&self.agent.agent, "features"));
             for feature in &mut features {
                 let (label, tip) = match s(&feature["id"]) {
+                    "omp_plan_mode" => ("agentControls.omp.plan", "agentControls.omp.planHint"),
+                    "fast_mode" if feature["value"] == true => {
+                        let status = &self.agent.agent["runtimeInfo"]["extra"]["ompSession"];
+                        let hint = if status["fastModeActive"] == false {
+                            "agentControls.omp.fastInactive"
+                        } else if status["fastModeSupported"] == false {
+                            "agentControls.omp.fastForced"
+                        } else {
+                            continue;
+                        };
+                        feature["tooltip"] = json!(t(hint));
+                        continue;
+                    }
                     "precise_mode" => {
                         ("agentControls.omp.precise", "agentControls.omp.preciseHint")
                     }
@@ -1031,7 +1038,7 @@ impl Controller {
                 }
                 if !matches!(
                     id.as_str(),
-                    "precise_mode" | "text_tool_calls" | "wait_watchdog"
+                    "omp_plan_mode" | "precise_mode" | "text_tool_calls" | "wait_watchdog"
                 ) {
                     let mut map = serde_json::Map::new();
                     map.insert(id.clone(), feature_value.clone());
@@ -1206,6 +1213,7 @@ impl Controller {
             return;
         }
         self.draft_features.clear();
+        self.draft_paste_threshold = None;
         self.draft_feature_config = effective;
         self.feature_generation += 1;
         let generation = self.feature_generation;
@@ -1475,6 +1483,35 @@ impl Controller {
         self.update_draft(json!({"images": current}));
     }
 
+    /// Leave the event with TextInput unless this exact composer can take
+    /// ownership of the paste. Neither keystrokes nor IME edits come here.
+    pub(super) fn paste_text(
+        &mut self,
+        ui: &mut UiContext,
+        event: &makepad_widgets::TextInputEvent,
+    ) -> bool {
+        if !self.initialized
+            || self.is_subagent()
+            || !self.connected()
+            || !self.supports("ompPasteFiles")
+        {
+            return false;
+        }
+        let threshold = if self.is_draft() {
+            if self.draft_feature_config.is_null() {
+                return false;
+            }
+            self.draft_paste_threshold
+        } else {
+            self.agent.agent["runtimeInfo"]["extra"]["ompPasteAutoFileThreshold"].as_u64()
+        };
+        let Some(file) = UploadFile::from_paste(event, threshold) else {
+            return false;
+        };
+        self.upload(ui, vec![file]);
+        true
+    }
+
     /// Ctrl/Cmd+V already delivers text natively, so a missing image is silent.
     pub fn paste_image(&mut self, silent: bool) {
         if let Some(platform) = psess_gui_platform::platform() {
@@ -1571,9 +1608,11 @@ impl Controller {
             ui.toast(t("composer.errors.hostDisconnected"), true);
             return;
         }
+        if self.uploading() {
+            self.upload_queue.extend(files);
+            return;
+        }
         self.upload_key = self.key.clone();
-        self.uploaded.clear();
-        self.upload_errors.clear();
         self.upload_queue = files.into();
         self.upload_next(ui);
     }
@@ -1585,11 +1624,40 @@ impl Controller {
             return;
         };
         self.uploading = vec![job.name.clone()];
+        self.upload_paste = job.paste_text();
         let id = ui.core.operation(&self.target.host_id, move |client| {
             super::ops::upload_files(client, vec![job])
         });
         self.upload_request = Some(id.clone());
         self.requests.insert(id, Tag::Upload);
+    }
+
+    /// The clipboard may already have changed. Keep the bytes until the
+    /// host replies; on cancellation restore them only to their own draft.
+    pub(super) fn cancel_uploads(&mut self) {
+        let Some(id) = self.upload_request.take() else {
+            return;
+        };
+        self.requests.remove(&id);
+        service::with(|svc| {
+            if let Some(core) = svc.core() {
+                core.cancel_request(&id);
+            }
+            let pastes = self
+                .upload_paste
+                .take()
+                .into_iter()
+                .chain(self.upload_queue.iter().filter_map(UploadFile::paste_text));
+            for text in pastes {
+                svc.drafts
+                    .append_shared(&self.upload_key, &text, vec![], vec![]);
+            }
+            svc.after_mutation();
+        });
+        self.uploading.clear();
+        self.upload_queue.clear();
+        self.upload_errors.clear();
+        self.upload_key.clear();
     }
 
     pub fn uploading(&self) -> bool {
@@ -2252,6 +2320,7 @@ impl Controller {
                 match checked {
                     Ok(payload) => {
                         let config = self.config();
+                        self.draft_paste_threshold = payload["ompPasteAutoFileThreshold"].as_u64();
                         let offered = list_ref(&payload["features"]);
                         let provider = s(&config["provider"]);
                         let values = resolve_feature_values(
@@ -2352,9 +2421,27 @@ impl Controller {
                     }
                     Err(error) => Err(format!("{}: {error}", self.uploading[0])),
                 };
+                let paste = self.upload_paste.take();
                 match outcome {
-                    Ok(payload) => self.uploaded.extend(maps(get(&payload, "files"))),
+                    Ok(payload) => service::with(|svc| {
+                        svc.drafts.append_shared(
+                            &self.upload_key,
+                            "",
+                            vec![],
+                            maps(get(&payload, "files")),
+                        );
+                        svc.after_mutation();
+                    }),
                     Err(error) => {
+                        if let Some(text) = paste {
+                            service::with(|svc| {
+                                svc.drafts
+                                    .append_shared(&self.upload_key, &text, vec![], vec![]);
+                                svc.after_mutation();
+                            });
+                            self.sync_editor(out);
+                            ui.toast(t("composer.errors.pasteRestored"), true);
+                        }
                         let message = if error.trim().is_empty() {
                             format!(
                                 "{}: {}",
@@ -2372,16 +2459,7 @@ impl Controller {
                     return;
                 }
                 self.uploading.clear();
-                let uploaded = std::mem::take(&mut self.uploaded);
-                let key = std::mem::take(&mut self.upload_key);
-                if !uploaded.is_empty() {
-                    service::with(|svc| {
-                        let mut current = maps(&svc.drafts.draft(&key).fields["attachments"]);
-                        current.extend(uploaded);
-                        svc.drafts.update(&key, json!({"attachments": current}));
-                        svc.after_mutation();
-                    });
-                }
+                self.upload_key.clear();
                 if !self.upload_errors.is_empty() {
                     ui.toast(self.upload_errors.join("\n"), true);
                     self.upload_errors.clear();
@@ -2519,11 +2597,12 @@ impl Controller {
         };
         match (tag, result) {
             (PlatformTag::Paste { silent }, Ok(PlatformValue::ClipboardImages(images))) => {
-                if let Some(image) = images.into_iter().next() {
+                if images.is_empty() && !silent {
+                    ui.toast(t("composer.errors.noClipboardImage"), true);
+                }
+                for image in images {
                     let token = service::with(|svc| svc.store_image_bytes(self.panel, image));
                     self.blob_tokens.insert(token, false);
-                } else if !silent {
-                    ui.toast(t("composer.errors.noClipboardImage"), true);
                 }
             }
             (PlatformTag::Paste { silent }, Err(error)) => {
@@ -2927,6 +3006,83 @@ mod tests {
             &mut Outputs::default(),
         );
         assert_eq!(composer.error.as_deref(), Some("Access denied"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn omp_paste_queues_files_and_recovers_unacknowledged_text_in_its_own_draft() {
+        let (dir, core, mut ui) = test_ui();
+        let host = uuid::Uuid::new_v4().to_string();
+        let mut composer = Controller::new(1);
+        composer.target.host_id.clone_from(&host);
+        composer.target.id = "agent".into();
+        composer.key = composer.target.draft_key();
+        composer.initialized = true;
+        let paste = |text: &str| makepad_widgets::TextInputEvent {
+            input: text.into(),
+            replace_last: false,
+            was_paste: true,
+        };
+        let first = paste("a\nb\nc");
+        let connection = |connected, supported| {
+            service::with(|svc| {
+                let state = svc.hosts.entry(host.clone()).or_default();
+                state.connected = connected;
+                state.server_info = json!({"features":{"ompPasteFiles":supported}});
+            });
+        };
+        connection(true, true);
+        composer.agent.agent = Arc::new(json!({"provider":"pi"}));
+        assert!(!composer.paste_text(&mut ui, &first));
+        composer.agent.agent = Arc::new(json!({"provider":"my-omp",
+            "runtimeInfo":{"extra":{"ompPasteAutoFileThreshold":2}}}));
+        connection(false, true);
+        assert!(!composer.paste_text(&mut ui, &first));
+        connection(true, false);
+        assert!(!composer.paste_text(&mut ui, &first));
+        connection(true, true);
+        assert!(!composer.paste_text(&mut ui, &paste("a\nb")));
+        assert!(composer.paste_text(&mut ui, &first));
+        assert!(composer.paste_text(&mut ui, &paste("d\ne\nf")));
+        composer.record_editor(Arc::from("new edit"));
+        let file = json!({"type":"uploaded_file","fileName":"paste.md","ompPaste":true,
+            "id":"first","mimeType":"text/plain","size":5,"path":"/uploads/first/paste.md"});
+        composer.response(
+            &mut ui,
+            Tag::Upload,
+            Ok(json!({"ok":true,"payload":{"files":[file]}})),
+            &mut Outputs::default(),
+        );
+        assert!(composer.uploading());
+        assert_eq!(composer.draft().text(), "new edit");
+        composer.response(
+            &mut ui,
+            Tag::Upload,
+            Ok(json!({"ok":false,"error":{"message":"Disk full"}})),
+            &mut Outputs::default(),
+        );
+        assert_eq!(composer.draft().text(), "new edit\n\nd\ne\nf");
+        assert!(!composer.uploading());
+        let message = service::with(|svc| svc.drafts.snapshot(&composer.key));
+        let queued = queued_message_for_delivery(&message, "steer");
+        assert_eq!(
+            agent_message_fields("agent", &queued)["attachments"],
+            json!([file])
+        );
+
+        assert!(composer.paste_text(&mut ui, &first));
+        assert!(composer.paste_text(&mut ui, &paste("g\nh\ni")));
+        let key = composer.key.clone();
+        composer.key = "other draft".into();
+        composer.cancel_uploads();
+        assert!(composer.draft().text().is_empty());
+        service::with(|svc| {
+            assert_eq!(
+                svc.drafts.draft(&key).text(),
+                "new edit\n\nd\ne\nf\n\na\nb\nc\n\ng\nh\ni"
+            );
+        });
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

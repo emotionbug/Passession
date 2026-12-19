@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
 const MODEL_SWITCH_FIXTURE: &str = "--psess-model-switch-fixture";
 const CLEAR_REFUSED_FIXTURE: &str = "--psess-clear-refused-fixture";
+const LOCAL_HANDOFF_FIXTURE: &str = "--psess-local-handoff-fixture";
 const INTERRUPT_FIXTURE: &str = "--psess-interrupt-fixture";
 const DEFERRED_PICKER: &str = "--psess-deferred-picker";
 
@@ -104,6 +105,8 @@ fn fake_native_omp() {
             serde_json::from_slice(&std::fs::read(arg("--config").unwrap()).unwrap()).unwrap();
         controls["text_tool_calls"] =
             json!(overlay["tools"]["textToolCalls"].as_bool().unwrap_or(true));
+        controls["pasteFiles"] = json!(true);
+        controls["pasteAutoFileThreshold"] = json!(2);
     }
     let mut queued_compaction = true;
     let mut context_tokens = None::<u32>;
@@ -126,6 +129,8 @@ fn fake_native_omp() {
     let mut retrying = false;
     let mut compacting = false;
     let mut fast = false;
+    let modern_controls = args.lines().any(|arg| arg == "--psess-modern-controls");
+    let mut planning = false;
     let removed_model = secondary && root.join("kiro-removed").is_file();
     if removed_model {
         assert_eq!(arg("--session").map(Path::new), Some(file.as_path()));
@@ -161,6 +166,8 @@ fn fake_native_omp() {
     let mut login = None;
     let mut bash = None;
     let mut btw = None;
+    // Simulate replacing a 19.8.3 process with a pre-19.8.3 binary on resume.
+    let local_handoff_rpc = !secondary && args.lines().any(|arg| arg == LOCAL_HANDOFF_FIXTURE);
     let mut removed = false;
     let mut promoted = false;
     let mut todo_phases = json!([]);
@@ -193,6 +200,9 @@ fn fake_native_omp() {
             json!({"name":"kiro-accounts","source":"extension"}),
             json!({"name":"session","source":"builtin"}),
         ];
+        if modern_controls {
+            commands.push(json!({"name":"plan","source":"builtin"}));
+        }
         if root.join("reload-supported").exists() {
             commands.push(
                 json!({"name":"reload","source":"builtin","aliases":["refresh"],
@@ -314,11 +324,20 @@ fn fake_native_omp() {
                 if let Some(settled) = is_settled {
                     state["isSettled"] = json!(settled);
                 }
+                if local_handoff_rpc {
+                    state["planModeEnabled"] = json!(false);
+                }
                 if let Some(polls) = terminal_polls.as_mut() {
                     *polls += 1;
                     if *polls == 2 {
                         println!("{}", notice("terminal-poll", "Still unsettled".into()));
                     }
+                }
+                if modern_controls {
+                    state["fastModeEnabled"] = json!(false);
+                    state["fastModeActive"] = json!(true);
+                    state["fastModeSupported"] = json!(false);
+                    state["planModeEnabled"] = json!(planning);
                 }
                 if native_id == "imported-fork" {
                     state["fastModeEnabled"] = json!(fast);
@@ -491,7 +510,21 @@ fn fake_native_omp() {
                 models_changed = false;
                 respond(&q, json!({}));
             }
-            "prompt" if q["message"] == "queue fixture" => {
+            "prompt"
+                if modern_controls
+                    && matches!(q["message"].as_str(), Some("/plan on" | "/plan off")) =>
+            {
+                if !root.join("plan-refused").exists() {
+                    planning = q["message"] == "/plan on";
+                }
+                respond(&q, json!({"agentInvoked":false}));
+            }
+            "prompt"
+                if q["message"] == "queue fixture"
+                    || q["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("queue fixture\n\n")) =>
+            {
                 if deferred_picker {
                     assert!(secondary);
                     assert_eq!(controls["wait_watchdog"], false);
@@ -503,7 +536,7 @@ fn fake_native_omp() {
                 println!(
                     "{}",
                     json!({"type":"message_end","message":{
-                    "role":"user","content":"queue fixture","timestamp":42}})
+                    "role":"user","content":q["message"],"timestamp":42}})
                 );
             }
             "steer" if interrupt_fixture && q["message"] == "redirect" => {
@@ -709,6 +742,7 @@ fn fake_native_omp() {
                 respond(&q, json!({"agentInvoked":false}));
             }
             "prompt" if q["message"] == "/handoff --local" => {
+                assert!(!local_handoff_rpc);
                 println!(
                     "{}",
                     json!({"type":"command_output","text":"Local handoff: local/0.log"})
@@ -989,6 +1023,16 @@ fn fake_native_omp() {
                 } else if bridge.as_deref() == Some(name) {
                     let payload: Value =
                         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
+                    if payload["pasteRoot"] == true {
+                        assert_eq!(payload["sessionId"], native_id);
+                        let result = json!({"requestId":payload["requestId"],
+                            "result":root.join("native-store/local")});
+                        println!(
+                            "{}",
+                            notice("paste-root", format!("PSESS_COMMAND_RESULT {result}"))
+                        );
+                        continue;
+                    }
                     if payload["taskSnapshot"] == true {
                         let mut jobs = Vec::new();
                         if old_child && !cancelled_jobs {
@@ -1106,6 +1150,20 @@ fn fake_native_omp() {
                     "{}",
                     json!({"type":"prompt_result","id":q["id"],"agentInvoked":false,"status":"completed"})
                 );
+            }
+            "handoff" if q["local"] == true => {
+                assert!(
+                    local_handoff_rpc,
+                    "legacy OMP would compact the conversation"
+                );
+                assert!(q.get("customInstructions").is_none());
+                if root.join("malformed-handoff").exists() {
+                    respond(&q, json!({"savedPath":"  "}));
+                } else if queue_prompt {
+                    respond(&q, json!({"savedPath":"/workspace/local brief.log"}));
+                } else {
+                    respond(&q, Value::Null);
+                }
             }
             "handoff" => match q["customInstructions"].as_str() {
                 Some("in place") => {
@@ -1350,7 +1408,7 @@ fn fake_native_omp() {
             ),
             "btw" if btw.is_some() => error(&q, "A /btw question is still running"),
             "btw" => {
-                assert_ne!(q["inject"], true);
+                assert_eq!(q["inject"], false);
                 let mut record =
                     json!({"id":"topic","question":q["question"],"answer":"","status":"running"});
                 if let Some(id) = q["recordId"].as_str() {
@@ -1506,6 +1564,73 @@ async fn until(
 }
 
 #[tokio::test]
+async fn omp_resume_does_not_try_to_enable_fast_on_a_forced_fast_model() -> Result<()> {
+    let (_root, session, _events) =
+        open_fixture_with_args(true, &["--psess-modern-controls"]).await;
+    let (state, _) = super::super::initialized_state(
+        session.inner.runtime()?.as_ref(),
+        &json!({"featureValues":{"fast_mode":true}}),
+        true,
+        true,
+        None,
+    )
+    .await?;
+    assert_eq!(state["fastModeEnabled"], false);
+    assert_eq!(state["fastModeActive"], true);
+    session.close().await
+}
+
+#[tokio::test]
+async fn omp_plan_is_live_only_and_local_refusals_do_not_flip_the_toggle() -> Result<()> {
+    let (root, session, mut events) =
+        open_fixture_with_args(true, &["--psess-modern-controls"]).await;
+    let plan = || {
+        session
+            .features()
+            .iter()
+            .find(|f| f["id"] == "omp_plan_mode")
+            .unwrap()["value"]
+            .clone()
+    };
+    assert_eq!(plan(), false);
+    assert!(session.set_feature("fast_mode", json!(true)).await.is_err());
+    assert_eq!(
+        session.runtime_info().await?["extra"]["ompSession"]["fastModeActive"],
+        true
+    );
+    session.set_feature("omp_plan_mode", json!(true)).await?;
+    assert_eq!(plan(), true);
+    session.start_turn(json!("/plan off"), json!({})).await?;
+    let changed = until(&mut events, |e| e["type"] == "model_changed").await;
+    assert!(
+        changed["runtimeInfo"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "omp_plan_mode" && f["value"] == false)
+    );
+    std::fs::write(root.path().join("plan-refused"), "")?;
+    assert!(
+        session
+            .set_feature("omp_plan_mode", json!(true))
+            .await
+            .is_err()
+    );
+    assert_eq!(plan(), false);
+    session.close().await?;
+
+    let (_root, legacy, _events) = open_fixture(true).await;
+    assert!(!legacy.features().iter().any(|f| f["id"] == "omp_plan_mode"));
+    assert!(
+        legacy
+            .set_feature("omp_plan_mode", json!(true))
+            .await
+            .is_err()
+    );
+    legacy.close().await
+}
+
+#[tokio::test]
 async fn omp_child_messages_use_one_ordered_route_per_process() {
     let (_root, session, mut events) =
         open_fixture_with_args(false, &["--psess-child-stream"]).await;
@@ -1594,6 +1719,113 @@ async fn omp_mode_handoff_retries_discovery_without_reusing_the_old_catalog() ->
     assert!(!commands.iter().any(|c| c["name"] == "refresh"));
     oob(&session, "/next-thinking").await?;
     assert!(session.features().iter().any(|f| f["id"] == "precise_mode"));
+    session.close().await
+}
+
+#[test]
+fn omp_paste_disabled_is_not_confused_with_an_older_registry_or_absent_bridge() {
+    for (controls, expected) in [
+        (json!({}), Value::Null),
+        (json!({"pasteFiles":true}), json!(2000)),
+        (
+            json!({"pasteFiles":true,"pasteAutoFileThreshold":0}),
+            json!(0),
+        ),
+    ] {
+        let mut info = json!({});
+        SessionControls::from_reply(&json!({"controls":controls})).add_info(&mut info);
+        assert_eq!(info["extra"]["ompPasteAutoFileThreshold"], expected);
+    }
+}
+
+#[tokio::test]
+async fn omp_paste_uses_the_live_artifact_store_for_prompts_and_steers() -> Result<()> {
+    let (root, session, mut events) =
+        open_fixture_with_args(false, &["--psess-session-controls"]).await;
+    let info = session.runtime_info().await?;
+    assert_eq!(info["extra"]["ompPasteAutoFileThreshold"], 2);
+    let local = root.path().join("native-store/local");
+    std::fs::create_dir_all(&local)?;
+    std::fs::write(local.join("paste-1.md"), "keep")?;
+    let id = format!("upload_{}", uuid::Uuid::new_v4());
+    let upload = root.path().join("uploads").join(&id);
+    std::fs::create_dir_all(&upload)?;
+    let path = upload.join("paste.md");
+    let text = "one\r\n둘\nthree\n";
+    std::fs::write(&path, text)?;
+    let paste = json!({"type":"uploaded_file","id":id,"fileName":"paste.md","path":path,
+        "size":text.len(),"mimeType":"text/plain","ompPaste":true});
+    let mut forged = paste.clone();
+    forged["path"] = json!(root.path().join("source.jsonl"));
+    assert!(
+        session
+            .start_turn(json!([forged]), json!({}))
+            .await
+            .is_err()
+    );
+
+    let turn = session
+        .start_turn(
+            json!([{"type":"text","text":"queue fixture"},paste]),
+            json!({"clientMessageId":"initial"}),
+        )
+        .await?;
+    let row = until(&mut events, |e| e["item"]["clientMessageId"] == "initial").await;
+    assert_eq!(row["item"]["text"], "queue fixture\n\nlocal://paste-2.md");
+    let ack = session
+        .steer_active_turn(
+            json!([paste]),
+            json!({"expectedTurnId":turn["turnId"],"clientMessageId":"steer"}),
+        )
+        .await?;
+    assert_eq!(ack["status"], "accepted");
+    session
+        .inner
+        .runtime()?
+        .request(json!({"type":"fixture_read_steer"}))
+        .await?;
+    let row = until(&mut events, |e| e["item"]["clientMessageId"] == "steer").await;
+    assert_eq!(row["item"]["text"], "local://paste-3.md");
+    assert_eq!(std::fs::read_to_string(local.join("paste-1.md"))?, "keep");
+    assert_eq!(std::fs::read_to_string(local.join("paste-2.md"))?, text);
+    assert_eq!(std::fs::read_to_string(local.join("paste-3.md"))?, text);
+    assert_eq!(std::fs::read_to_string(&path)?, text);
+    let image = json!({"type":"image","mimeType":"image/png","data":"AQID"});
+    let mixed = session
+        .inner
+        .prepare_omp_pastes(json!([
+            {"type":"text","text":"caption"},image,paste
+        ]))
+        .await?;
+    let command = super::super::super::prompt::convert(&mixed, &json!({"input":["image"]}))?;
+    assert_eq!(command["message"], "caption\n\nlocal://paste-4.md");
+    assert_eq!(command["images"], json!([image]));
+    session.close().await
+}
+
+#[tokio::test]
+async fn omp_paste_keeps_images_and_ordinary_uploads_distinct() -> Result<()> {
+    let (_root, session, _events) = open_fixture(true).await;
+    let image = json!({"type":"image","mimeType":"image/png","data":"AQID"});
+    let ordinary = json!({"type":"uploaded_file","fileName":"paste.md",
+        "path":"/existing/paste.md","size":8,"mimeType":"text/plain"});
+    let input = json!([{"type":"text","text":"hello"},image,ordinary]);
+    let blocks = session.inner.prepare_omp_pastes(input).await?;
+    let command = super::super::super::prompt::convert(&blocks, &json!({"input":["image"]}))?;
+    assert_eq!(command["images"], json!([image]));
+    assert_eq!(
+        command["message"],
+        "hello\n\nUploaded file: paste.md\nPath: /existing/paste.md\nMIME: text/plain\nSize: 8 bytes"
+    );
+    assert!(
+        session
+            .inner
+            .prepare_omp_pastes(json!([
+                {"type":"uploaded_file","ompPaste":true}
+            ]))
+            .await
+            .is_err()
+    );
     session.close().await
 }
 
@@ -3642,13 +3874,73 @@ async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
     session.close().await.unwrap();
 }
 
-/// OMP 19.5 `/handoff --local` saves a brief without a model call and leaves the conversation
-/// as it is. It is an OMP prompt: the handoff request has no such option and would take
-/// `--local` for the instructions of a compacting handoff.
+#[tokio::test]
+async fn omp_local_handoff_uses_the_rpc_without_disturbing_the_foreground() -> Result<()> {
+    let (root, session, mut events) = open_fixture_with_args(true, &[LOCAL_HANDOFF_FIXTURE]).await;
+    let command = "/handoff --local";
+    assert!(session.is_side_question_command(&json!(command)));
+    assert!(session.out_of_band_requires_order(&json!(command)));
+    oob(&session, command).await?;
+    until(&mut events, |e| {
+        e["item"]["message"] == "No recorded task to hand off."
+    })
+    .await;
+    let main = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await?;
+    until(&mut events, |e| e["item"]["text"] == "queue fixture").await;
+    for invalid in [
+        "/handoff --local now",
+        "/handoff --local=true",
+        "/handoff notes --LOCAL",
+        "/steer /handoff --local",
+        "/follow-up /handoff --local",
+    ] {
+        assert!(oob(&session, invalid).await.is_err(), "{invalid}");
+    }
+    oob(&session, command).await?;
+    let saved = until(&mut events, |e| {
+        assert!(!terminal_event(e));
+        assert_ne!(e["item"]["type"], "compaction");
+        e["item"]["message"] == "Local handoff: /workspace/local brief.log"
+    })
+    .await;
+    assert_eq!(saved["item"]["metadata"]["outOfBand"], true);
+    std::fs::write(root.path().join("malformed-handoff"), "")?;
+    let error = oob(&session, command).await.unwrap_err();
+    assert!(error.to_string().contains("valid local handoff path"));
+    assert_eq!(
+        session.inner.state.lock().unwrap().active.as_deref(),
+        main["turnId"].as_str()
+    );
+    session.close().await
+}
+
+#[tokio::test]
+async fn omp_local_handoff_rechecks_support_after_a_runtime_replacement() -> Result<()> {
+    let (_root, session, _events) = open_fixture_with_args(true, &[LOCAL_HANDOFF_FIXTURE]).await;
+    let gate = session.inner.lock_operation().await?;
+    let mut save = std::pin::pin!(oob(&session, "/handoff --local"));
+    assert!(futures_util::poll!(&mut save).is_pending());
+    session.inner.restart("ask").await?;
+    drop(gate);
+    let error = save.await.unwrap_err();
+    assert!(error.to_string().contains("does not support"));
+    assert!(
+        session
+            .clone()
+            .prepare_out_of_band(&json!("/handoff --local"))
+            .is_none()
+    );
+    session.close().await
+}
+
 #[tokio::test]
 async fn omp_local_handoff_runs_as_an_omp_prompt_while_other_handoffs_stay_controls() {
     let (_root, session, mut events) = open_fixture(false).await;
-    for control in ["/handoff", "/handoff --local now", "/handoff notes"] {
+    let error = oob(&session, "/handoff --local now").await.unwrap_err();
+    assert!(error.to_string().contains("Usage: /handoff"));
+    for control in ["/handoff", "/handoff notes"] {
         assert!(
             session
                 .clone()

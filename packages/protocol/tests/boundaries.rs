@@ -32,6 +32,69 @@ fn cancel_agent_accepts_legacy_and_observed_turns_but_rejects_malformed_fences()
 }
 
 #[test]
+fn omp_paste_optional_threshold_and_upload_marker_survive_both_envelopes() {
+    let check = |message: Value, direction, valid| {
+        let parsed = SessionMessage::parse(message.clone(), direction);
+        let bytes = serde_json::to_vec(&json!({"type":"session","message":message})).unwrap();
+        let envelope = parse_envelope(&bytes, direction);
+        if valid {
+            assert_eq!(parsed.unwrap().into_value(), message);
+            let Envelope::Session { message: decoded } = envelope.unwrap() else {
+                panic!("expected a session message");
+            };
+            assert_eq!(decoded.into_value(), message);
+        } else {
+            assert!(parsed.is_err() && envelope.is_err(), "{message}");
+        }
+    };
+    let mut settings = json!({"type":"list_provider_features_response","payload":{
+        "provider":"custom-omp","features":[],"requestId":"r","fetchedAt":"now"
+    }});
+    check(settings.clone(), Direction::Outbound, true);
+    for (value, valid) in [
+        (json!(0), true),
+        (json!(100), true),
+        (json!(-1), false),
+        (json!("2000"), false),
+        (json!(0.5), false),
+    ] {
+        settings["payload"]["ompPasteAutoFileThreshold"] = value;
+        check(settings.clone(), Direction::Outbound, valid);
+    }
+    let config = json!({"provider":"omp","cwd":"/work"});
+    let mut file = json!({"type":"uploaded_file","id":"upload-id","fileName":"paste.md",
+        "path":"/uploads/paste.md","mimeType":"text/plain","size":42});
+    for (marker, valid) in [
+        (None, true),
+        (Some(json!(true)), true),
+        (Some(json!("true")), false),
+    ] {
+        if let Some(value) = marker {
+            file["ompPaste"] = value;
+        }
+        check(
+            json!({"type":"agent.create.request","requestId":"r","config":config,
+            "attachments":[file]}),
+            Direction::Inbound,
+            valid,
+        );
+        check(
+            json!({"type":"workspace.create.request","requestId":"r",
+            "source":{"kind":"directory","path":"/work"},
+            "agent":{"config":config,"attachments":[file]}}),
+            Direction::Inbound,
+            valid,
+        );
+        check(
+            json!({"type":"file.upload.response","payload":{
+            "requestId":"r","file":file,"error":null}}),
+            Direction::Outbound,
+            valid,
+        );
+    }
+}
+
+#[test]
 fn peer_file_requests_preserve_attachment_uploads_and_reject_ambiguous_destinations() {
     let check = |message: &Value, direction, valid| {
         assert_eq!(

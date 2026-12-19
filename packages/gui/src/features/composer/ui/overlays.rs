@@ -974,7 +974,9 @@ impl ComposerPanel {
         // full width below the setting, not the space left beside its value.
         let inset = if look.compact { 16.0 } else { 12.0 };
         let feature_help = |row: &super::sheet::Row| {
-            !row.description.is_empty() && matches!(row.action, Some(RowAction::OpenFeature(_)))
+            !row.description.is_empty()
+                && (matches!(row.action, Some(RowAction::OpenFeature(_)))
+                    || (row.action.is_none() && row.leading == Leading::Icon("bot")))
         };
         let help_width = (sheet_width - 2.0 * inset - 24.0).max(1.0);
         let feature_head = (body_h + 4.0).max(small_h + 8.0);

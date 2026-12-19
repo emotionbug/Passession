@@ -62962,6 +62962,9 @@
                               "type": "string",
                               "const": "uploaded_file"
                             },
+                            "ompPaste": {
+                              "type": "boolean"
+                            },
                             "id": {
                               "type": "string"
                             },
@@ -63207,6 +63210,11 @@
                 "payload": {
                   "type": "object",
                   "properties": {
+                    "ompPasteAutoFileThreshold": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
                     "provider": {
                       "type": "string"
                     },

@@ -254,6 +254,7 @@ impl State {
                 self.native["model"]["thinking"]["defaultLevel"].as_str(),
             ));
         }
+        catalog::add_session_info(&mut info, &self.native);
         self.controls.add_info(&mut info);
         info
     }
@@ -646,6 +647,38 @@ impl Inner {
         Ok(())
     }
 
+    fn session_info_event(&self, state: &State) -> Value {
+        json!({"type":"model_changed","provider":self.spec.id,"runtimeInfo":state.info(&self.spec.id)})
+    }
+
+    async fn set_plan_mode(&self, enabled: bool) -> Result<()> {
+        let _gate = self.lock_operation().await?;
+        let native = self.refresh().await?;
+        self.require_idle(&native, "changing plan mode")?;
+        let current = native["planModeEnabled"]
+            .as_bool()
+            .context("OMP plan mode is unavailable")?;
+        if current != enabled {
+            let runtime = self.runtime()?;
+            Self::require_omp_builtin(&runtime, "plan").await?;
+            let message = if enabled { "/plan on" } else { "/plan off" };
+            let ack = runtime
+                .request(json!({"type":"prompt","message":message}))
+                .await?;
+            ensure!(
+                ack["agentInvoked"] == false,
+                "OMP did not confirm local {message} dispatch"
+            );
+            // A refused local command can still have a successful transport ACK.
+            let after = self.refresh().await?;
+            ensure!(
+                after["planModeEnabled"] == enabled,
+                "OMP declined {message}. Check the session's plan settings and active goal."
+            );
+        }
+        Ok(())
+    }
+
     async fn refresh(&self) -> Result<Value> {
         let state = self.runtime()?.request(json!({"type":"get_state"})).await?;
         self.state.lock().unwrap().set_native(state.clone());
@@ -803,11 +836,15 @@ impl Inner {
                     }
                     state.settling = false;
                     self.maintenance_wake.notify_one();
+                    // Approval, fallback to normal speed and advisor failures can
+                    // change the controls without a config_update frame.
+                    let changed = catalog::session_changed(&state.native, &native);
                     state.set_native(native);
-                    (
-                        state.mapper.map(&frame),
-                        std::mem::take(&mut state.refresh_after_prompt),
-                    )
+                    let mut events = state.mapper.map(&frame);
+                    if changed {
+                        events.insert(0, self.session_info_event(&state));
+                    }
+                    (events, std::mem::take(&mut state.refresh_after_prompt))
                 };
                 let _ = self.accept_events(events).await;
                 drop(frames);
@@ -2277,7 +2314,10 @@ fn runtime_unload_readiness(
     adapter_busy: bool,
     resumable: bool,
 ) -> UnloadReadiness {
+    // OMP reopens outside plan mode. Dropping this runtime between prompts
+    // would silently turn a planning task into an execution task.
     if adapter_busy
+        || native["planModeEnabled"] == true
         || native["isStreaming"].as_bool() == Some(true)
         || native["isCompacting"].as_bool() == Some(true)
         || native["queuedMessageCount"]
@@ -2528,12 +2568,12 @@ async fn initialized_state(
         }
     }
     if omp
-        && config["featureValues"]["fast_mode"].is_boolean()
-        && state["fastModeEnabled"].is_boolean()
-        && config["featureValues"]["fast_mode"] != state["fastModeEnabled"]
+        && let Some(enabled) = config["featureValues"]["fast_mode"].as_bool()
+        && catalog::can_set_fast(&state, enabled)
+        && state["fastModeEnabled"] != enabled
     {
         let result = runtime
-            .request(json!({"type":"set_fast_mode","enabled":config["featureValues"]["fast_mode"]}))
+            .request(json!({"type":"set_fast_mode","enabled":enabled}))
             .await?;
         state["fastModeEnabled"] = result["enabled"].clone();
         state["fastModeActive"] = result["active"].clone();
@@ -3110,6 +3150,11 @@ impl Session {
                 "Provider session has ended",
             ));
         }
+        let prompt = self
+            .inner
+            .prepare_omp_pastes(prompt)
+            .await
+            .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
         let model = self.inner.state.lock().unwrap().native["model"].clone();
         let mut command = super::prompt::convert(&prompt, &model)
             .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
@@ -3119,17 +3164,24 @@ impl Session {
             if let Some(reason) = omp_controls::identity_block(name, args) {
                 return Err(PromptDeliveryError::not_delivered(reason));
             }
-            if name.eq_ignore_ascii_case("handoff") && !omp_controls::local_handoff(name, args) {
-                return Err(PromptDeliveryError::not_delivered(
-                    "Use /handoff as a standalone Passession command.",
-                ));
-            }
-            if name.eq_ignore_ascii_case("compact-cancel") || omp_controls::side_command(name) {
+            if name.eq_ignore_ascii_case("handoff") {
+                if !self.legacy_local_handoff(name, args)
+                    || !omp_controls::standalone(&prompt)
+                    || behavior.is_some()
+                {
+                    return Err(PromptDeliveryError::not_delivered(
+                        "Use /handoff as a standalone Passession command.",
+                    ));
+                }
+                // Legacy OMP must see the exact built-in, including its flag.
+                command["message"] = json!("/handoff --local");
+            } else if name.eq_ignore_ascii_case("compact-cancel")
+                || omp_controls::side_command(name, args)
+            {
                 return Err(PromptDeliveryError::not_delivered(format!(
                     "Use /{name} as a standalone Passession command."
                 )));
-            }
-            if let Some(reload) = omp_controls::Reload::parse(name, args) {
+            } else if let Some(reload) = omp_controls::Reload::parse(name, args) {
                 if !omp_controls::standalone(&prompt) || behavior.is_some() {
                     return Err(PromptDeliveryError::not_delivered(
                         "Use OMP reload commands on their own, without attachments.",
@@ -3459,6 +3511,11 @@ impl AgentSession for Session {
         } else {
             None
         };
+        let prompt = self
+            .inner
+            .prepare_omp_pastes(prompt)
+            .await
+            .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
         let expected = options["expectedTurnId"].as_str();
         let mut command = {
             let state = self.inner.state.lock().unwrap();
@@ -4089,30 +4146,44 @@ impl AgentSession for Session {
         {
             return self.inner.set_session_control(feature, &value).await;
         }
+        if self.inner.spec.family == "omp" && feature == "omp_plan_mode" {
+            return self
+                .inner
+                .set_plan_mode(
+                    value
+                        .as_bool()
+                        .context("OMP plan mode requires a boolean")?,
+                )
+                .await;
+        }
         if self.inner.spec.family != "omp" || feature != "fast_mode" {
             bail!("Unknown provider feature: {feature}");
         }
-        if !value.is_boolean() {
-            bail!("OMP fast mode requires a boolean");
-        }
-        if !self.inner.state.lock().unwrap().native["fastModeEnabled"].is_boolean() {
-            bail!("OMP fast mode is unavailable");
-        }
+        let enabled = value
+            .as_bool()
+            .context("OMP fast mode requires a boolean")?;
         let _gate = self.inner.lock_operation().await?;
+        ensure!(
+            catalog::can_set_fast(&self.inner.state.lock().unwrap().native, enabled),
+            "OMP fast mode is unavailable for the current model"
+        );
         let result = self
             .inner
             .runtime()?
             .request(json!({"type":"set_fast_mode","enabled":value}))
             .await?;
-        let mut state = self.inner.state.lock().unwrap();
-        state.native["fastModeEnabled"] = result["enabled"].clone();
-        state.native["fastModeActive"] = result["active"].clone();
-        if !state.config["featureValues"].is_object() {
-            state.config["featureValues"] = json!({});
-        }
-        state.config["featureValues"]["fast_mode"] = result["enabled"].clone();
-        state.update_features();
-        Ok(())
+        let event = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.native["fastModeEnabled"] = result["enabled"].clone();
+            state.native["fastModeActive"] = result["active"].clone();
+            if !state.config["featureValues"].is_object() {
+                state.config["featureValues"] = json!({});
+            }
+            state.config["featureValues"]["fast_mode"] = result["enabled"].clone();
+            state.update_features();
+            self.inner.session_info_event(&state)
+        };
+        self.inner.emit(event).await
     }
     async fn rewind(&self, target: RewindTarget, id: &str) -> Result<()> {
         if target != RewindTarget::Conversation {
@@ -4208,7 +4279,7 @@ impl AgentSession for Session {
     fn is_side_question_command(&self, prompt: &Value) -> bool {
         self.inner.spec.family == "omp"
             && omp_controls::operator_slash(prompt)
-                .is_some_and(|(name, _)| omp_controls::side_command(name))
+                .is_some_and(|(name, args)| omp_controls::side_command(name, args))
     }
     fn prepare_out_of_band(
         self: Arc<Self>,
@@ -4239,6 +4310,7 @@ impl AgentSession for Session {
         let command = match name.as_str() {
             "compact" => Command::Compact,
             "autocompact" => Command::AutoCompact,
+            name if omp && standalone && self.legacy_local_handoff(name, args) => return None,
             name if omp && omp_controls::is_control(name, args) => Command::OmpControl,
             "steer" | "follow-up" if omp && !args.is_empty() => {
                 Command::Prompt(if name == "steer" { "steer" } else { "followUp" })
@@ -4333,11 +4405,11 @@ impl AgentSession for Session {
                 }
                 Command::OmpControl => self.command(&name, &args).await?,
                 Command::Prompt(behavior) => {
-                    if let Some((name, _)) = omp_controls::slash(&args) {
+                    if let Some((name, nested_args)) = omp_controls::slash(&args) {
                         if omp_controls::reload_name(name).is_some() {
                             bail!("Use OMP reload commands on their own, not as queued messages.");
                         }
-                        if omp_controls::side_command(name) {
+                        if omp_controls::side_command(name, nested_args) {
                             bail!("Use /{name} on its own, not as a queued message.");
                         }
                     }
@@ -4377,7 +4449,7 @@ impl AgentSession for Session {
             omp_controls::reload_name(name).is_some()
                 || omp_controls::todo_edit(name, args)
                 || name.eq_ignore_ascii_case("queue")
-                || omp_controls::side_command(name)
+                || omp_controls::side_command(name, args)
                 || if args.is_empty() {
                     name.eq_ignore_ascii_case("clear")
                         || name.eq_ignore_ascii_case("compact-cancel")
@@ -4453,6 +4525,12 @@ mod message_update_tests {
         assert_eq!(
             runtime_unload_readiness(&ready, false, false),
             UnloadReadiness::Unknown
+        );
+        let mut planning = ready.clone();
+        planning["planModeEnabled"] = json!(true);
+        assert_eq!(
+            runtime_unload_readiness(&planning, false, true),
+            UnloadReadiness::Busy
         );
         for (field, busy) in [
             ("isStreaming", json!(true)),

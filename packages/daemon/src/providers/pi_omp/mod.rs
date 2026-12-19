@@ -26,7 +26,7 @@ use crate::providers::api::{
 use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-pub(crate) use launch::default_program;
+pub(crate) use launch::{allows_omp_account_bridge, default_program};
 pub(super) use launch::{omp_helper_command, omp_update_command, validate_catalog_options};
 use psess_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const OMP_COMMAND_ENV: &str = "OMP_COMMAND";
+pub(crate) const DEFAULT_PASTE_THRESHOLD: u64 = 2000;
 pub(crate) const MINIMUM_OMP_VERSION: semver::Version = semver::Version::new(19, 5, 0);
 
 /// An unrecognized version is distinct from a known, unsupported version.

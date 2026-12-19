@@ -8460,6 +8460,9 @@
                                 "type": "string",
                                 "const": "uploaded_file"
                               },
+                              "ompPaste": {
+                                "type": "boolean"
+                              },
                               "id": {
                                 "type": "string"
                               },
@@ -9337,6 +9340,9 @@
                           "type": {
                             "type": "string",
                             "const": "uploaded_file"
+                          },
+                          "ompPaste": {
+                            "type": "boolean"
                           },
                           "id": {
                             "type": "string"

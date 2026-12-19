@@ -75,6 +75,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "providerSubagentNesting",
         "providerSubagentDelete",
         "providerTaskStop",
+        "ompPasteFiles",
         "providerJobHistory",
         "workspacePinning",
         "workspaceMarkUnread",

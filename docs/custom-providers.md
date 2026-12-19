@@ -605,7 +605,29 @@ or after a model switch, the composer shows the method and token counts.
 An arrow points to the target size; a slash separates the current size from
 the trigger threshold when OMP doesn't provide a target.
 
-The feature menu can also offer these session controls:
+On OMP 19.8.3 and later, the model picker shows whether extended context
+and computer use are on and whether OMP reports dictation as available.
+These indicators don't start a capture or grant control. **Advisors** lists
+each reviewer's status and attached model, including a model that has hit
+its quota or failed.
+
+The feature menu offers **Fast** when OMP can change the model's speed.
+If the model always uses Fast or doesn't support it, the picker shows that
+instead. You can still clear a Fast preference left on by another model.
+
+**Plan mode** applies only to the current session. Turn it on before sending
+a task, or use `/plan <task>`. When OMP asks for approval, choose **Open full
+plan** to read the host file without answering. Select whether to execute
+the plan or refine it, then submit. Reopening or forking starts outside
+plan mode.
+
+With the bundled extension, pasting more than 2,000 lines attaches a text
+file instead of filling the composer. OMP receives a `local://` reference
+when you send it. Set `paste.autoFileThreshold` in OMP settings to change
+the line limit, or set it to `0` to keep all text inline. A paste exactly
+at the limit stays inline.
+
+The bundled extension can also offer these session controls:
 
 - **Precise** lets OMP check for unfinished work and continue before ending
   a turn. This can use extra tokens. Exit plan, vibe or goal mode first.
@@ -617,8 +639,8 @@ The feature menu can also offer these session controls:
   calls. The session starts with OMP's configured value; changing it here
   does not edit your project or global settings.
 
-These controls require the bundled extension. A control is hidden if the
-running OMP version doesn't provide the necessary session or job APIs.
+A control is hidden if the running OMP version doesn't provide the necessary
+session or job APIs.
 
 When OMP has stored OAuth logins for the current model's provider (for example
 two Anthropic accounts, or several logins of OMP's own `kiro` provider), the
@@ -651,7 +673,8 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/reload [tree] [keep]` | OMP 19.7.1 and later: reread context sources and apply changes now. This can break the prompt cache once. Add `keep` to defer changes until the next prompt refresh or `tree` to include live subagents. You can combine both options. Extension hooks and tools still require a restart. |
 | `/refresh`, `/reload-plugins` | On OMP 19.7.1 and later these run `/reload` and `/reload keep`, respectively. On earlier versions, `/refresh` applies held changes and `/reload-plugins` reloads plugin sources only when OMP offers those commands. |
 | `/compact-cancel` | Cancel the next queued compaction in an idle session. This requires the bundled extension and OMP's cancellation API. It doesn't interrupt a running pass or disable future automatic compaction. |
-| `/btw <question>` | Ask a side question without steering the main agent. OMP can read the current conversation and, on 19.8.2, look up files with `read`, `grep` and `glob`. The answer streams in the **Side questions** panel and is not sent to the main agent. |
+| `/plan`, `/plan on`, `/plan off`, `/plan <task>` | On OMP 19.8.3 and later, toggle plan mode, set it explicitly, or enter it and start planning a task. OMP can refuse to enter plan mode, for example while a goal is active. |
+| `/btw <question>` | Ask a side question without steering the main agent. OMP can read the current conversation and, on 19.8.2 and later, look up files with `read`, `grep` and `glob`. Answers and follow-ups stay in **Side questions**, even when OMP would normally add them to the main conversation. |
 | `/btw-reply [@topic] <question>` | Ask a follow-up on the most recently answered topic, or use a topic ID from `/btw-history`. |
 | `/btw-history [@topic]` | List OMP's saved side questions or display one conversation, including follow-ups. |
 | `/btw-stop` | Cancel the running side question without interrupting the main agent. Only one side question can run per session. |
@@ -662,7 +685,7 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/todo edit <phase.task> <new text>` | Renames a task in OMP's todo list, keeping its status and notes. OMP's other `/todo` actions work as before. |
 | `/fork` or `/fork <entry-id>` | Copies a saved conversation into a new Passession agent without switching the original. Use the OMP entry ID to copy only through that message, including any paired tool results. The new agent inherits the approval mode and features and restores the model and thinking level from the copied history. Works on Linux, macOS and Windows. |
 | `/handoff [instructions]` | Replaces the conversation's context with an OMP summary in the same session. The agent shows a "Context handed off" marker, or OMP's reason if it fails. |
-| `/handoff --local` | Saves a brief of the conversation to a file on the host without calling a model, and replies with its path. The conversation and its context are unchanged. |
+| `/handoff --local` | Saves a brief of the conversation to a file on the host without calling a model, and replies with its path or reports that there is no recorded task. On OMP 19.8.3 and later this also works during a turn. The conversation and its context are unchanged. |
 | `/clear` | Clears the model's context when the agent is idle without changing sessions or deleting the transcript. The conversation shows a "Context cleared" marker (`clear` on the compaction item's `trigger`), including on reopen or import. |
 
 You don't need to type the side question commands. The speech bubble button in

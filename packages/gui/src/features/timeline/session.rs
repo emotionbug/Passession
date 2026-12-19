@@ -976,12 +976,18 @@ impl ChatSession {
             let agent = Arc::make_mut(&mut self.agent);
             if let Some(fields) = agent.as_object_mut() {
                 fields.remove("liveProviderTasks");
+                if let Some(features) = fields.get_mut("features").and_then(Value::as_array_mut) {
+                    features.retain(|feature| feature["id"] != "omp_plan_mode");
+                }
             }
             if let Some(extra) = agent
                 .pointer_mut("/runtimeInfo/extra")
                 .and_then(Value::as_object_mut)
             {
                 extra.remove("ompExtensionUi");
+                extra.remove("ompSession");
+                extra.remove("ompPasteAutoFileThreshold");
+                extra.remove("ompThinkingOptions");
             }
             self.project();
         } else if self.observation.is_none() {
@@ -3034,6 +3040,36 @@ mod replica_tests {
                 assert_eq!(shown, ["start", "hello", "change", "changed"]);
             }
             assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn disconnect_retires_omp_session_controls_until_live_state_returns() {
+        with_io(|io| {
+            let mut session = open(io);
+            let live = json!({"id":"parent","status":"idle","provider":"omp",
+                "features":[{"id":"omp_plan_mode","value":true},{"id":"fast_mode","value":false}],
+                "runtimeInfo":{"model":"p/m","extra":{"ompSession":{"computerActive":true},
+                    "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000}}});
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","agent":live,"entries":[]}),
+            );
+            session.connection_changed(io, false);
+            assert_eq!(session.agent["runtimeInfo"]["extra"], json!({}));
+            assert_eq!(
+                session.agent["features"],
+                json!([{"id":"fast_mode","value":false}])
+            );
+            session.connection_changed(io, true);
+            session.on_event(io, &update(live));
+            assert_eq!(
+                session.agent["runtimeInfo"]["extra"]["ompPasteAutoFileThreshold"],
+                2000
+            );
+            assert_eq!(session.agent["features"][0]["id"], "omp_plan_mode");
         });
     }
 

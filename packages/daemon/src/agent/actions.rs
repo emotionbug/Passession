@@ -1083,7 +1083,9 @@ impl AgentManager {
         session.set_feature(feature, value.clone()).await?;
         self.drain_events(cell).await?;
         self.update_snapshot(cell, |snapshot| {
-            snapshot["config"]["featureValues"][feature] = value;
+            if feature != "omp_plan_mode" {
+                snapshot["config"]["featureValues"][feature] = value;
+            }
             update_session_features(snapshot, &session.features());
             Ok(())
         })

@@ -818,7 +818,7 @@ async fn run_upload(
 
 pub(super) type PromptUploads<'a> = HashMap<&'a str, bool>;
 
-pub(super) fn is_upload_id(id: &str) -> bool {
+pub(crate) fn is_upload_id(id: &str) -> bool {
     id.strip_prefix("upload_")
         .is_some_and(|uuid| uuid.len() == 36 && uuid::Uuid::try_parse(uuid).is_ok())
 }

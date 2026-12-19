@@ -59,6 +59,40 @@ pub(super) fn files(manager: &AgentManager, agent: &Value) -> Result<Option<File
     }))
 }
 
+impl AgentManager {
+    /// Before creation there's no OMP session to query. Read just this scalar
+    /// from the same profile, project and launch overlays as the role picker.
+    pub(crate) async fn omp_draft_paste_threshold(&self, config: &Value) -> Result<Option<u64>> {
+        let app = self.app()?;
+        let entry = app.providers.entry(required(config, "provider")?)?;
+        if entry.spec.family != "omp" || !pi_omp::allows_omp_account_bridge(&entry.spec) {
+            return Ok(None);
+        }
+        let cwd = PathBuf::from(required(config, "cwd")?);
+        let mut env = app.config.environment();
+        env.extend(entry.spec.env.clone());
+        let home = env
+            .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| app.user_home.clone());
+        ensure!(
+            home.is_absolute() && cwd.is_absolute(),
+            "Invalid OMP directory"
+        );
+        let command = &entry.spec.command;
+        let files = Files {
+            dir: library::agent_dir(&cwd, &home, &env, command, None)?,
+            backups: app.home.join("agent-rules"),
+        };
+        tokio::task::spawn_blocking(move || {
+            let layers = files.role_layers(&cwd, &home, &env, &entry.spec.command)?;
+            Ok(Some(layers.paste_threshold()))
+        })
+        .await?
+    }
+}
+
 pub(super) fn reviewed(roles: &Value) -> Option<impl Iterator<Item = (&'static str, &str)>> {
     let roles = roles.as_object()?;
     Some(CHAT_ROLES.iter().chain(KIND_ROLES).filter_map(move |&key| {
@@ -580,6 +614,36 @@ mod tests {
         assert_eq!(files.snapshot()?.raw.as_deref(), Some(raw));
         let missing = ["omp", "--config", "missing"].map(str::to_owned);
         assert!(files.role_layers(&cwd, &home, &env, &missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn omp_paste_threshold_uses_launch_layers_and_keeps_zero() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let cwd = home.join("workspace");
+        let files = Files {
+            dir: home.join("agent"),
+            backups: home.join("backups"),
+        };
+        fs::create_dir(&files.dir)?;
+        fs::create_dir_all(cwd.join(".omp"))?;
+        let env = BTreeMap::new();
+        let read = |args: &[String]| {
+            files
+                .role_layers(&cwd, &home, &env, args)
+                .map(|l| l.paste_threshold())
+        };
+        assert_eq!(read(&[])?, 2000);
+        fs::write(
+            files.dir.join("config.yml"),
+            "paste: {autoFileThreshold: 400}",
+        )?;
+        assert_eq!(read(&[])?, 400);
+        fs::write(cwd.join(".omp/config.yml"), "paste.autoFileThreshold: 100")?;
+        assert_eq!(read(&[])?, 100);
+        fs::write(cwd.join("override.yml"), "paste: {autoFileThreshold: 0}")?;
+        assert_eq!(read(&["omp".into(), "--config=override.yml".into()])?, 0);
         Ok(())
     }
 
