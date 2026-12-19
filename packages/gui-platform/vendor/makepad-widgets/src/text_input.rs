@@ -819,6 +819,7 @@ pub struct TextInput {
 
     #[rust] password_text: String,
     #[rust] laidout_text: Option<Rc<LaidoutText>>,
+    #[rust] previous_layout: Option<Rc<LaidoutText>>,
     #[rust] layout_metrics: Option<TextInputLayoutMetrics>,
     #[rust] selection: Selection,
     #[rust] history: History,
@@ -939,6 +940,7 @@ impl TextInput {
     pub fn set_is_password(&mut self, cx: &mut Cx, is_password: bool) {
         self.is_password = is_password;
         self.laidout_text = None;
+        self.previous_layout = None;
         self.draw_bg.redraw(cx);
     }
 
@@ -1325,7 +1327,9 @@ impl TextInput {
             align_x: self.label_align.x,
             align_y: self.label_align.y,
         };
-        if self.laidout_text.is_some() && self.layout_metrics.as_ref() == Some(&metrics) {
+        if self.layout_metrics.as_ref() != Some(&metrics) {
+            self.previous_layout = None;
+        } else if self.laidout_text.is_some() {
             return;
         }
         self.layout_metrics = Some(metrics);
@@ -1380,7 +1384,20 @@ impl TextInput {
         } else {
             &self.text
         };
-        self.laidout_text = Some(self.layout_display_text(cx, text, max_width_in_lpxs, wrap));
+        self.laidout_text = Some(self.draw_text.layout_editor(
+            cx, text, max_width_in_lpxs, wrap, self.label_align, self.previous_layout.take(),
+        ));
+    }
+
+    fn invalidate_edited_layout(&mut self) {
+        // More edits can arrive before painting. Preserve just the last
+        // measured snapshot, never use its old byte offsets for navigation.
+        if let Some(layout) = self.laidout_text.take() {
+            self.previous_layout = Some(layout);
+        }
+        if self.text.is_empty() || self.is_password {
+            self.previous_layout = None;
+        }
     }
 
     fn draw_text(&mut self, cx: &mut Cx2d) -> Option<Rect> {
@@ -1748,9 +1765,8 @@ impl TextInput {
             let mut contains_dot = if is_set_text {
                 false   
             } else {
-                let before_selection = self.text[..self.selection.start().index].to_string();
-                let after_selection = self.text[self.selection.end().index..].to_string();
-                before_selection.contains('.') || after_selection.contains('.')
+                self.text[..self.selection.start().index].contains('.')
+                    || self.text[self.selection.end().index..].contains('.')
             };
             input.chars().filter(|char| {
                 match char {
@@ -1775,14 +1791,14 @@ impl TextInput {
         self.selection.cursor.index = edit.start + edit.replace_with.len();
         self.selection.anchor.index = self.selection.cursor.index;
         self.history.apply_edit(edit, &mut self.text);
-        self.laidout_text = None;
+        self.invalidate_edited_layout();
         self.reset_blink_timer(cx);
         self.check_text_is_empty(cx);
     }
 
     fn undo(&mut self, cx: &mut Cx) -> bool {
         if let Some(new_selection) = self.history.undo(self.selection, &mut self.text) {
-            self.laidout_text = None;
+            self.invalidate_edited_layout();
             self.selection = new_selection;
             self.reveal_cursor = true;
             self.reset_blink_timer(cx);
@@ -1795,7 +1811,7 @@ impl TextInput {
 
     fn redo(&mut self, cx: &mut Cx) -> bool {
         if let Some(new_selection) = self.history.redo(self.selection, &mut self.text) {
-            self.laidout_text = None;
+            self.invalidate_edited_layout();
             self.selection = new_selection;
             self.reveal_cursor = true;
             self.reset_blink_timer(cx);
@@ -1925,6 +1941,7 @@ impl Widget for TextInput {
         );
         self.history.clear();
         self.laidout_text = None;
+        self.previous_layout = None;
         self.draw_bg.redraw(cx);
         self.check_text_is_empty(cx);
     }
@@ -3181,6 +3198,30 @@ mod keyboard_edit_tests {
         assert!(input.redo(&mut cx));
         input.move_cursor_up(&mut cx, false).unwrap();
         assert_eq!((input.text.as_str(), input.selection.cursor.index), ("ax\nyb\ncd", 1));
+    }
+
+    #[test]
+    fn multiline_edits_before_paint_reflow_with_current_viewport_and_undo_group() {
+        let (mut cx, mut input) = editor();
+        input.layout.flow = Flow::RightWrap;
+        input.set_text(&mut cx, "head\nbody\ntrailing text");
+        input.set_cursor(&mut cx, Cursor { index: 5, prefer_next_row: true }, false);
+        let old = input.retained_text_layout(&mut cx, Some(80.0));
+        for value in ["한글 ", "a\u{301}\n"] {
+            assert!(input.insert_text(&mut cx, value.into(), false));
+        }
+        for width in [80.0, 40.0, 300.0] {
+            let actual = input.retained_text_layout(&mut cx, Some(width));
+            let fresh = input.text_layout(&mut cx, input.text_ref(), Some(width));
+            assert_eq!(actual.size_in_lpxs, fresh.size_in_lpxs);
+            assert_eq!(actual.text.as_str(), "head\n한글 a\u{301}\nbody\ntrailing text");
+            assert_eq!(actual.rows.last().unwrap().text.start_in_parent(),
+                fresh.rows.last().unwrap().text.start_in_parent());
+        }
+        assert!(input.undo(&mut cx));
+        assert_eq!(input.retained_text_layout(&mut cx, Some(80.0)).text, old.text);
+        assert!(input.redo(&mut cx));
+        assert_eq!(input.retained_text_layout(&mut cx, Some(80.0)).text.as_str(), "head\n한글 a\u{301}\nbody\ntrailing text");
     }
 
     #[test]

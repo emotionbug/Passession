@@ -148,6 +148,13 @@ impl Fonts {
         self.layouter.get_or_layout(params)
     }
 
+    pub(crate) fn layout_editor(
+        &mut self, text: &str, style: layouter::Style, options: layouter::LayoutOptions,
+        previous: Option<Rc<LaidoutText>>,
+    ) -> Rc<LaidoutText> {
+        self.layouter.layout_editor(text, style, options, previous)
+    }
+
     pub(super) fn load_font(&mut self, id: FontId) -> Rc<super::font::Font> {
         self.layouter.load_font(id)
     }

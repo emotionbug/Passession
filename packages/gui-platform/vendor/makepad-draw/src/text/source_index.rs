@@ -4,17 +4,18 @@ use {
         layouter::{LaidoutGlyph, LaidoutRow},
         substr::Substr,
     },
-    std::{mem::size_of, ops::Range},
+    std::{mem::size_of, ops::Range, sync::OnceLock},
     unicode_segmentation::UnicodeSegmentation,
 };
 
 const HASH_STRIDE: usize = 4096;
 
-/// Immutable indexes constructed alongside authoritative layout, never per draw.
+/// Read-only layouts build all indexes on their layout thread. Editable
+/// snapshots use caret and visibility indexes, but seldom need word lookup.
 #[derive(Debug)]
 pub(super) struct SourceIndex {
     hashes: Vec<u64>,
-    words: Vec<Range<usize>>,
+    words: OnceLock<Vec<Range<usize>>>,
     row_bottoms: Vec<f32>,
     row_tops: Vec<f32>,
     cursor_boundaries: Vec<f32>,
@@ -22,6 +23,16 @@ pub(super) struct SourceIndex {
 
 impl SourceIndex {
     pub fn new(text: &Substr, rows: &[LaidoutRow]) -> Self {
+        let index = Self::editor(text, rows);
+        index.words.get_or_init(|| Self::words(text));
+        index
+    }
+
+    fn words(text: &str) -> Vec<Range<usize>> {
+        text.split_word_bound_indices().map(|(start, word)| start..start + word.len()).collect()
+    }
+
+    pub(super) fn editor(text: &Substr, rows: &[LaidoutRow]) -> Self {
         let mut hashes = Vec::with_capacity(text.len() / HASH_STRIDE + 1);
         let mut hash = 0u64;
         hashes.push(hash);
@@ -29,7 +40,6 @@ impl SourceIndex {
             hash = hash.wrapping_mul(257).wrapping_add(byte as u64 + 1);
             if (index + 1) % HASH_STRIDE == 0 { hashes.push(hash); }
         }
-        let words = text.split_word_bound_indices().map(|(start, word)| start..start + word.len()).collect();
         let mut row_bottoms = Vec::with_capacity(rows.len());
         let mut row_tops = Vec::with_capacity(rows.len());
         let mut cursor_boundaries = Vec::with_capacity(rows.len());
@@ -50,11 +60,11 @@ impl SourceIndex {
         }
         let mut top = f32::INFINITY;
         for row_top in row_tops.iter_mut().rev() { top = top.min(*row_top); *row_top = top; }
-        Self { hashes, words, row_bottoms, row_tops, cursor_boundaries }
+        Self { hashes, words: OnceLock::new(), row_bottoms, row_tops, cursor_boundaries }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.hashes) + vec_bytes(&self.words)
+        RC_HEADER_BYTES + size_of::<Self>() + vec_bytes(&self.hashes) + self.words.get().map_or(0, vec_bytes)
             + vec_bytes(&self.row_bottoms) + vec_bytes(&self.row_tops) + vec_bytes(&self.cursor_boundaries)
     }
 
@@ -66,10 +76,11 @@ impl SourceIndex {
         })
     }
 
-    pub fn word_at(&self, byte: usize, len: usize) -> (usize, usize) {
-        if self.words.is_empty() { return (0, 0); }
-        let index = self.words.partition_point(|word| word.end <= byte.min(len.saturating_sub(1)));
-        let word = &self.words[index.min(self.words.len() - 1)];
+    pub fn word_at(&self, byte: usize, text: &str) -> (usize, usize) {
+        let words = self.words.get_or_init(|| Self::words(text));
+        if words.is_empty() { return (0, 0); }
+        let index = words.partition_point(|word| word.end <= byte.min(text.len().saturating_sub(1)));
+        let word = &words[index.min(words.len() - 1)];
         (word.start, word.end)
     }
 
@@ -136,14 +147,21 @@ impl GlyphIndex {
             let end = glyphs.get(next).map_or(text.len(), |glyph| glyph.cluster);
             let mut x = glyphs[group].origin_in_lpxs.x;
             let end_x = glyphs.get(next).map_or(width, |glyph| glyph.origin_in_lpxs.x);
-            let count = text[start..end].graphemes(true).count();
-            let advance = (end_x - x) / count as f32;
-            for (offset, _) in text[start..end].grapheme_indices(true) {
-                cursor_xs.push((start + offset, x));
+            let cluster = &text[start..end];
+            let mut record = |byte, x: f32, advance: f32| {
+                cursor_xs.push((byte, x));
                 threshold = threshold.max(x + 0.5 * advance);
                 hit_thresholds.push(threshold);
-                hit_indices.push(start + offset);
-                x += advance;
+                hit_indices.push(byte);
+            };
+            if cluster.chars().nth(1).is_none() {
+                record(start, x, end_x - x);
+            } else {
+                let advance = (end_x - x) / cluster.graphemes(true).count() as f32;
+                for (offset, _) in cluster.grapheme_indices(true) {
+                    record(start + offset, x, advance);
+                    x += advance;
+                }
             }
             group = next;
         }

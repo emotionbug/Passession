@@ -208,7 +208,6 @@ pub struct PanelState {
     pub input_scroll: f64,
     pub input_manual_scroll: bool,
     pub input_natural: f64,
-    pub(super) input_measure: Option<super::layout::EditorMeasure>,
     pub input_clip: Rect,
     /// This frame's input height bound from the slot capacity (layout.rs draw_composer).
     pub input_cap: Option<f64>,
@@ -1886,7 +1885,6 @@ impl ComposerPanel {
         if placeholder != self.st.applied_placeholder {
             self.st.applied_placeholder = placeholder.clone();
             self.input.set_empty_text(cx, placeholder);
-            self.st.input_measure = None;
         }
         let ctl = self.ctl_ref();
         let read_only = ctl.is_draft() && service::with(|svc| svc.creation_locks_input(&ctl.key));

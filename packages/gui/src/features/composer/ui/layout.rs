@@ -26,14 +26,6 @@ const TRAY_ROW: f64 = 48.0 + OVERHANG;
 /// The model trigger's narrowest width beside the other agent controls.
 const MODEL_MIN_WIDTH: f64 = 40.0;
 
-pub(super) struct EditorMeasure {
-    source: Rc<LaidoutText>,
-    placeholder: Option<String>,
-    scale: f32,
-    layout: Rc<LaidoutText>,
-    height: f64,
-}
-
 /// One block of the column above the card.
 enum Block {
     Queue(Vec<Value>),
@@ -767,7 +759,7 @@ impl ComposerPanel {
         }
         let (min, max, vertical) = self.input_bounds(cx, look);
         let reserve = if look.compact { 36.0 } else { 0.0 };
-        let natural = self.editor_natural(cx, width - side * 2.0 - reserve, vertical, min);
+        let (natural, _) = self.editor_measure(cx, width - side * 2.0 - reserve, vertical, min);
         let visible = natural.clamp(min, max);
         h += visible;
         h += 12.0 + 28.0 + bottom;
@@ -831,7 +823,7 @@ impl ComposerPanel {
         let compact = look.compact;
         let reserve = if compact { 36.0 } else { 0.0 };
         let (min, max, vertical) = self.input_bounds(cx, look);
-        let natural = self.editor_natural(cx, r.size.x - side * 2.0 - reserve, vertical, min);
+        let (natural, _) = self.editor_measure(cx, r.size.x - side * 2.0 - reserve, vertical, min);
         let visible = natural.clamp(min, max);
         let text_rect = rect(r.pos.x + side, y, r.size.x - side * 2.0, visible);
         let fullscreen = matches!(self.st.overlay(), super::panel::Overlay::Fullscreen);
@@ -877,18 +869,11 @@ impl ComposerPanel {
     ) {
         let viewport = rect(r.pos.x, r.pos.y, (r.size.x - reserve).max(10.0), r.size.y);
         self.st.input_clip = viewport;
-        let natural = self.editor_natural(cx, viewport.size.x, vertical, min);
+        let (natural, laid) = self.editor_measure(cx, viewport.size.x, vertical, min);
         let max_scroll = (natural - viewport.size.y).max(0.0);
         if self.st.input_scroll == f64::MAX {
             self.st.input_scroll = max_scroll;
         } else if max_scroll > 0.0 && !self.st.input_manual_scroll {
-            // Card sizing and caret reveal share the exact same measured rows.
-            let laid = &self
-                .st
-                .input_measure
-                .as_ref()
-                .expect("measured editor")
-                .layout;
             let cursor = self.input.cursor();
             let position = laid.cursor_to_position(cursor);
             if let Some(row) = laid.rows.get(position.row_index) {
@@ -939,40 +924,31 @@ impl ComposerPanel {
         cx.end_turtle();
     }
 
-    /// Sizing, drawing and caret reveal share TextInput's retained layout, whose
-    /// cache tracks text edits, wrap width, font catalog and complete font metrics.
-    fn editor_natural(&mut self, cx: &mut Cx, width: f64, vertical: f64, min: f64) -> f64 {
-        let width = width.max(10.0) as f32;
-        let source = self.input.retained_text_layout(cx, Some(width));
+    /// Borrow the editor's retained rows only for this pass. Holding another
+    /// snapshot across edits would force a copy of every unchanged glyph.
+    fn editor_measure(
+        &mut self,
+        cx: &mut Cx,
+        width: f64,
+        vertical: f64,
+        min: f64,
+    ) -> (f64, Rc<LaidoutText>) {
+        let width = Some(width.max(10.0) as f32);
+        let source = self.input.retained_text_layout(cx, width);
         let empty = self.input.text_ref().is_empty();
-        let scale = self.input.text_scale();
-        let unchanged = self.st.input_measure.as_ref().is_some_and(|measure| {
-            Rc::ptr_eq(&measure.source, &source)
-                && measure.scale == scale
-                && (!empty || measure.placeholder.as_deref() == Some(self.input.empty_text()))
-        });
-        if !unchanged {
-            let placeholder = empty.then(|| self.input.empty_text().to_owned());
-            let layout = match placeholder.as_deref() {
-                Some(text) => self.input.text_layout(cx, text, Some(width)),
-                None => source.clone(),
-            };
-            let height = if placeholder.as_deref() == Some("") {
-                self.line(cx)
-            } else {
-                layout.size_in_lpxs.height as f64 * scale as f64
-            };
-            self.st.input_measure = Some(EditorMeasure {
-                source,
-                placeholder,
-                scale,
-                layout,
-                height,
-            });
-        }
-        let natural = (self.st.input_measure.as_ref().unwrap().height + vertical * 2.0).max(min);
+        let layout = if empty && !self.input.empty_text().is_empty() {
+            self.input.text_layout(cx, self.input.empty_text(), width)
+        } else {
+            source
+        };
+        let height = if empty && self.input.empty_text().is_empty() {
+            self.line(cx)
+        } else {
+            layout.size_in_lpxs.height as f64 * self.input.text_scale() as f64
+        };
+        let natural = (height + vertical * 2.0).max(min);
         self.st.input_natural = natural;
-        natural
+        (natural, layout)
     }
 
     /// input.tsx FocusHint: "⌘L to focus" while the empty wide desktop input is unfocused.
@@ -1997,18 +1973,15 @@ mod input_measurement_tests {
             for width in [268.0, 600.0] {
                 let laid = panel.input.text_layout(&mut cx, text, Some(width as f32));
                 assert!(laid.rows.len() > 1);
-                let measured = panel.editor_natural(&mut cx, width, 6.0, 30.0);
+                let (measured, cached) = panel.editor_measure(&mut cx, width, 6.0, 30.0);
                 let expected = (laid.size_in_lpxs.height as f64 * panel.input.text_scale() as f64
                     + 12.0)
                     .max(30.0);
                 assert_eq!(measured, expected);
                 assert_eq!(panel.st.input_natural, expected);
-                let cached = panel.st.input_measure.as_ref().unwrap().layout.clone();
-                assert_eq!(panel.editor_natural(&mut cx, width, 6.0, 30.0), expected);
-                assert!(Rc::ptr_eq(
-                    &cached,
-                    &panel.st.input_measure.as_ref().unwrap().layout
-                ));
+                let (again, current) = panel.editor_measure(&mut cx, width, 6.0, 30.0);
+                assert_eq!(again, expected);
+                assert!(Rc::ptr_eq(&cached, &current));
                 assert!(Rc::ptr_eq(
                     &cached,
                     &panel

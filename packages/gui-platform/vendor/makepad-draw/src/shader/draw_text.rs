@@ -411,17 +411,9 @@ impl DrawText {
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let mut fonts = fonts.borrow_mut();
 
-        let text_len = text.len();
         fonts.get_or_layout(BorrowedLayoutParams {
             text,
-            spans: &[Span {
-                style: Style {
-                    font_family_id: self.text_style.font_family.to_font_family_id(),
-                    font_size_in_pts: self.text_style.font_size,
-                    color: None,
-                },
-                len: text_len,
-            }],
+            spans: &[Span { style: self.layout_style(), len: text.len() }],
             options: LayoutOptions {
                 first_row_indent_in_lpxs,
                 first_row_min_line_spacing_below_in_lpxs,
@@ -431,6 +423,31 @@ impl DrawText {
                 line_spacing_scale: self.text_style.line_spacing as f32,
             },
         })
+    }
+
+    fn layout_style(&self) -> Style {
+        Style {
+            font_family_id: self.text_style.font_family.to_font_family_id(),
+            font_size_in_pts: self.text_style.font_size,
+            color: None,
+        }
+    }
+
+    /// Reuse paragraphs only from this editor at unchanged layout metrics
+    /// (including font catalog revision). Width is in viewport pixels.
+    pub fn layout_editor(
+        &self, cx: &mut Cx, text: &str, width: Option<f32>, wrap: bool, align: Align,
+        previous: Option<Rc<LaidoutText>>,
+    ) -> Rc<LaidoutText> {
+        CxDraw::lazy_construct_fonts(cx);
+        let options = LayoutOptions {
+            max_width_in_lpxs: width.map(|w| w / self.font_scale),
+            wrap, align: align.x as f32,
+            line_spacing_scale: self.text_style.line_spacing as f32,
+            ..Default::default()
+        };
+        cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut()
+            .layout_editor(text, self.layout_style(), options, previous)
     }
 
     fn draw_text(&mut self, cx: &mut Cx2d, origin_in_lpxs: Point<f32>, text: &LaidoutText) {
