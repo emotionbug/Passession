@@ -47,6 +47,7 @@ pub(super) struct Projection {
     above: f64,
     below: f64,
     diagrams: Vec<usize>,
+    diagram_epoch: u64,
     locale: &'static str,
     image_scope: Option<ImageScope>,
     owner: Option<DrawListId>,
@@ -211,6 +212,7 @@ impl DocumentLayout {
         }
         projection.locale = crate::common::locale_tag();
         projection.owner = d.result_owner(cx);
+        projection.diagram_epoch = crate::features::timeline::mermaid::epoch();
         projection.dpi = cx.current_dpi_factor();
         projection.origin = pos - d.canvas.origin;
         d.state.markdown_paragraphs.has_images = false;
@@ -308,8 +310,9 @@ impl DocumentLayout {
             'count: for i in 0..=tail {
                 for block in self.chunk(i).blocks.iter() {
                     count += match block {
-                        Block::List { items, .. } => items.len().max(1),
-                        Block::Table { rows, .. } => rows.len() + 1,
+                        Block::List { items, .. } | Block::Footnotes(items) => items.len().max(1),
+                        Block::Definitions(items) => items.len().max(1),
+                        Block::Table { rows, .. } => rows.len(),
                         Block::Quote(blocks) | Block::Section { blocks, .. } => blocks.len().max(1),
                         Block::Panels { panels, .. } => panels.len().max(1),
                         _ => 1,
@@ -348,6 +351,7 @@ impl DocumentLayout {
                 && old.extend.is_none()
                 && (old.owner != d.result_owner(cx)
                     || old.dpi != cx.current_dpi_factor()
+                    || old.diagram_epoch != crate::features::timeline::mermaid::epoch()
                     || d.dry());
             if old.locale != crate::common::locale_tag()
                 || moved
@@ -358,6 +362,7 @@ impl DocumentLayout {
                 projection = None;
             } else if refresh {
                 old.owner = d.result_owner(cx);
+                old.diagram_epoch = crate::features::timeline::mermaid::epoch();
                 old.dpi = cx.current_dpi_factor();
             }
         }

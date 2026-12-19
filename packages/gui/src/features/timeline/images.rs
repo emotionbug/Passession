@@ -1,11 +1,10 @@
-//! Port of `markdown_image.dart`: assistant-message images. HTTP(S) uses core
+//! Markdown and timeline images. HTTP(S) uses core
 //! host-origin admission and the selected connection transport; `data:` shares the worker queue,
 //! workspace files are read through the host (SDK `read_file`). Decoding runs
 //! off the GUI thread on the shared image workers; the texture is created on it.
 //! Inline images decode at their displayed size; full-quality callers (lightbox,
-//! avatars) decode up to the Files decoder's limit. SVGs (`data:` and
-//! workspace files) render through resvg on desktop as flutter_svg did; an
-//! image that cannot be read or decoded falls back to its alt text.
+//! avatars) decode up to the Files decoder's limit. SVGs from every source
+//! render through the same resvg decoder with external references disabled.
 
 use super::links::is_absolute_file_path;
 use crate::common::host_http::{IMAGE_MAX_BYTES, MAX_BASE64_BYTES};
@@ -18,7 +17,7 @@ use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
 use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +37,7 @@ pub enum ImageState {
         texture: Texture,
         width: usize,
         height: usize,
+        intrinsic: (usize, usize),
     },
     Failed,
     Error(String),
@@ -96,7 +96,10 @@ pub fn resolve_image_source<'a>(
         return Some(ImageSource::Direct(trimmed));
     }
     let path_source = trimmed.split(['?', '#']).next().unwrap_or("");
-    let path = if let Some(rest) = path_source.strip_prefix("file://") {
+    let path = if let Some(rest) = path_source
+        .get(7..)
+        .filter(|_| path_source[..7].eq_ignore_ascii_case("file://"))
+    {
         let path = match rest.find('/') {
             Some(slash) => &rest[slash..],
             None => "",
@@ -114,9 +117,21 @@ pub fn resolve_image_source<'a>(
             decoded
         }
     } else {
+        if !is_absolute_file_path(path_source)
+            && path_source.split_once(':').is_some_and(|(scheme, _)| {
+                scheme
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    && scheme
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+            })
+        {
+            return None;
+        }
         super::links::percent_decode(path_source).unwrap_or_else(|| path_source.to_owned())
     };
-    let path = path.trim().to_owned();
     let cwd = file_cwd(&path, workspace_root)?;
     Some(ImageSource::File { cwd, path })
 }
@@ -128,7 +143,7 @@ pub(super) fn file_cwd(path: &str, workspace_root: Option<&str>) -> Option<Strin
     if is_home_relative(path) {
         return Some("~".into());
     }
-    let root = workspace_root.unwrap_or("").trim();
+    let root = workspace_root.unwrap_or("");
     if !is_absolute_file_path(path) {
         return is_absolute_file_path(root).then(|| root.to_owned());
     }
@@ -155,22 +170,6 @@ pub(super) fn file_cwd(path: &str, workspace_root: Option<&str>) -> Option<Strin
     } else {
         None
     }
-}
-
-fn is_svg(source: &str) -> bool {
-    let source = source.trim();
-    if source
-        .get(..5)
-        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-    {
-        const SVG: &str = "data:image/svg+xml";
-        return source
-            .get(..SVG.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(SVG));
-    }
-    let path = source.split(['?', '#']).next().unwrap_or("");
-    path.get(path.len().saturating_sub(4)..)
-        .is_some_and(|s| s.eq_ignore_ascii_case(".svg"))
 }
 
 /// The pixel box an acquisition decodes into.
@@ -215,18 +214,24 @@ impl Fit {
     }
 }
 
+struct Pixels {
+    buffer: ImageBuffer,
+    intrinsic: (usize, usize),
+    full: bool,
+}
+
 struct Decoded {
     key: String,
     id: u64,
     fit: Fit,
-    /// The pixels, and whether they are the source's full resolution.
-    result: Result<(ImageBuffer, bool), String>,
+    result: Result<Pixels, String>,
     _work: Option<Work>,
 }
 
 /// The operation and its correlated response share a single mailbox; no
 /// binary payload passes through JSON or survives a dropped request owner.
 struct FileRead {
+    core: CoreHandle,
     key: String,
     id: u64,
     capture: bool,
@@ -304,6 +309,10 @@ struct Images {
     /// Acquisitions waiting for an active slot, in first-sight order.
     queued: VecDeque<Queued>,
     active: HashMap<String, Active>,
+    /// Present only while all subscribers to a queued/running request are previews.
+    preview_only: HashMap<String, Vec<Rc<()>>>,
+    /// Fetch failures (unlike malformed pixels) can recover on reconnect.
+    fetch_failures: HashMap<String, Vec<DrawListId>>,
     next_id: u64,
     http: HashMap<RequestId, HttpImage>,
     operations: HashMap<RequestId, FileRead>,
@@ -439,17 +448,20 @@ fn submit_decode(
 }
 
 /// image-decoding.ts: an image counts only once it decodes to positive
-/// dimensions. Raster formats and SVG (rendered by resvg, as flutter_svg
-/// draws `SvgPicture.memory` on desktop) share the Files decoder: rasters
-/// shrink into `fit`, SVGs rasterize to fill it so they stay crisp.
-fn decode(bytes: &[u8], mime: &str, fit: Fit) -> Result<(ImageBuffer, bool), String> {
+/// dimensions. The Files decoder shrinks rasters into `fit` and rasterizes
+/// SVGs to fill it so they stay crisp.
+fn decode(bytes: &[u8], mime: &str, fit: Fit) -> Result<Pixels, String> {
     let (decoded, full) = decoder::decode_to_fit(bytes, mime, fit.width, fit.height)?;
     if decoded.width == 0 || decoded.height == 0 {
         return Err("Image has no decodable dimensions".into());
     }
     let buffer = ImageBuffer::new(&decoded.rgba, decoded.width, decoded.height)
         .map_err(|e| format!("{e:?}"))?;
-    Ok((buffer, full))
+    Ok(Pixels {
+        buffer,
+        intrinsic: decoded.intrinsic,
+        full,
+    })
 }
 
 fn touch(images: &mut Images) -> u64 {
@@ -460,6 +472,8 @@ fn touch(images: &mut Images) -> u64 {
 /// Drops `key` with whatever acquisition it has queued or running. Its waiting
 /// owners stay for the caller to repaint.
 fn forget(images: &mut Images, key: &str) {
+    images.preview_only.remove(key);
+    images.fetch_failures.remove(key);
     if let Some(entry) = images.entries.remove(key) {
         images.bytes -= entry.bytes;
         images.resources.remove(key);
@@ -469,6 +483,13 @@ fn forget(images: &mut Images, key: &str) {
         if let Some(tag) = active.decode {
             decoder::cancel_decode(tag);
         }
+        images.operations.retain(|id, request| {
+            if request.key != key {
+                return true;
+            }
+            request.core.cancel_request(id);
+            false
+        });
         images.http.retain(|id, request| {
             if request.key != key {
                 return true;
@@ -679,14 +700,10 @@ fn pump(images: &mut Images) {
             } => {
                 let result = Arc::new(Mutex::new(None));
                 let output = result.clone();
+                let options = file_options(images.preview_only.contains_key(&key));
                 let request = core.operation(&host, move |client| async move {
                     let file = client
-                        .read_file(
-                            &cwd,
-                            &path,
-                            IMAGE_MAX_BYTES,
-                            psess_client::RequestOptions::default(),
-                        )
+                        .read_file(&cwd, &path, IMAGE_MAX_BYTES, options)
                         .await?;
                     // The mime travels with the bytes so an SVG decodes as one.
                     let mime = if path.rsplit_once('.').is_some_and(|(_, ext)| {
@@ -708,6 +725,7 @@ fn pump(images: &mut Images) {
                 images.operations.insert(
                     request,
                     FileRead {
+                        core,
                         key: key.clone(),
                         id,
                         capture,
@@ -741,6 +759,17 @@ fn fetch_failed(cx: &mut Cx, images: &mut Images, key: &str, id: u64, state: Ima
         return;
     }
     images.active.remove(key);
+    images.preview_only.remove(key);
+    if !matches!(
+        images.entries.get(key).map(|e| &e.state),
+        Some(ImageState::Ready { .. })
+    ) {
+        let owners = images.waiting.remove(key).unwrap_or_default();
+        for &owner in &owners {
+            cx.redraw_list(owner);
+        }
+        images.fetch_failures.insert(key.to_owned(), owners);
+    }
     settle_failure(cx, images, key, state);
 }
 
@@ -839,7 +868,7 @@ fn acquire(
 ) -> ImageState {
     let owner = owner.or_else(|| cx.get_current_draw_list_id());
     match resolve(host_id, workspace_root, source, occurrence) {
-        Ok(image) => request(image, core, host_id, owner, fit),
+        Ok(image) => request(image, core, host_id, owner, fit, None),
         Err(state) => state,
     }
 }
@@ -848,7 +877,10 @@ impl ImageState {
     fn metrics(&self) -> Metrics {
         match self {
             Self::Loading => Metrics::Loading,
-            Self::Ready { width, height, .. } => Metrics::Ready(*width, *height),
+            Self::Ready {
+                intrinsic: (width, height),
+                ..
+            } => Metrics::Ready(*width, *height),
             Self::Failed => Metrics::Alt,
             Self::Error(error) => Metrics::Error(error.as_str().into()),
         }
@@ -881,10 +913,6 @@ fn resolve<'a>(
             },
         });
     }
-    let svg = is_svg(source);
-    if svg && super::paint::MOBILE {
-        return Err(ImageState::Failed);
-    }
     let resolved = resolve_image_source(source, workspace_root).ok_or(ImageState::Failed)?;
     let key = match &resolved {
         ImageSource::Direct(uri) => {
@@ -893,10 +921,7 @@ fn resolve<'a>(
             } else {
                 // Unsupported sources need their alt run even in dry layout.
                 let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
-                if svg
-                    || !(scheme.eq_ignore_ascii_case("http")
-                        || scheme.eq_ignore_ascii_case("https"))
-                {
+                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                     return Err(ImageState::Failed);
                 }
                 Cow::Owned(http_cache_key(host_id, generation(host_id), uri))
@@ -931,6 +956,80 @@ pub(super) fn cached_read(
     })
 }
 
+fn file_options(preview: bool) -> psess_client::RequestOptions {
+    let mut options = psess_client::RequestOptions::default();
+    if preview {
+        options.timeout = std::time::Duration::from_secs(300);
+    }
+    options
+}
+
+/// Previews request intrinsic-sized images, retry failed transfers once per
+/// document, and release outstanding work when the document is replaced.
+#[derive(Default)]
+pub(crate) struct PreviewImages {
+    token: Rc<()>,
+    attempted: HashSet<Rc<str>>,
+}
+
+impl Drop for PreviewImages {
+    fn drop(&mut self) {
+        let _ = IMAGES.try_with(|cell| {
+            let images = &mut *cell.borrow_mut();
+            let abandoned: Vec<_> = images
+                .preview_only
+                .iter_mut()
+                .filter_map(|(key, owners)| {
+                    owners.retain(|owner| !Rc::ptr_eq(owner, &self.token));
+                    owners.is_empty().then(|| key.clone())
+                })
+                .collect();
+            for key in abandoned {
+                forget(images, &key);
+                images.waiting.remove(&key);
+            }
+            pump(images);
+        });
+    }
+}
+
+fn subscribe(images: &mut Images, key: &str, preview: Option<&PreviewImages>, new: bool) {
+    if let Some(preview) = preview {
+        if new {
+            images
+                .preview_only
+                .insert(key.to_owned(), vec![preview.token.clone()]);
+        } else if let Some(owners) = images.preview_only.get_mut(key)
+            && !owners.iter().any(|o| Rc::ptr_eq(o, &preview.token))
+        {
+            owners.push(preview.token.clone());
+        }
+    } else if !new {
+        // A timeline consumer also needs this transfer, even if a file closes.
+        images.preview_only.remove(key);
+    }
+}
+
+fn retry_on_connect(cx: &mut Cx, images: &mut Images, host: &str) {
+    let failed: Vec<_> = images
+        .fetch_failures
+        .keys()
+        .filter(|key| {
+            key.split_once('\0').is_some_and(|(prefix, _)| {
+                prefix == host || prefix.strip_prefix("http:") == Some(host)
+            })
+        })
+        .cloned()
+        .collect();
+    for key in failed {
+        for owner in images.fetch_failures.remove(&key).into_iter().flatten() {
+            cx.redraw_list(owner);
+        }
+        forget(images, &key);
+        images.version = images.version.wrapping_add(1);
+    }
+}
+
 /// A document retains only sizes/errors, not textures, encoded bytes or permits.
 #[derive(Default)]
 pub(super) struct InlineImages {
@@ -958,23 +1057,32 @@ impl InlineImages {
         occurrence: &str,
         owner: Option<DrawListId>,
         width: f64,
+        preview: Option<&mut PreviewImages>,
         visible: impl FnOnce(&Metrics) -> bool,
     ) -> (Metrics, Option<Texture>) {
         let image = match resolve(host_id, workspace_root, source, occurrence) {
             Ok(image) => image,
             Err(state) => return (state.metrics(), None),
         };
+        let mut preview = preview;
         let metrics = if let Some((resource, _)) = self.resources.get(image.key.as_ref()) {
             resource.metrics()
         } else {
             let resource = IMAGES.with(|cell| {
-                let images = cell.borrow();
-                images.resources.observe(&image.key, &self.changes, || {
+                let mut images = cell.borrow_mut();
+                let resource = images.resources.observe(&image.key, &self.changes, || {
                     images
                         .entries
                         .get(image.key.as_ref())
                         .map_or(Metrics::Loading, |entry| entry.state.metrics())
-                })
+                });
+                if let Some(preview) = preview.as_deref_mut()
+                    && preview.attempted.insert(resource.key.clone())
+                    && images.fetch_failures.contains_key(image.key.as_ref())
+                {
+                    forget(&mut images, &image.key);
+                }
+                resource
             });
             let metrics = resource.metrics();
             self.resources
@@ -987,7 +1095,11 @@ impl InlineImages {
             } else {
                 2.0
             };
-            match request(image, core, host_id, owner, Fit::inline(width, dpi)) {
+            let mut fit = Fit::inline(width, dpi);
+            if preview.is_some() {
+                fit.height = MAX_SIDE;
+            }
+            match request(image, core, host_id, owner, fit, preview.as_deref()) {
                 ImageState::Ready { texture, .. } => Some(texture),
                 _ => None,
             }
@@ -1004,6 +1116,7 @@ fn request(
     host_id: &str,
     owner: Option<DrawListId>,
     fit: Fit,
+    preview: Option<&PreviewImages>,
 ) -> ImageState {
     let Resolved {
         key,
@@ -1023,6 +1136,7 @@ fn request(
                 _ => None,
             };
             if matches!(state, ImageState::Loading) {
+                subscribe(images, &key, preview, false);
                 wait(owner, images, &key);
                 return state;
             }
@@ -1030,12 +1144,14 @@ fn request(
                 if images.active.contains_key(key.as_ref())
                     || images.queued.iter().any(|queued| queued.key == key)
                 {
+                    subscribe(images, &key, preview, false);
                     wait(owner, images, &key);
                 } else if let Ok(source) = entry.original.as_ref().map_or_else(
                     || acquisition(resolved, source, core, host_id),
                     |file| Ok(Source::Original(file.clone())),
                 ) && let Some(work) = reserve(images, owner, &source, sharper)
                 {
+                    subscribe(images, &key, preview, true);
                     wait(owner, images, &key);
                     images.queued.push_back(Queued {
                         key: key.into_owned(),
@@ -1068,6 +1184,7 @@ fn request(
             },
         );
         evict(images, &key);
+        subscribe(images, &key, preview, true);
         wait(owner, images, &key);
         images.queued.push_back(Queued {
             key,
@@ -1097,7 +1214,15 @@ pub(crate) fn handle_event(cx: &mut Cx, event: &Event, events: &[CoreEvent]) {
             cx.redraw_list(owner);
         }
         for response in events {
-            if images.http.is_empty() && images.operations.is_empty() {
+            if !images.fetch_failures.is_empty()
+                && let CoreEvent::Connected { host_id, .. } = response
+            {
+                retry_on_connect(cx, images, host_id);
+            }
+            if images.http.is_empty()
+                && images.operations.is_empty()
+                && images.fetch_failures.is_empty()
+            {
                 break;
             }
             let CoreEvent::Response {
@@ -1155,14 +1280,20 @@ pub(crate) fn handle_event(cx: &mut Cx, event: &Event, events: &[CoreEvent]) {
                     continue;
                 }
                 images.active.remove(&done.key);
+                images.preview_only.remove(&done.key);
                 match done.result {
-                    Ok((buffer, full)) => {
+                    Ok(Pixels {
+                        buffer,
+                        intrinsic,
+                        full,
+                    }) => {
                         let (width, height) = (buffer.width, buffer.height);
                         let fit = (!full && !done.fit.covers(Fit::FULL)).then_some(done.fit);
                         let state = ImageState::Ready {
                             texture: buffer.into_new_texture(cx),
                             width,
                             height,
+                            intrinsic,
                         };
                         settle(cx, images, &done.key, state, width * height * 4, fit);
                     }
@@ -1181,6 +1312,159 @@ pub(crate) fn handle_event(cx: &mut Cx, event: &Event, events: &[CoreEvent]) {
 #[cfg(test)]
 mod http_tests {
     use super::*;
+
+    #[test]
+    fn file_image_resolution_preserves_host_whitespace_and_rejects_unknown_schemes() {
+        for uri in ["ftp://host/file.png", "cid:123", "custom+ssh:host/file"] {
+            assert_eq!(resolve_image_source(uri, Some("/work")), None);
+        }
+        assert_eq!(
+            resolve_image_source("%20logo.png%20", Some("/docs ")),
+            Some(ImageSource::File {
+                cwd: "/docs ".into(),
+                path: " logo.png ".into()
+            })
+        );
+        for uri in ["file:///C:/docs/a.png", "C:/docs/a.png"] {
+            assert_eq!(
+                resolve_image_source(uri, Some("/docs")),
+                Some(ImageSource::File {
+                    cwd: "C:/".into(),
+                    path: "C:/docs/a.png".into()
+                })
+            );
+        }
+        assert_eq!(
+            file_options(true).timeout,
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn releasing_the_last_preview_cancels_queued_and_active_work_but_not_shared_images() {
+        use base64::Engine;
+        let first = PreviewImages::default();
+        let second = PreviewImages::default();
+        let sources: Vec<_> = (0..MAX_ACTIVE + 2)
+            .map(|id| {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="1"/>"#,
+                    id + 1
+                );
+                let data = base64::engine::general_purpose::STANDARD.encode(svg);
+                ImageUri::from(format!("data:image/svg+xml;base64,{data}"))
+            })
+            .collect();
+        let acquire = |source: &ImageUri, preview: Option<&PreviewImages>| {
+            let Ok(image) = resolve("host", None, source, "file") else {
+                panic!("invalid inline image")
+            };
+            request(
+                image,
+                None,
+                "host",
+                None,
+                Fit {
+                    width: 16,
+                    height: 16,
+                },
+                preview,
+            );
+        };
+        for source in &sources {
+            acquire(source, Some(&first));
+        }
+        acquire(&sources[0], Some(&second));
+        acquire(&sources[1], None);
+        IMAGES.with(|cell| {
+            let images = cell.borrow();
+            assert_eq!(images.active.len(), MAX_ACTIVE);
+            assert_eq!(images.queued.len(), 2);
+        });
+        drop(first);
+        IMAGES.with(|cell| {
+            let images = cell.borrow();
+            assert_eq!(images.active.len(), 2);
+            assert!(images.queued.is_empty());
+            assert_eq!(images.entries.len(), 2);
+        });
+        drop(second);
+        IMAGES.with(|cell| {
+            let mut images = cell.borrow_mut();
+            let key = sources[1].inline_key().unwrap();
+            assert_eq!(images.active.len(), 1);
+            assert!(images.active.contains_key(key));
+            forget(&mut images, key);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_file_and_http_transfers_retry_on_new_preview_or_host_reconnect_not_reflow() {
+        use super::super::markdown::view::font_epoch_tests::with_native_draw;
+        with_native_draw(|cx, _, _| {
+            for uri in ["test.png", "https://example.org/test.png"] {
+                let source = ImageUri::from(uri);
+                let Ok(image) = resolve("host", Some("/docs"), &source, "doc") else {
+                    panic!("invalid image")
+                };
+                let measure = |cx: &Cx2d, preview: &mut PreviewImages, cache: &mut InlineImages| {
+                    cache
+                        .measure(
+                            cx,
+                            None,
+                            "host",
+                            Some("/docs"),
+                            &source,
+                            "doc",
+                            None,
+                            300.0,
+                            Some(preview),
+                            |_| false,
+                        )
+                        .0
+                };
+                let fail = |cx: &mut Cx| {
+                    IMAGES.with(|cell| {
+                        let mut images = cell.borrow_mut();
+                        images.active.insert(
+                            image.key.to_string(),
+                            Active {
+                                id: 1,
+                                fit: Fit::FULL,
+                                decode: None,
+                            },
+                        );
+                        fetch_failed(cx, &mut images, &image.key, 1, ImageState::Failed);
+                    })
+                };
+                let mut first = PreviewImages::default();
+                let mut cache = InlineImages::default();
+                assert_eq!(measure(cx, &mut first, &mut cache), Metrics::Loading);
+                fail(cx);
+                assert_eq!(measure(cx, &mut first, &mut cache), Metrics::Alt);
+                assert_eq!(
+                    measure(cx, &mut first, &mut InlineImages::default()),
+                    Metrics::Alt
+                );
+                let mut next = PreviewImages::default();
+                let mut next_cache = InlineImages::default();
+                assert_eq!(measure(cx, &mut next, &mut next_cache), Metrics::Loading);
+                fail(cx);
+                for (host, expected) in [("other", Metrics::Alt), ("host", Metrics::Loading)] {
+                    handle_event(
+                        cx,
+                        &Event::Signal,
+                        &[CoreEvent::Connected {
+                            host_id: host.into(),
+                            server_info: serde_json::Value::Null,
+                        }],
+                    );
+                    assert_eq!(measure(cx, &mut next, &mut next_cache), expected);
+                }
+            }
+        });
+    }
 
     #[test]
     fn host_http_cache_isolates_connection_generations_and_host_aliases() {
@@ -1205,6 +1489,42 @@ mod http_tests {
     }
 
     #[test]
+    fn svg_badges_use_host_http_and_the_bounded_image_decoder() {
+        use base64::Engine;
+
+        let uri = "https://example.org/status.SVG?branch=main";
+        let source = ImageUri::from(uri);
+        let Ok(image) = resolve("host", Some("/work/docs"), &source, "readme") else {
+            panic!("a remote SVG is a host HTTP image");
+        };
+        assert_eq!(image.resolved, ImageSource::Direct(uri));
+        assert_eq!(image.key, http_cache_key("host", generation("host"), uri));
+        assert!(resolve("host", None, &ImageUri::from("blob:badge.svg"), "").is_err());
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">
+            <rect width="80" height="20" fill="green"/></svg>"#;
+        let response = serde_json::json!({"payload": {
+            "bodyBase64": base64::engine::general_purpose::STANDARD.encode(svg),
+            "contentType": "image/svg+xml; charset=utf-8"
+        }});
+        let body = crate::common::host_http::image_body(&response).unwrap();
+        let image = Input::Http(body)
+            .with_bytes(|bytes, mime| {
+                decode(
+                    bytes,
+                    mime,
+                    Fit {
+                        width: 32,
+                        height: 32,
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!((image.buffer.width, image.buffer.height), (32, 8));
+        assert_eq!(image.intrinsic, (80, 20));
+    }
+
+    #[test]
     fn eval_sources_decode_host_paths_and_preserve_case_sensitive_inline_bytes() {
         assert_eq!(
             resolve_image_source("file:///tmp/a%20b%23c%25.png", Some("/work")),
@@ -1213,8 +1533,11 @@ mod http_tests {
                 path: "/tmp/a b#c%.png".into()
             })
         );
-        assert!(is_svg("DATA:IMAGE/SVG+XML;base64,PHN2Zy8+"));
-        assert!(!is_svg("data:image/png;base64,AQIDBA=="));
+        let svg = ImageUri::from("DATA:IMAGE/SVG+XML;base64,PHN2Zy8+");
+        let (bytes, mime) = Input::Inline(svg)
+            .with_bytes(|bytes, mime| Ok((bytes.to_vec(), mime.to_owned())))
+            .unwrap();
+        assert!(decoder::is_svg(&bytes, &mime));
         let uri = ImageUri::from("DATA:IMAGE/PNG;BASE64,AQIDBA==");
         let inline = resolve_image_source(&uri, None).unwrap();
         let Ok(Source::Data(queued)) = acquisition(inline, &uri, None, "") else {
@@ -1277,7 +1600,11 @@ mod http_tests {
                 width: 64,
                 height: 64,
             };
-            let (thumb, _) = decode(&bytes, mime, fit).unwrap();
+            let Pixels {
+                buffer: thumb,
+                intrinsic,
+                ..
+            } = decode(&bytes, mime, fit).unwrap();
             assert_eq!((thumb.width, thumb.height), (64, 2));
             IMAGES.with(|cell| {
                 let mut images = cell.borrow_mut();
@@ -1295,10 +1622,12 @@ mod http_tests {
                     },
                 );
                 let state = ImageState::Ready {
+                    intrinsic,
                     texture: thumb.into_new_texture(cx),
                     width: 64,
                     height: 2,
                 };
+                assert_eq!(state.metrics(), Metrics::Ready(32, 1));
                 settle(cx, &mut images, &key, state, 64 * 2 * 4, Some(fit));
                 assert_eq!(images.entries[&key].bytes, bytes.len() + 64 * 2 * 4);
             });
@@ -1336,7 +1665,9 @@ mod http_tests {
         use super::super::markdown::{self, view::font_epoch_tests::with_native_draw};
 
         with_native_draw(|cx, d, opts| {
-            let source = "![a](https://example.org/a.png)\n\n![b](https://example.org/b.png)";
+            // At 50% this should fill the 200px viewport regardless of the
+            // current thumbnail's resolution. A 2px hit box would miss.
+            let source = "<img src='https://example.org/a.png' width='50%'>\n\n![b](https://example.org/b.png)";
             let first = http_cache_key(opts.host_id, None, "https://example.org/a.png");
             let second = http_cache_key(opts.host_id, None, "https://example.org/b.png");
             IMAGES.with(|cell| {
@@ -1353,6 +1684,7 @@ mod http_tests {
                             texture,
                             width: 4,
                             height: 2,
+                            intrinsic: (400, 200),
                         },
                         32,
                         None,

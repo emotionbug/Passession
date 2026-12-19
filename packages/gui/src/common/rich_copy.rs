@@ -74,12 +74,59 @@ pub(crate) struct Marks {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub highlight: bool,
+    pub underline: bool,
+    pub subscript: bool,
+    pub superscript: bool,
+    pub kbd: bool,
+    pub small: bool,
     pub code: bool,
+    pub math: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageLength {
+    Pixels(u32),
+    Percent(u16),
+}
+
+impl ImageLength {
+    pub(crate) fn resolve(self, intrinsic: usize) -> f64 {
+        match self {
+            Self::Pixels(px) => px as f64,
+            Self::Percent(percent) => intrinsic as f64 * percent as f64 / 100.0,
+        }
+    }
+}
+
+impl std::fmt::Display for ImageLength {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pixels(px) => write!(f, "{px}"),
+            Self::Percent(percent) => write!(f, "{percent}%"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageSize {
+    pub width: Option<ImageLength>,
+    pub height: Option<ImageLength>,
 }
 
 #[derive(Clone)]
 pub(crate) enum Element {
     Paragraph,
+    Aligned(Alignment),
+    Definitions,
+    Term,
+    Detail,
+    Footnotes,
+    Footnote(usize),
+    DisplayMath {
+        source: std::sync::Arc<str>,
+        len: usize,
+    },
     Heading(u8),
     List(Option<u64>),
     Item(Option<bool>, Option<u64>),
@@ -88,16 +135,40 @@ pub(crate) enum Element {
     Title,
     Pre(Range<usize>),
     Table,
+    Caption,
     Head,
     Body,
     Row,
-    Cell(bool, Alignment),
+    Cell {
+        header: bool,
+        align: Alignment,
+        column: usize,
+        rowspan: usize,
+        colspan: usize,
+    },
 }
 
 impl Element {
-    fn open(&self, out: &mut String, data: &str) {
+    fn open(&self, out: &mut String, data: &str, document: Option<usize>) {
         match self {
             Self::Paragraph => out.push_str("<p>"),
+            Self::Aligned(align) => out.push_str(match align {
+                Alignment::Center => "<p style=\"text-align:center\">",
+                Alignment::Right => "<p style=\"text-align:right\">",
+                _ => "<p style=\"text-align:left\">",
+            }),
+            Self::Definitions => out.push_str("<dl>"),
+            Self::Term => out.push_str("<dt>"),
+            Self::Detail => out.push_str("<dd>"),
+            Self::Footnotes => out.push_str("<section class=\"footnotes\"><ol>"),
+            Self::Footnote(n) => {
+                out.push_str("<li id=\"fn-");
+                if let Some(document) = document {
+                    write!(out, "{document}-").unwrap();
+                }
+                write!(out, "{n}\">").unwrap();
+            }
+            Self::DisplayMath { .. } => out.push_str("<pre><code class=\"language-math\">"),
             Self::Heading(level) => write!(out, "<h{level}>").unwrap(),
             Self::List(None) => out.push_str("<ul>"),
             Self::List(Some(start)) => write!(out, "<ol start=\"{start}\">").unwrap(),
@@ -132,15 +203,25 @@ impl Element {
                 out.push('>');
             }
             Self::Table => out.push_str("<table style=\"border-collapse:collapse\">"),
+            Self::Caption => out.push_str("<caption>"),
             Self::Head => out.push_str("<thead>"),
             Self::Body => out.push_str("<tbody>"),
             Self::Row => out.push_str("<tr>"),
-            Self::Cell(header, align) => {
-                out.push_str(if *header {
-                    "<th style=\""
-                } else {
-                    "<td style=\""
-                });
+            Self::Cell {
+                header,
+                align,
+                rowspan,
+                colspan,
+                ..
+            } => {
+                out.push_str(if *header { "<th" } else { "<td" });
+                if *rowspan > 1 {
+                    write!(out, " rowspan=\"{rowspan}\"").unwrap();
+                }
+                if *colspan > 1 {
+                    write!(out, " colspan=\"{colspan}\"").unwrap();
+                }
+                out.push_str(" style=\"");
                 out.push_str(CELL);
                 out.push_str(match align {
                     Alignment::Left => ";text-align:left",
@@ -155,7 +236,13 @@ impl Element {
 
     fn close(&self, out: &mut String) {
         out.push_str(match self {
-            Self::Paragraph => "</p>",
+            Self::Paragraph | Self::Aligned(_) => "</p>",
+            Self::Definitions => "</dl>",
+            Self::Term => "</dt>",
+            Self::Detail => "</dd>",
+            Self::Footnotes => "</ol></section>",
+            Self::Footnote(_) => "</li>",
+            Self::DisplayMath { .. } => "</code></pre>",
             Self::Heading(level) => return write!(out, "</h{level}>").unwrap(),
             Self::List(None) => "</ul>",
             Self::List(Some(_)) => "</ol>",
@@ -165,11 +252,12 @@ impl Element {
             Self::Title => "</strong></div>",
             Self::Pre(_) => "</code></pre>",
             Self::Table => "</table>",
+            Self::Caption => "</caption>",
             Self::Head => "</thead>",
             Self::Body => "</tbody>",
             Self::Row => "</tr>",
-            Self::Cell(true, _) => "</th>",
-            Self::Cell(false, _) => "</td>",
+            Self::Cell { header: true, .. } => "</th>",
+            Self::Cell { header: false, .. } => "</td>",
         });
     }
 }
@@ -238,20 +326,25 @@ impl Paths {
         Element::Pre(self.store(lang))
     }
 
-    pub fn cell_separator(&self, path: Path, previous: Path) -> Option<char> {
-        if path == previous
-            || !matches!(self.leaf(path), Some(Element::Cell(..)))
-            || !matches!(self.leaf(previous), Some(Element::Cell(..)))
-        {
+    pub fn block_separator(&self, path: Path, previous: Path) -> Option<char> {
+        if path == previous {
             return None;
         }
-        Some(
-            if self.nodes[path.0 - 1].parent == self.nodes[previous.0 - 1].parent {
-                '\t'
-            } else {
-                '\n'
-            },
-        )
+        match (self.leaf(previous), self.leaf(path)) {
+            // A full selection restores the closing dollars, even if the
+            // rendered formula itself ends with a newline.
+            (Some(Element::DisplayMath { .. }), _) => Some('\n'),
+            (Some(Element::Cell { .. }), Some(Element::Cell { .. }))
+                if self.nodes[path.0 - 1].parent == self.nodes[previous.0 - 1].parent =>
+            {
+                Some('\t')
+            }
+            (
+                Some(Element::Cell { .. } | Element::Row),
+                Some(Element::Cell { .. } | Element::Row),
+            ) => Some('\n'),
+            _ => None,
+        }
     }
 
     pub fn fragment(&self) -> Fragment<'_> {
@@ -279,7 +372,7 @@ impl Path {
         } else {
             let node = &nodes[self.0 - 1];
             node.parent.transition(from, nodes, data, out);
-            node.element.open(out, data);
+            node.element.open(out, data, None);
         }
     }
 }
@@ -313,6 +406,7 @@ impl Plain {
     }
 
     pub fn push(&mut self, paths: &Paths, path: Path, separator: Option<char>, text: &str) {
+        let previous = self.cell.map(|(path, _)| path);
         let continuation = self.cell.is_some_and(|(previous, _)| previous == path);
         if !continuation {
             self.close_cell();
@@ -321,9 +415,25 @@ impl Plain {
             self.out.push(c);
             self.quoted |= continuation && matches!(c, '\t' | '\n' | '\r' | '"');
         }
-        if !matches!(paths.leaf(path), Some(Element::Cell(..))) {
+        if let Some(Element::DisplayMath { source, len }) = paths.leaf(path)
+            && text.len() == *len
+        {
+            self.out.push_str(source);
+            return;
+        }
+        if !matches!(paths.leaf(path), Some(Element::Cell { .. })) {
             self.out.push_str(text);
             return;
+        }
+        if !continuation && let Some(Element::Cell { column, .. }) = paths.leaf(path) {
+            let skipped = match (separator, previous.and_then(|p| paths.leaf(p))) {
+                (Some('\t'), Some(Element::Cell { column: prev, .. })) => {
+                    column.saturating_sub(prev + 1)
+                }
+                (Some('\n'), _) => *column,
+                _ => 0,
+            };
+            self.out.extend(std::iter::repeat_n('\t', skipped));
         }
         self.cell.get_or_insert((path, self.out.len()));
         let mut start = 0;
@@ -383,7 +493,7 @@ pub(crate) fn caret_run<T>(
 pub(crate) struct Insert<S> {
     before: usize,
     path: Path,
-    image: Option<(S, Range<usize>, Option<Range<usize>>)>,
+    image: Option<(S, Range<usize>, Option<Range<usize>>, ImageSize)>,
 }
 
 impl<S: std::ops::Deref<Target = str>> Insert<S> {
@@ -395,11 +505,18 @@ impl<S: std::ops::Deref<Target = str>> Insert<S> {
         }
     }
 
-    pub fn image(before: usize, paths: &mut Paths, src: S, alt: &str, link: Option<&str>) -> Self {
+    pub fn image(
+        before: usize,
+        paths: &mut Paths,
+        src: S,
+        alt: &str,
+        link: Option<&str>,
+        size: ImageSize,
+    ) -> Self {
         Self {
             before,
             path: paths.current(),
-            image: Some((src, paths.store(alt), link.map(|s| paths.store(s)))),
+            image: Some((src, paths.store(alt), link.map(|s| paths.store(s)), size)),
         }
     }
 
@@ -416,9 +533,9 @@ impl<S: std::ops::Deref<Target = str>> Insert<S> {
             let data = html.data;
             match &item.image {
                 None => html.rule(),
-                Some((src, alt, None)) => html.image(src, &data[alt.clone()]),
-                Some((src, alt, Some(href))) => html.link(&data[href.clone()], |html| {
-                    html.image(src, &data[alt.clone()])
+                Some((src, alt, None, size)) => html.image(src, &data[alt.clone()], *size),
+                Some((src, alt, Some(href), size)) => html.link(&data[href.clone()], |html| {
+                    html.image(src, &data[alt.clone()], *size)
                 }),
             }
             *items = rest;
@@ -429,6 +546,7 @@ impl<S: std::ops::Deref<Target = str>> Insert<S> {
 #[derive(Default)]
 pub(crate) struct Fragment<'a> {
     out: String,
+    pub document: Option<usize>,
     path: Path,
     nodes: &'a [Node],
     data: &'a str,
@@ -446,13 +564,13 @@ impl Fragment<'_> {
 
     pub fn pre(&mut self, lang: &str, text: &str) {
         let pre = Element::Pre(0..lang.len());
-        pre.open(&mut self.out, lang);
+        pre.open(&mut self.out, lang, self.document);
         self.verbatim(text);
         pre.close(&mut self.out);
     }
 
     pub fn element(&mut self, element: Element, body: impl FnOnce(&mut Self)) {
-        element.open(&mut self.out, self.data);
+        element.open(&mut self.out, self.data, self.document);
         body(self);
         element.close(&mut self.out);
     }
@@ -461,7 +579,7 @@ impl Fragment<'_> {
         self.out.push_str("<hr>");
     }
 
-    pub fn image(&mut self, url: &str, alt: &str) {
+    pub fn image(&mut self, url: &str, alt: &str, size: ImageSize) {
         let url = url.trim();
         if ["http://", "https://", "data:image/"].iter().any(|prefix| {
             url.get(..prefix.len())
@@ -471,7 +589,14 @@ impl Fragment<'_> {
             escape(&mut self.out, url, false);
             self.out.push_str("\" alt=\"");
             escape(&mut self.out, alt, false);
-            self.out.push_str("\">");
+            self.out.push('"');
+            if let Some(width) = size.width {
+                write!(self.out, " width=\"{width}\"").unwrap();
+            }
+            if let Some(height) = size.height {
+                write!(self.out, " height=\"{height}\"").unwrap();
+            }
+            self.out.push('>');
         } else {
             escape(&mut self.out, alt, true);
         }
@@ -512,6 +637,18 @@ impl Fragment<'_> {
         escape(&mut self.out, text, false);
     }
 
+    pub fn footnote(&mut self, number: &str, text: &str) {
+        self.close_link();
+        self.out.push_str("<sup><a href=\"#fn-");
+        if let Some(document) = self.document {
+            write!(self.out, "{document}-").unwrap();
+        }
+        escape(&mut self.out, number, false);
+        self.out.push_str("\">");
+        escape(&mut self.out, text, false);
+        self.out.push_str("</a></sup>");
+    }
+
     pub fn inline(&mut self, text: &str, marks: Marks, href: Option<(usize, &str)>) {
         if text.is_empty() {
             return;
@@ -523,14 +660,22 @@ impl Fragment<'_> {
             }
         }
         let out = &mut self.out;
-        if marks.bold {
-            out.push_str("<strong>");
-        }
-        if marks.italic {
-            out.push_str("<em>");
-        }
-        if marks.strike {
-            out.push_str("<del>");
+        let tags = [
+            (marks.highlight, "<mark>", "</mark>"),
+            (marks.bold, "<strong>", "</strong>"),
+            (marks.italic, "<em>", "</em>"),
+            (marks.strike, "<del>", "</del>"),
+            (marks.underline, "<u>", "</u>"),
+            (marks.subscript, "<sub>", "</sub>"),
+            (marks.superscript, "<sup>", "</sup>"),
+            (marks.kbd, "<kbd>", "</kbd>"),
+            (marks.small, "<small>", "</small>"),
+            (marks.math, "<code>", "</code>"),
+        ];
+        for &(active, open, _) in &tags {
+            if active {
+                out.push_str(open);
+            }
         }
         if marks.code {
             write!(out, "<code style=\"{CODE}\">").unwrap();
@@ -539,14 +684,10 @@ impl Fragment<'_> {
         if marks.code {
             out.push_str("</code>");
         }
-        if marks.strike {
-            out.push_str("</del>");
-        }
-        if marks.italic {
-            out.push_str("</em>");
-        }
-        if marks.bold {
-            out.push_str("</strong>");
+        for &(active, _, close) in tags.iter().rev() {
+            if active {
+                out.push_str(close);
+            }
         }
     }
 
@@ -578,15 +719,57 @@ mod tests {
     }
 
     #[test]
+    fn display_math_restores_plain_delimiters_only_for_a_complete_selection() {
+        let mut paths = Paths::default();
+        let mut out = Plain::default();
+        paths.push(Element::DisplayMath {
+            source: "$$x < y$$".into(),
+            len: 5,
+        });
+        out.push(&paths, paths.current(), None, "x < y");
+        out.push(&paths, paths.current(), Some('\n'), "x");
+        assert_eq!(out.finish(), "$$x < y$$\nx");
+    }
+
+    #[test]
+    fn merged_cells_reserve_tsv_columns_in_their_row_and_the_next() {
+        let mut paths = Paths::default();
+        let mut out = Plain::default();
+        for (column, colspan, rowspan, sep, text) in [
+            (0, 2, 2, None, "both"),
+            (2, 1, 1, Some('\t'), "first"),
+            (2, 1, 1, Some('\n'), "next"),
+        ] {
+            paths.push(Element::Cell {
+                header: false,
+                align: Alignment::None,
+                column,
+                rowspan,
+                colspan,
+            });
+            out.push(&paths, paths.current(), sep, text);
+            paths.pop();
+        }
+        assert_eq!(out.finish(), "both\t\tfirst\n\t\tnext");
+    }
+
+    #[test]
     fn tsv_quotes_only_fields_that_need_escaping_including_split_cells() {
         let mut paths = Paths::default();
         let mut output = Plain::default();
-        paths.push(Element::Cell(false, Alignment::None));
+        let cell = |column| Element::Cell {
+            header: false,
+            align: Alignment::None,
+            column,
+            rowspan: 1,
+            colspan: 1,
+        };
+        paths.push(cell(0));
         output.push(&paths, paths.current(), None, "a\t\"b\"");
         output.push(&paths, paths.current(), Some('\n'), "c");
         paths.pop();
-        for value in ["plain", "line\nbreak", "\"\""] {
-            paths.push(Element::Cell(false, Alignment::None));
+        for (index, value) in ["plain", "line\nbreak", "\"\""].into_iter().enumerate() {
+            paths.push(cell(index + 1));
             output.push(&paths, paths.current(), Some('\t'), value);
             paths.pop();
         }
@@ -611,7 +794,7 @@ mod tests {
         html.link("docs?a=1&b=\"2\"", |html| {
             html.inline("<&>\n'", Marks::default(), None)
         });
-        html.image("file:///etc/passwd", "<alt>");
+        html.image("file:///etc/passwd", "<alt>", ImageSize::default());
         assert_eq!(
             html.finish(),
             "xxxxx<a href=\"docs?a=1&amp;b=&quot;2&quot;\">&lt;&amp;&gt;<br>&#39;</a>&lt;alt&gt;"

@@ -498,14 +498,13 @@ impl LayoutContext {
     }
 
     async fn append_text(&mut self, style: Style, text: &ShapedText, budget: &Budget) {
-        use super::num::Zero;
-
         let font_size_in_lpxs = style.font_size_in_lpxs();
+        let baseline = -style.baseline_shift_in_ems * font_size_in_lpxs;
         self.glyphs.reserve(text.glyphs.len());
         for (i, glyph) in text.glyphs.iter().enumerate() {
             if i % 256 == 0 { budget.spend((text.glyphs.len() - i).min(256)).await; }
-            let mut glyph = LaidoutGlyph {
-                origin_in_lpxs: Point::ZERO,
+            let glyph = LaidoutGlyph {
+                origin_in_lpxs: Point::new(self.current_point_in_lpxs.x, baseline),
                 font: glyph.font.clone(),
                 font_size_in_lpxs,
                 color: style.color,
@@ -515,7 +514,6 @@ impl LayoutContext {
                 offset_in_ems: glyph.offset_in_ems,
                 paint_bounds_in_ems: glyph.font.paint_bounds_in_ems(glyph.id),
             };
-            glyph.origin_in_lpxs.x = self.current_point_in_lpxs.x;
             self.current_point_in_lpxs.x += glyph.advance_in_lpxs();
             self.glyphs.push(glyph);
         }
@@ -888,6 +886,8 @@ pub struct Span {
 pub struct Style {
     pub font_family_id: FontFamilyId,
     pub font_size_in_pts: f32,
+    /// Positive values raise this span above the row's common baseline.
+    pub baseline_shift_in_ems: f32,
     pub color: Option<Color>,
 }
 
@@ -906,6 +906,7 @@ impl Hash for Style {
     {
         self.font_family_id.hash(hasher);
         self.font_size_in_pts.to_bits().hash(hasher);
+        self.baseline_shift_in_ems.to_bits().hash(hasher);
         self.color.hash(hasher);
     }
 }
@@ -916,6 +917,9 @@ impl PartialEq for Style {
             return false;
         }
         if self.font_size_in_pts.to_bits() != other.font_size_in_pts.to_bits() {
+            return false;
+        }
+        if self.baseline_shift_in_ems.to_bits() != other.baseline_shift_in_ems.to_bits() {
             return false;
         }
         if self.color != other.color {
@@ -1224,11 +1228,11 @@ impl LaidoutGlyph {
     }
 
     pub fn ascender_in_lpxs(&self) -> f32 {
-        self.font.ascender_in_ems() * self.font_size_in_lpxs
+        self.font.ascender_in_ems() * self.font_size_in_lpxs - self.origin_in_lpxs.y.min(0.0)
     }
 
     pub fn descender_in_lpxs(&self) -> f32 {
-        self.font.descender_in_ems() * self.font_size_in_lpxs
+        self.font.descender_in_ems() * self.font_size_in_lpxs - self.origin_in_lpxs.y.max(0.0)
     }
 
     pub fn line_gap_in_lpxs(&self) -> f32 {
@@ -1261,7 +1265,7 @@ mod psess_linebreak_tests {
             descender_fudge_in_ems: 0.0,
         });
         layouter.define_font_family(family_id, FontFamilyDefinition { font_ids: vec![font_id] });
-        (layouter, Style { font_family_id: family_id, font_size_in_pts: 12.0, color: None })
+        (layouter, Style { font_family_id: family_id, font_size_in_pts: 12.0, baseline_shift_in_ems: 0.0, color: None })
     }
 
     fn layout(layouter: &mut Layouter, style: Style, text: &str, width: Option<f32>) -> Rc<LaidoutText> {

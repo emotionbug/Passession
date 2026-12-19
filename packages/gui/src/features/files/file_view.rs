@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::common::overlay::{self, MenuEntry, MenuItem};
 use crate::common::paint::{Font, HitMap};
 use crate::common::{FileLinkIntent, PanelTarget, TabPlacement, UiContext, UiEffect};
+use crate::features::timeline::canvas::ChatKit;
 use crate::theme::{self, Palette, Typography, with_alpha};
 
 use super::editor::buffer::Selection;
@@ -23,9 +24,9 @@ use super::host;
 #[cfg(not(target_arch = "wasm32"))]
 use super::html_preview::HtmlPreview;
 use super::i18n::{l, lf, t, ta};
-use super::images::{self, ImageSlot, ImageUri};
+use super::images::{self, ImageSlot};
 use super::kit::{self, Kit, rect, spec};
-use super::markdown::{ImageResolver, MarkdownLook, MarkdownPreview, PreviewEvent};
+use super::markdown::MarkdownPreview;
 use super::model::{Conflict, FileEditorStatus};
 use super::path::{
     FileLocation, parse_link_fragment, remote_absolute, remote_basename, remote_parent,
@@ -198,12 +199,6 @@ pub struct FileView {
     zoom: Zoom,
     location_applied: bool,
     observing: bool,
-    /// Core-admitted web images, scoped to the selected host HTTP authority generation.
-    http_images: HashMap<String, Option<(psess_gui_core::RequestId, images::Fetch)>>,
-    http_scope: String,
-    http_host: String,
-    http_generation: Option<u64>,
-    http_core: Option<psess_gui_core::CoreHandle>,
     area: Area,
     /// What the last `sync` saw (session, revisions, visibility).
     sync_gate: Option<SyncGate>,
@@ -266,11 +261,6 @@ impl FileView {
             },
             location_applied: false,
             observing: false,
-            http_images: HashMap::new(),
-            http_scope: String::new(),
-            http_host: String::new(),
-            http_generation: None,
-            http_core: None,
             area: Area::Empty,
             sync_gate: None,
         }
@@ -321,7 +311,6 @@ impl FileView {
             scale: 1.0,
             ..Zoom::default()
         };
-        self.clear_http_images();
         self.overlays.clear();
         self.preferences_loaded = false;
         self.sync_gate = None;
@@ -532,79 +521,9 @@ impl FileView {
         }
     }
 
-    fn clear_http_images(&mut self) {
-        for (source, request) in self.http_images.drain() {
-            if let Some((request, fetch)) = request {
-                if let Some(core) = &self.http_core {
-                    core.cancel_request(&request);
-                }
-                let key = images::web_key(&format!("{}\0{source}", self.http_scope));
-                images::abandon_fetch(&key, fetch);
-            }
-        }
-    }
-
-    fn sync_http_scope(&mut self, ui: &UiContext) {
-        let Some(target) = &self.target else { return };
-        let generation = crate::common::host_record(&ui.state, &target.host_id)
-            .and_then(|host| host.get("httpGeneration"))
-            .and_then(Value::as_u64);
-        if self.http_host != target.host_id || self.http_generation != generation {
-            let host = target.host_id.clone();
-            self.clear_http_images();
-            self.http_scope = format!("{host}\0{generation:?}");
-            self.http_host = host;
-            self.http_generation = generation;
-            self.markdown.reset_web_images();
-        }
-        self.http_core.get_or_insert_with(|| ui.core.clone());
-    }
-
-    /// Web images go through core origin admission; workspace paths use daemon reads.
-    fn request_markdown_images(&mut self, ui: &UiContext) {
-        let Some(target) = &self.target else {
-            return;
-        };
-        let mut started_web_fetch = false;
-        for uri in self.markdown.visible_images() {
-            if let Some(identity) = uri.inline_key() {
-                images::request_inline(&format!("{}\0inline\0{identity}", self.owner), uri);
-                continue;
-            }
-            if ImageUri::is_data(uri) {
-                continue; // Oversized; reported directly by markdown_image_key.
-            }
-            let source: &str = uri;
-            if source.starts_with("http://") || source.starts_with("https://") {
-                let cache_key = images::web_key(&format!("{}\0{source}", self.http_scope));
-                let retry = !self.http_images.contains_key(source);
-                let Some(fetch) = images::begin_fetch(&cache_key, retry) else {
-                    continue;
-                };
-                let id = ui.core.host_http_get(
-                    &target.host_id,
-                    source,
-                    crate::common::host_http::IMAGE_MAX_BYTES,
-                );
-                self.http_images
-                    .insert(source.to_owned(), Some((id, fetch)));
-                started_web_fetch = true;
-                continue;
-            }
-            if let Some(path) = self.resolve_link_path(target, source) {
-                store::with(|s| {
-                    s.request_asset(ui, &self.owner, &target.host_id, &target.cwd, &path)
-                });
-            }
-        }
-        if started_web_fetch {
-            // Starting a fetch can also replace a failed slot shared with another panel.
-            store::with(|s| s.epoch = s.epoch.wrapping_add(1));
-        }
-    }
-
-    /// A relative/`file:` link or image source as a host path (Flutter `_link`/`_markdownImage`).
-    fn resolve_link_path(&self, target: &FileTarget, source: &str) -> Option<String> {
+    /// File links and the Markdown painter both use the file's directory, not
+    /// the workspace root or the GUI process's working directory.
+    fn resolve_link_path(target: &FileTarget, source: &str) -> Option<String> {
         let (without_fragment, _) = source.split_once('#').unwrap_or((source, ""));
         let without_query = without_fragment.split('?').next().unwrap_or("");
         if let Some(rest) = without_query.strip_prefix("file://") {
@@ -627,28 +546,10 @@ impl FileView {
             .decode_utf8_lossy()
             .into_owned();
         let file = remote_absolute(&target.cwd, &target.path);
+        if decoded.is_empty() {
+            return Some(file);
+        }
         Some(remote_absolute(&remote_parent(&file), &decoded))
-    }
-
-    fn markdown_image_key(
-        &self,
-        target: &FileTarget,
-        uri: &ImageUri,
-    ) -> Result<String, std::rc::Rc<str>> {
-        if let Some(identity) = uri.inline_key() {
-            return Ok(format!("{}\0inline\0{identity}", self.owner));
-        }
-        if ImageUri::is_data(uri) {
-            return Err(images::TOO_LARGE.into());
-        }
-        let source: &str = uri;
-        if source.starts_with("http://") || source.starts_with("https://") {
-            return Ok(images::web_key(&format!("{}\0{source}", self.http_scope)));
-        }
-        let Some(path) = self.resolve_link_path(target, source) else {
-            return Err(l("Unsupported image URI").into());
-        };
-        Ok(store::asset_key(&self.owner, &path))
     }
 
     /// Flutter `_link`.
@@ -679,12 +580,16 @@ impl FileView {
             );
             return;
         }
-        let Some(path) = self.resolve_link_path(&target, href) else {
+        let Some(path) = Self::resolve_link_path(&target, href) else {
             return;
         };
         let fragment = href.split_once('#').map(|(_, f)| f).unwrap_or("");
         let location = parse_link_fragment(fragment);
-        let (target, placement) = if location.is_none() && path.ends_with('/') {
+        let directory = href
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|p| p.ends_with('/'));
+        let (target, placement) = if location.is_none() && directory {
             (
                 PanelTarget::new("files", &target.host_id, &target.workspace_id, &target.cwd)
                     .with_data(json!({ "reveal": path })),
@@ -1236,7 +1141,6 @@ impl FileView {
         observing: bool,
     ) -> bool {
         self.area = area;
-        self.sync_http_scope(ui);
         self.query.observe_event(event);
         self.replacement.observe_event(event);
         if let Some(editor) = self.editor.as_mut() {
@@ -1245,35 +1149,7 @@ impl FileView {
         if matches!(event, Event::TouchUpdate(update) if update.cancelled) {
             self.pressed = None;
         }
-        let mut web_images_changed = false;
-        for event in &ui.events {
-            let psess_gui_core::CoreEvent::Response {
-                request_id, result, ..
-            } = event
-            else {
-                continue;
-            };
-            let Some((source, request)) = self
-                .http_images
-                .iter_mut()
-                .find(|(_, request)| request.as_ref().is_some_and(|(id, _)| id == request_id))
-            else {
-                continue;
-            };
-            let body = result
-                .as_ref()
-                .map_err(|error| error.message.clone())
-                .and_then(crate::common::host_http::image_body)
-                .map(images::Input::Http);
-            let (_, fetch) = request.take().unwrap();
-            let key = images::web_key(&format!("{}\0{source}", self.http_scope));
-            images::finish_fetch(&key, fetch, body);
-            web_images_changed = true;
-        }
-        if web_images_changed {
-            store::with(|s| s.epoch = s.epoch.wrapping_add(1));
-        }
-        let mut changed = web_images_changed;
+        let mut changed = false;
         #[cfg(not(target_arch = "wasm32"))]
         if let Event::Signal = event
             && let Some(html) = self.html.as_mut()
@@ -1292,16 +1168,11 @@ impl FileView {
         changed |= self.handle_commands(cx, ui);
         changed |= self.handle_owner_events(ui);
         self.sync(cx, ui, observing);
-        if !observing {
-            self.markdown.hide_images();
-        }
-        if matches!(event, Event::Signal) {
-            if self.find_visible && self.editor_session == self.session_id {
-                changed |= self.poll_find();
-            }
-            if observing && !self.markdown.visible_images().is_empty() {
-                self.request_markdown_images(ui);
-            }
+        if matches!(event, Event::Signal)
+            && self.find_visible
+            && self.editor_session == self.session_id
+        {
+            changed |= self.poll_find();
         }
         if let Event::BackPressed { handled } = event
             && !handled.get()
@@ -1385,11 +1256,14 @@ impl FileView {
         match hit {
             Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
                 let hot = self.hits.at(fe.abs);
+                let (actionable, hover_changed) = self
+                    .markdown
+                    .hover((hot == Some(Hot::Preview)).then_some(fe.abs));
                 let cursor = match &hot {
                     Some(Hot::Editor) | Some(Hot::FindField) | Some(Hot::ReplaceField) => {
                         MouseCursor::Text
                     }
-                    Some(Hot::Preview) if self.markdown.is_link(fe.abs) => MouseCursor::Hand,
+                    Some(Hot::Preview) if actionable => MouseCursor::Hand,
                     Some(Hot::Preview) => MouseCursor::Text,
                     Some(Hot::Image)
                     | Some(Hot::Scrim)
@@ -1403,9 +1277,12 @@ impl FileView {
                     self.hovered = hot;
                     return true;
                 }
-                false
+                hover_changed
             }
-            Hit::FingerHoverOut(_) => self.hovered.take().is_some(),
+            Hit::FingerHoverOut(_) => {
+                self.markdown.hover(None);
+                self.hovered.take().is_some()
+            }
             Hit::FingerScroll(fe) => {
                 let hot = self.hits.at(fe.abs);
                 if self.settings_open && hot.as_ref().is_some_and(Hot::is_settings_card) {
@@ -1581,7 +1458,7 @@ impl FileView {
                     self.edited(cx, ui);
                 }
                 if self.preview_drag
-                    && let PreviewEvent::Link(href) = self.markdown.handle_hit(cx, self.area, hit)
+                    && let Some(href) = self.markdown.handle_hit(cx, self.area, hit)
                 {
                     self.open_link(
                         ui,
@@ -1863,6 +1740,7 @@ impl FileView {
         &mut self,
         cx: &mut Cx2d,
         kit: &mut Kit,
+        chat_kit: &mut ChatKit,
         area: Rect,
         ui: &UiContext,
         widget_area: Area,
@@ -2130,6 +2008,7 @@ impl FileView {
         self.draw_content(
             cx,
             kit,
+            chat_kit,
             content,
             ui,
             &target,
@@ -2305,6 +2184,7 @@ impl FileView {
         &mut self,
         cx: &mut Cx2d,
         kit: &mut Kit,
+        chat_kit: &mut ChatKit,
         area: Rect,
         ui: &UiContext,
         target: &FileTarget,
@@ -2413,34 +2293,29 @@ impl FileView {
         if !has_text {
             return;
         }
-        let show_markdown = show_preview && panel == MARKDOWN_FILE_PANEL;
-        let editor_source = self
-            .editor_session
-            .zip(self.editor.as_ref())
-            .map(|(session, editor)| ((session, editor.buffer.revision), editor.text()));
-        self.markdown.prepare(show_markdown, editor_source);
-        if !show_markdown {
-            self.markdown.hide_images();
-        }
-        if show_markdown {
-            let look = MarkdownLook {
-                palette: p,
-                typography: ty,
-                compact_width: area.size.x < 768.0,
+        if show_preview && panel == MARKDOWN_FILE_PANEL {
+            let Some((session, editor)) = self.editor_session.zip(self.editor.as_ref()) else {
+                return self.loading(cx, kit, area, &p, &ty);
             };
-            let mut markdown = std::mem::take(&mut self.markdown);
-            let resolver = ImageResolver {
-                resolve: &|source, changes| {
-                    let key = self.markdown_image_key(target, source)?;
-                    Ok(images::observe(&key, changes))
-                },
-                retry_web: &|source| {
-                    (source.starts_with("http://") || source.starts_with("https://"))
-                        && !self.http_images.contains_key(source)
-                },
-            };
-            markdown.draw(cx, kit, area, &look, &resolver, widget_area);
-            self.markdown = markdown;
+            self.markdown
+                .prepare(cx, (session, editor.buffer.revision), editor.text(), target);
+            let syntax = ui
+                .preference("syntaxTheme")
+                .and_then(Value::as_str)
+                .and_then(psess_highlight::SyntaxThemeId::from_name)
+                .unwrap_or(psess_highlight::SyntaxThemeId::One);
+            self.markdown.draw(
+                cx,
+                chat_kit,
+                area,
+                widget_area,
+                Some(&ui.core),
+                &target.host_id,
+                syntax,
+            );
+            if !self.markdown.ready() {
+                return self.loading(cx, kit, area, &p, &ty);
+            }
             self.hits.push(area, Hot::Preview);
             return;
         }
@@ -3166,6 +3041,36 @@ fn has_scheme(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_links_follow_the_remote_document_not_the_gui_cwd() {
+        let mut target = FileTarget {
+            host_id: "host".into(),
+            workspace_id: "workspace".into(),
+            cwd: "/work".into(),
+            path: "docs/sub/readme.md".into(),
+            location: None,
+        };
+        let resolve = |target: &FileTarget, href| FileView::resolve_link_path(target, href);
+        assert_eq!(
+            resolve(&target, "../A%20B.md?raw#L42").as_deref(),
+            Some("/work/docs/A B.md")
+        );
+        assert_eq!(
+            resolve(&target, "#L2").as_deref(),
+            Some("/work/docs/sub/readme.md")
+        );
+        assert_eq!(resolve(&target, "custom://path"), None);
+        target.cwd = r"C:\work".into();
+        assert_eq!(
+            resolve(&target, "../guide.md").as_deref(),
+            Some(r"C:\work\docs\guide.md")
+        );
+        assert_eq!(
+            resolve(&target, "file:///D:/docs/A%20B.md").as_deref(),
+            Some(r"D:\docs\A B.md")
+        );
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

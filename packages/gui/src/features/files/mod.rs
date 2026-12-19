@@ -34,6 +34,7 @@ use makepad_widgets::*;
 use serde_json::Value;
 
 use crate::common::{PanelTarget, UiContext};
+use crate::features::timeline::canvas::ChatKit;
 
 pub use images::{file_icon, file_icon_name};
 pub use kit::DrawFilesImage;
@@ -97,11 +98,13 @@ fn root_live_design(cx: &mut Cx) {
         use link::widgets::*;
         use crate::theme::*;
         use crate::features::files::kit::FilesKit;
+        use crate::features::timeline::canvas::ChatKit;
 
         pub FilesPanelBase = {{FilesPanel}} {}
         pub FilesPanel = <FilesPanelBase> {
             width: Fill, height: Fill
             kit: <FilesKit> {}
+            chat_kit: <ChatKit> {}
         }
 
     }
@@ -211,6 +214,8 @@ pub struct FilesPanel {
     area: Area,
     #[live]
     kit: Kit,
+    #[live]
+    chat_kit: ChatKit,
     #[rust]
     target: Option<FilesTarget>,
     #[rust]
@@ -372,7 +377,7 @@ impl Widget for FilesPanel {
             if let Some(explorer) = self.explorer.as_mut() {
                 explorer.draw(cx, &mut self.kit, rect, ui);
             } else if let Some(file) = self.file.as_mut() {
-                file.draw(cx, &mut self.kit, rect, ui, area);
+                file.draw(cx, &mut self.kit, &mut self.chat_kit, rect, ui, area);
             } else {
                 self.kit
                     .fill(cx, rect, crate::theme::current_palette().surface0, 0.0);

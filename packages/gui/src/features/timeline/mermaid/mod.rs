@@ -461,6 +461,10 @@ impl Worker {
                                     }
                                     // Texture upload is GUI-only; parsing, font discovery and rasterization are not.
                                     let decoded = crate::features::files::images::Decoded {
+                                        intrinsic: (
+                                            rendered.width as usize,
+                                            rendered.height as usize,
+                                        ),
                                         width: rendered.width as usize,
                                         height: rendered.height as usize,
                                         rgba: rendered.rgba,

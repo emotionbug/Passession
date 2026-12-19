@@ -794,7 +794,7 @@ mod tests {
             descender_fudge_in_ems: 0.0,
         });
         layouter.define_font_family(family, FontFamilyDefinition { font_ids: vec![id, fallback] });
-        (layouter, Style { font_family_id: family, font_size_in_pts: 12.0, color: Some(Color::RED) })
+        (layouter, Style { font_family_id: family, font_size_in_pts: 12.0, baseline_shift_in_ems: 0.0, color: Some(Color::RED) })
     }
 
     fn compare(expected: &LaidoutText, actual: &LaidoutText) {
@@ -1221,7 +1221,7 @@ mod tests {
             index: 0, variations: Vec::new(), ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
         });
         fonts.define_font_family(family, FontFamilyDefinition { font_ids: vec![font] });
-        let style = Style { font_family_id: family, font_size_in_pts: 12.0, color: None };
+        let style = Style { font_family_id: family, font_size_in_pts: 12.0, baseline_shift_in_ems: 0.0, color: None };
         let mut layout = AsyncLayout::new();
         let mut request = |layout: &mut AsyncLayout, revision, text: Arc<str>| {
             let spans = Arc::new(vec![Span { style, len: text.len() }]);
@@ -1255,7 +1255,7 @@ mod tests {
         fonts.define_font(sans, definition(include_bytes!("../../../makepad-widgets/resources/NotoSans-Regular.ttf")));
         fonts.define_font_family(family, FontFamilyDefinition { font_ids: vec![mono] });
         let text: Arc<str> = "Illuminate".into();
-        let spans = Arc::new(vec![Span { style: Style { font_family_id: family, font_size_in_pts: 12.0, color: None }, len: text.len() }]);
+        let spans = Arc::new(vec![Span { style: Style { font_family_id: family, font_size_in_pts: 12.0, baseline_shift_in_ems: 0.0, color: None }, len: text.len() }]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 
         let mut layout = AsyncLayout::new();

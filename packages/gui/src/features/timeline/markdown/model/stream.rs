@@ -22,7 +22,7 @@ pub struct OpenFence {
 
 fn needs_context(source: &str) -> bool {
     // Include escaped and multi-line reference labels. A later definition
-    // can resolve an earlier link anywhere in the document.
+    // can resolve an earlier link or footnote anywhere in the document.
     source.contains("]:") || source.contains('<') || source.contains(":::")
 }
 
@@ -128,6 +128,7 @@ fn prose_split(source: &str) -> usize {
     let mut split = 0;
     let mut start = 0;
     let mut previous_blank = false;
+    let mut definition = false;
     for raw in source.split_inclusive('\n') {
         let line = raw.trim_end_matches(['\n', '\r']);
         let unfinished_number =
@@ -138,7 +139,19 @@ fn prose_split(source: &str) -> usize {
             && !unfinished_number
             && !LIST_MARKER.is_match(line)
         {
-            split = start;
+            // A following term can still join the previous definition list.
+            // Keep that list and its prospective next term mutable, not the
+            // document before it. A completed ordinary paragraph ends it.
+            if !definition
+                && (!line.starts_with(':') || super::super::parser::protected_colon(line))
+            {
+                split = start;
+            }
+            definition = false;
+        }
+        let content = line.trim_start();
+        if content.starts_with(':') && !super::super::parser::protected_colon(content) {
+            definition = true;
         }
         previous_blank = line.trim_matches([' ', '\t']).is_empty();
         start += raw.len();

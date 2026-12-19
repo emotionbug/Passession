@@ -227,6 +227,7 @@ impl ImageContext<'_> {
                 texture,
                 width,
                 height,
+                ..
             } => {
                 let ratio = width as f64 / height.max(1) as f64;
                 let h = bounds.size.y.min(bounds.size.x / ratio);
@@ -285,6 +286,7 @@ impl ReadPeek {
             texture,
             width: w,
             height: h,
+            ..
         } = images::fitted_image(
             cx,
             Some(&ctx.core),

@@ -6,6 +6,64 @@ use super::super::model::{Group, Panel, Section, Step};
 use super::*;
 use crate::features::timeline::i18n::{t, ta};
 
+pub(super) fn definitions(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    opts: &mut MdOpts,
+    items: &[Definition],
+    bounds: Rect,
+    color: Vec4,
+) -> f64 {
+    let (x, y, w) = (bounds.pos.x, bounds.pos.y, bounds.size.x);
+    let fs = opts.font_size;
+    let mut cursor = y;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            cursor += if matches!(item, Definition::Term(_)) {
+                10.0
+            } else {
+                4.0
+            };
+        }
+        match item {
+            Definition::Term(text) => {
+                d.canvas.enter(Element::Term);
+                cursor += paragraph(
+                    cx,
+                    d,
+                    opts,
+                    text,
+                    x,
+                    cursor,
+                    w,
+                    &Para {
+                        size: fs,
+                        color,
+                        bold: true,
+                    },
+                    (fs * 1.4).round() / fs,
+                );
+            }
+            Definition::Detail(blocks) => {
+                d.canvas.enter(Element::Detail);
+                cursor += draw_blocks(
+                    cx,
+                    d,
+                    opts,
+                    blocks,
+                    x + 20.0,
+                    cursor,
+                    (w - 20.0).max(1.0),
+                    color,
+                    true,
+                );
+            }
+        }
+        d.canvas.leave();
+    }
+    cursor - y
+}
+
 /// Hidden content must not renumber another panel's code-copy, Mermaid,
 /// scroll, fold or tab keys. The scope consumes just one outer counter slot.
 fn scoped<'a>(opts: &'a mut MdOpts<'_>, key: &'a str) -> MdOpts<'a> {

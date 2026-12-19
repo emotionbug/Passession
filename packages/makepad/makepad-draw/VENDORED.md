@@ -274,3 +274,13 @@ generation is older. Upstream, a list that was not drawn in the frame carrying
 the flag (a view hidden behind a page or in a background tab) kept its retained
 content, so it showed the previous theme's colors, font sizes or language when it
 was next shown.
+
+## Baseline-shifted spans (GuiShell)
+
+`text::layouter::Style::baseline_shift_in_ems` moves a span's glyph origins
+above (positive) or below (negative) the row's common baseline, scaled by that
+span's font size. Markdown subscript and superscript use it. The shift is part
+of the style's hash and equality, so cached layouts never mix shifted and
+unshifted runs, and a glyph's ascender/descender extents include its shift so
+row heights and selection rectangles cover raised and lowered text. A zero
+shift lays out exactly as upstream.

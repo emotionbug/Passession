@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Preview ceiling for assets read for display (Markdown images, HTML assets): 32 MiB.
+/// Preview ceiling for HTML assets: 32 MiB.
 pub const PREVIEW_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Editor reads are unbounded in the original (`maxBytes: null`); the SDK needs a ceiling, so a

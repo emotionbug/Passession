@@ -3,7 +3,9 @@
 //! `<details>` blocks) becomes Markdown before rendering, so no content is
 //! dropped and code keeps its original spelling.
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use super::directives::Boundary;
+use crate::common::rich_copy::{ImageLength, ImageSize};
+use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -18,6 +20,8 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| {
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^<!--(?:(.*?)-->)?").unwrap());
 static SUMMARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)^<summary\b(?:[^>]*>(.*?)</summary\s*>)?").unwrap());
+static PRE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)^<pre\b(?:[^>]*>(.*?)</pre\s*>)?").unwrap());
 static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)^<code\b(?:[^>]*>(.*?)</code\s*>)?").unwrap());
 static TAG_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?([\w-]+)").unwrap());
@@ -78,20 +82,102 @@ fn paired_bodies<'a>(pattern: &'static Regex) -> impl FnMut(&'a str) -> Option<(
     }
 }
 
+#[derive(Clone)]
+pub(super) enum HtmlTag {
+    Table,
+    Caption,
+    Head,
+    Body,
+    Row,
+    Cell {
+        header: bool,
+        align: Alignment,
+        colspan: usize,
+        rowspan: usize,
+    },
+    List(Option<u64>),
+    Item,
+    Quote,
+    Align(Alignment),
+    Pre(String),
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.trim())
+}
+
+fn block_tag(name: &str, raw: &str) -> Option<HtmlTag> {
+    let align = |attrs: &[(String, String)]| match attr(attrs, "align") {
+        Some(s) if s.eq_ignore_ascii_case("center") => Alignment::Center,
+        Some(s) if s.eq_ignore_ascii_case("right") => Alignment::Right,
+        Some(s) if s.eq_ignore_ascii_case("left") => Alignment::Left,
+        _ => Alignment::None,
+    };
+    Some(match name {
+        "table" => HtmlTag::Table,
+        "caption" => HtmlTag::Caption,
+        "thead" => HtmlTag::Head,
+        "tbody" | "tfoot" => HtmlTag::Body,
+        "tr" => HtmlTag::Row,
+        "th" | "td" => {
+            let attrs = attributes(raw);
+            let span = |key| {
+                attr(&attrs, key)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 1000)
+            };
+            HtmlTag::Cell {
+                header: name == "th",
+                align: align(&attrs),
+                colspan: span("colspan"),
+                rowspan: span("rowspan"),
+            }
+        }
+        "ul" => HtmlTag::List(None),
+        "ol" => HtmlTag::List(Some(
+            attr(&attributes(raw), "start")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1) as u64,
+        )),
+        "li" => HtmlTag::Item,
+        "blockquote" => HtmlTag::Quote,
+        "p" | "div" => HtmlTag::Align(align(&attributes(raw))),
+        _ => return None,
+    })
+}
+
 pub fn normalize_markdown_html(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+    normalize_into(source, &mut result, None);
+    result
+}
+
+/// Keep structures that Markdown cannot express at known rule offsets.
+/// The fallback without boundaries flattens incomplete streaming markup.
+pub(super) fn normalize_into(
+    source: &str,
+    result: &mut String,
+    mut boundaries: Option<&mut Vec<(usize, Boundary)>>,
+) {
     if !source.contains('<') {
-        return source.to_owned();
+        result.push_str(source);
+        return;
     }
     let protected = protected_ranges(source);
     let mut ranges = protected.iter().copied().peekable();
     let mut links: Vec<Option<String>> = Vec::new();
     let mut previous_tag: Option<(String, usize)> = None;
-    let mut result = String::with_capacity(source.len());
     let mut comment = paired_bodies(&COMMENT);
+    let mut pre = paired_bodies(&PRE);
     let mut code = paired_bodies(&CODE);
     let mut summary = paired_bodies(&SUMMARY);
     let mut cursor = 0;
     let mut scan = 0;
+    let mut in_cell = false;
     while let Some(next) = source[scan..].find('<') {
         let start = scan + next;
         // Skip protected and escaped openers before looking for a close:
@@ -110,8 +196,24 @@ pub fn normalize_markdown_html(source: &str) -> String {
             continue;
         }
         let rest = &source[start..];
+        append_text(result, &source[cursor..start], in_cell);
+        cursor = start;
+        let at = result.len();
         let (len, converted) = if let Some((len, _)) = comment(rest) {
             (len, String::new())
+        } else if let Some((len, body)) = pre(rest) {
+            let body = CODE
+                .captures(body)
+                .filter(|c| c[0].len() == body.len())
+                .and_then(|c| c.get(1))
+                .map_or(body, |m| m.as_str());
+            let text = decode_entities(body);
+            if let Some(marks) = boundaries.as_mut() {
+                marks.push((at + 2, Boundary::Html(HtmlTag::Pre(text), false)));
+                (len, "\n\n---\n\n".into())
+            } else {
+                (len, inline_code(&text))
+            }
         } else if let Some((len, body)) = code(rest) {
             (len, inline_code(&decode_entities(body)))
         } else if let Some((len, body)) = summary(rest) {
@@ -124,18 +226,52 @@ pub fn normalize_markdown_html(source: &str) -> String {
                 .join(" ");
             (len, format!("**{inline}**\n\n"))
         } else if let Some(tag) = TAG.find(rest) {
-            let converted = convert(source, tag.as_str(), start, &mut links, &mut previous_tag);
+            let converted = convert(
+                source,
+                tag.as_str(),
+                start,
+                &mut links,
+                &mut previous_tag,
+                boundaries.as_deref_mut().map(|marks| (marks, at)),
+            );
+            if boundaries.is_some()
+                && previous_tag
+                    .as_ref()
+                    .is_some_and(|(name, _)| matches!(name.as_str(), "th" | "td" | "caption"))
+            {
+                in_cell = !rest.starts_with("</");
+            }
             (tag.end(), converted)
         } else {
             continue;
         };
-        result.push_str(&source[cursor..start]);
         result.push_str(&converted);
         cursor = start + len;
         scan = cursor;
     }
-    result.push_str(&source[cursor..]);
-    result
+    append_text(result, &source[cursor..], in_cell);
+}
+
+fn append_text(result: &mut String, text: &str, in_cell: bool) {
+    if !in_cell {
+        result.push_str(text);
+        return;
+    }
+    // An empty inline link has no rendered children. Start a paragraph with
+    // it so block punctuation in a cell (rules, lists, headings, etc.) stays
+    // literal without escaping or disabling inline markup inside the cell.
+    for line in text.split_inclusive('\n') {
+        let line = if result.ends_with('\n') {
+            let line = line.trim_start_matches([' ', '\t']);
+            if !line.trim().is_empty() {
+                result.push_str("[]()");
+            }
+            line
+        } else {
+            line
+        };
+        result.push_str(line);
+    }
 }
 
 fn convert(
@@ -144,6 +280,7 @@ fn convert(
     offset: usize,
     links: &mut Vec<Option<String>>,
     previous_tag: &mut Option<(String, usize)>,
+    boundary: Option<(&mut Vec<(usize, Boundary)>, usize)>,
 ) -> String {
     let closing = raw.starts_with("</");
     let name = TAG_NAME
@@ -157,8 +294,46 @@ fn convert(
         None => is_blank(&source[..offset]),
     };
     *previous_tag = Some((name.clone(), offset + raw.len()));
+    if name == "hr" {
+        return "\n\n---\n\n".into();
+    }
+    if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        return if closing {
+            "\n\n".into()
+        } else {
+            format!("\n\n{} ", "#".repeat((name.as_bytes()[1] - b'0') as usize))
+        };
+    }
+    if boundary.is_some()
+        && !raw.ends_with("/>")
+        && let Some(tag) = block_tag(&name, raw)
+        && let Some((marks, at)) = boundary
+    {
+        marks.push((at + 2, Boundary::Html(tag, closing)));
+        return "\n\n---\n\n".into();
+    }
     if let Some(marker) = emphasis(&name) {
         return marker.to_owned();
+    }
+    // Preserve only the style, never authored attributes. These tags have
+    // no equivalent Markdown delimiter with the same nesting semantics.
+    let style = match name.as_str() {
+        "u" | "ins" => "u",
+        "s" | "del" | "strike" => "s",
+        "kbd" | "sub" | "sup" | "mark" | "small" => &name,
+        _ => "",
+    };
+    if !style.is_empty() && !raw.ends_with("/>") {
+        let slash = if closing { "/" } else { "" };
+        // A tag alone at the start of a line opens a CommonMark type-7
+        // HTML block. An empty comment keeps this line in the inline parser.
+        let tail = source[offset + raw.len()..].trim_start_matches([' ', '\t']);
+        let guard = if tail.is_empty() || tail.starts_with(['\r', '\n']) {
+            "<!---->"
+        } else {
+            ""
+        };
+        return format!("<{slash}{style}>{guard}");
     }
     if let Some(boundary) =
         layout_boundary(&name, source, raw, offset, closing, starts_after_boundary)
@@ -177,17 +352,47 @@ fn convert(
             .unwrap_or_default();
         return match attributes.iter().find(|(k, _)| k == "src") {
             Some((_, src)) => {
-                let escaped: String = alt
-                    .chars()
-                    .flat_map(|c| {
-                        if matches!(c, '[' | ']' | '\\') {
-                            vec!['\\', c]
-                        } else {
-                            vec![c]
+                if let Some((marks, at)) = boundary {
+                    let length = |name| {
+                        let value = attr(&attributes, name)?;
+                        if let Some(percent) = value.strip_suffix('%') {
+                            return percent
+                                .trim()
+                                .parse()
+                                .ok()
+                                .filter(|&n| n > 0)
+                                .map(ImageLength::Percent);
                         }
-                    })
-                    .collect();
-                format!("![{escaped}](<{}>)", markdown_url(src))
+                        value
+                            .strip_suffix("px")
+                            .or_else(|| value.strip_suffix("PX"))
+                            .unwrap_or(value)
+                            .trim()
+                            .parse()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .map(ImageLength::Pixels)
+                    };
+                    let size = ImageSize {
+                        width: length("width"),
+                        height: length("height"),
+                    };
+                    if size != ImageSize::default() {
+                        marks.push((at, Boundary::Image(size)));
+                    }
+                }
+                let mut image = String::with_capacity(alt.len() + src.len() + 7);
+                image.push_str("![");
+                for c in alt.chars() {
+                    if matches!(c, '[' | ']' | '\\') {
+                        image.push('\\');
+                    }
+                    image.push(c);
+                }
+                image.push_str("](<");
+                image.push_str(&markdown_url(src));
+                image.push_str(">)");
+                image
             }
             None => alt,
         };
@@ -213,7 +418,7 @@ pub(super) fn is_inline_break(raw: &str) -> bool {
 /// This also covers indented code, list-contained fences, escaped backticks,
 /// reference definitions and balanced parentheses in link destinations.
 pub(super) fn protected_ranges(source: &str) -> Vec<(usize, usize)> {
-    let parser = Parser::new_ext(source, Options::ENABLE_TABLES);
+    let parser = Parser::new_ext(source, super::model::markdown_options());
     let mut ranges: Vec<_> = parser
         .reference_definitions()
         .iter()
@@ -222,7 +427,10 @@ pub(super) fn protected_ranges(source: &str) -> Vec<(usize, usize)> {
     let mut links: Vec<usize> = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
-            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => {
+            Event::Start(Tag::CodeBlock(_))
+            | Event::Code(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_) => {
                 ranges.push((range.start, range.end));
             }
             Event::InlineHtml(html) if is_inline_break(&html) => {

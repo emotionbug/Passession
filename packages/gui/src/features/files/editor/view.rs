@@ -23,7 +23,7 @@ use crate::theme::{Palette, with_alpha};
 use super::buffer::{Selection, TextBuffer};
 use super::geometry::{RowSlice, cluster_cols, line_cols};
 use crate::features::files::highlight;
-use crate::features::files::kit::{Kit, RichFont, RichSpan, rect, spec};
+use crate::features::files::kit::{Kit, RichSpan, rect, spec};
 use makepad_widgets::makepad_draw::event::DigitId;
 
 /// What drawing needs besides the text.
@@ -441,7 +441,6 @@ impl SourceEditor {
                 }
                 spans.push(RichSpan {
                     len: next - covered,
-                    font: RichFont::Mono,
                     size: look.font_size,
                     color: style.map(|s| look.syntax[s as usize]).unwrap_or(fg),
                 });
@@ -451,7 +450,6 @@ impl SourceEditor {
         if spans.is_empty() || covered < display_text.len() {
             spans.push(RichSpan {
                 len: display_text.len() - covered,
-                font: RichFont::Mono,
                 size: look.font_size,
                 color: fg,
             });

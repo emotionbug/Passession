@@ -298,7 +298,7 @@ impl ChatKit {
     ) -> Rc<LaidoutText> {
         let base = spans.first().map(|s| s.font).unwrap_or(Font::Regular);
         let layout_spans: Vec<Span> = spans.iter().map(|span| self.rich_span(*span)).collect();
-        self.layout_mapped_rich(cx, text, &layout_spans, base, max_width, height)
+        self.layout_mapped_rich(cx, text, &layout_spans, base, max_width, height, 0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -310,6 +310,7 @@ impl ChatKit {
         base: Font,
         max_width: Option<f64>,
         height: f64,
+        align: f32,
     ) -> Rc<LaidoutText> {
         CxDraw::lazy_construct_fonts(cx);
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
@@ -317,7 +318,7 @@ impl ChatKit {
         fonts.get_or_layout(BorrowedLayoutParams {
             text,
             spans,
-            options: Self::rich_layout_options(base, max_width, height),
+            options: Self::rich_layout_options(base, max_width, height, align),
         })
     }
 
@@ -326,6 +327,7 @@ impl ChatKit {
             style: Style {
                 font_family_id: family_id(self.text(span.font)),
                 font_size_in_pts: (span.size_px * 0.75) as f32,
+                baseline_shift_in_ems: 0.0,
                 color: Some(text_color(span.color)),
             },
             len: span.len,
@@ -343,6 +345,7 @@ impl ChatKit {
         base: Font,
         max_width: Option<f64>,
         height: f64,
+        align: f32,
     ) {
         CxDraw::lazy_construct_fonts(cx);
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
@@ -352,18 +355,23 @@ impl ChatKit {
             revision,
             text,
             spans,
-            Self::rich_layout_options(base, max_width, height),
+            Self::rich_layout_options(base, max_width, height, align),
         );
         request.poll(&mut fonts, 4096, 128);
     }
 
-    fn rich_layout_options(base: Font, max_width: Option<f64>, height: f64) -> LayoutOptions {
+    fn rich_layout_options(
+        base: Font,
+        max_width: Option<f64>,
+        height: f64,
+        align: f32,
+    ) -> LayoutOptions {
         LayoutOptions {
             first_row_indent_in_lpxs: 0.0,
             first_row_min_line_spacing_below_in_lpxs: 0.0,
             max_width_in_lpxs: max_width.map(|w| w.max(1.0) as f32),
             wrap: max_width.is_some(),
-            align: 0.0,
+            align,
             line_spacing_scale: (height / natural_line(base)).max(0.5) as f32,
         }
     }
@@ -858,6 +866,9 @@ pub struct TextRun {
     pub laidout: Rc<LaidoutText>,
     /// Row-relative. Virtual tables apply the shared horizontal offset in `position`.
     pub origin: DVec2,
+    /// Makepad's width excludes row alignment. Offset of the widest row
+    /// within the layout box, used only for hit testing and selection.
+    inset: f64,
     /// Offset of this run in the logical concatenated source.
     pub offset: usize,
     pub len: usize,
@@ -926,7 +937,7 @@ impl Canvas {
         pos: DVec2,
         separator: Option<char>,
     ) -> usize {
-        self.add_text(laidout, pos, separator, None)
+        self.add_text(laidout, pos, separator, None, 0.0)
     }
 
     pub(super) fn add_paragraph(
@@ -934,8 +945,9 @@ impl Canvas {
         laidout: Rc<LaidoutText>,
         pos: DVec2,
         rich: &Arc<SemanticParagraph>,
+        inset: f64,
     ) {
-        self.add_text(laidout, pos, Some('\n'), Some(rich));
+        self.add_text(laidout, pos, Some('\n'), Some(rich), inset);
     }
 
     pub(super) fn run_index(&self) -> usize {
@@ -954,10 +966,11 @@ impl Canvas {
         src: &super::images::ImageUri,
         alt: &str,
         link: Option<&str>,
+        size: crate::common::rich_copy::ImageSize,
     ) {
         if self.capturing() {
             let runs = Rc::make_mut(&mut self.runs);
-            let image = Insert::image(runs.len(), &mut runs.paths, src.clone(), alt, link);
+            let image = Insert::image(runs.len(), &mut runs.paths, src.clone(), alt, link, size);
             runs.inserts.push(image);
         }
     }
@@ -997,6 +1010,7 @@ impl Canvas {
         pos: DVec2,
         separator: Option<char>,
         paragraph: Option<&Arc<SemanticParagraph>>,
+        inset: f64,
     ) -> usize {
         if self.dry {
             return self.source_len();
@@ -1014,6 +1028,7 @@ impl Canvas {
             len: laidout.text.len(),
             laidout,
             origin: dvec2(origin.x + scroll, origin.y),
+            inset,
             offset: 0,
             clip,
             separator,
@@ -1060,7 +1075,11 @@ impl Canvas {
             let a = start.saturating_sub(run.offset);
             let b = end.saturating_sub(run.offset).min(run.len);
             let path = if clipboard { run.path } else { Path::default() };
-            text.push(&self.runs.paths, path, separator, &run.laidout.text[a..b]);
+            if clipboard && let Some(rich) = &run.paragraph {
+                rich.write_plain(&mut text, &self.runs.paths, path, separator, a..b);
+            } else {
+                text.push(&self.runs.paths, path, separator, &run.laidout.text[a..b]);
+            }
             if run.offset + run.len >= end {
                 break;
             }
@@ -1204,7 +1223,7 @@ impl Canvas {
             .unwrap_or(rel)
             - run.position();
         let point = Point::new(
-            visible.x.clamp(0.0, size.x) as f32,
+            visible.x.clamp(run.inset, run.inset + size.x) as f32,
             visible.y.clamp(0.0, size.y.max(0.0)) as f32,
         );
         let cursor = run.laidout.point_in_lpxs_to_cursor(point);
@@ -1308,7 +1327,10 @@ impl Canvas {
                     });
                     continue;
                 }
-                Some(Element::Pre(_)) => html.verbatim(text),
+                Some(Element::DisplayMath { source, len }) if text.len() == *len => {
+                    html.verbatim(&source[2..source.len() - 2]);
+                }
+                Some(Element::Pre(_) | Element::DisplayMath { .. }) => html.verbatim(text),
                 _ => {
                     if let Some(rich) = &run.paragraph {
                         rich.write_html(&mut html, a..b);
@@ -1665,6 +1687,7 @@ mod range_rect_tests {
                 style: Style {
                     font_family_id: family,
                     font_size_in_pts: 12.0,
+                    baseline_shift_in_ems: 0.0,
                     color: None,
                 },
                 len: text.len(),

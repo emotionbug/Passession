@@ -446,6 +446,7 @@ impl DrawText {
         Style {
             font_family_id: self.text_style.font_family.to_font_family_id(),
             font_size_in_pts: self.text_style.font_size,
+            baseline_shift_in_ems: 0.0,
             color: None,
         }
     }

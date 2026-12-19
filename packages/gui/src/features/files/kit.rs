@@ -1,5 +1,5 @@
 //! Immediate-mode drawing kit for the files surfaces: the shell [`Painter`] (boxes, labels,
-//! Lucide icons), multi-span rich text (syntax-highlighted source rows, Markdown inlines), and
+//! Lucide icons), syntax-highlighted source rows, and
 //! textured quads (images, material file icons).
 
 use std::cell::RefCell;
@@ -43,9 +43,6 @@ live_design! {
     pub FilesKit = {{Kit}} {
         painter: <PsessPainter> {}
         image: <DrawFilesImage> {}
-        text_bold: { text_style: <THEME_FONT_BOLD> { line_spacing: 1.2 } }
-        text_italic: { text_style: <THEME_FONT_ITALIC> { line_spacing: 1.2 } }
-        text_bold_italic: { text_style: <THEME_FONT_BOLD_ITALIC> { line_spacing: 1.2 } }
     }
 }
 
@@ -80,22 +77,10 @@ impl DrawFilesImage {
     }
 }
 
-/// Fonts of rich spans (Markdown and source text).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum RichFont {
-    Regular,
-    Medium,
-    Bold,
-    Italic,
-    BoldItalic,
-    Mono,
-}
-
-/// One styled stretch (in bytes) of a rich text.
+/// One styled stretch (in bytes) of a source row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RichSpan {
     pub len: usize,
-    pub font: RichFont,
     pub size: f64,
     pub color: Vec4,
 }
@@ -106,12 +91,6 @@ pub struct Kit {
     pub painter: Painter,
     #[live]
     pub image: DrawFilesImage,
-    #[live]
-    pub text_bold: DrawText,
-    #[live]
-    pub text_italic: DrawText,
-    #[live]
-    pub text_bold_italic: DrawText,
 }
 
 /// The font family a DrawText's style resolved to (multi-span layout needs it).
@@ -130,18 +109,7 @@ fn text_color(color: Vec4) -> TextColor {
 }
 
 impl Kit {
-    fn rich_drawer(&mut self, font: RichFont) -> &mut DrawText {
-        match font {
-            RichFont::Regular => &mut self.painter.text_regular,
-            RichFont::Medium => &mut self.painter.text_medium,
-            RichFont::Bold => &mut self.text_bold,
-            RichFont::Italic => &mut self.text_italic,
-            RichFont::BoldItalic => &mut self.text_bold_italic,
-            RichFont::Mono => &mut self.painter.text_mono,
-        }
-    }
-
-    /// One laid-out paragraph with styled spans; `line_height` is the row height ratio relative
+    /// One laid-out source row with styled spans; `line_spacing` is the row height ratio relative
     /// to the font's natural height (1.0 keeps it).
     pub fn layout_rich(
         &mut self,
@@ -152,12 +120,14 @@ impl Kit {
         line_spacing: f64,
     ) -> Rc<LaidoutText> {
         CxDraw::lazy_construct_fonts(cx);
+        let font_family_id = family_id(&self.painter.text_mono);
         let layout_spans: Vec<Span> = spans
             .iter()
             .map(|span| Span {
                 style: Style {
-                    font_family_id: family_id(self.rich_drawer(span.font)),
+                    font_family_id,
                     font_size_in_pts: Typography::pt(span.size),
+                    baseline_shift_in_ems: 0.0,
                     color: Some(text_color(span.color)),
                 },
                 len: span.len,

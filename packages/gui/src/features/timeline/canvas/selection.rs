@@ -47,7 +47,7 @@ impl SelectionRuns {
         // empty. Never coalesce consecutive tabs or drop a leading empty cell.
         run.separator = self
             .last()
-            .and_then(|prev| self.paths.cell_separator(run.path, prev.path))
+            .and_then(|prev| self.paths.block_separator(run.path, prev.path))
             .or_else(|| {
                 run.separator
                     .filter(|&c| len > 0 && self.last_char != Some(c))
@@ -190,7 +190,7 @@ impl SelectionRuns {
             {
                 continue;
             }
-            let origin = run.position();
+            let origin = run.position() + dvec2(run.inset, 0.0);
             let distance = distance(point, origin, origin + laidout_size(&run.laidout));
             if (distance, index) < *best {
                 *best = (distance, index);
@@ -289,8 +289,8 @@ impl Bounds {
     fn of(chunk: &[TextRun]) -> Self {
         let mut bounds = Self::default();
         for run in chunk {
-            let mut min = run.origin;
-            let mut max = run.origin + laidout_size(&run.laidout);
+            let mut min = run.origin + dvec2(run.inset, 0.0);
+            let mut max = min + laidout_size(&run.laidout);
             if run.clip.is_some() {
                 // The pane is fixed but its content can move horizontally
                 // between frames. Test individual columns only at the leaves.

@@ -15,17 +15,18 @@ use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
 
 use super::icons_data::{EXTENSION_TO_ICON, SVG_ICONS};
-use crate::common::host_http::{IMAGE_MAX_BYTES, MAX_BASE64_BYTES};
+use crate::common::host_http::IMAGE_MAX_BYTES;
 use crate::common::svg;
 
 mod input;
 pub(crate) mod metrics;
 pub use input::ImageUri;
 pub(crate) use input::{Consumer, Input, MAX_URI_BYTES, TOO_LARGE, WeakImageUri, Work};
-use metrics::{Changes, Metrics, Resource, Resources};
 
 /// Decoded RGBA pixels (straight alpha).
 pub struct Decoded {
+    /// Natural dimensions, independent of the texture's decode box.
+    pub intrinsic: (usize, usize),
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
@@ -71,11 +72,8 @@ pub fn is_svg(bytes: &[u8], mime: &str) -> bool {
     head.contains("<svg")
 }
 
-/// The Files preview is width-constrained, unlike the zoomable file view.
-/// Retain the full height for tall images, not a square thumbnail.
 #[derive(Clone, Copy)]
 enum Display {
-    Markdown,
     File,
     Icon,
 }
@@ -83,7 +81,6 @@ enum Display {
 impl Display {
     fn bounds(self) -> (u32, u32) {
         match self {
-            Self::Markdown => (2048, MAX_SIDE),
             Self::File => (MAX_SIDE, MAX_SIDE),
             Self::Icon => (64, 64),
         }
@@ -101,7 +98,6 @@ impl Display {
             return decode_svg(bytes, |w, h| {
                 let fit = (width as f32 / w).min(height as f32 / h);
                 match self {
-                    Self::Markdown => fit.min(1.0),
                     Self::File => (512.0 / w.max(h)).max(1.0).min(fit),
                     Self::Icon => fit,
                 }
@@ -174,6 +170,7 @@ fn decode_raster(bytes: &[u8], max_width: u32, max_height: u32) -> Result<(Decod
     let rgba = image.into_rgba8();
     Ok((
         Decoded {
+            intrinsic: (width as usize, height as usize),
             width: rgba.width() as usize,
             height: rgba.height() as usize,
             rgba: rgba.into_raw(),
@@ -259,6 +256,7 @@ fn decode_svg(bytes: &[u8], scale: impl Fn(f32, f32) -> f32) -> Result<Decoded, 
         &mut pixmap.as_mut(),
     );
     Ok(Decoded {
+        intrinsic: (w.round() as usize, h.round() as usize),
         width: pw as usize,
         height: ph as usize,
         rgba: svg::straight_rgba(pixmap),
@@ -394,13 +392,11 @@ struct Slot {
     decode: Option<u64>,
     last_used: u64,
     bytes: usize,
-    retry_on_connect: bool,
 }
 
 #[derive(Default)]
 struct Slots {
     entries: HashMap<String, Slot>,
-    resources: Resources,
     clock: u64,
     bytes: usize,
 }
@@ -419,7 +415,6 @@ thread_local! {
     });
 }
 
-const WEB_PREFIX: &str = "web\u{0}";
 const MAX_IMAGES: usize = 1000;
 const MAX_BYTES: usize = 100 << 20;
 
@@ -427,7 +422,6 @@ impl Slots {
     fn remove(&mut self, key: &str) {
         if let Some(slot) = self.entries.remove(key) {
             self.bytes -= slot.bytes;
-            self.resources.remove(key);
             if let Some(tag) = slot.decode {
                 cancel_decode(tag);
             }
@@ -445,7 +439,6 @@ impl Slots {
                 decode: None,
                 last_used: self.clock,
                 bytes: 0,
-                retry_on_connect: false,
             },
         );
         self.evict(MAX_BYTES);
@@ -458,18 +451,16 @@ impl Slots {
             .is_some_and(|slot| slot.id == id && matches!(slot.state, ImageSlot::Decoding))
     }
 
-    fn settle(&mut self, key: &str, state: ImageSlot, retry_on_connect: bool) {
+    fn settle(&mut self, key: &str, state: ImageSlot) {
         let slot = self.entries.get_mut(key).unwrap();
         self.clock += 1;
         slot.last_used = self.clock;
         slot.decode = None;
-        slot.retry_on_connect = retry_on_connect;
         slot.bytes = match &state {
             ImageSlot::Ready { width, height, .. } => width * height * 4,
             _ => 0,
         };
         self.bytes += slot.bytes;
-        self.resources.settle(key, || metrics(&state));
         slot.state = state;
         self.evict(MAX_BYTES);
     }
@@ -494,76 +485,11 @@ impl Slots {
         slot.last_used = self.clock;
         Some(&slot.state)
     }
-
-    fn observe(&self, key: &str, changes: &Changes) -> std::rc::Rc<Resource> {
-        self.resources.observe(key, changes, || {
-            self.entries
-                .get(key)
-                .map_or(Metrics::Loading, |slot| metrics(&slot.state))
-        })
-    }
 }
 
-pub fn web_key(url: &str) -> String {
-    format!("{WEB_PREFIX}{url}")
-}
-
-/// Reserved before a fetch, not after its bytes have entered the result queue.
-pub(super) struct Fetch {
-    id: u64,
-    work: Work,
-}
-
-pub(super) fn begin_fetch(key: &str, retry_failed: bool) -> Option<Fetch> {
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(slot) = cache.slots.get(key)
-            && !(retry_failed && matches!(slot, ImageSlot::Failed(_)))
-        {
-            return None;
-        }
-        let bytes = if key.starts_with(WEB_PREFIX) {
-            MAX_BASE64_BYTES
-        } else {
-            IMAGE_MAX_BYTES
-        };
-        let work = Display::Markdown.reserve(bytes)?;
-        let id = cache.slots.start(key);
-        Some(Fetch { id, work })
-    })
-}
-
-pub(super) fn abandon_fetch(key: &str, fetch: Fetch) {
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.slots.current(key, fetch.id) {
-            cache.slots.remove(key);
-            crate::common::wake::FILES.raise();
-        }
-    });
-}
-
-pub(super) fn finish_fetch(key: &str, fetch: Fetch, input: Result<Input, String>) {
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if !cache.slots.current(key, fetch.id) {
-            return;
-        }
-        match input {
-            Ok(input) => submit(&mut cache, key, fetch, input, Display::Markdown),
-            Err(error) => {
-                cache
-                    .slots
-                    .settle(key, ImageSlot::Failed(error), !key.starts_with(WEB_PREFIX))
-            }
-        }
-    });
-}
-
-fn submit(cache: &mut Cache, key: &str, fetch: Fetch, input: Input, display: Display) {
+fn submit(cache: &mut Cache, key: &str, id: u64, work: Work, input: Input, display: Display) {
     let sender = cache.receiver.sender();
     let job_key = key.to_owned();
-    let Fetch { id, work } = fetch;
     let job = spawn_decode(move || {
         let result = std::panic::catch_unwind(|| {
             input.with_bytes(|bytes, mime| {
@@ -583,7 +509,7 @@ fn submit(cache: &mut Cache, key: &str, fetch: Fetch, input: Input, display: Dis
     match job {
         Ok(tag) => cache.slots.entries.get_mut(key).unwrap().decode = Some(tag),
         Err(error) => {
-            cache.slots.settle(key, ImageSlot::Failed(error), false);
+            cache.slots.settle(key, ImageSlot::Failed(error));
             cache.submission_failed = true;
             crate::common::wake::FILES.raise();
         }
@@ -596,23 +522,16 @@ fn request_input(key: &str, input: Input, bytes: usize, display: Display) {
         if cache.slots.get(key).is_some() {
             return;
         }
-        let limit = if matches!(input, Input::Inline(_)) {
-            MAX_URI_BYTES
-        } else {
-            IMAGE_MAX_BYTES
-        };
-        if bytes > limit {
+        if bytes > IMAGE_MAX_BYTES {
             cache.slots.start(key);
-            cache
-                .slots
-                .settle(key, ImageSlot::Failed(TOO_LARGE.into()), false);
+            cache.slots.settle(key, ImageSlot::Failed(TOO_LARGE.into()));
             return;
         }
         let Some(work) = display.reserve(bytes) else {
             return;
         };
         let id = cache.slots.start(key);
-        submit(&mut cache, key, Fetch { id, work }, input, display);
+        submit(&mut cache, key, id, work, input, display);
     });
 }
 
@@ -626,29 +545,8 @@ pub(super) fn request_file(key: &str, bytes: Arc<Vec<u8>>, mime: &str) {
     );
 }
 
-pub(super) fn request_inline(key: &str, uri: &ImageUri) {
-    request_input(
-        key,
-        Input::Inline(uri.clone()),
-        uri.len(),
-        Display::Markdown,
-    );
-}
-
 pub fn slot(key: &str) -> Option<ImageSlot> {
     CACHE.with(|cache| cache.borrow_mut().slots.get(key).cloned())
-}
-
-fn metrics(slot: &ImageSlot) -> Metrics {
-    match slot {
-        ImageSlot::Ready { width, height, .. } => Metrics::Ready(*width, *height),
-        ImageSlot::Decoding => Metrics::Loading,
-        ImageSlot::Failed(error) => Metrics::Error(error.as_str().into()),
-    }
-}
-
-pub(super) fn observe(key: &str, changes: &Changes) -> std::rc::Rc<Resource> {
-    CACHE.with(|cache| cache.borrow().slots.observe(key, changes))
 }
 
 pub fn forget_prefix(prefix: &str) {
@@ -664,18 +562,6 @@ pub fn forget_prefix(prefix: &str) {
         for key in keys {
             cache.slots.remove(&key);
         }
-    });
-}
-
-pub(super) fn forget_failed_reads() {
-    CACHE.with(|cache| {
-        let slots = &mut cache.borrow_mut().slots;
-        slots.entries.retain(|key, slot| {
-            if slot.retry_on_connect {
-                slots.resources.remove(key);
-            }
-            !slot.retry_on_connect
-        });
     });
 }
 
@@ -697,7 +583,7 @@ pub fn poll(cx: &mut Cx) -> bool {
                 },
                 Err(error) => ImageSlot::Failed(error),
             };
-            cache.slots.settle(&job.key, slot, false);
+            cache.slots.settle(&job.key, slot);
             any = true;
         }
         any
@@ -794,6 +680,7 @@ mod tests {
             .unwrap();
         let (image, full) = decode_to_fit(&gz.finish().unwrap(), "image/svg+xml", 32, 32).unwrap();
         assert_eq!((image.width, image.height, full), (32, 16, false));
+        assert_eq!(image.intrinsic, (8, 4));
     }
 
     #[test]
@@ -802,32 +689,20 @@ mod tests {
         let png = psess_gui_platform::image::encode_rgba_png(16, 8, &pixels).unwrap();
         let (thumb, full) = decode_to_fit(&png, "", 4, 4).unwrap();
         assert_eq!((thumb.width, thumb.height, full), (4, 2, false));
+        assert_eq!(thumb.intrinsic, (16, 8));
         let (source, full) = decode_to_fit(&png, "", MAX_SIDE, MAX_SIDE).unwrap();
         assert_eq!((source.width, source.height, full), (16, 8, true));
         assert_eq!(source.rgba, pixels);
     }
 
     #[test]
-    fn failed_web_images_retry_once_per_observer_and_after_eviction() {
-        let key = web_key("host\0https://example.test/x");
-        let first = begin_fetch(&key, true).unwrap();
-        assert!(begin_fetch(&key, true).is_none());
-        finish_fetch(&key, first, Err("no connection".into()));
-        assert!(begin_fetch(&key, false).is_none());
-        let retry = begin_fetch(&key, true).unwrap();
-        abandon_fetch(&key, retry);
-        let next = begin_fetch(&key, false).unwrap();
-        abandon_fetch(&key, next);
-    }
-
-    #[test]
-    fn local_and_web_textures_share_lru_and_late_jobs_cannot_replace_reopened_slots() {
+    fn textures_share_lru_and_late_jobs_cannot_replace_reopened_slots() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut slots = Slots::default();
-        let local = "panel\0md\0local.png";
+        let local = "panel\0file\0local.png";
         let file = "other\0file\0full";
-        let web = "web\0host\0image";
-        for key in [local, file, web] {
+        let icon = "icon:rust";
+        for key in [local, file, icon] {
             slots.start(key);
             let texture = ImageBuffer::new(&[255; 16], 2, 2)
                 .unwrap()
@@ -839,18 +714,13 @@ mod tests {
                     width: 2,
                     height: 2,
                 },
-                false,
             );
         }
         let held = slots.get(local).cloned();
-        let changes = Changes::default();
-        let measured = slots.observe(file, &changes);
         slots.evict(32);
         assert!(!slots.entries.contains_key(file));
-        assert_eq!(measured.metrics(), Metrics::Ready(2, 2));
-        assert!(!changes.take());
         assert_eq!(slots.bytes, 32);
-        let _ = slots.get(web);
+        let _ = slots.get(icon);
         slots.evict(16);
         assert!(!slots.entries.contains_key(local));
         assert!(matches!(
@@ -866,7 +736,7 @@ mod tests {
         let current = slots.start(local);
         assert!(!slots.current(local, old));
         assert!(slots.current(local, current));
-        slots.remove(web);
+        slots.remove(icon);
         assert_eq!(slots.bytes, 0);
     }
 }

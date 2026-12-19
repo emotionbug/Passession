@@ -72,7 +72,14 @@ impl<'a> Markdown<'a> {
         }
         let mut classified = Cow::Borrowed(source);
         let mut links = Vec::new();
-        if !boundaries.is_empty() {
+        let ambiguous_colons = options.contains(Options::ENABLE_DEFINITION_LIST)
+            && source.contains(':')
+            && source.lines().any(|line| {
+                let line = line.trim_start_matches([' ', '\t', '>']);
+                line.strip_prefix(':')
+                    .is_some_and(|rest| rest.contains(':'))
+            });
+        if !boundaries.is_empty() || ambiguous_colons {
             let mut prose: Vec<Range<usize>> = Vec::new();
             let mut code = false;
             let mut unresolved = Vec::new();
@@ -90,6 +97,16 @@ impl<'a> Markdown<'a> {
                 match event {
                     Event::Start(Tag::CodeBlock(_)) => code = true,
                     Event::End(TagEnd::CodeBlock) => code = false,
+                    // pulldown accepts ':' without following whitespace. Protect
+                    // literal directive fences and line-leading shortcodes only
+                    // at actual definition markers, never in code or destinations.
+                    Event::Start(Tag::DefinitionListDefinition) => {
+                        let token = source[range.clone()].trim_start_matches([' ', '\t']);
+                        if protected_colon(token) {
+                            let at = range.end - token.len();
+                            classified.to_mut().replace_range(at..at + 1, "z");
+                        }
+                    }
                     Event::Start(tag @ (Tag::Link { .. } | Tag::Image { .. })) => {
                         links.push((range, tag));
                     }
@@ -147,6 +164,78 @@ impl<'a> Markdown<'a> {
         }
     }
 
+    /// Match on a single rendered line, across emphasis, links and code.
+    /// Only literal prose can provide delimiters; use source offsets to
+    /// distinguish backslash escapes after CommonMark has removed them.
+    /// Let GFM own flanking single and double tilde strikes. Only intraword
+    /// tildes are eligible for subscripts. Pair carets here too, since native
+    /// superscripts can steal punctuation from an enclosing strike.
+    pub(super) fn delimiters(&self) -> Vec<usize> {
+        let mut delimiters = Vec::new();
+        if !self.original.contains("==") && !self.original.contains(['~', '^']) {
+            return delimiters;
+        }
+        let mut open = [None; 3];
+        let mut code = false;
+        let mut in_url = false;
+        for (offset, event) in self.offset_events() {
+            if !matches!(event, Event::Text(_)) {
+                in_url = false;
+            }
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => code = true,
+                Event::End(TagEnd::CodeBlock) => code = false,
+                Event::Text(text) if !code => {
+                    for (at, token) in tokens(self.original, offset, &text, &mut in_url) {
+                        let position = offset + at;
+                        let slot = match token {
+                            "==" => &mut open[0],
+                            "~" if !self.original[..position].ends_with('~')
+                                && !self.original[position + 1..].starts_with(['~', '/', '\\']) =>
+                            {
+                                &mut open[1]
+                            }
+                            "^" if !self.original[..position].ends_with('[') => &mut open[2],
+                            _ => continue,
+                        };
+                        if let Some(start) = *slot {
+                            let inner = &self.original[start + token.len()..position];
+                            if !inner.trim().is_empty()
+                                && !inner.contains(['\n', '\r'])
+                                && (token == "==" || inner.chars().nth(80).is_none())
+                                && (token != "~" || !inner.ends_with(char::is_whitespace))
+                            {
+                                delimiters.extend([start, position]);
+                                *slot = None;
+                                continue;
+                            }
+                        }
+                        let opener = token != "~"
+                            || (self.original[..position].ends_with(char::is_alphanumeric)
+                                && self.original[position + 1..]
+                                    .starts_with(|ch: char| !ch.is_whitespace()));
+                        *slot = opener.then_some(position);
+                    }
+                }
+                Event::Start(
+                    Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. },
+                ) => {}
+                Event::Start(_) | Event::SoftBreak | Event::HardBreak | Event::Rule => {
+                    open = [None; 3]
+                }
+                _ => {}
+            }
+        }
+        // Nested pairs finish inside-out, but text is consumed in source order.
+        delimiters.sort_unstable();
+        delimiters
+    }
+
+    #[cfg(test)]
     pub fn events(&self) -> impl Iterator<Item = Event<'_>> {
         self.offset_events().map(|(_, event)| event)
     }
@@ -232,12 +321,103 @@ fn unicode_punctuation(ch: char) -> bool {
     !ch.is_ascii() && PUNCTUATION.is_match(ch.encode_utf8(&mut [0; 4]))
 }
 
-/// Same-style nesting must survive the inner closing tag in both consumers.
+fn escaped(source: &str, offset: usize) -> bool {
+    source.as_bytes()[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        != 0
+}
+
+pub(super) fn shortcode_boundary(before: &str, after: &str) -> bool {
+    if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
+        return false;
+    }
+    // Adjacent shortcodes can share a boundary, but a colon-separated
+    // numeric field is not an emoji (for instance `12::100::5`).
+    if let Some(left) = before.strip_suffix(':')
+        && left.ends_with(|c: char| c.is_ascii_digit())
+        && !left
+            .rsplit_once(':')
+            .is_some_and(|(_, name)| emoji(name).is_some())
+    {
+        return false;
+    }
+    if let Some(right) = after.strip_prefix(':')
+        && right.starts_with(|c: char| c.is_ascii_digit())
+        && !right
+            .split_once(':')
+            .is_some_and(|(name, _)| emoji(name).is_some())
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn protected_colon(text: &str) -> bool {
+    text.starts_with(":::")
+        || text
+            .strip_prefix(':')
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(name, _)| emoji(name).is_some())
+}
+
+/// URL protection belongs to rendered prose, not the original line: a URL
+/// inside a link destination must not swallow a following closing marker.
+pub(super) fn tokens<'a>(
+    source: &'a str,
+    offset: usize,
+    text: &'a str,
+    in_url: &'a mut bool,
+) -> impl Iterator<Item = (usize, &'a str)> {
+    // Consume whole URLs before looking for a shortcode in a path or query.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i:(?:https?|ftp)://|www\.)[^\s<>"'`{}|\\]+|==|[~^]|:[a-z0-9_+-]+:"#)
+            .unwrap()
+    });
+    // An entity may split a URL across text events. Consume only the current
+    // event, so adjacent Markdown links don't repeatedly rescan the suffix.
+    let skip = if *in_url {
+        text.find(|c: char| c.is_whitespace() || "<>\"'`{}|\\".contains(c))
+            .unwrap_or(text.len())
+    } else {
+        0
+    };
+    *in_url = skip == text.len();
+    TOKEN.find_iter(&text[skip..]).filter_map(move |m| {
+        let start = skip + m.start();
+        let position = offset + start;
+        let token = m.as_str();
+        if !token.starts_with([':', '~', '^', '=']) {
+            *in_url = skip + m.end() == text.len();
+            return None;
+        }
+        // Decoded character references such as &#94; are literal prose.
+        if source.get(position..position + token.len()) != Some(token) || escaped(source, position)
+        {
+            return None;
+        }
+        Some((start, token))
+    })
+}
+
+#[path = "emoji.rs"]
+mod shortcodes;
+pub(super) use shortcodes::emoji;
+
+/// Same-style nesting must survive the inner closing tag.
 #[derive(Default)]
 pub struct StyleDepth {
     bold: usize,
     italic: usize,
     strike: usize,
+    html_style: super::model::Style,
+    html_stack: Vec<(&'static str, super::model::Style)>,
+    marker: bool,
+    raised: bool,
+    lowered: bool,
 }
 
 impl StyleDepth {
@@ -255,18 +435,110 @@ impl StyleDepth {
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Paragraph
+            | TagEnd::Heading(_)
+            | TagEnd::TableCell
+            | TagEnd::Item
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition => {
+                *self = Self::default();
+            }
             _ => {}
         }
     }
 
-    pub fn flags(&self) -> (bool, bool, bool) {
-        (self.bold > 0, self.italic > 0, self.strike > 0)
+    pub(super) fn html(&mut self, html: &str) -> bool {
+        let (name, close) = match html.strip_prefix("</") {
+            Some(name) => (name, true),
+            None => (&html[1..], false),
+        };
+        let mut style = self.html_style;
+        let tag = match name {
+            "s>" => {
+                style.strike = true;
+                "s>"
+            }
+            "u>" => {
+                style.underline = true;
+                "u>"
+            }
+            "mark>" => {
+                style.highlight = true;
+                "mark>"
+            }
+            "sub>" => {
+                style.subscript = true;
+                style.superscript = false;
+                "sub>"
+            }
+            "sup>" => {
+                style.superscript = true;
+                style.subscript = false;
+                "sup>"
+            }
+            "kbd>" => {
+                style.kbd = true;
+                "kbd>"
+            }
+            "small>" => {
+                style.small = true;
+                "small>"
+            }
+            "!---->" => return true,
+            _ => return false,
+        };
+        if !close {
+            self.html_stack.push((tag, self.html_style));
+            self.html_style = style;
+        } else if self.html_stack.last().is_some_and(|&(open, _)| open == tag) {
+            self.html_style = self.html_stack.pop().unwrap().1;
+        }
+        true
+    }
+
+    pub(super) fn toggle(&mut self, delimiter: &str) {
+        let flag = match delimiter {
+            "==" => &mut self.marker,
+            "~" => &mut self.lowered,
+            "^" => &mut self.raised,
+            _ => unreachable!("paired inline delimiter"),
+        };
+        *flag = !*flag;
+    }
+
+    pub(super) fn style(&self) -> super::model::Style {
+        super::model::Style {
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            strike: self.strike > 0 || self.html_style.strike,
+            subscript: self.html_style.subscript || (self.lowered && !self.html_style.superscript),
+            superscript: self.html_style.superscript || (self.raised && !self.html_style.subscript),
+            highlight: self.marker || self.html_style.highlight,
+            ..self.html_style
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_continuation_stops_at_the_current_text_event() {
+        let source = "https://e.org/x&amp;:bug: :rocket:";
+        let mut in_url = false;
+        let start = source.find('&').unwrap();
+        let tail = source.find(":bug:").unwrap();
+        for (offset, text) in [(0, &source[..start]), (start, "&")] {
+            assert_eq!(tokens(source, offset, text, &mut in_url).next(), None);
+            assert!(in_url);
+        }
+        assert_eq!(
+            tokens(source, tail, &source[tail..], &mut in_url).collect::<Vec<_>>(),
+            [(6, ":rocket:")]
+        );
+        assert!(!in_url);
+    }
 
     fn text(events: &[Event<'_>]) -> String {
         events

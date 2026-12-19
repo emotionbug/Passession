@@ -2,8 +2,9 @@
 //! boundaries. The whole document still goes through one CommonMark parser so
 //! reference definitions, inline styling and links work across panels.
 
-use super::html::{normalize_markdown_html, protected_ranges};
+use super::html::{HtmlTag, normalize_into, normalize_markdown_html, protected_ranges};
 use super::model::{AlertKind, Block, Group, Inline, ListItem, Panel, Section, Step, inline_text};
+use crate::common::rich_copy::ImageSize;
 use regex::Regex;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -50,6 +51,8 @@ pub(super) struct Directive {
 pub(super) enum Boundary {
     Open(Directive),
     Close,
+    Html(HtmlTag, bool),
+    Image(ImageSize),
 }
 
 struct Marker<'a> {
@@ -202,20 +205,22 @@ fn markers(source: &str) -> Option<Vec<Marker<'_>>> {
 /// Use rules at known offsets, not a textual sentinel that a message can
 /// spoof. Heading syntax lets the normal inline parser shape each title.
 pub(super) fn prepare(source: &str) -> Option<(String, Vec<(usize, Boundary)>)> {
-    if !source.contains(":::") && (!source.contains('<') || !END_DETAILS.is_match(source)) {
+    let marks = if source.contains(":::") || (source.contains('<') && END_DETAILS.is_match(source))
+    {
+        markers(source)
+    } else {
+        None
+    };
+    if marks.is_none() && !source.contains('<') {
         return None;
     }
-    let marks = markers(source)?;
+    let marks = marks.unwrap_or_default();
     let mut output = String::with_capacity(source.len());
     let mut boundaries = Vec::with_capacity(marks.len());
     let mut end = 0;
     for marker in marks {
         let before = &source[end..marker.range.start];
-        if before.contains('<') {
-            output.push_str(&normalize_markdown_html(before));
-        } else {
-            output.push_str(before);
-        }
+        normalize_into(before, &mut output, Some(&mut boundaries));
         output.push_str("\n\n");
         let offset = output.len();
         output.push_str("---\n\n");
@@ -238,12 +243,7 @@ pub(super) fn prepare(source: &str) -> Option<(String, Vec<(usize, Boundary)>)> 
         boundaries.push((offset, boundary));
         end = marker.range.end;
     }
-    let tail = &source[end..];
-    if tail.contains('<') {
-        output.push_str(&normalize_markdown_html(tail));
-    } else {
-        output.push_str(tail);
-    }
+    normalize_into(&source[end..], &mut output, Some(&mut boundaries));
     Some((output, boundaries))
 }
 

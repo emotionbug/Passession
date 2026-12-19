@@ -89,11 +89,6 @@ enum Pending {
         cwd: String,
         action: EntryAction,
     },
-    Asset {
-        key: String,
-        ticket: u64,
-        fetch: images::Fetch,
-    },
     Transfer(u64),
 }
 
@@ -227,8 +222,6 @@ pub fn release(owner: &str) {
         ));
         s.busy.remove(owner);
         s.owner_events.remove(owner);
-        // Keep binary requests until their payload is drained. Removing the
-        // slots invalidates their fetch IDs even if this owner is remounted.
         images::forget_prefix(&format!("{owner}\0"));
     });
     SignalToUI::set_ui_signal();
@@ -243,10 +236,6 @@ fn associations(ui: &UiContext) -> Value {
         .get("filePanelAssociations")
         .cloned()
         .unwrap_or(Value::Null)
-}
-
-pub(super) fn asset_key(owner: &str, path: &str) -> String {
-    format!("{owner}\0md\0{path}")
 }
 
 fn progress_mailbox() -> ToUIReceiver<Progress> {
@@ -807,38 +796,6 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Assets (Markdown images, HTML preview assets are read by the preview server itself)
-
-    /// A local Markdown image goes straight from the read stash to its
-    /// decoder. Only the byte-bounded texture cache retains settled images.
-    pub(super) fn request_asset(
-        &mut self,
-        ui: &UiContext,
-        owner: &str,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-    ) {
-        if !host::connected(&ui.state, host_id) {
-            return;
-        }
-        let key = asset_key(owner, path);
-        let Some(fetch) = images::begin_fetch(&key, false) else {
-            return;
-        };
-        let (request, ticket) = service::read(
-            &ui.core,
-            &self.stash,
-            host_id,
-            cwd,
-            path,
-            service::PREVIEW_MAX_BYTES,
-        );
-        self.pending
-            .insert(request, Pending::Asset { key, ticket, fetch });
-    }
-
-    // -----------------------------------------------------------------------------------------
     // Transfers
 
     /// Flutter `saveRemoteFile`: save (desktop dialog first), share or open a downloaded copy.
@@ -1179,10 +1136,6 @@ impl Store {
                     recipients.add_file(&entry.owner);
                 }
             }
-            Pending::Asset { key, .. } => {
-                let (owner, _) = key.split_once('\0').unwrap();
-                recipients.add_file(owner);
-            }
             Pending::List { owner, .. } if OWNER_TARGETS.with_borrow(|t| t.contains_key(owner)) => {
                 recipients.add_file(owner);
             }
@@ -1356,7 +1309,6 @@ impl Store {
                 state.connection_restored();
             }
         }
-        images::forget_failed_reads();
     }
 
     fn on_response(
@@ -1482,14 +1434,6 @@ impl Store {
             Pending::Entry { owner, cwd, action } => {
                 self.on_entry(ui, &owner, &cwd, action, result)
             }
-            Pending::Asset { key, ticket, fetch } => {
-                let contents = self.stash.take(ticket);
-                let input = result.and_then(|_| {
-                    let contents = contents.ok_or_else(|| "File payload unavailable".to_owned())?;
-                    Ok(images::Input::Bytes(contents.bytes, contents.mime_type))
-                });
-                images::finish_fetch(&key, fetch, input);
-            }
             Pending::Transfer(id) => self.on_transfer(ui, id, result),
         }
     }
@@ -1613,7 +1557,7 @@ mod tests {
     }
 
     #[test]
-    fn released_owner_cannot_receive_old_directory_or_asset_responses() {
+    fn released_owner_cannot_receive_old_directory_responses() {
         let owner = "picker:release-test";
         with(|s| {
             s.pending.insert(
@@ -1632,31 +1576,11 @@ mod tests {
                     generation: 0,
                 },
             );
-            let key = asset_key(owner, "image.png");
-            let fetch = images::begin_fetch(&key, false).unwrap();
-            s.pending.insert(
-                "old-asset".into(),
-                Pending::Asset {
-                    key,
-                    ticket: 1,
-                    fetch,
-                },
-            );
         });
         release(owner);
         with(|s| {
             assert!(!s.pending.contains_key("old-list"));
             assert!(s.pending.contains_key("other-list"));
-            let Some(Pending::Asset { key, fetch, .. }) = s.pending.remove("old-asset") else {
-                panic!("the stale payload still needs to be drained");
-            };
-            let next = images::begin_fetch(&key, false).unwrap();
-            images::finish_fetch(&key, fetch, Err("old error".into()));
-            assert!(matches!(
-                images::slot(&key),
-                Some(images::ImageSlot::Decoding)
-            ));
-            images::abandon_fetch(&key, next);
             s.pending.remove("other-list");
         });
     }

@@ -94,7 +94,6 @@ const KO: &[(&str, &str)] = &[
         "This link scheme is not allowed: {scheme}",
         "허용되지 않는 링크 스킴입니다: {scheme}",
     ),
-    ("Unsupported image URI", "지원하지 않는 이미지 URI"),
     ("Host is disconnected", "호스트 연결이 끊어졌습니다"),
     (
         "Update the host to edit files.",

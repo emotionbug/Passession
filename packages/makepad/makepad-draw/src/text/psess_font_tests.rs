@@ -26,7 +26,7 @@ fn definition(data: Vec<u8>, index: u32, variations: Vec<([u8; 4], f32)>) -> Fon
 }
 
 fn layout(layouter: &mut Layouter, family: FontFamilyId, text: &str) -> Rc<LaidoutText> {
-    let style = Style { font_family_id: family, font_size_in_pts: 12.0, color: None };
+    let style = Style { font_family_id: family, font_size_in_pts: 12.0, baseline_shift_in_ems: 0.0, color: None };
     layouter.get_or_layout(BorrowedLayoutParams {
         text,
         spans: &[Span { style, len: text.len() }],

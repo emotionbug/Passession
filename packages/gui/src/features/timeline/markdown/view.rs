@@ -1,6 +1,6 @@
 //! Native Markdown painter (chat_markdown.dart PsessMarkdown + _BlockShaper +
 //! MarkdownCodeBlock, components/markdown/styles.ts): paragraphs at 1.4 line
-//! height, bold headings scaled 1.6/1.4/1.2/1.1/1/1 at 1.3, muted list
+//! height, bold headings scaled 1.6/1.4/1.25/1.1/1/0.9 at 1.3, muted list
 //! markers with 20px nesting, surface1 quotes with a 3px surface2 rule,
 //! GitHub alerts, accentBright links (underlined while hovered), surface2
 //! inline-code chips, fenced code with syntax colors and a copy glyph,
@@ -19,12 +19,12 @@ use super::super::images;
 use super::super::links::FileLinkSourceType;
 use super::super::paint::{Draw, Look};
 use super::directives::Diff;
-use super::model::{AlertKind, Block, Inline, ListItem, Section, Style};
+use super::model::{AlertKind, Block, Definition, Inline, ListItem, Section, Style, TableCell};
 use super::worker::{
     INTERACTIVE_SOURCE_BYTES, InlinePreparation, ParagraphKey, ParsedChunk, ParsedSnapshot,
-    SemanticParagraph,
+    SemanticParagraph, SemanticSpan,
 };
-use crate::common::rich_copy::Element;
+use crate::common::rich_copy::{Element, ImageLength, ImageSize};
 use crate::features::files::images::metrics::Metrics;
 use makepad_widgets::makepad_draw::text::AsyncLayout;
 use makepad_widgets::makepad_draw::text::layouter::{LaidoutText, Span as FontSpan};
@@ -74,6 +74,7 @@ pub fn block_gap(compact: bool) -> f64 {
 
 struct PreparedRich {
     rich: Arc<SemanticParagraph>,
+    inset: f64,
     laidout: Rc<LaidoutText>,
     found: Option<(usize, usize)>,
 }
@@ -87,6 +88,7 @@ struct ParagraphStyle {
     bold: bool,
     width: f64,
     height: f64,
+    align: Alignment,
 }
 
 struct PendingParagraph {
@@ -190,7 +192,7 @@ pub fn admit_history_inline(cx: &mut Cx, bytes: usize) -> bool {
 /// callers validate the full style on lookup and replace it on reflow.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum LayoutCacheKey {
-    Document(usize, u64, u64, bool),
+    Document(usize, u64, u64, bool, u8),
     Legacy(usize),
 }
 
@@ -206,6 +208,7 @@ pub struct ParagraphCache {
     has_images: bool,
     diagram: bool,
     nested: Option<Box<Nested>>,
+    tables: Option<Box<TablePreparation>>,
     pending: bool,
     advance_available: bool,
     advance_deadline: Option<Instant>,
@@ -343,6 +346,7 @@ impl MarkdownPresentation {
         self.reprepare_published = true;
         for doc in self.published.iter_mut().chain(&mut self.preparing) {
             doc.resume = None;
+            doc.cache.tables = None;
             doc.projection = None;
             if let Some(prefix) = &mut doc.prefix {
                 prefix.measured = None;
@@ -513,6 +517,9 @@ fn prepare_document(
             opts.find.as_ref().map_or(0, |f| f.seen),
         )
     });
+    if !doc.cache.pending {
+        doc.cache.tables = None;
+    }
     // A suffix's height is never a document height. On publication the
     // frozen pass below measures the complete, current geometry once.
     (d.dry() && !doc.cache.pending && !resumed).then_some(layout)
@@ -669,10 +676,17 @@ fn prepare_paragraph(
     w: f64,
     para: &Para,
     height: f64,
+    align: Alignment,
 ) -> Option<Rc<PreparedRich>> {
     let address = inlines.as_ptr() as usize;
     let key = if d.state.markdown_paragraphs.snapshot.is_some() {
-        LayoutCacheKey::Document(address, w.to_bits(), height.to_bits(), para.bold)
+        LayoutCacheKey::Document(
+            address,
+            w.to_bits(),
+            height.to_bits(),
+            para.bold,
+            align as u8,
+        )
     } else {
         LayoutCacheKey::Legacy(address)
     };
@@ -693,7 +707,7 @@ fn prepare_paragraph(
         if semantic.empty {
             return None;
         }
-        return prepare_semantic(cx, d, opts, key, semantic, w, para, height, None);
+        return prepare_semantic(cx, d, opts, key, semantic, w, para, height, align, None);
     }
     let style = ParagraphStyle {
         look: d.look,
@@ -703,6 +717,7 @@ fn prepare_paragraph(
         bold: para.bold,
         width: w,
         height,
+        align,
     };
     let pattern = opts.find.as_ref().map(|find| find.pattern.as_str());
     if let Some(cached) = d.state.markdown_paragraphs.entries.borrow().get(&key)
@@ -728,7 +743,7 @@ fn prepare_paragraph(
     if rich.empty {
         return None;
     }
-    let prepared = prepare_legacy(cx, d, opts, rich, para, w, height);
+    let prepared = prepare_legacy(cx, d, opts, rich, para, w, height, align);
     if let Some(owner) = &d.state.markdown_paragraphs.owner {
         d.state.markdown_paragraphs.entries.borrow_mut().insert(
             key,
@@ -759,6 +774,7 @@ fn prepare_semantic(
     w: f64,
     para: &Para,
     height: f64,
+    align: Alignment,
     colors: Option<highlight::Colored>,
 ) -> Option<Rc<PreparedRich>> {
     let cache = &d.state.markdown_paragraphs;
@@ -799,19 +815,7 @@ fn prepare_semantic(
             let Some(span) = pending.rich.spans.get(pending.cursor) else {
                 break;
             };
-            let mut text_style = span.style;
-            text_style.bold |= para.bold;
-            let font = if span.code {
-                Font::Mono
-            } else {
-                style_font(text_style)
-            };
-            let size = if span.code { d.look.code() } else { para.size };
-            let mut color = if span.link {
-                d.look.palette.accent_bright
-            } else {
-                para.color
-            };
+            let mut mapped = para.span(span, &d.look);
             let a = pending.byte;
             let mut b = a + pending.remaining;
             if let Some(colors) = &pending.colors {
@@ -826,39 +830,20 @@ fn prepare_semantic(
                         b = b.min(range.start);
                     } else {
                         b = b.min(range.end);
-                        color = syntax_color.unwrap_or(color);
+                        mapped.color = syntax_color.unwrap_or(mapped.color);
                     }
                 }
             }
-            let mut cuts = [a, b, b, b];
-            if let Some((s, e)) = found {
-                cuts = [a, s.clamp(a, b), e.clamp(a, b), b];
-            }
-            for bounds in cuts.windows(2) {
-                if bounds[0] == bounds[1] {
-                    continue;
-                }
-                let highlighted = found.is_some_and(|(s, e)| bounds[0] >= s && bounds[1] <= e);
-                let mapped = d.kit.rich_span(RichSpan {
-                    len: bounds[1] - bounds[0],
-                    font,
-                    size_px: size,
-                    color: if highlighted {
-                        d.look.palette.surface0
-                    } else {
-                        color
-                    },
-                });
-                if let Some(last) = pending
-                    .spans
-                    .last_mut()
-                    .filter(|last| last.style == mapped.style)
-                {
-                    last.len += mapped.len;
-                } else {
-                    pending.spans.push(mapped);
-                }
-            }
+            mapped.len = b - a;
+            push_mapped(
+                d.kit,
+                &mut pending.spans,
+                mapped,
+                span.style,
+                a,
+                found,
+                d.look.palette.surface0,
+            );
             pending.byte = b;
             pending.remaining -= b - a;
             if pending.remaining == 0 {
@@ -883,15 +868,7 @@ fn prepare_semantic(
                 .rich
                 .spans
                 .first()
-                .map(|span| {
-                    let mut style = span.style;
-                    style.bold |= para.bold;
-                    if span.code {
-                        Font::Mono
-                    } else {
-                        style_font(style)
-                    }
-                })
+                .map(|span| para.font(span))
                 .unwrap_or(Font::Regular);
             let laidout = if inline
                 && d.state
@@ -908,6 +885,7 @@ fn prepare_semantic(
                     base,
                     w.is_finite().then_some(w),
                     height,
+                    offset(align, 1.0) as f32,
                 ))
             } else {
                 let spans = pending
@@ -923,6 +901,7 @@ fn prepare_semantic(
                     base,
                     w.is_finite().then_some(w),
                     height,
+                    offset(align, 1.0) as f32,
                 );
                 (!layout.is_pending())
                     .then(|| layout.completed().cloned())
@@ -931,6 +910,7 @@ fn prepare_semantic(
             if let Some(laidout) = laidout {
                 let prepared = Rc::new(PreparedRich {
                     rich: pending.rich.clone(),
+                    inset: offset(align, w - laidout_size(&laidout).x),
                     laidout,
                     found,
                 });
@@ -997,8 +977,87 @@ struct Para {
     bold: bool,
 }
 
+impl Para {
+    fn font(&self, span: &SemanticSpan) -> Font {
+        if span.code || span.style.kbd {
+            Font::Mono
+        } else {
+            let mut style = span.style;
+            style.bold |= self.bold;
+            style_font(style)
+        }
+    }
+
+    fn span(&self, span: &SemanticSpan, look: &Look) -> RichSpan {
+        let style = span.style;
+        let size = if span.code || style.kbd {
+            look.code()
+        } else {
+            self.size
+        };
+        let scale = if style.subscript || style.superscript {
+            0.75
+        } else if style.small {
+            0.85
+        } else {
+            1.0
+        };
+        RichSpan {
+            len: span.len,
+            font: self.font(span),
+            size_px: size * scale,
+            color: if span.link || style.footnote {
+                look.palette.accent_bright
+            } else {
+                self.color
+            },
+        }
+    }
+}
+
+fn push_mapped(
+    kit: &mut ChatKit,
+    spans: &mut Vec<FontSpan>,
+    span: RichSpan,
+    style: Style,
+    start: usize,
+    found: Option<(usize, usize)>,
+    found_color: Vec4,
+) {
+    let end = start + span.len;
+    let mut cuts = [start, end, end, end];
+    if let Some((s, e)) = found {
+        cuts = [start, s.clamp(start, end), e.clamp(start, end), end];
+    }
+    for bounds in cuts.windows(2) {
+        if bounds[0] == bounds[1] {
+            continue;
+        }
+        let mut mapped = kit.rich_span(RichSpan {
+            len: bounds[1] - bounds[0],
+            color: if found.is_some_and(|(s, e)| bounds[0] >= s && bounds[1] <= e) {
+                found_color
+            } else {
+                span.color
+            },
+            ..span
+        });
+        mapped.style.baseline_shift_in_ems = match (style.superscript, style.subscript) {
+            (true, false) => 0.4,
+            (false, true) => -0.22,
+            _ => 0.0,
+        };
+        if let Some(last) = spans.last_mut().filter(|last| last.style == mapped.style) {
+            last.len += mapped.len;
+        } else {
+            spans.push(mapped);
+        }
+    }
+}
+
 // Legacy layouts are synchronous, but use exactly the same run-local semantic
 // offsets as prepared worker chunks, including padding and link destinations.
+#[allow(clippy::too_many_arguments)]
 fn prepare_legacy(
     cx: &mut Cx2d,
     d: &mut Draw,
@@ -1007,61 +1066,65 @@ fn prepare_legacy(
     para: &Para,
     w: f64,
     height: f64,
+    align: Alignment,
 ) -> Rc<PreparedRich> {
-    let mut spans = Vec::with_capacity(rich.spans.len());
-    for span in rich.spans.iter() {
-        let mut style = span.style;
-        style.bold |= para.bold;
-        let font = if span.code {
-            Font::Mono
-        } else {
-            style_font(style)
-        };
-        let size_px = if span.code { d.look.code() } else { para.size };
-        let color = if span.link {
-            d.look.palette.accent_bright
-        } else {
-            para.color
-        };
-        match spans.last_mut() {
-            Some(RichSpan {
-                len,
-                font: prev,
-                size_px: size,
-                color: tint,
-            }) if *prev == font && *size == size_px && *tint == color => *len += span.len,
-            _ => spans.push(RichSpan {
-                len: span.len,
-                font,
-                size_px,
-                color,
-            }),
-        }
-    }
     let matches: Arc<[(usize, usize)]> = opts
         .find
         .as_ref()
-        .map(|find| {
-            find.pattern
-                .find_iter(&rich.text)
-                .map(|m| (m.start(), m.end()))
-                .collect::<Vec<_>>()
-                .into()
-        })
+        .map(|find| rich.matches(&find.pattern))
         .unwrap_or_default();
     let found = find_in_matches(opts, &matches);
-    if let Some((s, e)) = found {
-        recolor_spans(&mut spans, s, e, d.look.palette.surface0);
+    let mut spans = Vec::with_capacity(rich.spans.len());
+    let mut start = 0;
+    for span in rich.spans.iter() {
+        push_mapped(
+            d.kit,
+            &mut spans,
+            para.span(span, &d.look),
+            span.style,
+            start,
+            found,
+            d.look.palette.surface0,
+        );
+        start += span.len;
     }
-    let laidout = d
-        .kit
-        .layout_rich(cx, &rich.text, &spans, w.is_finite().then_some(w), height);
+    let base = rich
+        .spans
+        .first()
+        .map_or(Font::Regular, |span| para.font(span));
+    let laidout = d.kit.layout_mapped_rich(
+        cx,
+        &rich.text,
+        &spans,
+        base,
+        w.is_finite().then_some(w),
+        height,
+        offset(align, 1.0) as f32,
+    );
     rich.find_matches = matches;
     Rc::new(PreparedRich {
         rich: Arc::new(rich),
+        inset: offset(align, w - laidout_size(&laidout).x),
         laidout,
         found,
     })
+}
+
+/// Positions relative to the paragraph origin, using the run's actual glyph
+/// size and baseline rather than the tallest glyph on the same wrapped row.
+fn decoration_lines(laidout: &LaidoutText, top: f64, start: usize) -> (f64, f64) {
+    let row = &laidout.rows[laidout
+        .rows
+        .partition_point(|row| row.origin_in_lpxs.y - row.ascender_in_lpxs < top as f32)];
+    let local = start.saturating_sub(row.text.start_in_parent());
+    let index = row
+        .glyphs
+        .partition_point(|glyph| glyph.cluster <= local)
+        .saturating_sub(1);
+    let glyph = &row.glyphs[index];
+    let baseline = row.origin_in_lpxs.y + glyph.origin_in_lpxs.y;
+    let em = glyph.font_size_in_lpxs;
+    ((baseline - em * 0.3) as f64, (baseline + em * 0.1) as f64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1084,7 +1147,7 @@ fn draw_prepared(
     if d.dry() {
         if d.canvas.recording && !d.canvas.dry {
             paint_find(cx, d, &laidout, pos, found);
-            d.canvas.add_paragraph(laidout, pos, rich);
+            d.canvas.add_paragraph(laidout, pos, rich, prepared.inset);
         }
         return size.y;
     }
@@ -1101,7 +1164,7 @@ fn draw_prepared(
     if visible.is_empty() && found.is_none() {
         // A cross-block selection still includes offscreen paragraphs. A
         // find target also needs its absolute position before scrolling.
-        d.canvas.add_paragraph(laidout, pos, rich);
+        d.canvas.add_paragraph(laidout, pos, rich, prepared.inset);
         return size.y;
     }
     let visible_start = laidout
@@ -1115,46 +1178,55 @@ fn draw_prepared(
         .and_then(|index| laidout.rows.get(index))
         .map(|row| row.text.end_in_parent())
         .unwrap_or(0);
-    for &(s, e) in rich
-        .codes
+    for range in rich
+        .decorations
         .iter()
-        .skip(rich.codes.partition_point(|&(_, end)| end <= visible_start))
-        .take_while(|&&(start, _)| start < visible_end)
+        .skip(
+            rich.decorations
+                .partition_point(|range| range.end <= visible_start),
+        )
+        .take_while(|range| range.start < visible_end)
     {
-        for r in range_rects_visible(&laidout, s, e, pos, d.kit.viewport) {
+        let style = range.style;
+        for r in range_rects_visible(&laidout, range.start, range.end, pos, d.kit.viewport) {
+            // A selection crossing a blank row includes a zero-width rect,
+            // with neither glyphs nor a decoration to paint.
+            if r.size.x == 0.0 {
+                continue;
+            }
+            let top = r.pos.y;
             let r = r.translate(pos);
-            d.kit.rect(
-                cx,
-                Rect {
+            if range.code || style.kbd {
+                let chip = Rect {
                     pos: r.pos - dvec2(3.0, 0.0),
                     size: r.size + dvec2(6.0, 0.0),
-                },
-                p.surface2,
-                4.0,
-            );
+                };
+                if style.kbd {
+                    d.kit.bordered(cx, chip, p.surface2, 4.0, p.border, 1.0);
+                } else {
+                    d.kit.rect(cx, chip, p.surface2, 4.0);
+                }
+            }
+            if style.highlight {
+                d.kit.rect(cx, r, with_alpha(p.warning, 0.32), 1.5);
+            }
+            if style.strike || style.underline {
+                let (strike, underline) = decoration_lines(&laidout, top, range.start);
+                for (active, line) in [(style.strike, strike), (style.underline, underline)] {
+                    if active {
+                        d.kit.rect(
+                            cx,
+                            rect_xywh(r.pos.x, y + line, r.size.x, 1.0),
+                            p.foreground,
+                            0.0,
+                        );
+                    }
+                }
+            }
         }
     }
     paint_find(cx, d, &laidout, pos, found);
     d.kit.draw_rich(cx, pos, &laidout);
-    for &(s, e) in rich
-        .strikes
-        .iter()
-        .skip(
-            rich.strikes
-                .partition_point(|&(_, end)| end <= visible_start),
-        )
-        .take_while(|&&(start, _)| start < visible_end)
-    {
-        for r in range_rects_visible(&laidout, s, e, pos, d.kit.viewport) {
-            let r = r.translate(pos);
-            d.kit.rect(
-                cx,
-                rect_xywh(r.pos.x, r.pos.y + r.size.y * 0.5, r.size.x, 1.0),
-                p.foreground,
-                0.0,
-            );
-        }
-    }
     let first_link = rich
         .link_max_ends
         .partition_point(|&end| end <= visible_start);
@@ -1185,7 +1257,7 @@ fn draw_prepared(
             );
         }
     }
-    d.canvas.add_paragraph(laidout, pos, rich);
+    d.canvas.add_paragraph(laidout, pos, rich, prepared.inset);
     size.y
 }
 
@@ -1217,6 +1289,30 @@ fn paragraph(
     para: &Para,
     height: f64,
 ) -> f64 {
+    aligned_paragraph(cx, d, opts, inlines, x, y, w, para, height, Alignment::None)
+}
+
+fn offset(align: Alignment, free: f64) -> f64 {
+    match align {
+        Alignment::Center => free.max(0.0) * 0.5,
+        Alignment::Right => free.max(0.0),
+        _ => 0.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aligned_paragraph(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    opts: &mut MdOpts,
+    inlines: &[Inline],
+    x: f64,
+    y: f64,
+    w: f64,
+    para: &Para,
+    height: f64,
+    align: Alignment,
+) -> f64 {
     if d.state
         .markdown_paragraphs
         .snapshot
@@ -1224,7 +1320,7 @@ fn paragraph(
         .and_then(|snapshot| snapshot.paragraphs.get(&ParagraphKey::of(inlines)))
         .is_some_and(|paragraph| !paragraph.contains_images)
     {
-        return prepare_paragraph(cx, d, opts, inlines, w, para, height)
+        return prepare_paragraph(cx, d, opts, inlines, w, para, height, align)
             .map(|prepared| draw_prepared(cx, d, opts, &prepared, x, y, w, height))
             .unwrap_or(0.0);
     }
@@ -1241,7 +1337,7 @@ fn paragraph(
         if segment.is_empty() {
             return;
         }
-        let Some(prepared) = prepare_paragraph(cx, d, opts, segment, w, para, height) else {
+        let Some(prepared) = prepare_paragraph(cx, d, opts, segment, w, para, height, align) else {
             return;
         };
         if !*first {
@@ -1251,13 +1347,32 @@ fn paragraph(
         *first = false;
     };
     for (index, inline) in inlines.iter().enumerate() {
-        if let Inline::Image { url, alt, link } = inline {
+        if let Inline::Image {
+            url,
+            alt,
+            link,
+            size,
+        } = inline
+        {
             flush(cx, d, opts, &inlines[start..index], &mut cursor, &mut first);
             start = index + 1;
             if !first {
                 cursor += 8.0;
             }
-            cursor += image(cx, d, opts, url, alt, x, cursor, w, para, link.as_ref());
+            cursor += image(
+                cx,
+                d,
+                opts,
+                url,
+                alt,
+                x,
+                cursor,
+                w,
+                para,
+                link.as_ref(),
+                *size,
+                align,
+            );
             first = false;
         }
     }
@@ -1266,7 +1381,7 @@ fn paragraph(
 }
 
 /// Reserve a placeholder while loading, then size both layout and paint to the
-/// decoded aspect ratio, bounded by the available width and a 320px height.
+/// intrinsic aspect ratio. Files previews retain the original height when possible.
 #[allow(clippy::too_many_arguments)]
 fn image(
     cx: &mut Cx2d,
@@ -1279,7 +1394,15 @@ fn image(
     w: f64,
     para: &Para,
     link: Option<&(String, FileLinkSourceType)>,
+    size: ImageSize,
+    align: Alignment,
 ) -> f64 {
+    let max_height = match size.height {
+        Some(ImageLength::Pixels(px)) => px.min(320) as f64,
+        _ => 320.0,
+    };
+    let preview = d.state.preview_images.is_some();
+    let bounds = |width, height| image_bounds(width, height, x, y, w, size, align, preview);
     // Dry table passes can use (0, 0) for every cell. Only the final paint
     // knows which image boxes intersect the viewport and nested clips.
     let paint = !d.dry() && !d.canvas.recording;
@@ -1290,7 +1413,8 @@ fn image(
         .clip_stack
         .last()
         .map(|r| r.translate(d.canvas.origin));
-    let cache = &mut d.state.markdown_paragraphs;
+    let presentation = &mut **d.state;
+    let cache = &mut presentation.markdown_paragraphs;
     cache.dynamic_height = true;
     cache.has_images = true;
     let (state, texture) = cache.images.measure(
@@ -1301,14 +1425,18 @@ fn image(
         url,
         opts.key,
         owner,
-        w,
+        match size.width {
+            Some(ImageLength::Pixels(px)) => w.min(px as f64),
+            _ => w,
+        },
+        presentation.preview_images.as_deref_mut(),
         |metrics| {
             if !paint {
                 return false;
             }
             let bounds = match *metrics {
-                Metrics::Loading => rect_xywh(x, y, w, 320.0),
-                Metrics::Ready(width, height) => image_bounds(width, height, x, y, w),
+                Metrics::Loading => rect_xywh(x, y, w, max_height),
+                Metrics::Ready(width, height) => bounds(width, height),
                 Metrics::Alt | Metrics::Error(_) => return false,
             };
             let mut visible = bounds;
@@ -1323,30 +1451,45 @@ fn image(
     );
     if matches!(state, Metrics::Loading | Metrics::Ready(..)) {
         d.canvas
-            .add_image(url, alt, link.map(|(href, _)| href.as_str()));
+            .add_image(url, alt, link.map(|(href, _)| href.as_str()), size);
     }
     match state {
-        Metrics::Loading => 320.0,
+        Metrics::Loading => {
+            if paint && link.is_some() {
+                d.canvas
+                    .add_hit(rect_xywh(x, y, w, max_height), image_hit(url, alt, link));
+            }
+            max_height
+        }
         Metrics::Alt | Metrics::Error(_) => {
             let text = if let Metrics::Error(error) = state {
                 crate::common::tr_args("tailnet.imageFailed", &[("error", &error)])
+            } else if alt.is_empty() {
+                crate::common::tr("message.attachments.imageLoadFailed")
             } else {
                 alt.to_owned()
             };
-            if text.is_empty() {
-                return 0.0;
-            }
-            let rich = super::worker::flatten(&[Inline::Text {
+            let mut fallback = Inline::Text {
                 text,
                 style: Style::default(),
-            }]);
-            let prepared = prepare_legacy(cx, d, opts, rich, para, w, 1.4);
+            };
+            if let Some((href, kind)) = link {
+                fallback = Inline::Link {
+                    href: href.clone(),
+                    kind: *kind,
+                    children: vec![fallback],
+                };
+            }
+            let rich = super::worker::flatten(&[fallback]);
+            let prepared = prepare_legacy(cx, d, opts, rich, para, w, 1.4, align);
             draw_prepared(cx, d, opts, &prepared, x, y, w, 1.4)
         }
         Metrics::Ready(width, height) => {
-            let r = image_bounds(width, height, x, y, w);
-            if let Some(texture) = texture {
-                d.kit.texture(cx, r, &texture, 8.0);
+            let r = bounds(width, height);
+            if let Some(texture) = &texture {
+                d.kit.texture(cx, r, texture, 8.0);
+            }
+            if paint && (texture.is_some() || link.is_some()) {
                 d.canvas.add_hit(r, image_hit(url, alt, link));
             }
             r.size.y
@@ -1354,11 +1497,33 @@ fn image(
     }
 }
 
-fn image_bounds(width: usize, height: usize, x: f64, y: f64, available: f64) -> Rect {
+#[allow(clippy::too_many_arguments)]
+fn image_bounds(
+    width: usize,
+    height: usize,
+    x: f64,
+    y: f64,
+    available: f64,
+    size: ImageSize,
+    align: Alignment,
+    preview: bool,
+) -> Rect {
     let aspect = width as f64 / height.max(1) as f64;
-    let height = 320.0f64.min(available / aspect);
+    let limit = if preview { height as f64 } else { 320.0 };
+    let max_width = size
+        .width
+        .map_or(available, |limit| available.min(limit.resolve(width)));
+    let max_height = size
+        .height
+        .map_or(limit, |requested| limit.min(requested.resolve(height)));
+    let height = max_height.min(max_width / aspect);
     let width = height * aspect;
-    rect_xywh(x + (available - width) * 0.5, y, width, height)
+    let align = if align == Alignment::None {
+        Alignment::Center
+    } else {
+        align
+    };
+    rect_xywh(x + offset(align, available - width), y, width, height)
 }
 
 fn image_hit(
@@ -1380,9 +1545,10 @@ fn heading_scale(level: u8) -> f64 {
     match level {
         1 => 1.6,
         2 => 1.4,
-        3 => 1.2,
+        3 => 1.25,
         4 => 1.1,
-        _ => 1.0,
+        5 => 1.0,
+        _ => 0.9,
     }
 }
 
@@ -1493,6 +1659,10 @@ fn draw_block(
     if d.canvas.capturing() {
         let element = match block {
             Block::Paragraph(_) => Element::Paragraph,
+            Block::Aligned(align, _) => Element::Aligned(*align),
+            Block::Definitions(_) => Element::Definitions,
+            Block::Footnotes(_) => Element::Footnotes,
+            Block::DisplayMath(math) => math.element(),
             Block::Heading { level, .. } => Element::Heading(*level),
             Block::Quote(_) => Element::Quote,
             Block::List { start, .. } => Element::List(*start),
@@ -1517,6 +1687,57 @@ fn draw_block(
                 bold: false,
             },
             (fs * 1.4).round() / fs,
+        ),
+        Block::Aligned(align, inlines) => aligned_paragraph(
+            cx,
+            d,
+            opts,
+            inlines,
+            x,
+            y,
+            w,
+            &Para {
+                size: fs,
+                color,
+                bold: false,
+            },
+            (fs * 1.4).round() / fs,
+            *align,
+        ),
+        Block::Definitions(items) => {
+            layouts::definitions(cx, d, opts, items, rect_xywh(x, y, w, 0.0), color)
+        }
+        Block::Footnotes(items) => {
+            d.kit.rect(cx, rect_xywh(x, y, w, 1.0), p.border, 0.0);
+            opts.font_size = fs * 0.9;
+            let h = list(
+                cx,
+                d,
+                opts,
+                Some(1),
+                items,
+                x,
+                y + 10.0,
+                w,
+                color,
+                depth,
+                parent,
+                true,
+            );
+            opts.font_size = fs;
+            h + 10.0
+        }
+        Block::DisplayMath(math) => code_source(
+            cx,
+            d,
+            opts,
+            "math",
+            math.body(),
+            None,
+            Some(&math.source),
+            x,
+            y,
+            w,
         ),
         Block::Heading { level, inlines } => {
             let size = (fs * heading_scale(*level)).round();
@@ -1587,11 +1808,48 @@ fn draw_block(
             d.state.markdown_paragraphs.dynamic_height = true;
             layouts::panels(cx, d, opts, *kind, panels, x, y, w, color)
         }
-        Block::List { start, items } => {
-            list(cx, d, opts, *start, items, x, y, w, color, depth, parent)
-        }
-        Block::Table { aligns, head, rows } => {
-            table(cx, d, opts, aligns, head, rows, x, y, w, color)
+        Block::List { start, items } => list(
+            cx, d, opts, *start, items, x, y, w, color, depth, parent, false,
+        ),
+        Block::Table {
+            caption,
+            columns,
+            head_rows,
+            rows,
+        } => {
+            let mut top = 0.0;
+            if !caption.is_empty() {
+                d.canvas.enter(Element::Caption);
+                top = aligned_paragraph(
+                    cx,
+                    d,
+                    opts,
+                    caption,
+                    x,
+                    y,
+                    w,
+                    &Para {
+                        size: fs,
+                        color,
+                        bold: false,
+                    },
+                    1.4,
+                    Alignment::Center,
+                ) + 6.0;
+                d.canvas.leave();
+            }
+            top + table(
+                cx,
+                d,
+                opts,
+                *columns,
+                *head_rows,
+                rows,
+                x,
+                y + top,
+                w,
+                color,
+            )
         }
     };
     d.canvas.leave();
@@ -1634,6 +1892,7 @@ fn list(
     color: Vec4,
     depth: usize,
     parent: Option<f64>,
+    footnotes: bool,
 ) -> f64 {
     let p = d.look.palette;
     let fs = opts.font_size;
@@ -1730,8 +1989,11 @@ fn list(
         } else {
             color
         };
-        d.canvas
-            .enter(Element::Item(item.task, start.map(|n| n + index as u64)));
+        d.canvas.enter(if footnotes {
+            Element::Footnote(index + 1)
+        } else {
+            Element::Item(item.task, start.map(|n| n + index as u64))
+        });
         let mut item_y = cursor;
         for (b, block) in item.blocks.iter().enumerate() {
             if b > 0 {
@@ -1765,8 +2027,30 @@ fn list(
     saved.map_or(cursor - y, |s| s.0.finish(d, opts))
 }
 
+/// Preparation can revisit a nested group containing several tables. Only
+/// the first unfinished table admits work; earlier siblings need just their
+/// dry height and source counter until the final frozen pass.
+#[derive(Default)]
+struct TablePreparation {
+    completed: HashMap<usize, (f64, usize)>,
+    progress: Option<TableProgress>,
+}
+
+#[derive(Default)]
+struct TableProgress {
+    wrapped: bool,
+    row: usize,
+    cell: usize,
+    seen: usize,
+    // Only layouts still waiting on the text worker need a second visit.
+    waiting: std::collections::VecDeque<(usize, usize, usize)>,
+    edges: Vec<f64>,
+    row_heights: Vec<f64>,
+    spans: Vec<(usize, usize, f64)>,
+}
+
 struct TableLayout {
-    widths: Vec<f64>,
+    edges: Vec<f64>,
     scroll: Option<Rc<std::cell::Cell<f64>>>,
     row_heights: Vec<f64>,
     table_h: f64,
@@ -1783,137 +2067,195 @@ fn table_layout(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    head: &[Vec<Inline>],
-    rows: &[Vec<Vec<Inline>>],
+    columns: usize,
+    rows: &[Vec<TableCell>],
     w: f64,
     color: Vec4,
 ) -> Option<TableLayout> {
     let fs = opts.font_size;
     let height = (fs * 1.4).round() / fs;
-    let columns = head.len();
-    let all_rows = std::iter::once((true, head)).chain(rows.iter().map(|r| (false, r.as_slice())));
-    let mut widths = vec![84.0f64; columns];
-    let matches = measured(cx, d, opts, |cx, d, opts| {
-        let before = opts.find.as_ref().map_or(0, |find| find.seen);
-        for (bold, cells) in all_rows.clone() {
-            for (c, cell) in cells.iter().take(columns).enumerate() {
-                if contains_images(d, cell) {
-                    widths[c] = 324.0;
-                    continue;
-                }
-                if let Some(prepared) = prepare_paragraph(
-                    cx,
-                    d,
-                    opts,
-                    cell,
-                    f64::INFINITY,
-                    &Para {
-                        size: fs,
-                        color,
-                        bold,
-                    },
-                    height,
-                ) {
-                    widths[c] = widths[c].max(laidout_size(&prepared.laidout).x + 24.0);
+    let cache = &mut d.state.markdown_paragraphs;
+    let preparing = cache.snapshot.is_some() && !cache.frozen;
+    let before = opts.find.as_ref().map_or(0, |find| find.seen);
+    let mut progress = if preparing {
+        cache
+            .tables
+            .as_mut()
+            .and_then(|tables| tables.progress.take())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let mut edges = vec![84.0; columns + 1];
+        edges[0] = 0.0;
+        TableProgress {
+            edges,
+            seen: before,
+            ..Default::default()
+        }
+    });
+    let complete = measured(cx, d, opts, |cx, d, opts| {
+        let p = &mut progress;
+        let mut retries = p.waiting.len();
+        let mut advanced = false;
+        loop {
+            // Admit at least one cell on a late frame, but don't walk even
+            // cached or empty cells past the deadline.
+            if preparing && advanced {
+                let cache = &mut d.state.markdown_paragraphs;
+                if !cache.advance_available
+                    || cache
+                        .advance_deadline
+                        .is_some_and(|end| Instant::now() >= end)
+                {
+                    return false;
                 }
             }
+            let retry = retries > 0;
+            let (row, col, seen) = if retry {
+                retries -= 1;
+                p.waiting.pop_front().unwrap()
+            } else if p.row == rows.len() {
+                if !p.waiting.is_empty() {
+                    return false;
+                }
+                if p.wrapped {
+                    return true;
+                }
+                // Natural widths become fixed column edges for the wrapped pass.
+                let natural: f64 = p.edges.iter().sum();
+                let scale = if !d.look.mobile && natural > 0.0 && natural < w {
+                    w / natural
+                } else {
+                    1.0
+                };
+                for i in 1..=columns {
+                    p.edges[i] = p.edges[i - 1] + p.edges[i] * scale;
+                }
+                p.wrapped = true;
+                p.row = 0;
+                p.seen = before;
+                p.row_heights.resize(rows.len(), (fs * 1.4).round() + 16.0);
+                continue;
+            } else if p.cell == rows[p.row].len() {
+                p.row += 1;
+                p.cell = 0;
+                continue;
+            } else {
+                p.cell += 1;
+                (p.row, p.cell - 1, p.seen)
+            };
+            advanced = true;
+            if let Some(find) = opts.find.as_deref_mut() {
+                find.seen = seen;
+            }
+            let cell = &rows[row][col];
+            let para = Para {
+                size: fs,
+                color,
+                bold: cell.header,
+            };
+            let start = cell.column;
+            let end = start + cell.colspan;
+            let width = if p.wrapped {
+                p.edges[end] - p.edges[start] - 24.0
+            } else {
+                f64::INFINITY
+            };
+            let value = if contains_images(d, &cell.inlines) {
+                if p.wrapped {
+                    Some(
+                        aligned_paragraph(
+                            cx,
+                            d,
+                            opts,
+                            &cell.inlines,
+                            0.0,
+                            0.0,
+                            width,
+                            &para,
+                            height,
+                            cell.align,
+                        ) + 16.0,
+                    )
+                } else {
+                    Some(324.0)
+                }
+            } else {
+                let align = if p.wrapped {
+                    cell.align
+                } else {
+                    Alignment::None
+                };
+                prepare_paragraph(cx, d, opts, &cell.inlines, width, &para, height, align).map(
+                    |prepared| {
+                        let size = laidout_size(&prepared.laidout);
+                        if p.wrapped {
+                            size.y + 16.0
+                        } else {
+                            size.x + 24.0
+                        }
+                    },
+                )
+            };
+            if !retry {
+                p.seen = opts.find.as_ref().map_or(0, |find| find.seen);
+            }
+            if preparing && std::mem::take(&mut d.state.markdown_paragraphs.pending) {
+                p.waiting.push_back((row, col, seen));
+                continue;
+            }
+            let Some(value) = value else { continue };
+            if !p.wrapped {
+                // A spanning title constrains the sum, not each individual column.
+                if cell.colspan < columns || columns == 1 {
+                    let share = (value / cell.colspan as f64).min(324.0);
+                    for width in &mut p.edges[start + 1..=end] {
+                        *width = width.max(share);
+                    }
+                }
+            } else if cell.rowspan > 1 {
+                p.spans.push((row, col, value));
+            } else {
+                p.row_heights[row] = p.row_heights[row].max(value);
+            }
         }
-        opts.find
-            .as_ref()
-            .map_or(0, |find| find.seen)
-            .saturating_sub(before)
     });
-    if d.state.markdown_paragraphs.pending {
-        if let Some(find) = opts.find.as_deref_mut() {
-            find.seen += matches;
-        }
+    if !complete {
+        let cache = &mut d.state.markdown_paragraphs;
+        cache.tables.get_or_insert_with(Box::default).progress = Some(progress);
+        cache.pending = true;
+        cache.advance_available = false;
         return None;
     }
-    for width in &mut widths {
-        *width = width.min(324.0);
-    }
-    // A narrower table fills the column on desktop, its columns widened in
-    // proportion; phones keep content-sized columns.
-    let natural: f64 = widths.iter().sum();
-    if !d.look.mobile && natural > 0.0 && natural < w {
-        let scale = w / natural;
-        for width in &mut widths {
-            *width *= scale;
+    // Async completion order must not change the distribution of spanning rows.
+    progress
+        .spans
+        .sort_unstable_by_key(|&(row, col, _)| (row, col));
+    for (row, col, required) in progress.spans {
+        let tracks = &mut progress.row_heights[row..row + rows[row][col].rowspan];
+        let extra = required - tracks.iter().sum::<f64>();
+        if extra > 0.0 {
+            let share = extra / tracks.len() as f64;
+            for track in tracks {
+                *track += share;
+            }
         }
     }
-    let total: f64 = widths.iter().sum();
-    // Columns widened to fill the column can sum a rounding error past it. Under half a
-    // pixel there is nothing to scroll, so no scroll bar and no strip reserved for one.
+    let total = progress.edges[columns];
     let overflow = total - w;
     let max_scroll = if overflow < 0.5 { 0.0 } else { overflow };
-
-    // Row heights.
-    let paint = !d.dry() || (d.canvas.recording && !d.canvas.dry);
-    let mut row_heights = Vec::with_capacity(if paint { rows.len() + 1 } else { 0 });
-    let mut table_h = 0.0;
-    let seen = measured(cx, d, opts, |cx, d, opts| {
-        for (bold, cells) in all_rows.clone() {
-            let mut h: f64 = 0.0;
-            for (c, cell) in cells.iter().take(columns).enumerate() {
-                if contains_images(d, cell) {
-                    h = h.max(paragraph(
-                        cx,
-                        d,
-                        opts,
-                        cell,
-                        0.0,
-                        0.0,
-                        widths[c] - 24.0,
-                        &Para {
-                            size: fs,
-                            color,
-                            bold,
-                        },
-                        height,
-                    ));
-                    continue;
-                }
-                if let Some(prepared) = prepare_paragraph(
-                    cx,
-                    d,
-                    opts,
-                    cell,
-                    widths[c] - 24.0,
-                    &Para {
-                        size: fs,
-                        color,
-                        bold,
-                    },
-                    height,
-                ) {
-                    h = h.max(laidout_size(&prepared.laidout).y);
-                }
-            }
-            let row_h = h.max((fs * 1.4).round()) + 16.0;
-            table_h += row_h;
-            if paint {
-                row_heights.push(row_h);
-            }
-        }
-        opts.find.as_ref().map_or(0, |find| find.seen)
-    });
-    if d.state.markdown_paragraphs.pending {
-        if let Some(find) = opts.find.as_deref_mut() {
-            find.seen += matches;
-        }
-        return None;
-    }
     let scroll =
-        (max_scroll > 0.0 && rows.len() + 1 >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+        (max_scroll > 0.0 && rows.len() >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
             .then(Rc::default);
     Some(TableLayout {
-        widths,
+        edges: progress.edges,
         scroll,
-        row_heights,
-        table_h,
+        table_h: progress.row_heights.iter().sum(),
+        row_heights: progress.row_heights,
         total,
         max_scroll,
-        seen,
+        seen: progress.seen,
     })
 }
 
@@ -1922,15 +2264,14 @@ fn table(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    aligns: &[Alignment],
-    head: &[Vec<Inline>],
-    rows: &[Vec<Vec<Inline>>],
+    columns: usize,
+    head_rows: usize,
+    rows: &[Vec<TableCell>],
     x: f64,
     y: f64,
     w: f64,
     color: Vec4,
 ) -> f64 {
-    let columns = head.len();
     if columns == 0 {
         return 0.0;
     }
@@ -1938,22 +2279,39 @@ fn table(
     let fs = opts.font_size;
     let height = (fs * 1.4).round() / fs;
     let key = opts.next_key("table");
-    let id = head.as_ptr() as usize;
-    let cache = &d.state.markdown_paragraphs;
+    let id = rows.as_ptr() as usize;
+    let cache = &mut d.state.markdown_paragraphs;
+    let preparing = cache.snapshot.is_some() && !cache.frozen;
+    if preparing {
+        if cache.pending {
+            cache.advance_available = false;
+            return 0.0;
+        }
+        if let Some(&(height, seen)) = cache
+            .tables
+            .as_ref()
+            .and_then(|tables| tables.completed.get(&id))
+        {
+            if let Some(find) = opts.find.as_deref_mut() {
+                find.seen = seen;
+            }
+            return height;
+        }
+    }
     let saved = cache
         .nested
         .as_ref()
         .and_then(|n| n.tables.get(&id))
         .cloned();
     let measured = if saved.is_none() {
-        table_layout(cx, d, opts, head, rows, w, color)
+        table_layout(cx, d, opts, columns, rows, w, color)
     } else {
         None
     };
     let Some(layout) = measured.as_ref().or_else(|| saved.as_ref().map(|s| &s.1)) else {
         return 0.0;
     };
-    let widths = &layout.widths;
+    let edges = &layout.edges;
     let row_heights = &layout.row_heights;
     let TableLayout {
         table_h,
@@ -1975,6 +2333,14 @@ fn table(
     if !paint {
         if let Some(find) = opts.find.as_deref_mut() {
             find.seen = seen;
+        }
+        if preparing {
+            d.state
+                .markdown_paragraphs
+                .tables
+                .get_or_insert_with(Box::default)
+                .completed
+                .insert(id, (table_h + bar_h, seen));
         }
         return table_h + bar_h;
     }
@@ -2005,118 +2371,125 @@ fn table(
     let tx = x - scroll;
     d.kit
         .rect(cx, rect_xywh(tx, y, total, table_h), p.surface0, 6.0);
-    let mut recording = (rows.len() + 1 >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
-        .then(|| Series::new(rows.len() + 1));
+    let mut recording = (rows.len() >= MIN_ROWS && d.canvas.recording && !d.canvas.dry)
+        .then(|| Series::new(rows.len()));
     let visible = saved
         .as_ref()
-        .map_or(0..rows.len() + 1, |s| s.0.visible(d, opts, y));
+        .map_or(0..rows.len(), |s| s.0.visible(d, opts, y));
     let mut cy = y + saved.as_ref().map_or(0.0, |s| s.0.top(visible.start));
     for r in visible {
         if let Some(series) = &mut recording {
             series.record(cy - y, y, d, opts);
         }
-        if r == 0 {
-            d.canvas.enter(Element::Head);
-        } else if r == 1 {
+        if r == head_rows {
             d.canvas.enter(Element::Body);
+        } else if r == 0 {
+            d.canvas.enter(Element::Head);
         }
         d.canvas.enter(Element::Row);
-        let bold = r == 0;
-        let cells = if bold { head } else { &rows[r - 1] };
         let rh = row_heights[r];
-        let fill = if bold {
+        let cells = &rows[r];
+        if cells.is_empty() {
+            // A row completely covered by rowspans still occupies a TSV line and a tr.
+            d.canvas.add_empty_cell(dvec2(tx + 12.0, cy + 8.0));
+        }
+        let fill = if r < head_rows || cells.iter().any(|cell| cell.header) {
             p.surface2
-        } else if r % 2 == 0 {
+        } else if (r - head_rows) % 2 == 1 {
             p.surface1
         } else {
             p.surface0
         };
-        let radii = if r == 0 {
-            vec4(6.0, 6.0, 0.0, 0.0)
-        } else if r + 1 == row_heights.len() {
-            vec4(0.0, 0.0, 6.0, 6.0)
-        } else {
-            vec4(0.0, 0.0, 0.0, 0.0)
-        };
-        d.kit.rect_full(
-            cx,
-            rect_xywh(tx, cy, total, rh),
-            fill,
-            radii,
-            TRANSPARENT,
-            0.0,
-        );
-        let mut cx_pos = tx;
-        for (c, &col_w) in widths.iter().enumerate().take(columns) {
-            if let Some(cell) = cells.get(c) {
-                let laid_w = col_w - 24.0;
-                d.canvas.enter(Element::Cell(
-                    bold,
-                    aligns.get(c).copied().unwrap_or(Alignment::None),
-                ));
-                let first = d.canvas.run_index();
-                if contains_images(d, cell) {
-                    paragraph(
-                        cx,
-                        d,
-                        opts,
-                        cell,
-                        cx_pos + 12.0,
-                        cy + 8.0,
-                        laid_w,
-                        &Para {
-                            size: fs,
-                            color,
-                            bold,
-                        },
-                        height,
-                    );
-                } else if let Some(prepared) = prepare_paragraph(
-                    cx,
-                    d,
-                    opts,
-                    cell,
-                    laid_w,
-                    &Para {
-                        size: fs,
-                        color,
-                        bold,
-                    },
-                    height,
-                ) {
-                    let size = laidout_size(&prepared.laidout);
-                    let dx = match aligns.get(c) {
-                        Some(Alignment::Center) => (laid_w - size.x) * 0.5,
-                        Some(Alignment::Right) => laid_w - size.x,
-                        _ => 0.0,
-                    };
-                    draw_prepared(
-                        cx,
-                        d,
-                        opts,
-                        &prepared,
-                        cx_pos + 12.0 + dx.max(0.0),
-                        cy + 8.0,
-                        laid_w,
-                        height,
-                    );
-                }
-                if first == d.canvas.run_index() {
-                    d.canvas.add_empty_cell(dvec2(cx_pos + 12.0, cy + 8.0));
-                }
-                d.canvas.leave();
+        // Common Markdown rows use one fill. In a sparse row the gaps are
+        // already painted by merged cells in previous rows.
+        let full = cells.len() == columns;
+        if full {
+            let top = if r == 0 { 6.0 } else { 0.0 };
+            let bottom = if r + 1 == rows.len() { 6.0 } else { 0.0 };
+            d.kit.rect_full(
+                cx,
+                rect_xywh(tx, cy, total, rh),
+                fill,
+                vec4(top, top, bottom, bottom),
+                TRANSPARENT,
+                0.0,
+            );
+            if r > 0 {
+                d.kit.rect(cx, rect_xywh(tx, cy, total, 1.0), p.border, 0.0);
             }
-            if c > 0 {
-                d.kit
-                    .rect(cx, rect_xywh(cx_pos, cy, 1.0, rh), p.border, 0.0);
-            }
-            cx_pos += col_w;
         }
-        if r > 0 {
-            d.kit.rect(cx, rect_xywh(tx, cy, total, 1.0), p.border, 0.0);
+        for cell in cells {
+            let start = cell.column;
+            let end = start + cell.colspan;
+            let cell_x = tx + edges[start];
+            let cell_w = edges[end] - edges[start];
+            let cell_h = if cell.rowspan == 1 {
+                rh
+            } else {
+                row_heights[r..r + cell.rowspan].iter().sum()
+            };
+            if !full || cell.rowspan > 1 {
+                if let Some(series) = &mut recording {
+                    series.extend_below(cell_h - rh);
+                }
+                let top = r == 0;
+                let bottom = r + cell.rowspan == rows.len();
+                let radius = |corner| if corner { 6.0 } else { 0.0 };
+                d.kit.rect_full(
+                    cx,
+                    rect_xywh(cell_x, cy, cell_w, cell_h),
+                    fill,
+                    vec4(
+                        radius(top && start == 0),
+                        radius(top && end == columns),
+                        radius(bottom && end == columns),
+                        radius(bottom && start == 0),
+                    ),
+                    TRANSPARENT,
+                    0.0,
+                );
+                if r > 0 {
+                    d.kit
+                        .rect(cx, rect_xywh(cell_x, cy, cell_w, 1.0), p.border, 0.0);
+                }
+                if end < columns {
+                    d.kit.rect(
+                        cx,
+                        rect_xywh(cell_x + cell_w, cy, 1.0, cell_h),
+                        p.border,
+                        0.0,
+                    );
+                }
+            }
+            if start > 0 {
+                d.kit
+                    .rect(cx, rect_xywh(cell_x, cy, 1.0, cell_h), p.border, 0.0);
+            }
+            d.canvas.enter(cell.element());
+            let first = d.canvas.run_index();
+            aligned_paragraph(
+                cx,
+                d,
+                opts,
+                &cell.inlines,
+                cell_x + 12.0,
+                cy + 8.0,
+                cell_w - 24.0,
+                &Para {
+                    size: fs,
+                    color,
+                    bold: cell.header,
+                },
+                height,
+                cell.align,
+            );
+            if first == d.canvas.run_index() {
+                d.canvas.add_empty_cell(dvec2(cell_x + 12.0, cy + 8.0));
+            }
+            d.canvas.leave();
         }
         d.canvas.leave();
-        if r == 0 || r == rows.len() {
+        if r + 1 == head_rows || r + 1 == rows.len() {
             d.canvas.leave();
         }
         cy += rh;
@@ -2231,13 +2604,24 @@ fn code_block(
         let diagram = super::super::mermaid::draw(cx, d, opts, text, x, y, w);
         if diagram.show_source {
             return diagram.height
-                + code_source(cx, d, opts, lang, text, None, x, y + diagram.height, w);
+                + code_source(
+                    cx,
+                    d,
+                    opts,
+                    lang,
+                    text,
+                    None,
+                    None,
+                    x,
+                    y + diagram.height,
+                    w,
+                );
         }
         // Toggling source must not change keys of later code blocks or tables.
         opts.counter += 1;
         return diagram.height;
     }
-    code_source(cx, d, opts, lang, text, diff, x, y, w)
+    code_source(cx, d, opts, lang, text, diff, None, x, y, w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2248,6 +2632,7 @@ fn code_source(
     lang: &str,
     text: &str,
     diff: Option<&Diff>,
+    delimited: Option<&Arc<str>>,
     x: f64,
     y: f64,
     w: f64,
@@ -2281,12 +2666,13 @@ fn code_source(
             layout_width.to_bits(),
             line_height.to_bits(),
             false,
+            Alignment::None as u8,
         );
         // Admission waits for syntax colors. Once admitted, the pending
         // paragraph owns them through every mapping and hydration pass.
         let cache = &d.state.markdown_paragraphs;
         let admitted = cache.frozen || cache.entries.borrow().contains_key(&cache_key);
-        let colors = if admitted {
+        let colors = if admitted || lang == "math" {
             None
         } else {
             let owner = d.result_owner(cx);
@@ -2313,6 +2699,7 @@ fn code_source(
                 bold: false,
             },
             line_height,
+            Alignment::None,
             colors,
         ) else {
             return 0.0;
@@ -2320,9 +2707,13 @@ fn code_source(
         let copy = Substr::from(prepared.rich.text.clone()).substr(..prepared.rich.copy_end);
         (prepared.laidout.clone(), prepared.found, copy)
     } else {
-        let owner = d.result_owner(cx);
-        let request = d.state.fence_highlights.entry(key.clone()).or_default();
-        let colors = highlight::fence(request, owner, text, lang, opts.syntax_theme, d.look.dark());
+        let colors = if lang == "math" {
+            None
+        } else {
+            let owner = d.result_owner(cx);
+            let request = d.state.fence_highlights.entry(key.clone()).or_default();
+            highlight::fence(request, owner, text, lang, opts.syntax_theme, d.look.dark())
+        };
         let mut spans = code_spans(text, colors.as_ref(), p.foreground, code_size);
         let matches: Vec<_> = opts
             .find
@@ -2348,7 +2739,7 @@ fn code_source(
         let copy = laid.text.clone();
         (laid, found, copy)
     };
-    if mobile || diff.is_some() {
+    if mobile || diff.is_some() || lang == "math" {
         // CodeBlockContainerView: bordered header (language, copy), divider,
         // horizontally scrolling non-wrapping pane at the paragraph line height.
         let inset = 13.0;
@@ -2389,7 +2780,11 @@ fn code_source(
             .bordered(cx, rect_xywh(x, y, w, h), p.surface2, 8.0, p.border, 1.0);
         let secondary = with_alpha(p.foreground, 0x99 as f32 / 255.0);
         let path = diff.and_then(|diff| diff.files[0].as_deref());
-        let language = highlight::display_language_name(lang);
+        let language = if lang == "math" {
+            std::borrow::Cow::Borrowed(lang)
+        } else {
+            std::borrow::Cow::Owned(highlight::display_language_name(lang))
+        };
         let width = (w - 2.0 * inset - header).max(1.0);
         d.kit.label_line(
             cx,
@@ -2414,7 +2809,7 @@ fn code_source(
             copy,
             HitTarget::Copy {
                 key: key.clone(),
-                text: copy_text,
+                text: delimited.map_or(copy_text, |source| Substr::from(source.clone())),
             },
         );
         d.kit.rect(
@@ -2743,6 +3138,76 @@ pub(in crate::features::timeline) mod font_epoch_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn decorated_scripts_follow_their_shifted_glyphs() {
+        use crate::features::timeline::markdown::{model, worker};
+        with_native_draw(|cx, d, opts| {
+            let blocks = model::parse("<u><s>x<sup>2</sup><sub>2</sub></s></u>", None, false);
+            let Block::Paragraph(items) = &blocks[0] else {
+                panic!("paragraph")
+            };
+            let para = Para {
+                size: 16.0,
+                color: d.look.palette.foreground,
+                bold: false,
+            };
+            let rich = prepare_legacy(
+                cx,
+                d,
+                opts,
+                worker::flatten(items),
+                &para,
+                320.0,
+                1.4,
+                Alignment::None,
+            );
+            let laid = &rich.laidout;
+            let first = &laid.rows[0];
+            let top = (first.origin_in_lpxs.y - first.ascender_in_lpxs) as f64;
+            let (normal, normal_u) = decoration_lines(laid, top, 0);
+            let (raised, raised_u) = decoration_lines(laid, top, 1);
+            let (lowered, lowered_u) = decoration_lines(laid, top, 2);
+            assert!(raised < normal && normal < lowered);
+            assert!(raised_u < normal_u && normal_u < lowered_u);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scripts_use_distinct_baselines_even_with_the_same_text_and_font_size() {
+        use crate::features::timeline::markdown::{model, worker};
+        with_native_draw(|cx, d, opts| {
+            let para = Para {
+                size: 16.0,
+                color: d.look.palette.foreground,
+                bold: false,
+            };
+            // Both inputs shape to the same bytes. The layout cache must
+            // still distinguish the opposite baseline shifts.
+            for (source, above) in [("x^2^", true), ("x~2~", false)] {
+                let blocks = model::parse(source, None, false);
+                let Block::Paragraph(items) = &blocks[0] else {
+                    panic!("paragraph")
+                };
+                let rich = prepare_legacy(
+                    cx,
+                    d,
+                    opts,
+                    worker::flatten(items),
+                    &para,
+                    320.0,
+                    1.4,
+                    Alignment::None,
+                );
+                let glyphs = &rich.laidout.rows[0].glyphs;
+                assert!(glyphs[1].font_size_in_lpxs < glyphs[0].font_size_in_lpxs);
+                let delta = glyphs[1].origin_in_lpxs.y - glyphs[0].origin_in_lpxs.y;
+                assert!(if above { delta < 0.0 } else { delta > 0.0 });
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn scrolled_code_culls_to_inner_clip_and_preserves_scaled_layout() {
         with_native_draw(|draw, d, _| {
             let text = "A한".repeat(1024);
@@ -2770,6 +3235,81 @@ pub(in crate::features::timeline) mod font_epoch_tests {
                 assert_eq!(bounds.pos, origin);
                 assert_eq!(bounds.size.x, (laid.size_in_lpxs.width * 1.5) as f64);
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn aligned_html_places_each_line_relative_to_the_paragraph_width() {
+        use crate::features::timeline::markdown;
+        with_native_draw(|draw, d, opts| {
+            let source =
+                "<p align='right'>longer text<br>x</p><p align='center'>longer text<br>x</p>";
+            d.canvas.begin(DVec2::default());
+            markdown::draw(draw, d, opts, source, 0.0, 0.0, 400.0, false, false);
+            for (i, factor) in [1.0, 0.5].into_iter().enumerate() {
+                let run = &d.canvas.runs[i];
+                let rows = &run.laidout.rows;
+                assert_eq!(rows.len(), 2);
+                for row in rows {
+                    assert!(
+                        (row.origin_in_lpxs.x - (400.0 - row.width_in_lpxs) * factor).abs() < 0.1
+                    );
+                }
+                let end = &rows[1];
+                let click = run.origin
+                    + dvec2(
+                        (end.origin_in_lpxs.x + end.width_in_lpxs) as f64,
+                        end.origin_in_lpxs.y as f64,
+                    );
+                assert_eq!(d.canvas.offset_at(click), Some(run.offset + run.len));
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selection_preserves_captions_covered_rows_and_display_math_boundaries() {
+        use crate::features::timeline::markdown;
+        with_native_draw(|draw, d, opts| {
+            let source = "<table><caption>Title</caption><tr><td rowspan='3'>A</td></tr><tr></tr><tr></tr><tr><td>---</td></tr></table>\n\n$$\nx\n$$\n\nNext";
+            d.canvas.begin(DVec2::default());
+            markdown::draw(draw, d, opts, source, 0.0, 0.0, 400.0, false, false);
+            d.canvas.selection = Some((0, d.canvas.source_len()));
+            let html = d.canvas.selected_html().unwrap();
+            assert_eq!(html, markdown::copy::document(source, None));
+            assert!(html.contains("<caption>Title</caption><tbody>"), "{html}");
+            assert!(html.contains("<tr></tr><tr></tr>"), "{html}");
+            assert!(
+                html.contains("<pre><code class=\"language-math\">\nx\n</code></pre><p>Next</p>"),
+                "{html}"
+            );
+            assert_eq!(
+                d.canvas.selected_text().unwrap(),
+                "Title\nA\n\n\n---\n$$\nx\n$$\nNext"
+            );
+            assert!(d.canvas.hits.iter().any(|(_, hit)| matches!(hit,
+                HitTarget::Copy { text, .. } if &**text == "$$\nx\n$$")));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copied_blocks_keep_merged_cell_positions_math_and_note_targets() {
+        use crate::features::timeline::markdown;
+        with_native_draw(|draw, d, opts| {
+            let source = "<table><tr><td rowspan='2' colspan='2'>A</td><td>B</td></tr><tr><td>C</td></tr></table>\n\nTerm\n: detail[^x]\n\n$$a < b$$\n\n[^x]: note";
+            d.canvas.begin(DVec2::default());
+            markdown::draw(draw, d, opts, source, 0.0, 0.0, 400.0, false, false);
+            d.canvas.selection = Some((0, d.canvas.source_len()));
+            let html = d.canvas.selected_html().unwrap();
+            assert_eq!(html, markdown::copy::document(source, None));
+            assert_eq!(
+                d.canvas.selected_text().unwrap(),
+                "A\t\tB\n\t\tC\nTerm\ndetail1\n$$a < b$$\nnote"
+            );
+            assert!(d.canvas.hits.iter().any(|(_, hit)| matches!(hit,
+                HitTarget::Copy { text, .. } if &**text == "$$a < b$$")));
         });
     }
 
@@ -3151,6 +3691,64 @@ pub(in crate::features::timeline) mod font_epoch_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn late_frames_progress_through_both_table_passes_without_rewalking_the_prefix() {
+        use super::super::worker::ParseOptions;
+
+        with_native_draw(|cx, d, opts| {
+            let text = format!(
+                "| wide column | count |\n|---|---|\n{}",
+                "| abcdefghijklmnopqrstuvwxyz | match |\n".repeat(8)
+            );
+            d.state.markdown_worker.update(
+                ("row", "host", "agent"),
+                Rc::new(serde_json::Value::String(text)),
+                true,
+                ParseOptions {
+                    root: None,
+                    linkify: false,
+                    find: None,
+                },
+                0.0,
+                |_| true,
+            );
+            let doc = d.state.markdown_worker.candidate().unwrap();
+            let chunk = &doc.tail;
+            let Block::Table { columns, rows, .. } = &chunk.blocks[0] else {
+                panic!("expected table")
+            };
+            let color = d.look.palette.foreground;
+            let cache = &mut d.state.markdown_paragraphs;
+            cache.snapshot = Some(chunk.clone());
+            cache.owner = Some(chunk.blocks.clone());
+            cache.inline_remaining = INTERACTIVE_SOURCE_BYTES;
+            cache.inline_deadline = Some(Instant::now() + Duration::from_secs(60));
+            // Make exactly one new cell eligible per draw, including cache hits.
+            let mut passes = 0;
+            let measured = loop {
+                let cache = &mut d.state.markdown_paragraphs;
+                cache.pending = false;
+                cache.advance_available = true;
+                cache.advance_deadline = Some(Instant::now());
+                passes += 1;
+                assert!(
+                    passes <= rows.len() * columns * 2 + 1,
+                    "no progress on a late frame"
+                );
+                if let Some(done) = table_layout(cx, d, opts, *columns, rows, 240.0, color) {
+                    break done;
+                }
+            };
+            assert_eq!(passes, rows.len() * columns * 2 + 1);
+            d.state.markdown_paragraphs.frozen = true;
+            let full = table_layout(cx, d, opts, *columns, rows, 240.0, color).unwrap();
+            assert_eq!(measured.edges, full.edges);
+            assert_eq!(measured.row_heights, full.row_heights);
+            assert!(measured.max_scroll > 0.0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn streaming_table_prefix_keeps_find_keys_height_and_selection_in_sync() {
         use super::super::worker::ParseOptions;
 
@@ -3386,11 +3984,38 @@ mod image_interaction_tests {
     use super::*;
 
     #[test]
+    fn html_image_limits_preserve_aspect_and_alignment() {
+        let size = ImageSize {
+            width: Some(ImageLength::Pixels(96)),
+            height: Some(ImageLength::Pixels(64)),
+        };
+        let wide = image_bounds(200, 100, 10.0, 0.0, 300.0, size, Alignment::Right, false);
+        assert_eq!(wide, rect_xywh(214.0, 0.0, 96.0, 48.0));
+        let tall = image_bounds(100, 200, 10.0, 0.0, 300.0, size, Alignment::Center, false);
+        assert_eq!(tall, rect_xywh(144.0, 0.0, 32.0, 64.0));
+        let relative = ImageSize {
+            width: Some(ImageLength::Percent(50)),
+            height: None,
+        };
+        let half = image_bounds(200, 100, 0.0, 0.0, 300.0, relative, Alignment::Left, false);
+        assert_eq!(half, rect_xywh(0.0, 0.0, 100.0, 50.0));
+    }
+
+    #[test]
     fn decoded_image_bounds_replace_placeholder_height_in_paragraphs_and_tables() {
         // Plain and linked images use the paragraph width; table images use
         // the column width minus its 12px padding on each side.
         for available in [300.0, 357.0, 720.0] {
-            let bounds = image_bounds(240, 100, 12.0, 8.0, available);
+            let bounds = image_bounds(
+                240,
+                100,
+                12.0,
+                8.0,
+                available,
+                ImageSize::default(),
+                Alignment::None,
+                false,
+            );
             assert_eq!(bounds.pos.y, 8.0);
             assert!((bounds.size.x - available).abs() < 1e-9);
             assert!((bounds.size.y - available * 100.0 / 240.0).abs() < 1e-9);
@@ -3403,15 +4028,62 @@ mod image_interaction_tests {
     }
 
     #[test]
+    fn file_images_keep_intrinsic_size_unless_they_exceed_the_column() {
+        let size = |w, h| {
+            image_bounds(
+                w,
+                h,
+                0.0,
+                0.0,
+                300.0,
+                ImageSize::default(),
+                Alignment::None,
+                true,
+            )
+            .size
+        };
+        assert_eq!(size(16, 16), dvec2(16.0, 16.0));
+        assert_eq!(size(100, 1000), dvec2(100.0, 1000.0));
+        assert_eq!(size(400, 1200), dvec2(300.0, 900.0));
+    }
+
+    #[test]
     fn image_geometry_recomputes_when_decoded_dimensions_or_width_change() {
-        let landscape = image_bounds(240, 100, 10.0, 20.0, 300.0);
-        let portrait = image_bounds(100, 240, 10.0, 20.0, 300.0);
+        let landscape = image_bounds(
+            240,
+            100,
+            10.0,
+            20.0,
+            300.0,
+            ImageSize::default(),
+            Alignment::None,
+            false,
+        );
+        let portrait = image_bounds(
+            100,
+            240,
+            10.0,
+            20.0,
+            300.0,
+            ImageSize::default(),
+            Alignment::None,
+            false,
+        );
         assert_eq!(landscape.size.y, 125.0);
         assert_eq!(portrait.size.y, 320.0);
         assert_eq!(portrait.pos.y, landscape.pos.y);
         assert!((portrait.size.x / portrait.size.y - 100.0 / 240.0).abs() < 1e-9);
         assert!((portrait.pos.x - (10.0 + (300.0 - portrait.size.x) * 0.5)).abs() < 1e-9);
-        let narrow = image_bounds(240, 100, 10.0, 20.0, 120.0);
+        let narrow = image_bounds(
+            240,
+            100,
+            10.0,
+            20.0,
+            120.0,
+            ImageSize::default(),
+            Alignment::None,
+            false,
+        );
         assert_eq!(narrow.size.x, 120.0);
         assert_eq!(narrow.size.y, 50.0);
     }
@@ -3429,7 +4101,7 @@ mod image_interaction_tests {
         let targets: Vec<_> = inlines
             .iter()
             .filter_map(|inline| {
-                let Inline::Image { url, alt, link } = inline else {
+                let Inline::Image { url, alt, link, .. } = inline else {
                     return None;
                 };
                 Some(image_hit(url, alt, link.as_ref()))

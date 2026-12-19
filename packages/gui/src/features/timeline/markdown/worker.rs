@@ -8,7 +8,7 @@ use super::super::links::FileLinkSourceType;
 use super::super::reveal::{
     Reveal, clamp_to_safe_reveal_boundary, trim_incomplete_trailing_cluster,
 };
-use super::model::{self, Block, Inline, Style};
+use super::model::{self, Block, Definition, Inline, Style};
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -56,6 +56,15 @@ pub struct SemanticSpan {
 /// Byte range, destination, source kind and display text of one paragraph link.
 pub type SemanticLink = (usize, usize, Arc<str>, FileLinkSourceType, Arc<str>);
 
+/// Sparse, sorted paint ranges; viewport drawing skips undecorated prose.
+#[derive(Clone, Copy, Debug)]
+pub struct Decoration {
+    pub start: usize,
+    pub end: usize,
+    pub code: bool,
+    pub style: Style,
+}
+
 #[derive(Debug, Default)]
 pub struct SemanticParagraph {
     pub text: Arc<str>,
@@ -64,10 +73,51 @@ pub struct SemanticParagraph {
     pub contains_images: bool,
     pub find_matches: Arc<[(usize, usize)]>,
     pub spans: Arc<[SemanticSpan]>,
-    pub codes: Arc<[(usize, usize)]>,
-    pub strikes: Arc<[(usize, usize)]>,
+    pub decorations: Arc<[Decoration]>,
     pub links: Arc<[SemanticLink]>,
     pub link_max_ends: Arc<[usize]>,
+}
+
+impl SemanticParagraph {
+    /// Search the same text as model::inline_text, then restore layout byte
+    /// offsets. Only the padding inserted by flatten is excluded, not spaces
+    /// authored inside a chip or in the surrounding text.
+    pub(super) fn matches(&self, pattern: &Regex) -> Arc<[(usize, usize)]> {
+        let pad = CHIP_PADDING.len();
+        let chips = self.decorations.iter().filter(|r| r.code || r.style.kbd);
+        let mut padding = chips
+            .flat_map(|chip| [chip.start - pad, chip.end])
+            .peekable();
+        let mut clean = String::new();
+        let text = if padding.peek().is_some() {
+            clean.reserve(self.text.len());
+            let mut cursor = 0;
+            for at in padding.clone() {
+                clean.push_str(&self.text[cursor..at]);
+                cursor = at + pad;
+            }
+            clean.push_str(&self.text[cursor..]);
+            clean.as_str()
+        } else {
+            self.text.as_ref()
+        };
+        let mut skipped = 0;
+        pattern
+            .find_iter(text)
+            .map(|m| {
+                // Start after leading padding; end before trailing padding.
+                while padding.next_if(|&at| at <= m.start() + skipped).is_some() {
+                    skipped += pad;
+                }
+                let start = m.start() + skipped;
+                while padding.next_if(|&at| at < m.end() + skipped).is_some() {
+                    skipped += pad;
+                }
+                (start, m.end() + skipped)
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
 }
 
 /// Immutable chunks keep paragraph addresses and geometry reusable across
@@ -158,6 +208,10 @@ struct ParsedDocument {
 }
 
 fn entry_text(entry: &Value) -> &str {
+    // A file snapshot owns just its source, not a conversation entry.
+    if let Value::String(text) = entry {
+        return text;
+    }
     entry
         .get("item")
         .and_then(|item| item.get("text"))
@@ -341,11 +395,7 @@ fn index_blocks(blocks: Vec<Block>, find: Option<&Regex>) -> ParsedPart {
     if let Some(pattern) = find {
         for rich in paragraphs.values_mut().chain(codes.values_mut()) {
             let rich = Arc::get_mut(rich).expect("unshared paragraph");
-            rich.find_matches = pattern
-                .find_iter(&rich.text)
-                .map(|m| (m.start(), m.end()))
-                .collect::<Vec<_>>()
-                .into();
+            rich.find_matches = rich.matches(pattern);
         }
     }
     ParsedPart {
@@ -696,6 +746,29 @@ impl MarkdownWorker {
         self.completed = Some(demand);
     }
 
+    /// Attach a literal header to a static document once parsing completes,
+    /// before any layout has borrowed its first candidate. It participates in
+    /// projection, selection and copy without being parsed as Markdown.
+    pub(crate) fn prepend_to_first(&mut self, header: &mut Option<Block>) {
+        let Some(candidate) = self.candidate.as_mut() else {
+            return;
+        };
+        let Some(header) = header.take() else {
+            return;
+        };
+        let snapshot = Rc::get_mut(candidate).expect("unpublished first candidate");
+        let mut prefix = &mut snapshot.prefix;
+        while let Some(node) = prefix {
+            prefix = &mut Rc::get_mut(node)
+                .expect("unpublished first prefix")
+                .previous;
+        }
+        *prefix = Some(Rc::new(ParsedPrefix {
+            previous: None,
+            chunk: Rc::new(index_blocks(vec![header], None).into()),
+        }));
+    }
+
     /// The row returns to the screen after it was hidden: text received
     /// meanwhile is shown whole on its next update, like a first sight.
     pub fn release_backlog(&mut self) {
@@ -759,8 +832,16 @@ fn collect_blocks(
 ) {
     for block in blocks {
         match block {
-            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
-                collect_inlines(inlines, paragraphs)
+            Block::Paragraph(inlines)
+            | Block::Aligned(_, inlines)
+            | Block::Heading { inlines, .. } => collect_inlines(inlines, paragraphs),
+            Block::Definitions(items) => {
+                for item in items {
+                    match item {
+                        Definition::Term(text) => collect_inlines(text, paragraphs),
+                        Definition::Detail(blocks) => collect_blocks(blocks, paragraphs, codes),
+                    }
+                }
             }
             Block::Quote(blocks) => collect_blocks(blocks, paragraphs, codes),
             Block::Section { title, blocks, .. } => {
@@ -777,37 +858,43 @@ fn collect_blocks(
                     collect_blocks(&panel.blocks, paragraphs, codes);
                 }
             }
-            Block::List { items, .. } => {
+            Block::List { items, .. } | Block::Footnotes(items) => {
                 for item in items {
                     collect_blocks(&item.blocks, paragraphs, codes);
                 }
             }
-            Block::Table { head, rows, .. } => {
-                for cell in head.iter().chain(rows.iter().flat_map(|row| row.iter())) {
-                    collect_inlines(cell, paragraphs);
+            Block::Table { caption, rows, .. } => {
+                if !caption.is_empty() {
+                    collect_inlines(caption, paragraphs);
+                }
+                for cell in rows.iter().flatten() {
+                    collect_inlines(&cell.inlines, paragraphs);
                 }
             }
-            Block::Code { text, .. } => {
-                codes.insert(
-                    text.as_ptr() as usize,
-                    Arc::new(SemanticParagraph {
-                        text: Arc::from(text.as_str()),
-                        empty: text.is_empty(),
-                        copy_end: text.len(),
-                        spans: vec![SemanticSpan {
-                            len: text.len(),
-                            style: Style::default(),
-                            code: true,
-                            link: false,
-                        }]
-                        .into(),
-                        ..SemanticParagraph::default()
-                    }),
-                );
-            }
+            Block::Code { text, .. } => collect_code(text, codes),
+            Block::DisplayMath(math) => collect_code(math.body(), codes),
             Block::Rule => {}
         }
     }
+}
+
+fn collect_code(text: &str, codes: &mut HashMap<usize, Arc<SemanticParagraph>>) {
+    codes.insert(
+        text.as_ptr() as usize,
+        Arc::new(SemanticParagraph {
+            text: Arc::from(text),
+            empty: text.is_empty(),
+            copy_end: text.len(),
+            spans: vec![SemanticSpan {
+                len: text.len(),
+                style: Style::default(),
+                code: true,
+                link: false,
+            }]
+            .into(),
+            ..SemanticParagraph::default()
+        }),
+    );
 }
 
 fn collect_inlines(
@@ -841,8 +928,7 @@ pub(super) fn flatten(inlines: &[Inline]) -> SemanticParagraph {
     #[derive(Default)]
     struct FlatBuilder {
         spans: Vec<SemanticSpan>,
-        codes: Vec<(usize, usize)>,
-        strikes: Vec<(usize, usize)>,
+        decorations: Vec<Decoration>,
         links: Vec<SemanticLink>,
         contains_images: bool,
     }
@@ -868,27 +954,49 @@ pub(super) fn flatten(inlines: &[Inline]) -> SemanticParagraph {
         match rich.spans.last_mut() {
             // Adjacent links can share a style but not a destination. Keep
             // their spans distinct so a clipped selection has the right href.
-            Some(last) if !link && last.style == style && last.code == code && !last.link => {
+            Some(last)
+                if !link
+                    && !style.footnote
+                    && last.style == style
+                    && last.code == code
+                    && !last.link =>
+            {
                 last.len += value.len()
             }
             _ => rich.spans.push(span),
         }
-        if code {
-            rich.codes.push((start, text.len()));
-        }
-        if style.strike {
-            rich.strikes.push((start, text.len()));
+        if code || style.kbd || style.strike || style.highlight || style.underline {
+            rich.decorations.push(Decoration {
+                start,
+                end: text.len(),
+                code,
+                style,
+            });
         }
     }
     fn visit(text: &mut String, rich: &mut FlatBuilder, inlines: &[Inline], link: bool) {
         for inline in inlines {
             match inline {
-                Inline::Text { text: value, style } => push(text, rich, value, *style, false, link),
-                Inline::Code { text: value, style } => {
-                    let pad = Style::default();
-                    push(text, rich, CHIP_PADDING, pad, false, link);
-                    push(text, rich, value, *style, true, link);
-                    push(text, rich, CHIP_PADDING, pad, false, link);
+                Inline::Text { text: value, style } | Inline::Code { text: value, style } => {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let code = matches!(inline, Inline::Code { .. });
+                    if code || style.kbd {
+                        push(text, rich, CHIP_PADDING, Style::default(), false, link);
+                    }
+                    push(text, rich, value, *style, code, link);
+                    if code || style.kbd {
+                        push(text, rich, CHIP_PADDING, Style::default(), false, link);
+                    }
+                }
+                Inline::FootnoteRef { number, .. } => {
+                    let style = Style {
+                        superscript: true,
+                        footnote: true,
+                        ..Style::default()
+                    };
+                    push(text, rich, &number.to_string(), style, false, link);
                 }
                 Inline::Link {
                     href,
@@ -936,8 +1044,7 @@ pub(super) fn flatten(inlines: &[Inline]) -> SemanticParagraph {
         find_matches: Arc::default(),
         link_max_ends,
         spans: Arc::from(rich.spans),
-        codes: Arc::from(rich.codes),
-        strikes: Arc::from(rich.strikes),
+        decorations: Arc::from(rich.decorations),
         links: Arc::from(rich.links),
     }
 }
@@ -1078,8 +1185,9 @@ mod tests {
         );
         let start = "é ".len() + pad.len();
         let end = start + "👩🏽‍💻".len();
-        assert_eq!(&*rich.codes, &[(start, end)]);
-        assert_eq!(&*rich.strikes, &[(start, end)]);
+        let decoration = rich.decorations[0];
+        assert_eq!((decoration.start, decoration.end), (start, end));
+        assert!(decoration.code && decoration.style.strike);
         // The link covers the chip's padding; its text does not.
         assert_eq!(
             (rich.links[0].0, rich.links[0].1),
@@ -1460,6 +1568,54 @@ mod tests {
     }
 
     #[test]
+    fn streaming_emoji_and_definition_lists_reuse_only_safe_prefixes() {
+        let mut worker = MarkdownWorker::default();
+        let first = "old\n\n:rocket: go\n\nTerm\n: one\n\nNext";
+        let a = append_inline(&mut worker, first, OPTIONS);
+        assert_eq!(a.stable_end, "old\n\n:rocket: go\n\n".len());
+        let b = append_inline(&mut worker, &format!("{first}\n: two\n\nplain"), OPTIONS);
+        assert!(Rc::ptr_eq(&a.chunks()[0].blocks, &b.chunks()[0].blocks));
+        let c = append_inline(
+            &mut worker,
+            &format!("{first}\n: two\n\nplain\n\nlast"),
+            OPTIONS,
+        );
+        assert!(c.stable_end > b.stable_end);
+    }
+
+    #[test]
+    fn find_crosses_chip_boundaries_and_returns_exact_layout_bytes() {
+        let source = "前<kbd>Ctrl</kbd>+`P`後";
+        for query in ["前Ctrl+P後", "Ctrl", "+P", "P後"] {
+            let pattern = model::find_pattern(query).unwrap();
+            let part = index_blocks(model::parse(source, None, false), Some(&pattern));
+            let rich = part.paragraphs.values().next().unwrap();
+            assert_eq!(model::find_match_count(source, query), 1);
+            let &[(start, end)] = rich.find_matches.as_ref() else {
+                panic!("{rich:?}")
+            };
+            let selected = &rich.text[start..end];
+            assert_eq!(selected.replace(CHIP_PADDING, ""), query);
+            assert!(!selected.starts_with(CHIP_PADDING) && !selected.ends_with(CHIP_PADDING));
+        }
+    }
+
+    #[test]
+    fn later_footnotes_renumber_a_previously_stable_prefix() {
+        let mut worker = MarkdownWorker::default();
+        let first = "old[^a] then[^b]\n\nmore\n\nlast";
+        append_inline(&mut worker, first, OPTIONS);
+        let second = format!("{first}\n\n[^b]: B\n\n");
+        append_inline(&mut worker, &second, OPTIONS);
+        let snapshot = append_inline(&mut worker, &format!("{second}[^a]: A\n\n"), OPTIONS);
+        let mut texts = Vec::new();
+        for chunk in snapshot.chunks() {
+            model::text_blocks(&chunk.blocks, &mut texts);
+        }
+        assert_eq!(texts, ["old1 then2", "more", "last", "A", "B"]);
+    }
+
+    #[test]
     fn streamed_fences_keep_split_delimiters_unicode_and_blank_lines_exact() {
         for source in [
             "소개\n```rust\nlet x: Vec<한> = vec![];\n\n👩🏽‍💻\n```\n끝",
@@ -1577,6 +1733,7 @@ mod tests {
                 "head\n\nbody\n\nlast\n\n<div>\nHTML\n</div>",
             ],
             vec!["head\n\nbody\n\nlast", "edited\n\nbody\n\nlast"],
+            vec!["Term\n: first\n\nNext", "Term\n: first\n\nNext\n: second"],
             vec![
                 "head\n\n| a | b |\n| - | - |\n| x | y |",
                 "head\n\n| a | b |\n| - | - |\n| x | y |\n\nend",

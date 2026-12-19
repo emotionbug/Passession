@@ -69,6 +69,12 @@ impl Series {
         self.starts.push(Start::at(top, d, opts));
     }
 
+    /// Merged cells can paint borders and images below their start row,
+    /// independently of the bounds of their text runs.
+    pub(super) fn extend_below(&mut self, distance: f64) {
+        self.below = self.below.max(distance);
+    }
+
     pub(super) fn visible(&self, d: &mut Draw, opts: &mut MdOpts, y: f64) -> Range<usize> {
         let n = self.starts.len() - 1;
         if d.dry() {

@@ -794,6 +794,7 @@ mod tests {
             style: Style {
                 font_family_id: family,
                 font_size_in_pts: 12.0,
+                baseline_shift_in_ems: 0.0,
                 color: None,
             },
             len: text.len(),

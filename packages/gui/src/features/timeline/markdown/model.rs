@@ -1,5 +1,5 @@
 //! Markdown source → native block model (chat_markdown.dart PsessMarkdown):
-//! GitHub-flavored Markdown without footnotes, GitHub alerts, linkified
+//! GitHub-flavored Markdown with footnotes, GitHub alerts, linkified
 //! http(s) URLs and file paths in prose, inline-code file links. Rendering is
 //! `widget.rs`; this module never touches the GPU.
 
@@ -8,20 +8,40 @@ use super::super::links::{
     FileLinkSourceType, is_inline_code_file_link, linkify_ranges, parse_inline_path_token,
 };
 use super::directives::{self, Boundary, Directive};
-use super::html::normalize_markdown_html;
+use super::html::{HtmlTag, normalize_markdown_html};
 use super::parser::{Markdown, StyleDepth};
+use crate::common::rich_copy::ImageSize;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd,
 };
 use regex::Regex;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+mod html_blocks;
 
 pub(super) mod stream;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Math {
+    Inline,
+    Display,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub highlight: bool,
+    pub underline: bool,
+    pub subscript: bool,
+    pub superscript: bool,
+    pub small: bool,
+    pub kbd: bool,
+    /// Inline code representing a math expression, without its delimiters.
+    pub math: Option<Math>,
+    /// A numbered reference in flattened text, not an interactive external link.
+    pub footnote: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +54,10 @@ pub enum Inline {
         text: String,
         style: Style,
     },
+    FootnoteRef {
+        label: String,
+        number: usize,
+    },
     Link {
         href: String,
         kind: FileLinkSourceType,
@@ -42,6 +66,7 @@ pub enum Inline {
     Image {
         url: ImageUri,
         alt: String,
+        size: ImageSize,
         link: Option<(String, FileLinkSourceType)>,
     },
     /// Hard or soft line break (softLineBreak: true renders soft breaks as newlines).
@@ -95,8 +120,81 @@ pub enum Section {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum Definition {
+    Term(Vec<Inline>),
+    Detail(Vec<Block>),
+}
+
+/// Sparse row: only cell origins are stored, including for HTML row spans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableCell {
+    pub column: usize,
+    pub colspan: usize,
+    pub rowspan: usize,
+    pub header: bool,
+    pub align: Alignment,
+    pub inlines: Vec<Inline>,
+}
+
+impl TableCell {
+    pub fn new(column: usize, header: bool, align: Alignment, inlines: Vec<Inline>) -> Self {
+        Self {
+            column,
+            colspan: 1,
+            rowspan: 1,
+            header,
+            align,
+            inlines,
+        }
+    }
+}
+
+/// Keep the delimited spelling for the code-copy button. Selection and
+/// highlighting operate on just the body, in the same coordinates as code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayMath {
+    pub(super) source: Arc<str>,
+}
+
+impl DisplayMath {
+    fn new(raw: &str, body: &str) -> Self {
+        // CommonMark can normalize CRLF or remove container prefixes.
+        let source = if raw
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_prefix(body))
+            .is_some_and(|rest| rest.starts_with("$$"))
+        {
+            Arc::from(&raw[..body.len() + 4])
+        } else {
+            Arc::from(format!("$${body}$$"))
+        };
+        Self { source }
+    }
+
+    pub(super) fn raw_body(&self) -> &str {
+        &self.source[2..self.source.len() - 2]
+    }
+
+    pub(super) fn body(&self) -> &str {
+        // A delimiter on its own line is not an extra line in the code box.
+        let body = self.raw_body();
+        let body = body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
+            .unwrap_or(body);
+        body.strip_suffix("\r\n")
+            .or_else(|| body.strip_suffix('\n'))
+            .unwrap_or(body)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Paragraph(Vec<Inline>),
+    Aligned(Alignment, Vec<Inline>),
+    Definitions(Vec<Definition>),
+    Footnotes(Vec<ListItem>),
+    DisplayMath(DisplayMath),
     Heading {
         level: u8,
         inlines: Vec<Inline>,
@@ -121,9 +219,10 @@ pub enum Block {
         diff: Option<Box<directives::Diff>>,
     },
     Table {
-        aligns: Vec<Alignment>,
-        head: Vec<Vec<Inline>>,
-        rows: Vec<Vec<Vec<Inline>>>,
+        caption: Vec<Inline>,
+        columns: usize,
+        head_rows: usize,
+        rows: Vec<Vec<TableCell>>,
     },
     Rule,
 }
@@ -135,7 +234,9 @@ struct Builder {
     style: Style,
     /// Open links: (href, kind, children collected so far).
     links: Vec<(String, FileLinkSourceType, Vec<Inline>)>,
-    image: Option<(String, String)>,
+    image: Option<(String, String, ImageSize)>,
+    numbers: HashMap<String, usize>,
+    footnotes: HashMap<String, (usize, ListItem)>,
     workspace_root: Option<String>,
     linkify_files: bool,
 }
@@ -149,14 +250,13 @@ enum Frame {
     List(Option<u64>, Vec<ListItem>),
     Item(Option<bool>, Vec<Block>, Vec<Inline>),
     Code(String, String),
-    Table(
-        Vec<Alignment>,
-        Vec<Vec<Inline>>,
-        Vec<Vec<Vec<Inline>>>,
-        bool,
-    ),
-    Row(Vec<Vec<Inline>>),
+    Definitions(Vec<Definition>),
+    Footnote(String, Vec<Block>),
+    Table(Vec<Alignment>, Vec<Vec<TableCell>>),
+    Row(Vec<TableCell>),
     Cell(Vec<Inline>),
+    Html(HtmlTag, Vec<Block>),
+    HtmlTable(html_blocks::Table),
 }
 
 impl Builder {
@@ -174,8 +274,13 @@ impl Builder {
             blocks.push(block);
             return;
         }
-        if let Some(Frame::Root(blocks) | Frame::Quote(_, blocks) | Frame::Directive(_, blocks)) =
-            self.stack.last_mut()
+        if let Some(
+            Frame::Root(blocks)
+            | Frame::Quote(_, blocks)
+            | Frame::Directive(_, blocks)
+            | Frame::Footnote(_, blocks)
+            | Frame::Html(_, blocks),
+        ) = self.stack.last_mut()
         {
             blocks.push(block);
         }
@@ -201,6 +306,7 @@ impl Builder {
             // Image alt text collects its text children.
             match &inline {
                 Inline::Text { text, .. } | Inline::Code { text, .. } => image.1.push_str(text),
+                Inline::FootnoteRef { number, .. } => image.1.push_str(&number.to_string()),
                 Inline::Break => image.1.push(' '),
                 _ => {}
             }
@@ -217,7 +323,11 @@ impl Builder {
 
     fn close_paragraph(&mut self) {
         if let Some(Frame::Paragraph(inlines)) = self.stack.pop() {
-            let inlines = linkify(inlines, self.workspace_root.as_deref());
+            let inlines = if self.linkify_files {
+                linkify(inlines, self.workspace_root.as_deref())
+            } else {
+                inlines
+            };
             if !inlines.is_empty() {
                 self.push_block(Block::Paragraph(inlines));
             }
@@ -402,11 +512,34 @@ pub(super) fn parse_plain(
     .expect("ordinary Markdown has no directive boundaries")
 }
 
-fn markdown_options() -> Options {
+pub(super) fn markdown_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_HEADING_ATTRIBUTES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
+}
+
+/// Pulldown compares footnote labels with Unicode case folding, not a
+/// context-sensitive lowercase conversion. Fold through uppercase so final
+/// sigma, ligatures and sharp S share their expanded spelling. Dotless i
+/// is distinct under the default (non-Turkic) fold.
+fn footnote_key(label: &str) -> String {
+    if label.is_ascii() {
+        return label.to_ascii_lowercase();
+    }
+    let mut key = String::with_capacity(label.len());
+    for ch in label.chars() {
+        match ch {
+            'ı' => key.push(ch),
+            'ẞ' => key.push_str("ss"),
+            _ => key.extend(ch.to_uppercase().flat_map(char::to_lowercase)),
+        }
+    }
+    key
 }
 
 fn parse_markdown(
@@ -425,19 +558,38 @@ fn parse_markdown(
     };
     let markdown = Markdown::new(normalized, markdown_options());
     let mut depth = StyleDepth::default();
+    let mut delimiters = markdown.delimiters().into_iter().peekable();
+    let mut in_url = false;
+    let mut after_display = false;
+    let mut duplicate_note = false;
     for (offset, event) in markdown.offset_events() {
+        if duplicate_note {
+            duplicate_note = !matches!(event, Event::End(TagEnd::FootnoteDefinition));
+            continue;
+        }
+        if !matches!(event, Event::Text(_)) {
+            in_url = false;
+        }
+        if std::mem::take(&mut after_display) && matches!(event, Event::SoftBreak) {
+            continue;
+        }
         if matches!(event, Event::Rule)
             && let Some((_, boundary)) = boundaries.next_if(|(at, _)| *at == offset)
         {
             match boundary {
+                Boundary::Html(tag, closing) => b.html(tag, closing)?,
+                Boundary::Image(_) => return None,
                 Boundary::Open(directive) => {
                     b.stack.push(Frame::Directive(directive, Vec::new()));
                 }
                 Boundary::Close => {
+                    b.finish_html()?;
                     let Frame::Directive(directive, blocks) = b.stack.pop()? else {
                         return None;
                     };
-                    let (Frame::Root(parent) | Frame::Directive(_, parent)) = b.stack.last_mut()?
+                    let (Frame::Root(parent)
+                    | Frame::Directive(_, parent)
+                    | Frame::Html(_, parent)) = b.stack.last_mut()?
                     else {
                         return None;
                     };
@@ -451,7 +603,7 @@ fn parse_markdown(
             Event::End(tag) => depth.end(*tag),
             _ => {}
         }
-        (b.style.bold, b.style.italic, b.style.strike) = depth.flags();
+        b.style = depth.style();
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => b.stack.push(Frame::Paragraph(Vec::new())),
@@ -493,37 +645,39 @@ fn parse_markdown(
                 }
                 Tag::List(start) => b.stack.push(Frame::List(start, Vec::new())),
                 Tag::Item => b.stack.push(Frame::Item(None, Vec::new(), Vec::new())),
-                Tag::Table(aligns) => {
-                    b.stack
-                        .push(Frame::Table(aligns, Vec::new(), Vec::new(), false))
+                Tag::DefinitionList => b.stack.push(Frame::Definitions(Vec::new())),
+                Tag::DefinitionListTitle => b.stack.push(Frame::Cell(Vec::new())),
+                Tag::DefinitionListDefinition => {
+                    b.stack.push(Frame::Item(None, Vec::new(), Vec::new()))
                 }
-                Tag::TableHead => {
-                    if let Some(Frame::Table(_, _, _, in_head)) = b.stack.last_mut() {
-                        *in_head = true;
+                Tag::FootnoteDefinition(label) => {
+                    let key = footnote_key(&label);
+                    if b.footnotes.contains_key(&key) {
+                        duplicate_note = true;
+                    } else {
+                        b.stack.push(Frame::Footnote(key, Vec::new()));
                     }
-                    b.stack.push(Frame::Row(Vec::new()));
                 }
-                Tag::TableRow => b.stack.push(Frame::Row(Vec::new())),
+                Tag::Table(aligns) => b.stack.push(Frame::Table(aligns, Vec::new())),
+                Tag::TableHead | Tag::TableRow => b.stack.push(Frame::Row(Vec::new())),
                 Tag::TableCell => b.stack.push(Frame::Cell(Vec::new())),
                 Tag::Link { dest_url, .. } => {
                     let kind = FileLinkSourceType::Markdown;
                     b.links.push((dest_url.to_string(), kind, Vec::new()));
                 }
                 Tag::Image { dest_url, .. } => {
-                    b.image = Some((dest_url.to_string(), String::new()))
+                    let size = match boundaries.next_if(|(at, boundary)| {
+                        *at == offset && matches!(boundary, Boundary::Image(_))
+                    }) {
+                        Some((_, Boundary::Image(size))) => size,
+                        _ => ImageSize::default(),
+                    };
+                    b.image = Some((dest_url.to_string(), String::new(), size))
                 }
                 _ => {}
             },
             Event::End(tag) => match tag {
-                TagEnd::Paragraph => {
-                    if linkify_files {
-                        b.close_paragraph();
-                    } else if let Some(Frame::Paragraph(inlines)) = b.stack.pop()
-                        && !inlines.is_empty()
-                    {
-                        b.push_block(Block::Paragraph(inlines));
-                    }
-                }
+                TagEnd::Paragraph => b.close_paragraph(),
                 TagEnd::Heading(_) => {
                     if let Some(Frame::Heading(level, inlines)) = b.stack.pop() {
                         let inlines = if linkify_files {
@@ -549,7 +703,19 @@ fn parse_markdown(
                         b.push_block(Block::List { start, items });
                     }
                 }
-                TagEnd::Item => {
+                TagEnd::DefinitionList => {
+                    if let Some(Frame::Definitions(items)) = b.stack.pop() {
+                        b.push_block(Block::Definitions(items));
+                    }
+                }
+                TagEnd::FootnoteDefinition => {
+                    if let Some(Frame::Footnote(label, blocks)) = b.stack.pop() {
+                        let order = b.footnotes.len();
+                        b.footnotes
+                            .insert(label, (order, ListItem { task: None, blocks }));
+                    }
+                }
+                TagEnd::Item | TagEnd::DefinitionListDefinition => {
                     if let Some(Frame::Item(task, mut blocks, inlines)) = b.stack.pop() {
                         if !inlines.is_empty() {
                             let inlines = if linkify_files {
@@ -559,48 +725,61 @@ fn parse_markdown(
                             };
                             blocks.push(Block::Paragraph(inlines));
                         }
-                        if let Some(Frame::List(_, items)) = b.stack.last_mut() {
-                            items.push(ListItem { task, blocks });
+                        match b.stack.last_mut() {
+                            Some(Frame::List(_, items)) => items.push(ListItem { task, blocks }),
+                            Some(Frame::Definitions(items)) => {
+                                items.push(Definition::Detail(blocks))
+                            }
+                            _ => {}
                         }
                     }
                 }
-                TagEnd::TableHead => {
+                TagEnd::TableHead | TagEnd::TableRow => {
                     if let Some(Frame::Row(cells)) = b.stack.pop()
-                        && let Some(Frame::Table(_, head, _, in_head)) = b.stack.last_mut()
-                    {
-                        *head = cells;
-                        *in_head = false;
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(Frame::Row(cells)) = b.stack.pop()
-                        && let Some(Frame::Table(_, _, rows, _)) = b.stack.last_mut()
+                        && let Some(Frame::Table(_, rows)) = b.stack.last_mut()
                     {
                         rows.push(cells);
                     }
                 }
-                TagEnd::TableCell => {
+                TagEnd::TableCell | TagEnd::DefinitionListTitle => {
                     if let Some(Frame::Cell(inlines)) = b.stack.pop() {
                         let inlines = if linkify_files {
                             linkify(inlines, workspace_root)
                         } else {
                             inlines
                         };
-                        if let Some(Frame::Row(cells)) = b.stack.last_mut() {
-                            cells.push(inlines);
+                        match b.stack.as_mut_slice() {
+                            [.., Frame::Table(aligns, rows), Frame::Row(cells)] => {
+                                let column = cells.len();
+                                cells.push(TableCell::new(
+                                    column,
+                                    rows.is_empty(),
+                                    aligns[column],
+                                    inlines,
+                                ));
+                            }
+                            [.., Frame::Definitions(items)] => {
+                                items.push(Definition::Term(inlines))
+                            }
+                            _ => {}
                         }
                     }
                 }
                 TagEnd::Table => {
-                    if let Some(Frame::Table(aligns, head, rows, _)) = b.stack.pop() {
-                        b.push_block(Block::Table { aligns, head, rows });
+                    if let Some(Frame::Table(aligns, rows)) = b.stack.pop() {
+                        b.push_block(Block::Table {
+                            caption: Vec::new(),
+                            columns: aligns.len(),
+                            head_rows: 1,
+                            rows,
+                        });
                     }
                 }
                 TagEnd::Link => {
                     if let Some((href, kind, children)) = b.links.pop() {
                         let mut text = Vec::new();
                         for child in children {
-                            if let Inline::Image { url, alt, .. } = child {
+                            if let Inline::Image { url, alt, size, .. } = child {
                                 if !text.is_empty() {
                                     b.push_inline(Inline::Link {
                                         href: href.clone(),
@@ -611,6 +790,7 @@ fn parse_markdown(
                                 b.push_inline(Inline::Image {
                                     url,
                                     alt,
+                                    size,
                                     link: Some((href.clone(), kind)),
                                 });
                             } else {
@@ -627,17 +807,73 @@ fn parse_markdown(
                     }
                 }
                 TagEnd::Image => {
-                    if let Some((url, alt)) = b.image.take() {
+                    if let Some((url, alt, size)) = b.image.take() {
                         b.push_inline(Inline::Image {
                             url: url.into(),
                             alt,
+                            size,
                             link: None,
                         });
                     }
                 }
                 _ => {}
             },
-            Event::Text(text) => b.text(&text),
+            Event::Text(text)
+                if matches!(b.stack.last(), Some(Frame::Code(..)))
+                    || (!in_url
+                        && !text.contains(':')
+                        && !text.contains("www.")
+                        && delimiters.peek().is_none()) =>
+            {
+                b.text(&text)
+            }
+            Event::Text(text) => {
+                let mut cursor = 0;
+                let mut file_ranges = None;
+                for (at, token) in super::parser::tokens(normalized, offset, &text, &mut in_url) {
+                    let position = offset + at;
+                    let replacement = if !token.starts_with(':') {
+                        while delimiters.next_if(|&at| at < position).is_some() {}
+                        if delimiters.next_if_eq(&position).is_none() {
+                            continue;
+                        }
+                        None
+                    } else {
+                        let Some(emoji) = super::parser::emoji(&token[1..token.len() - 1]) else {
+                            continue;
+                        };
+                        let before = &normalized[..position];
+                        let after = &normalized[position + token.len()..];
+                        if !super::parser::shortcode_boundary(before, after) {
+                            continue;
+                        }
+                        // A colon may be part of a file location, including
+                        // a range or column suffix. Never rewrite the target.
+                        let ranges = file_ranges.get_or_insert_with(|| linkify_ranges(&text));
+                        let next = ranges.partition_point(|&(_, end)| end <= at);
+                        if ranges
+                            .get(next)
+                            .is_some_and(|&(start, _)| start < at + token.len())
+                        {
+                            continue;
+                        }
+                        Some(emoji)
+                    };
+                    if cursor < at {
+                        b.text(&text[cursor..at]);
+                    }
+                    if let Some(emoji) = replacement {
+                        b.text(emoji);
+                    } else {
+                        depth.toggle(token);
+                        b.style = depth.style();
+                    }
+                    cursor = at + token.len();
+                }
+                if cursor < text.len() {
+                    b.text(&text[cursor..]);
+                }
+            }
             Event::Code(code) => {
                 if linkify_files {
                     b.code(&code);
@@ -648,8 +884,16 @@ fn parse_markdown(
                     });
                 }
             }
+            Event::InlineHtml(html) if depth.html(&html) => {}
             Event::Html(html) | Event::InlineHtml(html) => b.text(&html),
-            Event::FootnoteReference(label) => b.text(&format!("[^{label}]")),
+            Event::FootnoteReference(label) => {
+                let next = b.numbers.len() + 1;
+                let number = *b.numbers.entry(footnote_key(&label)).or_insert(next);
+                b.push_inline(Inline::FootnoteRef {
+                    label: label.to_string(),
+                    number,
+                });
+            }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(Frame::Code(_, code)) = b.stack.last_mut() {
                     code.push('\n');
@@ -669,8 +913,56 @@ fn parse_markdown(
                     *task = Some(checked);
                 }
             }
-            Event::InlineMath(math) => b.text(&format!("${math}$")),
-            Event::DisplayMath(math) => b.text(&format!("$${math}$$")),
+            Event::InlineMath(math) => b.push_inline(Inline::Code {
+                text: math.into_string(),
+                style: Style {
+                    math: Some(Math::Inline),
+                    ..b.style
+                },
+            }),
+            Event::DisplayMath(math) => {
+                // A display expression is an inline event, even on its own line.
+                // Split prose around it, but don't escape a cell, link or heading.
+                if b.links.is_empty()
+                    && b.image.is_none()
+                    && matches!(b.stack.last(), Some(Frame::Paragraph(_) | Frame::Item(..)))
+                    && !matches!(
+                        b.stack.as_slice(),
+                        [
+                            ..,
+                            Frame::Html(HtmlTag::Cell { .. }, _),
+                            Frame::Paragraph(_)
+                        ]
+                    )
+                {
+                    // The block gap replaces its adjacent line breaks.
+                    if let Some(line) = b.current_inlines()
+                        && matches!(line.last(), Some(Inline::Break))
+                    {
+                        line.pop();
+                    }
+                    after_display = true;
+                    let paragraph = matches!(b.stack.last(), Some(Frame::Paragraph(_)));
+                    if paragraph {
+                        b.close_paragraph();
+                    }
+                    b.push_block(Block::DisplayMath(DisplayMath::new(
+                        &normalized[offset..],
+                        &math,
+                    )));
+                    if paragraph {
+                        b.stack.push(Frame::Paragraph(Vec::new()));
+                    }
+                } else {
+                    b.push_inline(Inline::Code {
+                        text: math.into_string(),
+                        style: Style {
+                            math: Some(Math::Display),
+                            ..b.style
+                        },
+                    });
+                }
+            }
         }
     }
     if boundaries.next().is_some() {
@@ -678,16 +970,29 @@ fn parse_markdown(
         // synthetic rules for authored text.
         return None;
     }
-    while b.stack.len() > 1 {
-        // Unterminated containers (streaming text) close in order.
-        match b.stack.pop() {
-            Some(Frame::Paragraph(inlines)) => b.push_block(Block::Paragraph(inlines)),
-            Some(Frame::Code(lang, text)) => b.push_block(code_block(lang, text)),
-            _ => {}
-        }
+    // Close only unfinished HTML; keep earlier completed directives.
+    b.finish_html()?;
+    if b.stack.len() != 1 {
+        return None;
     }
     match b.stack.pop() {
-        Some(Frame::Root(blocks)) => Some(blocks),
+        Some(Frame::Root(mut blocks)) => {
+            if !b.footnotes.is_empty() {
+                let mut notes: Vec<_> = b
+                    .footnotes
+                    .into_iter()
+                    .map(|(label, (order, item))| {
+                        let number = b.numbers.get(&label).copied().unwrap_or(usize::MAX);
+                        (number, order, item)
+                    })
+                    .collect();
+                notes.sort_unstable_by_key(|&(number, order, _)| (number, order));
+                blocks.push(Block::Footnotes(
+                    notes.into_iter().map(|(_, _, item)| item).collect(),
+                ));
+            }
+            Some(blocks)
+        }
         _ => Some(Vec::new()),
     }
 }
@@ -716,10 +1021,18 @@ pub fn find_pattern(query: &str) -> Option<Regex> {
 pub fn text_blocks(blocks: &[Block], out: &mut Vec<String>) {
     for block in blocks {
         match block {
-            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
-                out.push(inline_text(inlines))
+            Block::Paragraph(inlines)
+            | Block::Aligned(_, inlines)
+            | Block::Heading { inlines, .. } => out.push(inline_text(inlines)),
+            Block::Definitions(items) => {
+                for item in items {
+                    match item {
+                        Definition::Term(text) => out.push(inline_text(text)),
+                        Definition::Detail(blocks) => text_blocks(blocks, out),
+                    }
+                }
             }
-            Block::List { items, .. } => {
+            Block::List { items, .. } | Block::Footnotes(items) => {
                 for item in items {
                     text_blocks(&item.blocks, out);
                 }
@@ -740,9 +1053,13 @@ pub fn text_blocks(blocks: &[Block], out: &mut Vec<String>) {
                 }
             }
             Block::Code { text, .. } => out.push(text.clone()),
-            Block::Table { head, rows, .. } => {
-                for cell in head.iter().chain(rows.iter().flatten()) {
-                    out.push(inline_text(cell));
+            Block::DisplayMath(math) => out.push(math.body().to_owned()),
+            Block::Table { caption, rows, .. } => {
+                if !caption.is_empty() {
+                    out.push(inline_text(caption));
+                }
+                for cell in rows.iter().flatten() {
+                    out.push(inline_text(&cell.inlines));
                 }
             }
             Block::Rule => {}
@@ -755,6 +1072,7 @@ pub fn inline_text(inlines: &[Inline]) -> String {
     for inline in inlines {
         match inline {
             Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
+            Inline::FootnoteRef { number, .. } => out.push_str(&number.to_string()),
             Inline::Link { children, .. } => out.push_str(&inline_text(children)),
             Inline::Image { .. } => {}
             Inline::Break => out.push('\n'),
@@ -778,6 +1096,232 @@ pub fn find_match_count(source: &str, query: &str) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn notes_follow_first_reference_then_unused_definitions_and_leave_missing_text() {
+        let source = "A[^b] B[^a] C[^B] absent[^missing]\n\n[^a]: Alpha\n\n[^unused]: Extra\n\n[^b]: **Beta**\n\n[^last]: Last";
+        let blocks = parse(source, None, false);
+        let [Block::Paragraph(text), Block::Footnotes(notes)] = blocks.as_slice() else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(inline_text(text), "A1 B2 C1 absent[^missing]");
+        assert_eq!(notes.len(), 4);
+        let mut find = Vec::new();
+        text_blocks(&blocks[1..], &mut find);
+        assert_eq!(find, ["Beta", "Alpha", "Extra", "Last"]);
+        assert!(
+            matches!(notes[0].blocks.as_slice(), [Block::Paragraph(items)]
+            if styled_text(items, true, false) == "Beta")
+        );
+    }
+
+    #[test]
+    fn line_leading_emoji_and_literal_directives_are_not_definitions() {
+        let blocks = parse(
+            "intro\n:rocket: go\n:::unknown\nbody\n:::\n\nTerm\n: detail",
+            None,
+            false,
+        );
+        assert!(
+            matches!(blocks.as_slice(), [Block::Paragraph(p), Block::Definitions(_)]
+            if inline_text(p) == "intro\n🚀 go\n:::unknown\nbody\n:::"),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn definition_lists_keep_multiple_details_and_nested_blocks() {
+        let source = "Term *one*\n: first\n: second\n\n    - nested\n\nTerm two\n: third";
+        let blocks = parse(source, None, true);
+        let [Block::Definitions(items)] = blocks.as_slice() else {
+            panic!("{blocks:?}")
+        };
+        let [
+            Definition::Term(term),
+            Definition::Detail(first),
+            Definition::Detail(second),
+            Definition::Term(next),
+            Definition::Detail(last),
+        ] = items.as_slice()
+        else {
+            panic!("{items:?}")
+        };
+        assert_eq!(styled_text(term, false, true), "one");
+        assert_eq!(inline_text(next), "Term two");
+        assert!(matches!(first.as_slice(), [Block::Paragraph(p)] if inline_text(p) == "first"));
+        assert!(
+            matches!(second.as_slice(), [Block::Paragraph(p), Block::List { .. }] if inline_text(p) == "second")
+        );
+        assert!(matches!(last.as_slice(), [Block::Paragraph(p)] if inline_text(p) == "third"));
+    }
+
+    #[test]
+    fn heading_attributes_are_not_visible_and_display_math_splits_prose() {
+        let blocks = parse(
+            "### A *title* {#key .class}\n\nbefore $$x < y$$ after",
+            None,
+            false,
+        );
+        assert!(
+            matches!(blocks.as_slice(), [Block::Heading { level: 3, inlines },
+            Block::Paragraph(before), Block::DisplayMath(math), Block::Paragraph(after)]
+            if inline_text(inlines) == "A title" && inline_text(before) == "before "
+                && math.body() == "x < y" && inline_text(after) == " after"),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn display_math_removes_just_the_delimiter_lines() {
+        // Blank lines separate CommonMark paragraphs; exercise the body
+        // transformation independently for that case.
+        let padded = DisplayMath::new("$$\n\nx\n\n$$", "\n\nx\n\n");
+        assert_eq!(padded.body(), "\nx\n");
+        assert_eq!(&*padded.source, "$$\n\nx\n\n$$");
+        for (source, visible) in [
+            ("$$\nx\n$$", "x"),
+            ("$$\nx\ny\n$$", "x\ny"),
+            ("$$ x $$", " x "),
+        ] {
+            let blocks = parse(source, None, false);
+            assert!(
+                matches!(blocks.as_slice(), [Block::DisplayMath(math)] if math.body() == visible && &*math.source == source),
+                "{blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_html_keeps_completed_directives_and_the_live_tail() {
+        for tail in ["<div>live", "<ul><li>live", "<table><tr><td>live"] {
+            let blocks = parse(&format!(":::tip\nfinished\n:::\n\n{tail}"), None, false);
+            assert!(
+                matches!(
+                    blocks.first(),
+                    Some(Block::Section {
+                        kind: Section::Alert(AlertKind::Tip),
+                        ..
+                    })
+                ),
+                "{blocks:?}"
+            );
+            let mut text = Vec::new();
+            text_blocks(&blocks, &mut text);
+            assert_eq!(text, ["finished", "live"]);
+        }
+    }
+
+    #[test]
+    fn html_table_keeps_caption_and_cell_punctuation_and_bounds_each_row_group() {
+        let source = "<table><caption><b>Entries</b></caption><thead><tr><th rowspan='4'># Tag</th></tr></thead>\n<tbody><tr><td rowspan='3'>---</td></tr><tr></tr></tbody><tbody><tr><td rowspan='2'>1. item</td></tr></tbody><tfoot><tr><td>- end</td></tr></tfoot></table>";
+        let blocks = parse(source, None, false);
+        let [
+            Block::Table {
+                caption,
+                columns: 1,
+                rows,
+                head_rows: 1,
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(styled_text(caption, true, false), "Entries");
+        assert_eq!(
+            rows.iter()
+                .flatten()
+                .map(|c| (c.column, c.rowspan))
+                .collect::<Vec<_>>(),
+            [(0, 1), (0, 2), (0, 1), (0, 1)]
+        );
+        let mut text = Vec::new();
+        text_blocks(&blocks, &mut text);
+        assert_eq!(text, ["Entries", "# Tag", "---", "1. item", "- end"]);
+    }
+
+    #[test]
+    fn footnote_image_is_not_protected_as_a_link_definition() {
+        let blocks = parse(
+            "A[^n]\n\n[^n]: <img src='image.png' alt='footnote' width='32'>",
+            None,
+            false,
+        );
+        let Some(Block::Footnotes(notes)) = blocks.last() else {
+            panic!("{blocks:?}")
+        };
+        assert!(
+            matches!(notes[0].blocks.as_slice(), [Block::Paragraph(items)] if matches!(items.as_slice(), [Inline::Image { alt, size, .. }] if alt == "footnote" && size.width == Some(crate::common::rich_copy::ImageLength::Pixels(32)))),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn html_table_places_merged_cells_across_headers_and_ragged_rows() {
+        let blocks = parse(
+            r#"<table>
+<thead><tr><th rowspan="2">Phase</th><th colspan="2">Deliverables</th></tr>
+<tr><th>Document</th><th>Verification</th></tr></thead>
+<tbody><tr><td rowspan="99">Delivery</td><td align="right"><b>Guide</b></td><td>Steps</td></tr>
+<tr><td>Example<br>files</td></tr></tbody></table>"#,
+            None,
+            false,
+        );
+        let [
+            Block::Table {
+                columns: 3,
+                head_rows: 2,
+                rows,
+                ..
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(rows[0][0].rowspan, 2);
+        assert_eq!(rows[0][1].colspan, 2);
+        assert_eq!(rows[1][0].column, 1);
+        assert_eq!(rows[1][1].column, 2);
+        assert_eq!(rows[2][0].rowspan, 2);
+        assert_eq!(rows[2][1].align, Alignment::Right);
+        assert_eq!(styled_text(&rows[2][1].inlines, true, false), "Guide");
+        assert_eq!(rows[3][0].column, 1);
+        assert_eq!(inline_text(&rows[3][0].inlines), "Example\nfiles");
+    }
+
+    #[test]
+    fn html_lists_images_quotes_and_literal_pre_keep_their_structure() {
+        use crate::common::rich_copy::ImageLength::Pixels;
+        let source = r#"<div><h4>Heading</h4><ol start="3"><li>One<ul><li>nested</li></ul></li><li>Two</li></ol>
+<p align="center"><a href="guide.md"><img src="logo.png" alt="Logo" width="96" height="64px"></a></p>
+<hr><blockquote>Quote</blockquote><pre><code>a &lt; b
+  **literal**</code></pre></div>"#;
+        let blocks = parse(source, None, true);
+        let [
+            Block::Heading { level: 4, .. },
+            Block::List {
+                start: Some(3),
+                items,
+            },
+            Block::Aligned(Alignment::Center, image),
+            Block::Rule,
+            Block::Quote(quote),
+            Block::Code { text, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            items[0].blocks.as_slice(),
+            [Block::Paragraph(_), Block::List { start: None, .. }]
+        ));
+        assert!(
+            matches!(image.as_slice(), [Inline::Image { url, alt, size, link: Some((href, _)) }]
+            if &**url == "logo.png" && alt == "Logo" && href == "guide.md" && size.width == Some(Pixels(96)) && size.height == Some(Pixels(64)))
+        );
+        assert!(matches!(quote.as_slice(), [Block::Paragraph(p)] if inline_text(p) == "Quote"));
+        assert_eq!(text, "a < b\n  **literal**");
+    }
+
     fn paragraph(source: &str) -> Vec<Inline> {
         let mut blocks = parse(source, None, false);
         assert_eq!(blocks.len(), 1);
@@ -800,6 +1344,177 @@ mod tests {
     }
 
     #[test]
+    fn markers_wrap_nested_styles_but_not_escapes_code_or_line_breaks() {
+        let items = paragraph("前==**重要** `code`==後 ==simple==");
+        assert_eq!(inline_text(&items), "前重要 code後 simple");
+        assert!(matches!(&items[1], Inline::Text { style, .. } if style.highlight && style.bold));
+        assert!(matches!(&items[3], Inline::Code { style, .. } if style.highlight));
+        assert!(matches!(items.last(), Some(Inline::Text { style, .. }) if style.highlight));
+        let link = paragraph("==[link](https://example.org)==:rocket:");
+        assert_eq!(inline_text(&link), "link🚀");
+        assert!(matches!(&link[0], Inline::Link { children, .. }
+            if matches!(&children[0], Inline::Text { style, .. } if style.highlight)));
+        for (source, expected) in [
+            (r"\==literal==", "==literal=="),
+            (r"==literal\==", "==literal=="),
+            ("`==literal==`", "==literal=="),
+            ("==one\ntwo==", "==one\ntwo=="),
+            ("== ==", "== =="),
+        ] {
+            assert_eq!(inline_text(&paragraph(source)), expected);
+        }
+    }
+
+    #[test]
+    fn scripts_strike_and_math_preserve_their_distinct_meanings() {
+        let items = paragraph(r"H~2~O x^2^ ~~old~~ $x^2 + :bug: == y$");
+        assert_eq!(inline_text(&items), "H2O x2 old x^2 + :bug: == y");
+        assert!(
+            matches!(&items[1], Inline::Text { style, .. } if style.subscript && !style.strike)
+        );
+        assert!(matches!(&items[3], Inline::Text { style, .. } if style.superscript));
+        assert!(
+            matches!(&items[5], Inline::Text { style, .. } if style.strike && !style.subscript)
+        );
+        assert!(
+            matches!(items.last(), Some(Inline::Code { style, .. }) if style.math == Some(Math::Inline))
+        );
+        assert_eq!(inline_text(&paragraph(r"\~2\~ \^2\^ \$x\$")), "~2~ ^2^ $x$");
+        assert_eq!(
+            inline_text(&paragraph("&#94;raw&#94; &#126;raw&#126;")),
+            "^raw^ ~raw~"
+        );
+        let nested = paragraph("前==水H~**2**~O==後と値x^2^次");
+        assert_eq!(inline_text(&nested), "前水H2O後と値x2次");
+        assert!(
+            nested
+                .iter()
+                .any(|item| matches!(item, Inline::Text { style, text }
+            if text == "2" && style.subscript && style.bold && style.highlight))
+        );
+        assert!(
+            nested
+                .iter()
+                .any(|item| matches!(item, Inline::Text { style, text }
+            if text == "2" && style.superscript && !style.highlight))
+        );
+    }
+
+    #[test]
+    fn shortcode_expansion_preserves_urls_literals_and_unknown_names() {
+        let items = paragraph(
+            r":+1::smile: :white_check_mark: :unknown: `:bug:` \:rocket: https://example.com/:fire:/x [**:heart:**](https://e.org/:star:)",
+        );
+        assert_eq!(
+            inline_text(&items),
+            "👍😄 ✅ :unknown: :bug: :rocket: https://example.com/:fire:/x ❤️"
+        );
+        assert!(
+            matches!(items.last(), Some(Inline::Link { href, children, .. })
+            if href == "https://e.org/:star:" && matches!(&children[0], Inline::Text { style, .. } if style.bold))
+        );
+        let urls = "www.example.org/:rocket:/a ftp://example.org/:bug:/b";
+        assert_eq!(inline_text(&paragraph(urls)), urls);
+        assert_eq!(
+            inline_text(&paragraph("https://e.org/a_b?x=1&amp;y=:bug: :ok_hand:")),
+            "https://e.org/a_b?x=1&y=:bug: 👌"
+        );
+    }
+
+    #[test]
+    fn shortcodes_respect_file_locations_numeric_ranges_and_words() {
+        let source =
+            "src/main.rs:100:5 12:100:42 12::100::5 foo:smile: :star:bar :100: :smile::bug:";
+        let blocks = parse(source, None, true);
+        let [Block::Paragraph(items)] = blocks.as_slice() else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(
+            inline_text(items),
+            "src/main.rs:100:5 12:100:42 12::100::5 foo:smile: :star:bar 💯 😄🐛"
+        );
+        assert!(matches!(&items[0], Inline::Link { href, .. } if href == "src/main.rs:100:5"));
+    }
+
+    #[test]
+    fn home_paths_are_not_subscripts() {
+        let text = "~/src/a.rs:5 and ~/src/b.rs:7 and ~ at home ~";
+        assert_eq!(inline_text(&paragraph(text)), text);
+    }
+
+    #[test]
+    fn gfm_strikes_and_intraword_scripts_have_distinct_delimiters() {
+        let items = paragraph("~2~ leading H~2~O ~~x^2^~~");
+        assert_eq!(inline_text(&items), "2 leading H2O x2");
+        assert!(
+            matches!(&items[0], Inline::Text { style, .. } if style.strike && !style.subscript)
+        );
+        assert!(
+            matches!(&items[2], Inline::Text { style, .. } if style.subscript && !style.strike)
+        );
+        assert!(
+            matches!(items.last(), Some(Inline::Text { style, .. }) if style.strike && style.superscript)
+        );
+        for literal in ["^a\nb^".to_owned(), format!("^{}^", "x".repeat(81))] {
+            assert_eq!(inline_text(&paragraph(&literal)), literal);
+        }
+    }
+
+    #[test]
+    fn style_only_lines_keep_inline_content_and_breaks() {
+        let items = paragraph("<mark>\nimportant\n**second**\n</mark>");
+        assert_eq!(inline_text(&items).trim(), "important\nsecond");
+        assert!(items.iter().any(|item| matches!(item, Inline::Text { text, style } if text == "second" && style.highlight && style.bold)));
+    }
+
+    #[test]
+    fn html_closers_cannot_end_markdown_and_inner_scripts_override_outer() {
+        let items = paragraph("~~first </del>second~~");
+        assert!(
+            matches!(&items[..], [Inline::Text { text, style }] if text == "first second" && style.strike)
+        );
+        let items = paragraph("<sup>a<sub>b</sub>c</sup>");
+        for (item, raised) in items.iter().zip([true, false, true]) {
+            assert!(
+                matches!(item, Inline::Text { style, .. } if style.superscript == raised && style.subscript != raised)
+            );
+        }
+        assert_eq!(inline_text(&items), "abc");
+    }
+
+    #[test]
+    fn note_keys_fold_unicode_and_only_keep_the_first_definition() {
+        let blocks = parse(
+            "A[^STRASSE] B[^straße] C[^z]\n\n[^extra]: unused\n\n[^Straße]: first\n\n[^STRASSE]: duplicate\n\n[^Z]: last",
+            None,
+            false,
+        );
+        let mut text = Vec::new();
+        text_blocks(&blocks, &mut text);
+        assert_eq!(text, ["A1 B1 C2", "first", "last", "unused"]);
+    }
+
+    #[test]
+    fn repeated_footnotes_are_numbered_by_first_use() {
+        let blocks = parse("A[^z] B[^a] C[^z]\n\n[^a]: first\n[^z]: last", None, false);
+        let Block::Paragraph(items) = &blocks[0] else {
+            panic!("paragraph");
+        };
+        assert_eq!(inline_text(items), "A1 B2 C1");
+        assert!(matches!(&items[1], Inline::FootnoteRef { label, number: 1 } if label == "z"));
+        assert!(matches!(&items[3], Inline::FootnoteRef { label, number: 2 } if label == "a"));
+    }
+
+    #[test]
+    fn html_styles_nest_without_leaking_to_later_text() {
+        let items = paragraph("<U class='x'>前<ins>**中**</ins>後</U>end <kbd>Ctrl</kbd>");
+        assert!(matches!(&items[1], Inline::Text { style, .. } if style.underline && style.bold));
+        assert!(matches!(&items[2], Inline::Text { style, .. } if style.underline));
+        assert!(matches!(&items[3], Inline::Text { style, .. } if !style.underline));
+        assert!(matches!(&items[4], Inline::Text { style, .. } if style.kbd));
+    }
+
+    #[test]
     fn table_inline_html_breaks_keep_six_columns_and_two_body_rows() {
         let source = r#"| 순위 | 후보 | 근거 | 효과 | 위험 | 규모 |
 |---|---|---|---|---|---|
@@ -807,16 +1522,23 @@ mod tests {
 | 2 | **쓰지 않는 파일 정리** | 90 MB + 31 MB | 디스크 | 낮음 | 소 |"#;
         for linkify_files in [false, true] {
             let blocks = parse(source, None, linkify_files);
-            let [Block::Table { aligns, head, rows }] = blocks.as_slice() else {
+            let [
+                Block::Table {
+                    columns,
+                    head_rows,
+                    rows,
+                    ..
+                },
+            ] = blocks.as_slice()
+            else {
                 panic!("expected one table, got {blocks:?}");
             };
-            assert_eq!(aligns.len(), 6);
-            assert_eq!(head.len(), 6);
-            assert_eq!(rows.len(), 2);
+            assert_eq!((*columns, *head_rows), (6, 1));
+            assert_eq!(rows.len(), 3);
             assert!(rows.iter().all(|row| row.len() == 6));
-            assert_eq!(inline_text(&head[0]), "순위");
-            assert_eq!(inline_text(&head[5]), "규모");
-            let candidate = &rows[0][1];
+            assert_eq!(inline_text(&rows[0][0].inlines), "순위");
+            assert_eq!(inline_text(&rows[0][5].inlines), "규모");
+            let candidate = &rows[1][1].inlines;
             assert_eq!(
                 styled_text(candidate, true, false),
                 "Git 감시를 보고 있는 프로젝트로 한정"
@@ -832,7 +1554,7 @@ mod tests {
                 inline_text(candidate),
                 "Git 감시를 보고 있는 프로젝트로 한정\n· Git 화면·Git 버튼이 열린 프로젝트만 전체 감시. Git이 추적하는 폴더만 감시\n· 나머지 프로젝트는 .git/HEAD만 감시해 브랜치 이름 유지\n· 열지 않은 프로젝트는 3분마다 원격 가져오기(git fetch) 중단. 열 때 1회 실행"
             );
-            assert_eq!(inline_text(&rows[1][5]), "소");
+            assert_eq!(inline_text(&rows[2][5].inlines), "소");
         }
     }
 
@@ -869,15 +1591,15 @@ mod tests {
             None,
             false,
         );
-        let [Block::Table { head, rows, .. }] = blocks.as_slice() else {
+        let [Block::Table { columns, rows, .. }] = blocks.as_slice() else {
             panic!("expected table, got {blocks:?}");
         };
-        assert_eq!(head.len(), 3);
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.len() == head.len()));
-        assert_eq!(inline_text(&rows[0][0]), "short\nline");
-        assert!(rows[0][1].is_empty() && rows[0][2].is_empty());
-        assert_eq!(inline_text(&rows[1][2]), "3");
+        assert_eq!(*columns, 3);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.len() == *columns));
+        assert_eq!(inline_text(&rows[1][0].inlines), "short\nline");
+        assert!(rows[1][1].inlines.is_empty() && rows[1][2].inlines.is_empty());
+        assert_eq!(inline_text(&rows[2][2].inlines), "3");
     }
 
     #[test]
@@ -915,7 +1637,7 @@ mod tests {
         assert!(matches!(&inlines[0], Inline::Link { href, children, .. }
             if href == "guide.md" && inline_text(children) == "before "));
         assert!(
-            matches!(&inlines[1], Inline::Image { url, alt, link: Some((href, FileLinkSourceType::Markdown)) }
+            matches!(&inlines[1], Inline::Image { url, alt, link: Some((href, FileLinkSourceType::Markdown)), .. }
             if &**url == "image.png" && alt == "a code line" && href == "guide.md")
         );
         assert!(matches!(&inlines[2], Inline::Link { href, children, .. }

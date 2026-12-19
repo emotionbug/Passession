@@ -102,6 +102,8 @@ pub struct RowPresentation {
     pub markdown: HashMap<u64, Rc<Vec<super::markdown::model::Block>>>,
     pub stable_head: Option<(u64, Rc<Vec<super::markdown::model::Block>>)>,
     pub markdown_paragraphs: super::markdown::view::ParagraphCache,
+    /// Files previews own their image subscriptions for the document's lifetime.
+    pub(crate) preview_images: Option<Box<super::images::PreviewImages>>,
     pub markdown_tail: Option<(u64, Rc<Vec<super::markdown::model::Block>>)>,
     pub fence_highlights: HashMap<String, super::highlight::FenceRequest>,
     pub mermaid: HashMap<String, super::mermaid::Request>,
