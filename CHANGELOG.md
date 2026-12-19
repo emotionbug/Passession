@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.80 - 2026-12-19
+
 ### Changed
 
 - Desktop and standalone daemon releases no longer bundle the browser client. The Web UI switch is no longer in host settings. Existing daemon settings are preserved; for a local browser build see [Browser client](docs/architecture.md#browser-client).
@@ -11,6 +13,8 @@
 ### Fixed
 
 - Long replies and image-heavy conversations do less work off screen. Background image, syntax and font processing no longer wakes every tab.
+- Scrolling through terminals and logs reuses visible rows. Editing a draft no longer refreshes unrelated windows.
+- On Android, the app handles long input bursts without starving rendering and stops drawing to retired surfaces.
 - On Linux, a failed frame can recover without continuously repainting an unavailable window.
 
 ## 0.13.79 - 2026-12-19
