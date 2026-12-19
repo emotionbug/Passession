@@ -517,6 +517,7 @@ extern "C" {
     pub fn XResourceManagerString(arg1: *mut Display) -> *mut c_char;
     
     pub fn XrmGetStringDatabase(arg1: *const c_char) -> XrmDatabase;
+    pub fn XrmDestroyDatabase(database: XrmDatabase);
     
     pub fn XrmGetResource(
         arg1: XrmDatabase,

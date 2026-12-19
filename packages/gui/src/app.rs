@@ -242,6 +242,23 @@ impl LiveRegister for App {
     }
 }
 
+fn prepare_window(cx: &mut Cx, window: &WidgetRef, id: &str) -> shell::PsessShellRef {
+    // Wayland compositors remember the first committed size when maximizing.
+    // On X11, mapping at the default size can also overwrite the saved frame
+    // with a ConfigureNotify while the maximize request is in flight.
+    #[cfg(target_os = "linux")]
+    if let Some(geometry) = shell_platform::window_geometry(id)
+        && let Some(native) = window.as_window().window_id()
+    {
+        let model = &mut cx.windows[native];
+        model.create_inner_size = Some(dvec2(geometry.width, geometry.height));
+        model.create_position = geometry.x.zip(geometry.y).map(|(x, y)| dvec2(x, y));
+    }
+    let shell = window.widget(id!(shell)).as_psess_shell();
+    shell.set_window(cx, id);
+    shell
+}
+
 impl App {
     fn start(&mut self, cx: &mut Cx) {
         #[cfg(target_arch = "wasm32")]
@@ -291,10 +308,7 @@ impl App {
             tailnet_presence: None,
             published: Arc::new(psess_gui_core::CoreState::default()),
         });
-        self.ui
-            .widget(id!(main_window.shell))
-            .as_psess_shell()
-            .set_window(cx, common::MAIN_WINDOW_ID);
+        prepare_window(cx, &self.ui.widget(id!(main_window)), common::MAIN_WINDOW_ID);
         shell::register_window(common::MAIN_WINDOW_ID);
         #[cfg(feature = "desktop-smoke")]
         crate::smoke::start(cx);
@@ -413,8 +427,7 @@ impl App {
         let id = runtime.next_window.to_string();
         runtime.next_window += 1;
         let window = WidgetRef::new_from_ptr(cx, self.window_template);
-        let shell = window.widget(id!(shell)).as_psess_shell();
-        shell.set_window(cx, &id);
+        let shell = prepare_window(cx, &window, &id);
         shell.route(cx, request.route);
         shell::register_window(&id);
         runtime.windows.push((id, window));

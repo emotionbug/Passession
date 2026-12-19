@@ -462,7 +462,7 @@ impl App<'_> {
                 | CxOsOp::FullscreenWindow(id)
                 | CxOsOp::NormalizeWindow(id)
                 | CxOsOp::ResizeWindow(id, _) => {
-                    let Some(view) = self.views.iter().find(|v| v.id == id) else { continue };
+                    let Some(view) = self.views.iter_mut().find(|v| v.id == id) else { continue };
                     match op {
                         CxOsOp::MinimizeWindow(_) => view.native.set_minimized(true),
                         CxOsOp::MaximizeWindow(_) => view.native.set_maximized(true),
@@ -472,8 +472,13 @@ impl App<'_> {
                         }
                         CxOsOp::NormalizeWindow(_) => view.native.set_fullscreen(None),
                         CxOsOp::ResizeWindow(_, size) => {
-                            let _ =
-                                view.native.request_inner_size(LogicalSize::new(size.x, size.y));
+                            // Winit returns the applied size instead of scheduling a
+                            // Resized event when the client controls its own bounds.
+                            if let Some(applied) =
+                                view.native.request_inner_size(LogicalSize::new(size.x, size.y))
+                            {
+                                view.resize(cx, applied);
+                            }
                         }
                         _ => unreachable!(),
                     }

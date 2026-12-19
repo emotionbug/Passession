@@ -5019,11 +5019,11 @@ pub fn handle_window_events(
     sheets::welcome::handle_event(shell, cx, event, &state);
 }
 
-fn geometry_key(shell: &PsessShell) -> String {
+fn geometry_key(shell: &PsessShell) -> &str {
     if shell.is_main() {
-        MAIN_WINDOW_ID.to_string()
+        MAIN_WINDOW_ID
     } else {
-        shell.data.window_id.clone()
+        &shell.data.window_id
     }
 }
 
@@ -5034,24 +5034,27 @@ pub fn record_geometry(
     if !shell.data.geometry_applied {
         return;
     }
-    // AppKit's fullscreen Space is not NSWindow zoom, and its animated bounds
-    // must never replace the normal frame saved for the next launch.
-    #[cfg(target_os = "macos")]
-    if geom.is_fullscreen || geom.is_fullscreen_transitioning {
+    // A fullscreen surface (including AppKit's animated transition) must
+    // never replace the normal frame or maximized state for the next launch.
+    if geom.is_fullscreen {
         return;
     }
     #[cfg(target_os = "macos")]
-    let (size, maximized) = (geom.outer_size, geom.is_maximized);
+    if geom.is_fullscreen_transitioning {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let size = geom.outer_size;
     #[cfg(not(target_os = "macos"))]
-    let (size, maximized) = (geom.inner_size, geom.is_fullscreen);
+    let size = geom.inner_size;
     platform::record_window_geometry(
-        &geometry_key(shell),
+        geometry_key(shell),
         WindowGeometry {
             x: Some(geom.position.x),
             y: Some(geom.position.y),
             width: size.x,
             height: size.y,
-            maximized,
+            maximized: geom.is_maximized(),
         },
     );
 }
@@ -5065,27 +5068,28 @@ pub fn apply_initial_geometry(shell: &mut PsessShell, cx: &mut Cx) {
         return;
     };
     shell.data.geometry_applied = true;
-    let Some(geometry) = platform::window_geometry(&geometry_key(shell)) else {
+    let Some(geometry) = platform::window_geometry(geometry_key(shell)) else {
+        // The first user action can be maximize, before any normal resize.
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if cx.windows.is_created(window) {
+            record_geometry(shell, &cx.windows[window].window_geom);
+        }
         return;
     };
-    // AppKit drains platform_ops with pop(): enqueue zoom first so restoring
-    // the normal frame happens before zoom captures its unzoom destination.
-    #[cfg(target_os = "macos")]
+    // Desktop backends pop operations: restore normal bounds before maximizing.
     if geometry.maximized {
         cx.push_unique_platform_op(CxOsOp::MaximizeWindow(window));
     }
-    if geometry.width > 0.0 && geometry.height > 0.0 {
+    // Linux already supplied these bounds when creating the surface.
+    #[cfg(not(target_os = "linux"))]
+    {
         cx.push_unique_platform_op(CxOsOp::ResizeWindow(
             window,
             dvec2(geometry.width, geometry.height),
         ));
-    }
-    if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
-        cx.push_unique_platform_op(CxOsOp::RepositionWindow(window, dvec2(x, y)));
-    }
-    #[cfg(not(target_os = "macos"))]
-    if geometry.maximized {
-        cx.push_unique_platform_op(CxOsOp::MaximizeWindow(window));
+        if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
+            cx.push_unique_platform_op(CxOsOp::RepositionWindow(window, dvec2(x, y)));
+        }
     }
 }
 

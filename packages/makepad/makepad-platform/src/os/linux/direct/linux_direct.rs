@@ -287,6 +287,7 @@ impl Cx {
                         can_fullscreen: false,
                         xr_is_presenting: false,
                         is_fullscreen: true,
+                        is_maximized: false,
                         is_topmost: true,
                         position: dvec2(0.0, 0.0),
                         inner_size: size,

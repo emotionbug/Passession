@@ -268,6 +268,10 @@ impl WindowHandle {
     pub fn is_fullscreen(&self, cx: &Cx) -> bool {
         cx.windows[self.window_id()].window_geom.is_fullscreen
     }
+
+    pub fn is_maximized(&self, cx: &Cx) -> bool {
+        cx.windows[self.window_id()].window_geom.is_maximized()
+    }
     
     pub fn xr_is_presenting(&mut self, cx: &mut Cx) -> bool {
         cx.windows[self.window_id()].window_geom.xr_is_presenting

@@ -21,6 +21,48 @@ use {
     },
 };
 
+// XResourceManagerString is the display's snapshot from XOpenDisplay. Parse
+// it once, before the first window, rather than once per ConfigureNotify.
+pub(super) unsafe fn display_dpi(resources: *const c_char) -> f64 {
+    if resources.is_null() {
+        return 1.0;
+    }
+    let db = x11_sys::XrmGetStringDatabase(resources);
+    if db.is_null() {
+        return 1.0;
+    }
+    let mut ty = ptr::null_mut();
+    let mut value = x11_sys::XrmValue { size: 0, addr: ptr::null_mut() };
+    let found = x11_sys::XrmGetResource(db, c"Xft.dpi".as_ptr(), c"Xft.Dpi".as_ptr(), &mut ty, &mut value);
+    let scale = if found != 0 && !value.addr.is_null() {
+        CStr::from_ptr(value.addr).to_str().ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|dpi| dpi / 96.0)
+            .filter(|factor| factor.is_finite() && *factor > 0.0)
+    } else {
+        None
+    };
+    x11_sys::XrmDestroyDatabase(db);
+    scale.unwrap_or(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xft_scale_uses_only_valid_positive_resource_values() {
+        unsafe {
+            x11_sys::XrmInitialize();
+            assert_eq!(display_dpi(ptr::null()), 1.0);
+            for resource in [c"Xft.antialias: 1", c"Xft.dpi: invalid", c"Xft.dpi: \xff",
+                             c"Xft.dpi: NaN", c"Xft.dpi: inf", c"Xft.dpi: 0", c"Xft.dpi: -72"] {
+                assert_eq!(display_dpi(resource.as_ptr()), 1.0, "{resource:?}");
+            }
+            assert_eq!(display_dpi(c"Xft.dpi: 144 \n".as_ptr()), 1.5);
+        }
+    }
+}
 #[derive(Clone)]
 pub struct XlibWindow {
     pub window: Option<c_ulong>,
@@ -107,8 +149,8 @@ impl XlibWindow {
                 root_window,
                 if position.is_some() {position.unwrap().x}else {150.0} as i32,
                 if position.is_some() {position.unwrap().y}else {60.0} as i32,
-                (size.x * dpi_factor) as u32,
-                (size.y * dpi_factor) as u32,
+                (size.x * dpi_factor).round().max(1.0) as u32,
+                (size.y * dpi_factor).round().max(1.0) as u32,
                 0,
                 visual_info.depth,
                 x11_sys::InputOutput as u32,
@@ -196,9 +238,8 @@ impl XlibWindow {
             self.window = Some(window);
             // PSESS: the next pointer motion defines the current shape on this window too.
             get_xlib_app_global().shown_cursor = None;
-            self.last_window_geom = self.get_window_geom();
-            
             let new_geom = self.get_window_geom();
+            self.last_window_geom = new_geom.clone();
             self.do_callback(XlibEvent::WindowGeomChange(WindowGeomChangeEvent {
                     window_id: self.window_id,
                     old_geom: new_geom.clone(),
@@ -316,60 +357,59 @@ impl XlibWindow {
     }
     
     pub fn get_window_geom(&self) -> WindowGeom {
+        let dpi_factor = self.get_dpi_factor();
+        let outer_size = self.get_outer_size();
+        let (is_maximized, is_fullscreen) = self.window_state();
         WindowGeom {
             xr_is_presenting: false,
             can_fullscreen: false,
             is_topmost: self.get_is_topmost(),
-            is_fullscreen: self.get_is_maximized(),
-            inner_size: self.get_inner_size(),
-            outer_size: self.get_outer_size(),
-            dpi_factor: self.get_dpi_factor(),
-            position: self.get_position()
+            is_fullscreen,
+            is_maximized,
+            inner_size: outer_size / dpi_factor,
+            outer_size,
+            dpi_factor,
+            position: self.get_position(),
         }
     }
-    
-    pub fn get_is_maximized(&self) -> bool {
-        let mut maximized = false;
+
+    // Xlib expands format-32 properties into native longs. Do not use the
+    // count or interpret the returned storage before checking its format.
+    fn property32<T>(&self, property: x11_sys::Atom, kind: x11_sys::Atom, read: impl FnOnce(&[c_ulong]) -> T) -> T {
         unsafe {
-            let mut prop_type = mem::MaybeUninit::uninit();
-            let mut format = mem::MaybeUninit::uninit();
-            let mut n_item = mem::MaybeUninit::uninit();
-            let mut bytes_after = mem::MaybeUninit::uninit();
-            let mut properties = mem::MaybeUninit::uninit();
-            let result = x11_sys::XGetWindowProperty(
-                get_xlib_app_global().display,
-                self.window.unwrap(),
-                get_xlib_app_global().atoms.net_wm_state,
-                0,
-                !0,
-                0,
-                x11_sys::AnyPropertyType as c_ulong,
-                prop_type.as_mut_ptr(),
-                format.as_mut_ptr(),
-                n_item.as_mut_ptr(),
-                bytes_after.as_mut_ptr(),
-                properties.as_mut_ptr()
+            let (mut actual, mut format, mut count, mut remaining) = (0, 0, 0, 0);
+            let mut data = ptr::null_mut();
+            let status = x11_sys::XGetWindowProperty(
+                get_xlib_app_global().display, self.window.unwrap(), property, 0, 64, 0, kind,
+                &mut actual, &mut format, &mut count, &mut remaining, &mut data,
             );
-            //let prop_type = prop_type.assume_init();
-            //let format = format.assume_init();
-            let n_item = n_item.assume_init();
-            //let bytes_after = bytes_after.assume_init();
-            let properties = properties.assume_init();
-            if result == 0 && properties != ptr::null_mut() {
-                let items = std::slice::from_raw_parts::<c_ulong>(properties as *mut _, n_item as usize);
-                for item in items {
-                    if *item == get_xlib_app_global().atoms.new_wm_state_maximized_horz
-                        || *item == get_xlib_app_global().atoms.new_wm_state_maximized_vert {
-                        maximized = true;
-                        break;
-                    }
-                }
-                x11_sys::XFree(properties as *mut _);
+            let result = if status == 0 && actual == kind && format == 32 && !data.is_null() {
+                read(std::slice::from_raw_parts(data.cast(), count as usize))
+            } else {
+                read(&[])
+            };
+            if !data.is_null() {
+                x11_sys::XFree(data.cast());
             }
+            result
         }
-        maximized
     }
-    
+
+    fn window_state(&self) -> (bool, bool) {
+        let atoms = &get_xlib_app_global().atoms;
+        let (state, horizontal, vertical, fullscreen) = (atoms.net_wm_state,
+            atoms.new_wm_state_maximized_horz, atoms.new_wm_state_maximized_vert,
+            atoms.net_wm_state_fullscreen);
+        const XA_ATOM: x11_sys::Atom = 4;
+        self.property32(state, XA_ATOM, |items| {
+            (items.contains(&horizontal) && items.contains(&vertical), items.contains(&fullscreen))
+        })
+    }
+
+    pub fn get_is_maximized(&self) -> bool {
+        self.window_state().0
+    }
+
     pub fn set_ime_spot(&mut self, spot: DVec2) {
         if self.ime_spot != spot {
             self.ime_spot = spot;
@@ -378,48 +418,39 @@ impl XlibWindow {
     }
     
     pub fn get_position(&self) -> DVec2 {
+        // XMoveWindow requests the frame's root position (NorthWestGravity).
+        // Translate the client origin out of any WM parents, then remove decorations.
+        let (mut x, mut y, mut child) = (0, 0, 0);
         unsafe {
-            let mut xwa = mem::MaybeUninit::uninit();
             let display = get_xlib_app_global().display;
-            x11_sys::XGetWindowAttributes(
-                display,
-                self.window.unwrap(),
-                xwa.as_mut_ptr()
-            );
-            let xwa = xwa.assume_init();
-            return DVec2 {x: xwa.x as f64, y: xwa.y as f64}
-            /*
-            let mut child = mem::uninitialized();
-            let default_screen = X11_sys::XDefaultScreen(display);
-            let root_window = X11_sys::XRootWindow(display, default_screen);
-            let mut x:c_int = 0;
-            let mut y:c_int = 0;
-            X11_sys::XTranslateCoordinates(display, self.window.unwrap(), root_window, 0, 0, &mut x, &mut y, &mut child );
-            */
+            let root = x11_sys::XRootWindow(display, x11_sys::XDefaultScreen(display));
+            if x11_sys::XTranslateCoordinates(display, self.window.unwrap(), root, 0, 0, &mut x, &mut y, &mut child) == 0 {
+                return self.last_window_geom.position;
+            }
         }
+        const XA_CARDINAL: x11_sys::Atom = 6;
+        let extents = get_xlib_app_global().atoms.net_frame_extents;
+        self.property32(extents, XA_CARDINAL, |items| {
+            let (left, top) = match items {
+                &[left, _, top, _] => (left, top),
+                _ => (0, 0),
+            };
+            DVec2 { x: x as f64 - left as f64, y: y as f64 - top as f64 }
+        })
     }
-    
-    pub fn get_inner_size(&self) -> DVec2 {
-        let dpi_factor = self.get_dpi_factor();
-        unsafe {
-            let mut xwa = mem::MaybeUninit::uninit();
-            let display = get_xlib_app_global().display;
-            x11_sys::XGetWindowAttributes(display, self.window.unwrap(), xwa.as_mut_ptr());
-            let xwa = xwa.assume_init();
-            return DVec2 {x: xwa.width as f64 / dpi_factor, y: xwa.height as f64 / dpi_factor}
-        }
-    }
-    
+
     pub fn get_outer_size(&self) -> DVec2 {
         unsafe {
             let mut xwa = mem::MaybeUninit::uninit();
             let display = get_xlib_app_global().display;
-            x11_sys::XGetWindowAttributes(display, self.window.unwrap(), xwa.as_mut_ptr());
+            if x11_sys::XGetWindowAttributes(display, self.window.unwrap(), xwa.as_mut_ptr()) == 0 {
+                return self.last_window_geom.outer_size;
+            }
             let xwa = xwa.assume_init();
-            return DVec2 {x: xwa.width as f64, y: xwa.height as f64}
+            DVec2 { x: xwa.width as f64, y: xwa.height as f64 }
         }
     }
-    
+
     pub fn set_position(&mut self, pos: DVec2) {
         unsafe {
             let display = get_xlib_app_global().display;
@@ -438,43 +469,17 @@ impl XlibWindow {
             x11_sys::XResizeWindow(
                 display,
                 self.window.unwrap(),
-                (size.x * dpi_factor).max(1.0) as u32,
-                (size.y * dpi_factor).max(1.0) as u32,
+                (size.x * dpi_factor).round().max(1.0) as u32,
+                (size.y * dpi_factor).round().max(1.0) as u32,
             );
             x11_sys::XFlush(display);
         }
     }
     
     pub fn get_dpi_factor(&self) -> f64 {
-        unsafe {
-            //return 2.0;
-            let display = get_xlib_app_global().display;
-            let resource_string = x11_sys::XResourceManagerString(display);
-            if resource_string == std::ptr::null_mut() {
-                return 1.0
-            }
-            let db = x11_sys::XrmGetStringDatabase(resource_string);
-            let mut ty = mem::MaybeUninit::uninit();
-            let mut value = mem::MaybeUninit::uninit();
-            x11_sys::XrmGetResource(
-                db,
-                "Xft.dpi\0".as_ptr() as * const _,
-                "String\0".as_ptr() as * const _,
-                ty.as_mut_ptr(),
-                value.as_mut_ptr()
-            );
-            //let ty = ty.assume_init();
-            let value = value.assume_init();
-            if value.addr == std::ptr::null_mut() {
-                return 1.0; // TODO find some other way to figure it out
-            }
-            else {
-                let dpi: f64 = CStr::from_ptr(value.addr).to_str().unwrap().parse().unwrap();
-                return dpi / 96.0;
-            }
-        }
+        get_xlib_app_global().dpi_factor
     }
-    
+
     pub fn time_now(&self) -> f64 {
          get_xlib_app_global().time_now()
     }
@@ -485,13 +490,11 @@ impl XlibWindow {
     
     pub fn send_change_event(&mut self) {
         
-        let mut new_geom = self.get_window_geom();
-        if new_geom.inner_size.x < self.last_window_geom.inner_size.x ||
-        new_geom.inner_size.y < self.last_window_geom.inner_size.y {
-            new_geom.is_fullscreen = false;
+        let new_geom = self.get_window_geom();
+        if new_geom == self.last_window_geom {
+            return;
         }
-        let old_geom = self.last_window_geom.clone();
-        self.last_window_geom = new_geom.clone();
+        let old_geom = mem::replace(&mut self.last_window_geom, new_geom.clone());
         
         self.do_callback(XlibEvent::WindowGeomChange(WindowGeomChangeEvent {
             window_id: self.window_id,

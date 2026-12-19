@@ -79,6 +79,7 @@ pub fn set_dark_appearance(dark: bool) {
 
 pub struct XlibApp {
     pub display: *mut x11_sys::Display,
+    pub(super) dpi_factor: f64,
     event_loop_running: bool,
     pub xim: x11_sys::XIM,
     pub(super) xim_events: Rc<super::xim::Events>,
@@ -129,6 +130,7 @@ impl XlibApp {
                 event_loop_running: true,
                 event_callback: Some(event_callback),
                 atoms: XlibAtoms::new(display),
+                dpi_factor: display_dpi(x11_sys::XResourceManagerString(display)),
                 xim,
                 xim_events,
                 display,
@@ -1104,6 +1106,8 @@ pub struct XlibAtoms {
     pub wm_class: x11_sys::Atom,
     pub motif_wm_hints: x11_sys::Atom,
     pub net_wm_state: x11_sys::Atom,
+    pub net_wm_state_fullscreen: x11_sys::Atom,
+    pub net_frame_extents: x11_sys::Atom,
     pub new_wm_state_maximized_horz: x11_sys::Atom,
     pub new_wm_state_maximized_vert: x11_sys::Atom,
     pub string: x11_sys::Atom,
@@ -1121,6 +1125,8 @@ impl XlibAtoms {
             wm_class: x11_sys::XInternAtom(display, "WM_CLASS\0".as_ptr() as *const _, 0),
             motif_wm_hints: x11_sys::XInternAtom(display, "_MOTIF_WM_HINTS\0".as_ptr() as *const _, 0),
             net_wm_state: x11_sys::XInternAtom(display, "_NET_WM_STATE\0".as_ptr() as *const _, 0),
+            net_wm_state_fullscreen: x11_sys::XInternAtom(display, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0),
+            net_frame_extents: x11_sys::XInternAtom(display, c"_NET_FRAME_EXTENTS".as_ptr(), 0),
             new_wm_state_maximized_horz: x11_sys::XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_HORZ\0".as_ptr() as *const _, 0),
             new_wm_state_maximized_vert: x11_sys::XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT\0".as_ptr() as *const _, 0),
             string: x11_sys::XInternAtom(display, "STRING\0".as_ptr() as *const _, 0),

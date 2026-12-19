@@ -14,8 +14,8 @@ pub struct WindowGeom {
     pub can_fullscreen: bool,
     pub xr_is_presenting: bool,
     pub is_fullscreen: bool, 
-    /// AppKit zoom is independent of native fullscreen.
-    #[cfg(target_os = "macos")]
+    /// Zoom/maximize preserves normal bounds; native fullscreen is independent.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub is_maximized: bool,
     /// Fullscreen animation bounds must not replace saved normal bounds.
     #[cfg(target_os = "macos")]
@@ -26,6 +26,15 @@ pub struct WindowGeom {
     pub outer_size: DVec2,
 }
  
+
+impl WindowGeom {
+    pub fn is_maximized(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        { self.is_maximized }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        { false }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct WindowGeomChangeEvent {

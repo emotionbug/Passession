@@ -287,6 +287,11 @@ impl Window {
 }
 
 impl WindowRef{
+    /// Available before the native window is created, unlike its measured bounds.
+    pub fn window_id(&self) -> Option<WindowId> {
+        self.borrow().map(|inner| inner.window.window_id())
+    }
+
     pub fn get_inner_size(&self, cx:&Cx)->DVec2{
         if let Some(inner) = self.borrow(){
             inner.window.get_inner_size(cx)
@@ -384,9 +389,12 @@ impl Widget for Window {
                         _ => ()
                     }
                     cx.widget_action(uid, &scope.path, WindowAction::WindowGeomChange(ev.clone()));
-                    return
+                    // The owning view also needs the native event (geometry
+                    // persistence, zero-size suspension and pointer cleanup).
+                    false
+                } else {
+                    true
                 }
-                true
             },
             Event::WindowDragQuery(dq) => {
                 if dq.window_id == self.window.window_id() {
@@ -441,7 +449,7 @@ impl Widget for Window {
                 self.window.minimize(cx);
             }
             if self.desktop_button(id!(windows_buttons.max)).clicked(&actions) {
-                if self.window.is_fullscreen(cx) {
+                if self.window.is_maximized(cx) {
                     self.window.restore(cx);
                 }
                 else {

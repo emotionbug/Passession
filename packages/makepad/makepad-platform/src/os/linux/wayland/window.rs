@@ -106,6 +106,7 @@ fn geometry(window: &Window, size: PhysicalSize<u32>, dpi: Option<f64>) -> Windo
         outer_size: logical(window.outer_size()),
         can_fullscreen: true,
         is_fullscreen: window.fullscreen().is_some(),
+        is_maximized: window.is_maximized(),
         ..Default::default()
     }
 }
@@ -135,6 +136,7 @@ impl View {
         let mut attributes = Window::default_attributes()
             .with_name("sh.paseo.Paseo", "psess-sessions")
             .with_title(&model.create_title)
+            .with_maximized(model.is_created && model.window_geom.is_maximized)
             .with_theme(theme)
             .with_inner_size(LogicalSize::new(size.x, size.y));
         if let Some(token) = token {

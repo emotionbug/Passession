@@ -965,7 +965,8 @@ impl Win32Window {
             xr_is_presenting: false,
             can_fullscreen: false,
             is_topmost: self.get_is_topmost(),
-            is_fullscreen: self.get_is_maximized(),
+            is_fullscreen: false,
+            is_maximized: self.get_is_maximized(),
             inner_size: self.get_inner_size(),
             outer_size: self.get_outer_size(),
             dpi_factor: self.get_dpi_factor(),
@@ -975,14 +976,11 @@ impl Win32Window {
     
     pub fn get_is_maximized(&self) -> bool {
         unsafe {
-            let wp: mem::MaybeUninit<WINDOWPLACEMENT> = mem::MaybeUninit::uninit();
-            let mut wp = wp.assume_init();
-            wp.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
-            GetWindowPlacement(self.hwnd, &mut wp).unwrap();
-            if wp.showCmd == SW_MAXIMIZE.0 as u32 {
-                return true
-            }
-            return false
+            let mut wp = WINDOWPLACEMENT {
+                length: mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(self.hwnd, &mut wp).is_ok() && wp.showCmd == SW_MAXIMIZE.0 as u32
         }
     }
     
