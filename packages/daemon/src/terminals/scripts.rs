@@ -497,7 +497,9 @@ impl Scripts {
     async fn probe(&self, key: &(String, String), generation: uuid::Uuid) -> Option<Instant> {
         let (target, registered) = {
             let entries = self.inner.entries.lock().unwrap();
-            let runtime = entries.get(key).filter(|r| r.generation == generation && r.running)?;
+            let runtime = entries
+                .get(key)
+                .filter(|r| r.generation == generation && r.running)?;
             let ready_at = runtime.registered + PROBE_GRACE;
             if ready_at > Instant::now() {
                 return Some(ready_at);

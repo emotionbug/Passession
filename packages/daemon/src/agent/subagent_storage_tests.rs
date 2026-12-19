@@ -416,7 +416,12 @@ fn stored_pages_match_hydrated_pages_and_oversized_history_is_not_retained() {
         .collect();
     assert_eq!(
         bounded
-            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), SubagentReplay::Parent)
+            .replay_history(
+                Some(root),
+                "parent",
+                replay.into_iter().map(Ok),
+                SubagentReplay::Parent
+            )
             .unwrap()
             .len(),
         1
@@ -484,7 +489,12 @@ fn replay_reconciles_against_stored_child_that_is_not_hydrated() {
         stale[0]["event"]["item"]["text"] = json!(text);
         assert!(
             fresh
-                .replay_history(Some(root), "parent", stale.into_iter().map(Ok), SubagentReplay::Parent)
+                .replay_history(
+                    Some(root),
+                    "parent",
+                    stale.into_iter().map(Ok),
+                    SubagentReplay::Parent
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -528,14 +538,18 @@ fn parent_replay_preserves_unreadable_child_and_updates_siblings() {
     drop(store);
     let catalog = root.join("parent/index.sqlite3");
     let conn = Connection::open(catalog).unwrap();
-    conn.execute("UPDATE children SET descriptor=x'FF' WHERE id='garbled'", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE children SET descriptor=x'FF' WHERE id='garbled'",
+        [],
+    )
+    .unwrap();
 
     let events = [
         json!({"type":"upsert","id":"garbled","status":"completed","timestamp":TIMESTAMP}),
         json!({"type":"upsert","id":"healthy","status":"completed","timestamp":TIMESTAMP}),
         message_event("healthy", 1),
-    ].map(|event| json!({"provider":"codex","event":event}));
+    ]
+    .map(|event| json!({"provider":"codex","event":event}));
     let mut store = SubagentStore::default();
     let outputs = store
         .replay_history(
@@ -554,12 +568,19 @@ fn parent_replay_preserves_unreadable_child_and_updates_siblings() {
             Some(root),
             "parent",
             [Ok(events[0].clone())],
-            SubagentReplay::Child { id: "garbled", authoritative: false },
+            SubagentReplay::Child {
+                id: "garbled",
+                authoritative: false,
+            },
         )
         .unwrap_err();
     assert_eq!(scope(&error).1.as_deref(), Some("garbled"));
     let stored: Vec<u8> = conn
-        .query_row("SELECT descriptor FROM children WHERE id='garbled'", [], |row| row.get(0))
+        .query_row(
+            "SELECT descriptor FROM children WHERE id='garbled'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(stored, [0xff]);
 }
@@ -637,7 +658,10 @@ fn deleting_subagents_preserves_failed_child_and_commits_sibling() {
     let ids = ["blocked", "healthy"].map(str::to_owned);
     let result = store.delete_persisted(root, "parent", &ids).unwrap();
     assert_eq!(result.deleted, ["healthy"]);
-    assert_eq!(result.skipped, [("blocked".to_owned(), "unavailable".to_owned())]);
+    assert_eq!(
+        result.skipped,
+        [("blocked".to_owned(), "unavailable".to_owned())]
+    );
     drop(store);
     let mut reopened = SubagentStore::default();
     assert_eq!(listed(&mut reopened, root, "parent"), 1);
@@ -672,7 +696,12 @@ fn deleted_children_are_not_resurrected_by_replay_or_late_events() {
     ];
     assert!(
         restarted
-            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), SubagentReplay::Parent)
+            .replay_history(
+                Some(root),
+                "parent",
+                replay.into_iter().map(Ok),
+                SubagentReplay::Parent
+            )
             .unwrap()
             .is_empty()
     );
@@ -684,7 +713,10 @@ fn deleted_children_are_not_resurrected_by_replay_or_late_events() {
                 vec![json!({"provider":"omp","event":timeline})]
                     .into_iter()
                     .map(Ok),
-                SubagentReplay::Child { id: "done", authoritative: true },
+                SubagentReplay::Child {
+                    id: "done",
+                    authoritative: true
+                },
             )
             .unwrap()
             .is_empty()

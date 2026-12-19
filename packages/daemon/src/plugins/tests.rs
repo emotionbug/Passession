@@ -239,7 +239,11 @@ async fn corrupt_managed_registry_does_not_block_local_plugin_loading() -> Resul
     assert_eq!(local["status"], "failed");
     assert!(local["error"].as_str().unwrap().contains("manifest"));
     let error = app.plugins.remove_plugin("local").await.unwrap_err();
-    assert!(error.to_string().contains("Managed plugin sources are unavailable"));
+    assert!(
+        error
+            .to_string()
+            .contains("Managed plugin sources are unavailable")
+    );
     assert!(app.plugins.item("local").await.is_ok());
     assert_eq!(tokio::fs::read(&registry).await?.as_slice(), corrupt);
     Ok(())

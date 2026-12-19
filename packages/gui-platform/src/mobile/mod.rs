@@ -145,7 +145,8 @@ impl MobileShared {
 
     #[cfg(target_os = "ios")]
     pub(crate) fn has_live_connections(&self) -> bool {
-        self.tailnet_active.load(std::sync::atomic::Ordering::Relaxed)
+        self.tailnet_active
+            .load(std::sync::atomic::Ordering::Relaxed)
             || !self.push.lock().unwrap().connected.is_empty()
     }
 

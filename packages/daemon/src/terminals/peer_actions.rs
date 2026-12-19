@@ -24,7 +24,10 @@ fn require_origin(origin: &RequestContext) -> Result<()> {
         origin.is_host_channel() && origin.is_routed(),
         "Terminal peer operations require a connected host route"
     );
-    ensure!(origin.is_live(), "Terminal peer operation source disconnected");
+    ensure!(
+        origin.is_live(),
+        "Terminal peer operation source disconnected"
+    );
     ensure!(
         origin.allows("workspace.write"),
         "Terminal peer operations require workspace.write"
@@ -89,7 +92,10 @@ impl<'a> Action<'a> {
                     .ok_or_else(|| anyhow!("Invalid keys: expected 1 to {MAX_KEYS} bytes"))?;
                 let literal = value
                     .get("literal")
-                    .map(|flag| flag.as_bool().ok_or_else(|| anyhow!("literal must be a boolean")))
+                    .map(|flag| {
+                        flag.as_bool()
+                            .ok_or_else(|| anyhow!("literal must be a boolean"))
+                    })
                     .transpose()?
                     .unwrap_or(false);
                 Ok(Self::Send {
@@ -109,9 +115,12 @@ impl<'a> Action<'a> {
                 let timeout_seconds = value
                     .get("timeoutSeconds")
                     .map(|timeout| {
-                        timeout.as_u64().filter(|n| (1..=120).contains(n)).ok_or_else(|| {
-                            anyhow!("timeoutSeconds must be an integer from 1 to 120")
-                        })
+                        timeout
+                            .as_u64()
+                            .filter(|n| (1..=120).contains(n))
+                            .ok_or_else(|| {
+                                anyhow!("timeoutSeconds must be an integer from 1 to 120")
+                            })
                     })
                     .transpose()?
                     .unwrap_or(30);
@@ -134,7 +143,9 @@ impl<'a> Action<'a> {
 }
 
 fn only_fields(value: &Value, allowed: &[&str]) -> Result<()> {
-    let fields = value.as_object().ok_or_else(|| anyhow!("Expected an object"))?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| anyhow!("Expected an object"))?;
     ensure!(
         fields.keys().all(|key| allowed.contains(&key.as_str())),
         "Unexpected terminal peer request field"
@@ -150,7 +161,9 @@ fn text<'a>(value: &'a Value, field: &str, max_bytes: usize) -> Result<&'a str> 
     value
         .as_str()
         .filter(|text| text.len() <= max_bytes && !text.contains('\0') && !text.trim().is_empty())
-        .ok_or_else(|| anyhow!("Invalid {field}: expected nonblank text of at most {max_bytes} bytes"))
+        .ok_or_else(|| {
+            anyhow!("Invalid {field}: expected nonblank text of at most {max_bytes} bytes")
+        })
 }
 
 /// Reject symlink aliases and parent traversal instead of changing the supplied
@@ -170,7 +183,10 @@ pub(super) async fn canonical_cwd(cwd: &Path) -> Result<PathBuf> {
     );
     #[cfg(not(windows))]
     let same = cwd == canonical.as_path();
-    ensure!(same, "Terminal peer cwd must be canonical (not a symlink alias)");
+    ensure!(
+        same,
+        "Terminal peer cwd must be canonical (not a symlink alias)"
+    );
     ensure!(
         tokio::fs::metadata(&canonical).await?.is_dir(),
         "Terminal peer cwd must be an existing destination directory"
@@ -257,7 +273,10 @@ impl TerminalService {
             } => {
                 let terminal = {
                     let table = self.terminals.read().unwrap();
-                    ensure!(!table.read_only.contains(terminal_id), "Script terminals are read-only");
+                    ensure!(
+                        !table.read_only.contains(terminal_id),
+                        "Script terminals are read-only"
+                    );
                     table
                         .get(terminal_id)
                         .filter(|terminal| !terminal.is_exited())
@@ -302,9 +321,9 @@ mod tests {
         sync::{Arc, RwLock, Weak},
     };
     #[cfg(unix)]
-    use uuid::Uuid;
-    #[cfg(unix)]
     use tokio_util::sync::CancellationToken;
+    #[cfg(unix)]
+    use uuid::Uuid;
 
     #[cfg(unix)]
     fn origin(action: Value, permissions: &[&str]) -> RequestContext {
@@ -363,10 +382,13 @@ mod tests {
         assert!(service.get(&terminal.id).await.is_ok());
 
         let allowed = origin(action, &["workspace.write"]);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), service.perform_peer(&allowed))
-            .await
-            .expect("A routed terminal operation must complete without review")
-            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.perform_peer(&allowed),
+        )
+        .await
+        .expect("A routed terminal operation must complete without review")
+        .unwrap();
         assert_eq!(result, json!({"success":true}));
         assert!(terminal.is_exited());
         assert!(service.get(&terminal.id).await.is_err());
@@ -387,8 +409,22 @@ mod tests {
             assert!(Action::parse(&invalid).is_err(), "{invalid}");
         }
         let action = json!({"kind":"send_terminal_keys","terminalId":"fixture","keys":" "});
-        assert!(matches!(Action::parse(&action).unwrap(), Action::Send { keys: " ", literal: false, .. }));
+        assert!(matches!(
+            Action::parse(&action).unwrap(),
+            Action::Send {
+                keys: " ",
+                literal: false,
+                ..
+            }
+        ));
         let action = json!({"kind":"run_command","cwd":"/fixture","command":"  one\n two \n"});
-        assert!(matches!(Action::parse(&action).unwrap(), Action::Run { command: "  one\n two \n", timeout_seconds: 30, .. }));
+        assert!(matches!(
+            Action::parse(&action).unwrap(),
+            Action::Run {
+                command: "  one\n two \n",
+                timeout_seconds: 30,
+                ..
+            }
+        ));
     }
 }

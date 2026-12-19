@@ -9,7 +9,11 @@ fn source(manage: bool, routed: bool, principal: &str) -> SourceConfig {
         client_id: "update-client".into(),
         capabilities: json!({"owned_subscriptions":true}),
         principal: json!({"id":principal,"kind":principal}),
-        permissions: Arc::new(RwLock::new(if manage { ["daemon.manage".to_owned()].into() } else { Default::default() })),
+        permissions: Arc::new(RwLock::new(if manage {
+            ["daemon.manage".to_owned()].into()
+        } else {
+            Default::default()
+        })),
         routed,
         app_version: None,
         cancel: CancellationToken::new(),
@@ -21,7 +25,9 @@ fn message(provider: &str, operation: &str) -> Value {
 }
 
 fn decode_reply(frame: &OutboundFrame) -> Value {
-    let OutboundFrame::Text(text) = frame else { panic!("expected a provider update response"); };
+    let OutboundFrame::Text(text) = frame else {
+        panic!("expected a provider update response");
+    };
     let full: Value = serde_json::from_str(text).unwrap();
     assert_eq!(full["message"]["type"], "provider_update_response");
     let reply = full["message"]["payload"].clone();
@@ -32,13 +38,27 @@ fn decode_reply(frame: &OutboundFrame) -> Value {
 #[tokio::test]
 async fn provider_update_denies_without_manage_routed_and_non_owner_sources() {
     let broker = UpdateBroker::default();
-    for config in [source(false, false, "owner"), source(true, true, "owner"), source(true, false, "agent")] {
+    for config in [
+        source(false, false, "owner"),
+        source(true, true, "owner"),
+        source(true, false, "agent"),
+    ] {
         let (context, mut output) = RequestContext::attach(config);
         let request = message("omp", "start");
-        broker.handle(&Weak::new(), &context.for_request(request.clone()), &request).await.unwrap();
+        broker
+            .handle(
+                &Weak::new(),
+                &context.for_request(request.clone()),
+                &request,
+            )
+            .await
+            .unwrap();
         let reply = decode_reply(&output.recv().await.unwrap().frame);
-        assert_eq!(reply, json!({"requestId":"update","provider":"omp","update":null,
-            "error":{"code":"permission_denied","message":DENIED.1}}));
+        assert_eq!(
+            reply,
+            json!({"requestId":"update","provider":"omp","update":null,
+            "error":{"code":"permission_denied","message":DENIED.1}})
+        );
     }
     assert!(broker.inner.slots.lock().unwrap().is_empty());
 }
@@ -46,10 +66,19 @@ async fn provider_update_denies_without_manage_routed_and_non_owner_sources() {
 #[test]
 fn provider_update_request_rejects_wire_argv_and_unrecognized_operation() {
     let mut request = message("omp", "check");
-    assert!(matches!(decode(&request), Ok(Operation::Run(Action::Check))));
+    assert!(matches!(
+        decode(&request),
+        Ok(Operation::Run(Action::Check))
+    ));
     request["argv"] = json!(["/bin/sh"]);
-    assert!(matches!(decode(&request), Err(RpcError("invalid_request", _))));
-    assert!(matches!(decode(&message("omp", "downgrade")), Err(RpcError("invalid_request", _))));
+    assert!(matches!(
+        decode(&request),
+        Err(RpcError("invalid_request", _))
+    ));
+    assert!(matches!(
+        decode(&message("omp", "downgrade")),
+        Err(RpcError("invalid_request", _))
+    ));
 }
 
 #[cfg(unix)]
@@ -118,8 +147,15 @@ exit 92
             std::os::unix::fs::symlink(&program, root.path().join("alias-omp")).unwrap();
             fs::write(root.path().join("version"), "1.2.3\n").unwrap();
             fs::write(root.path().join("mode"), mode).unwrap();
-            let app = AppState::new(root.path().join("daemon"), root.path().to_owned(), program.clone());
-            app.config.initialize_with_overrides(&json!({})).await.unwrap();
+            let app = AppState::new(
+                root.path().join("daemon"),
+                root.path().to_owned(),
+                program.clone(),
+            );
+            app.config
+                .initialize_with_overrides(&json!({}))
+                .await
+                .unwrap();
             let config = json!({"providerOverrides":{
                 "omp": {
                     "enabled":true,
@@ -133,14 +169,21 @@ exit 92
                 "off":{"extends":"omp","label":"Updates off","options":{"catalogDiscovery":"manual","toolUpdate":"off"}},
                 "disabled":{"extends":"omp","label":"Disabled provider","enabled":false}
             }});
-            app.providers.apply_config(&config, &Value::Null).await.unwrap();
+            app.providers
+                .apply_config(&config, &Value::Null)
+                .await
+                .unwrap();
             Self { root, app, config }
         }
 
         async fn rpc(&self, provider: &str, operation: &str) -> Value {
             let request = message(provider, operation);
-            let (context, mut output) = RequestContext::attach_test_authenticated_owner(source(true, false, "owner"));
-            self.app.dispatch(&context.for_request(request.clone()), &request).await.unwrap();
+            let (context, mut output) =
+                RequestContext::attach_test_authenticated_owner(source(true, false, "owner"));
+            self.app
+                .dispatch(&context.for_request(request.clone()), &request)
+                .await
+                .unwrap();
             let reply = decode_reply(&output.recv().await.unwrap().frame);
             assert_eq!(reply["provider"], provider);
             reply
@@ -158,19 +201,25 @@ exit 92
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.expect("provider update should finish")
+            })
+            .await
+            .expect("provider update should finish")
         }
 
         async fn wait_for(&self, name: &str) -> String {
             let file = self.root.path().join(name);
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    if let Ok(value) = fs::read_to_string(&file) && (name != "pids" || value.ends_with('\n')) {
+                    if let Ok(value) = fs::read_to_string(&file)
+                        && (name != "pids" || value.ends_with('\n'))
+                    {
                         return value;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.expect("fixture should record activity")
+            })
+            .await
+            .expect("fixture should record activity")
         }
 
         fn mode(&self, mode: &str) {
@@ -185,23 +234,35 @@ exit 92
     #[tokio::test]
     async fn provider_update_check_current_and_available_without_startup_or_status_processes() {
         let fixture = Fixture::new("current").await;
-        assert_eq!(fixture.rpc("omp", "status").await["update"], json!({
-            "state":"unknown","installedVersion":null,"latestVersion":null,"checkedAt":null,
-            "activeSessions":0,"detail":null,"log":[]
-        }));
+        assert_eq!(
+            fixture.rpc("omp", "status").await["update"],
+            json!({
+                "state":"unknown","installedVersion":null,"latestVersion":null,"checkedAt":null,
+                "activeSessions":0,"detail":null,"log":[]
+            })
+        );
         assert!(!fixture.root.path().join("operations").exists());
         assert!(!fixture.root.path().join("version-probes").exists());
-        assert_eq!(fixture.rpc("omp", "check").await["update"]["state"], "checking");
+        assert_eq!(
+            fixture.rpc("omp", "check").await["update"]["state"],
+            "checking"
+        );
         let current = fixture.result("omp", "current").await;
         assert_eq!(current["installedVersion"], "1.2.3");
         assert_eq!(current["log"], json!([]));
         chrono::DateTime::parse_from_rfc3339(current["checkedAt"].as_str().unwrap()).unwrap();
         fixture.mode("available");
-        assert_eq!(fixture.rpc("omp", "check").await["update"]["state"], "checking");
+        assert_eq!(
+            fixture.rpc("omp", "check").await["update"]["state"],
+            "checking"
+        );
         let available = fixture.result("omp", "available").await;
         assert_eq!(available["installedVersion"], "1.2.3");
         assert_eq!(available["latestVersion"], "2.0.0-canary.2");
-        assert_eq!(fixture.wait_for("operations").await, "update --check\nupdate --check\n");
+        assert_eq!(
+            fixture.wait_for("operations").await,
+            "update --check\nupdate --check\n"
+        );
         fixture.close().await;
     }
 
@@ -209,7 +270,10 @@ exit 92
     async fn provider_update_success_reprobes_refreshes_and_accepts_version_fallback() {
         for mode in ["install", "fallback"] {
             let fixture = Fixture::new(mode).await;
-            assert_eq!(fixture.rpc("omp", "start").await["update"]["state"], "updating");
+            assert_eq!(
+                fixture.rpc("omp", "start").await["update"]["state"],
+                "updating"
+            );
             let updated = fixture.result("omp", "updated").await;
             assert_eq!(updated["installedVersion"], "2.0.0-canary.2");
             assert_eq!(fixture.wait_for("operations").await, "update\n");
@@ -233,9 +297,18 @@ exit 92
         assert_eq!(log.len(), 40);
         let details = failed["detail"].as_str().unwrap();
         assert!(details.starts_with("failed:"), "{failed}");
-        for line in log.iter().map(|value| value.as_str().unwrap()).chain([details]) {
+        for line in log
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .chain([details])
+        {
             assert!(line.chars().count() <= 200 && !line.chars().any(char::is_control));
-            for hidden in ["secret-for-test", "bad-token", "hidden title", fixture.root.path().to_str().unwrap()] {
+            for hidden in [
+                "secret-for-test",
+                "bad-token",
+                "hidden title",
+                fixture.root.path().to_str().unwrap(),
+            ] {
                 assert!(!line.contains(hidden), "{line}");
             }
         }
@@ -249,7 +322,12 @@ exit 92
         fixture.rpc("omp", "check").await;
         let external = fixture.result("omp", "external").await;
         assert_eq!(external["installedVersion"], "1.2.3");
-        assert!(external["detail"].as_str().unwrap().ends_with("; update it from Test Manager."));
+        assert!(
+            external["detail"]
+                .as_str()
+                .unwrap()
+                .ends_with("; update it from Test Manager.")
+        );
         assert_eq!(external["log"], json!([]));
         fixture.close().await;
     }
@@ -257,7 +335,9 @@ exit 92
     fn running(pid: i32) -> bool {
         #[cfg(target_os = "linux")]
         if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-            && stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z'))
+            && stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
         {
             return false;
         }
@@ -266,25 +346,42 @@ exit 92
     }
 
     async fn stopped(pids: &str) {
-        let pids: Vec<i32> = pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+        let pids: Vec<i32> = pids
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
         assert_eq!(pids.len(), 2);
         tokio::time::timeout(Duration::from_secs(2), async {
             while pids.iter().copied().any(running) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("both the updater and its child should stop");
+        })
+        .await
+        .expect("both the updater and its child should stop");
     }
 
     #[tokio::test]
     async fn provider_update_shared_executable_is_exclusive_and_cancel_stops_its_tree() {
         let fixture = Fixture::new("hold").await;
-        assert_eq!(fixture.rpc("omp", "check").await["update"]["state"], "checking");
-        assert_eq!(fixture.rpc("omp", "check").await["update"]["state"], "checking");
+        assert_eq!(
+            fixture.rpc("omp", "check").await["update"]["state"],
+            "checking"
+        );
+        assert_eq!(
+            fixture.rpc("omp", "check").await["update"]["state"],
+            "checking"
+        );
         let pids = fixture.wait_for("pids").await;
         for provider in ["omp", "inherited", "opted-in"] {
-            assert_eq!(fixture.rpc(provider, "start").await["error"]["code"], "busy");
+            assert_eq!(
+                fixture.rpc(provider, "start").await["error"]["code"],
+                "busy"
+            );
         }
-        assert_eq!(fixture.rpc("inherited", "status").await["update"]["state"], "unknown");
+        assert_eq!(
+            fixture.rpc("inherited", "status").await["update"]["state"],
+            "unknown"
+        );
         assert_eq!(fixture.wait_for("operations").await, "update --check\n");
         let cancelled = fixture.rpc("omp", "cancel").await["update"].clone();
         assert_eq!(cancelled["state"], "failed");
@@ -309,8 +406,10 @@ exit 92
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.unwrap();
-        assert_eq!(progress["log"], json!(["Working","Still working"]));
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress["log"], json!(["Working", "Still working"]));
         fixture.close().await;
         stopped(&pids).await;
     }
@@ -319,11 +418,25 @@ exit 92
     async fn provider_update_snapshot_and_profile_options_gate_updates() {
         let fixture = Fixture::new("current").await;
         for (provider, supported) in [
-            ("omp", true), ("inherited", true), ("pinned", false), ("opted-in", true),
-            ("off", false), ("disabled", false), ("codex", false),
+            ("omp", true),
+            ("inherited", true),
+            ("pinned", false),
+            ("opted-in", true),
+            ("off", false),
+            ("disabled", false),
+            ("codex", false),
         ] {
-            let entry = fixture.app.providers.catalog(provider, None, false).await.unwrap();
-            assert_eq!(entry.get("updateSupported"), supported.then_some(&Value::Bool(true)), "{entry}");
+            let entry = fixture
+                .app
+                .providers
+                .catalog(provider, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                entry.get("updateSupported"),
+                supported.then_some(&Value::Bool(true)),
+                "{entry}"
+            );
             let reply = fixture.rpc(provider, "status").await;
             if supported {
                 assert_eq!(reply["update"]["state"], "unknown");
@@ -331,12 +444,34 @@ exit 92
                 assert_eq!(reply["error"]["code"], "unsupported");
             }
         }
-        assert_eq!(fixture.rpc("no-such-provider", "status").await["error"]["code"], "unsupported");
+        assert_eq!(
+            fixture.rpc("no-such-provider", "status").await["error"]["code"],
+            "unsupported"
+        );
         let mut invalid = fixture.config.clone();
         invalid["providerOverrides"]["omp"]["options"]["toolUpdate"] = json!(true);
-        assert!(fixture.app.providers.apply_config(&invalid, &Value::Null).await.is_err());
-        assert!(fixture.app.providers.validate_options("omp", &json!({"toolUpdate":"off"})).is_ok());
-        assert!(fixture.app.providers.validate_options("omp", &json!({"toolUpdate":"bad"})).is_err());
+        assert!(
+            fixture
+                .app
+                .providers
+                .apply_config(&invalid, &Value::Null)
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .app
+                .providers
+                .validate_options("omp", &json!({"toolUpdate":"off"}))
+                .is_ok()
+        );
+        assert!(
+            fixture
+                .app
+                .providers
+                .validate_options("omp", &json!({"toolUpdate":"bad"}))
+                .is_err()
+        );
         fixture.close().await;
     }
 }

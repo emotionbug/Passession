@@ -5,8 +5,8 @@
 
 use makepad_widgets::*;
 use psess_gui_platform::{
-    PermissionSettings, PermissionState, PlatformAction, PlatformError,
-    PlatformRequestId, PlatformValue, platform,
+    PermissionSettings, PermissionState, PlatformAction, PlatformError, PlatformRequestId,
+    PlatformValue, platform,
 };
 use serde_json::Value;
 

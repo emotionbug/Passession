@@ -304,7 +304,8 @@ async fn codex_mcp_progress_updates_existing_call_without_retaining_progress() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_orphan_replay_keeps_legacy_output_order_and_retracts_child_text() -> anyhow::Result<()> {
+async fn codex_orphan_replay_keeps_legacy_output_order_and_retracts_child_text()
+-> anyhow::Result<()> {
     use crate::providers::api::AgentSession;
 
     let root = tempfile::tempdir()?;
@@ -346,7 +347,12 @@ async fn codex_orphan_replay_keeps_legacy_output_order_and_retracts_child_text()
     // The decoded first chunk is itself valid base64. Replay must not decode it twice.
     assert_eq!(rows[0]["detail"]["output"], "YWJj tail");
     assert_eq!(rows[1]["text"], "partial reply");
-    assert!(last_card["item"]["detail"]["log"].as_str().unwrap().contains("partial reply"));
+    assert!(
+        last_card["item"]["detail"]["log"]
+            .as_str()
+            .unwrap()
+            .contains("partial reply")
+    );
 
     session
         .handle_frame(json!({"method":"item/completed","params":{
@@ -1096,8 +1102,14 @@ fn codex_history_preserves_shell_envelope_precedence_and_raw_line_endings() {
         ("plain\r\ntext\r\n".to_owned(), "plain\r\ntext\r\n"),
         (format!("{header}before\r\nOutput:\r\nbody\r\n"), "body\n"),
         (format!("{header}first\r\nsecond"), "first\nsecond"),
-        (format!("{header}Output:\r\n{header}Output:\r\nbody"), "body"),
-        ("Chunk ID: 1\nOutput:\nplain".into(), "Chunk ID: 1\nOutput:\nplain"),
+        (
+            format!("{header}Output:\r\n{header}Output:\r\nbody"),
+            "body",
+        ),
+        (
+            "Chunk ID: 1\nOutput:\nplain".into(),
+            "Chunk ID: 1\nOutput:\nplain",
+        ),
     ];
     for (output, expected) in cases {
         let item = projection::item(
@@ -1108,8 +1120,11 @@ fn codex_history_preserves_shell_envelope_precedence_and_raw_line_endings() {
         )
         .unwrap();
         assert_eq!(item["status"], "completed");
-        assert_eq!(item["detail"], json!({"type":"shell","command":"run","cwd":"/work",
-            "output":expected,"exitCode":0}));
+        assert_eq!(
+            item["detail"],
+            json!({"type":"shell","command":"run","cwd":"/work",
+            "output":expected,"exitCode":0})
+        );
     }
 }
 
@@ -1140,17 +1155,22 @@ fn codex_history_replaces_only_valid_mcp_images_and_keeps_their_order() {
         ]
     );
     assert_eq!(history.len(), 3);
-    assert!(history.iter().all(|event| {
-        event["turnId"] == "turn" && event["timestamp"] == "2025-01-01"
-    }));
-    assert_eq!(history[0]["item"]["detail"]["output"], json!({
-        "structuredContent":{"count":2},"content":[
-            {"type":"text","text":"before"},
-            {"type":"text","text":"[image]"},
-            {"type":"image","data":"not an image block"},
-            {"type":"text","text":"[image]"}
-        ]
-    }));
+    assert!(
+        history
+            .iter()
+            .all(|event| { event["turnId"] == "turn" && event["timestamp"] == "2025-01-01" })
+    );
+    assert_eq!(
+        history[0]["item"]["detail"]["output"],
+        json!({
+            "structuredContent":{"count":2},"content":[
+                {"type":"text","text":"before"},
+                {"type":"text","text":"[image]"},
+                {"type":"image","data":"not an image block"},
+                {"type":"text","text":"[image]"}
+            ]
+        })
+    );
     assert_eq!(
         history[1]["item"]["text"],
         "\n\n![Image](file:///images/first)\n\n"

@@ -170,7 +170,11 @@ impl DirectorySyncService {
         self.with_version(payload, include_sequence, seq, include_background)
     }
 
-    pub(crate) fn record_agent_update(&self, value: Option<Value>, id: &str) -> Result<Option<u64>> {
+    pub(crate) fn record_agent_update(
+        &self,
+        value: Option<Value>,
+        id: &str,
+    ) -> Result<Option<u64>> {
         let mut collections = self.lock()?;
         if let Some(value) = value {
             collections.agents.replace(value)?;

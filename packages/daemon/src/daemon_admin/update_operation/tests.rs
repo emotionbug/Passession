@@ -290,7 +290,8 @@ async fn drain_waits_for_active_work_and_releases_admission_after_failure() -> R
         crate::daemon_control::managed::executor_identity()?,
     )?);
     journal::admit(&mut operation).await?;
-    let request = json!({"type":"daemon.update.drain.request","operationId":operation.operation_id});
+    let request =
+        json!({"type":"daemon.update.drain.request","operationId":operation.operation_id});
     let running_work = app.agents.update_admission.enter()?;
     let drained = drain::handle_drain(&app, &request).await?;
     assert_eq!(drained["ready"], false);

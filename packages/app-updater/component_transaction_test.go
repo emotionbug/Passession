@@ -677,7 +677,7 @@ func TestPinnedComponentInventoryChannel(t *testing.T) {
 		target.Components[id] = componentRef{
 			ID: id, Target: r.Target, Identity: componentFixtureIdentity(id, "1.0.0"),
 			Artifact: componentArtifact{
-				URL: "https://github.com/psess/fixtures/releases/download/v1.0.0/" + id + ".zip",
+				URL:    "https://github.com/psess/fixtures/releases/download/v1.0.0/" + id + ".zip",
 				SHA256: strings.Repeat("a", 64), Size: 1, Format: "zip", OriginTag: "v1.0.0",
 			},
 			Executable: id, ExecutableSHA256: strings.Repeat("b", 64),
@@ -1318,7 +1318,7 @@ func TestMacTailnetCohortBindsBothDescriptorsToOneImage(t *testing.T) {
 	app := installedComponent{
 		Component: componentRef{
 			ID: "app", Executable: "Passession.app/Contents/MacOS/Passession",
-			Artifact: componentArtifact{SHA256: strings.Repeat("a", 64)},
+			Artifact:         componentArtifact{SHA256: strings.Repeat("a", 64)},
 			ExecutableSHA256: strings.Repeat("b", 64),
 		},
 		Root: "objects/" + strings.Repeat("a", 64),

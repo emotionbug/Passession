@@ -18,14 +18,26 @@ fn release() -> (Value, Value) {
 }
 fn selected(manifest: &Value, release: &Value) -> anyhow::Result<updater::Release> {
     updater::validate_component_release(
-        &serde_json::from_value(manifest.clone())?, release, "example/psess",
-        "stable", "linux", "x64", STANDARD.encode([1u8; 64]),
+        &serde_json::from_value(manifest.clone())?,
+        release,
+        "example/psess",
+        "stable",
+        "linux",
+        "x64",
+        STANDARD.encode([1u8; 64]),
     )
 }
 fn admitted(manifest: &Value, release: &Value) -> bool {
-    let Ok(selected) = selected(manifest, release) else { return false };
-    updater::require_origin_component(&selected, &serde_json::from_value(manifest.clone()).unwrap(),
-        release, "example/psess").is_ok()
+    let Ok(selected) = selected(manifest, release) else {
+        return false;
+    };
+    updater::require_origin_component(
+        &selected,
+        &serde_json::from_value(manifest.clone()).unwrap(),
+        release,
+        "example/psess",
+    )
+    .is_ok()
 }
 #[test]
 fn update_admission_binds_component_origin_target_repository_size_and_digest() {
@@ -34,12 +46,30 @@ fn update_admission_binds_component_origin_target_repository_size_and_digest() {
     for (pointer, value) in [
         ("/version", json!("3.0.0")),
         ("/sourceSha", json!("not-provenance")),
-        ("/targets/linux-x64/components/daemon/target", json!("windows-x64")),
-        ("/targets/linux-x64/components/daemon/identity/abiVersion", json!(2)),
-        ("/targets/linux-x64/components/daemon/artifact/size", json!(124)),
-        ("/targets/linux-x64/components/daemon/artifact/sha256", json!("bad")),
-        ("/targets/linux-x64/components/daemon/artifact/originTag", json!("v3.0.0")),
-        ("/targets/linux-x64/components/daemon/artifact/format", json!("binary")),
+        (
+            "/targets/linux-x64/components/daemon/target",
+            json!("windows-x64"),
+        ),
+        (
+            "/targets/linux-x64/components/daemon/identity/abiVersion",
+            json!(2),
+        ),
+        (
+            "/targets/linux-x64/components/daemon/artifact/size",
+            json!(124),
+        ),
+        (
+            "/targets/linux-x64/components/daemon/artifact/sha256",
+            json!("bad"),
+        ),
+        (
+            "/targets/linux-x64/components/daemon/artifact/originTag",
+            json!("v3.0.0"),
+        ),
+        (
+            "/targets/linux-x64/components/daemon/artifact/format",
+            json!("binary"),
+        ),
     ] {
         let mut changed = manifest.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
@@ -75,11 +105,26 @@ fn reused_daemon_preserves_original_identity_and_requires_exact_origin_ref() {
     ] {
         let mut wrong = original.clone();
         *wrong.pointer_mut(pointer).unwrap() = json!("f".repeat(64));
-        assert!(updater::require_origin_component(&selected, &serde_json::from_value(wrong).unwrap(),
-            &published, "example/psess").is_err(), "{pointer}");
+        assert!(
+            updater::require_origin_component(
+                &selected,
+                &serde_json::from_value(wrong).unwrap(),
+                &published,
+                "example/psess"
+            )
+            .is_err(),
+            "{pointer}"
+        );
     }
-    assert!(updater::require_origin_component(&selected, &serde_json::from_value(collection).unwrap(),
-        &newer, "example/psess").is_err());
+    assert!(
+        updater::require_origin_component(
+            &selected,
+            &serde_json::from_value(collection).unwrap(),
+            &newer,
+            "example/psess"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -131,16 +176,47 @@ fn collection_publication_binds_publisher_source_workflow_and_inventory_bytes() 
     ] {
         let mut changed = provenance.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
-        assert!(updater::validate_publication(&inventory, &published, &asset, &asset,
-            &changed, &bytes, "example/psess").is_err(), "{pointer}");
+        assert!(
+            updater::validate_publication(
+                &inventory,
+                &published,
+                &asset,
+                &asset,
+                &changed,
+                &bytes,
+                "example/psess"
+            )
+            .is_err(),
+            "{pointer}"
+        );
     }
     let mut wrong = asset.clone();
     wrong["uploader"]["login"] = json!("untrusted");
-    assert!(updater::validate_publication(&inventory, &published, &wrong, &asset,
-        &provenance, &bytes, "example/psess").is_err());
+    assert!(
+        updater::validate_publication(
+            &inventory,
+            &published,
+            &wrong,
+            &asset,
+            &provenance,
+            &bytes,
+            "example/psess"
+        )
+        .is_err()
+    );
     published["target_commitish"] = json!("main");
-    assert!(updater::validate_publication(&inventory, &published, &asset, &asset,
-        &provenance, &bytes, "example/psess").is_err());
+    assert!(
+        updater::validate_publication(
+            &inventory,
+            &published,
+            &asset,
+            &asset,
+            &provenance,
+            &bytes,
+            "example/psess"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -152,21 +228,33 @@ fn original_component_requires_exact_target_proof_and_archive_hash() {
         "sha":manifest["sourceSha"],"sourceTag":"v2.0.0","version":"2.0.0","channel":"stable",
         "runId":"123","target":"linux-x64","components":manifest["targets"]["linux-x64"]["components"],
         "packages":[],"files":[{"name":"PSESS-Daemon-2.0.0-linux-x64.tar.gz","size":123,"sha256":"c".repeat(64)}]});
-    assert_eq!(updater::validate_target_proof(&inventory, &component, &proof).unwrap(), 123);
+    assert_eq!(
+        updater::validate_target_proof(&inventory, &component, &proof).unwrap(),
+        123
+    );
     let mut platform_tag = proof.clone();
     platform_tag["sourceTag"] = json!("refs/tags/desktop-linux-v2.0.0");
-    assert_eq!(updater::validate_target_proof(&inventory, &component, &platform_tag).unwrap(), 123);
+    assert_eq!(
+        updater::validate_target_proof(&inventory, &component, &platform_tag).unwrap(),
+        123
+    );
     for (pointer, value) in [
         ("/sha", json!("e".repeat(40))),
         ("/sourceTag", json!("v3.0.0")),
         ("/target", json!("windows-x64")),
-        ("/components/daemon/identity/inputHash", json!("e".repeat(64))),
+        (
+            "/components/daemon/identity/inputHash",
+            json!("e".repeat(64)),
+        ),
         ("/files/0/sha256", json!("f".repeat(64))),
         ("/files/0/size", json!(124)),
     ] {
         let mut changed = proof.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
-        assert!(updater::validate_target_proof(&inventory, &component, &changed).is_err(), "{pointer}");
+        assert!(
+            updater::validate_target_proof(&inventory, &component, &changed).is_err(),
+            "{pointer}"
+        );
     }
     let mut duplicate = proof.clone();
     let file = duplicate["files"][0].clone();

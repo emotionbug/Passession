@@ -2,16 +2,25 @@ use super::*;
 
 #[test]
 fn measured_usage_does_not_bill_inherited_fork_records_twice_or_leak_other_sessions() {
-    let snapshot = |agent: &str, tokens: u64, forked: bool| json!({
-        "agentId":agent, "nativeUsageSession":agent, "cwd":"/work",
-        "usageAnalytics":{"models":[{"model":"omp/model", "tokens":tokens}],
-            "totalTokens":tokens,"forked":forked}
-    });
+    let snapshot = |agent: &str, tokens: u64, forked: bool| {
+        json!({
+            "agentId":agent, "nativeUsageSession":agent, "cwd":"/work",
+            "usageAnalytics":{"models":[{"model":"omp/model", "tokens":tokens}],
+                "totalTokens":tokens,"forked":forked}
+        })
+    };
     let context = UsageContext {
-        env: BTreeMap::new(), user_home: None, provider_specs: Vec::new(),
-        enabled_provider_ids: HashSet::new(), muse_providers: Vec::new(), plugins: None,
-        sessions: vec![snapshot("first", 23, false), snapshot("fork", 28, true),
-            snapshot("second", 42, false)],
+        env: BTreeMap::new(),
+        user_home: None,
+        provider_specs: Vec::new(),
+        enabled_provider_ids: HashSet::new(),
+        muse_providers: Vec::new(),
+        plugins: None,
+        sessions: vec![
+            snapshot("first", 23, false),
+            snapshot("fork", 28, true),
+            snapshot("second", 42, false),
+        ],
     };
     let all = measured_usage(&context, None).unwrap();
     assert_eq!(all["projects"], json!([{"label":"/work","tokens":65}]));
@@ -33,8 +42,15 @@ fn malformed_plugin_accounts_preserve_healthy_accounts_and_mark_discovery_partia
     .unwrap();
 
     assert!(discovered.invalid_accounts);
-    let accounts: Vec<_> = discovered.accounts.iter()
-        .map(|account| (account.key.as_str(), account.input["locator"].as_str().unwrap()))
+    let accounts: Vec<_> = discovered
+        .accounts
+        .iter()
+        .map(|account| {
+            (
+                account.key.as_str(),
+                account.input["locator"].as_str().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(accounts, [("first", "first"), ("last", "last")]);
 }

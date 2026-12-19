@@ -14,24 +14,28 @@ const STREAM_LIMIT: usize = 4 * 1024 * 1024;
 const LOG_LINES: usize = 40;
 const LOG_CHARS: usize = 200;
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
     r"(?:\x1b\[|\u{009b})[0-?]*[ -/]*[@-~]|",
     r"(?:\x1b[\]PX^_]|[\u{0090}\u{0098}\u{009d}-\u{009f}])[^\x07\x1b\u{009c}]*(?:\x07|\x1b\\|\u{009c}|$)|",
     r"\x1b[ -/]*[0-~]",
-)).expect("ANSI escape pattern"));
-static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("control character pattern")
+)).expect("ANSI escape pattern")
 });
-static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+static CONTROL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("control character pattern"));
+static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
     r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)",
-).expect("provider release pattern"));
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+).expect("provider release pattern")
+});
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
     r#"(?i)(\b(?:Bearer|Basic)\s+|\b[\w-]*(?:token|secret|password|api[_-]?key|credential)[\w-]*["']?\s*[:=]\s*["']?|[?&][\w.%-]+=)[^\s,;"'&#]+"#,
     r"|\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b",
-)).expect("credential pattern"));
-static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(https?://)[^/\s@]+@").expect("URL userinfo pattern")
+)).expect("credential pattern")
 });
+static USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(https?://)[^/\s@]+@").expect("URL userinfo pattern"));
 
 pub(super) fn plain(text: &str) -> Cow<'_, str> {
     match ANSI.replace_all(text, "") {
@@ -44,7 +48,9 @@ pub(super) fn plain(text: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn version(text: &str) -> Option<Version> {
-    VERSION.captures_iter(text).find_map(|found| found[1].parse().ok())
+    VERSION
+        .captures_iter(text)
+        .find_map(|found| found[1].parse().ok())
 }
 
 pub(super) struct Filter<'a> {
@@ -53,10 +59,15 @@ pub(super) struct Filter<'a> {
 
 impl<'a> Filter<'a> {
     pub(super) fn new(env: &'a BTreeMap<String, String>) -> Self {
-        let mut env: Vec<_> = env.iter().filter_map(|(key, value)| {
-            let sensitive = ["TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL"].iter().any(|part| key.contains(part));
-            (!value.is_empty() && (sensitive || value.len() >= 4)).then_some(value.as_str())
-        }).collect();
+        let mut env: Vec<_> = env
+            .iter()
+            .filter_map(|(key, value)| {
+                let sensitive = ["TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL"]
+                    .iter()
+                    .any(|part| key.contains(part));
+                (!value.is_empty() && (sensitive || value.len() >= 4)).then_some(value.as_str())
+            })
+            .collect();
         // When two variables overlap, redact the longer value first.
         env.sort_unstable_by_key(|value| (std::cmp::Reverse(value.len()), *value));
         env.dedup();
@@ -108,7 +119,8 @@ impl Output {
             self.signals.updated = version(value).or(self.signals.updated.take());
         } else if line.contains("Already up to date") {
             self.signals.current = true;
-        } else if (line.contains(" is installed and kept up to date by ") && line.contains("; update it from "))
+        } else if (line.contains(" is installed and kept up to date by ")
+            && line.contains("; update it from "))
             || line.ends_with("installation is managed by Nix and cannot update itself.")
         {
             self.signals.external = Some(clean.clone());
@@ -132,7 +144,10 @@ pub(super) async fn read(
     let mut overlong = false;
     let mut total = 0;
     loop {
-        let count = stream.read(&mut chunk).await.map_err(|_| "Could not read provider updater output")?;
+        let count = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "Could not read provider updater output")?;
         if count == 0 {
             if !line.is_empty() && !overlong {
                 output.lock().unwrap().record(filter, &line);

@@ -297,8 +297,12 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
         &ut("title"),
         Some((format!("toolUpdate.{id}.about"), ut("about"))),
         Some(
-            icon_button(format!("toolUpdate.{id}.checkAll"), Icon::RotateCw, check_all)
-                .tipped(ut("checkAll")),
+            icon_button(
+                format!("toolUpdate.{id}.checkAll"),
+                Icon::RotateCw,
+                check_all,
+            )
+            .tipped(ut("checkAll")),
         ),
     );
     ui.card_begin();
@@ -345,7 +349,10 @@ pub fn draw_row(
         })
     });
     let mut controls = Vec::new();
-    let log: Vec<&str> = arr(update, "log").iter().filter_map(Value::as_str).collect();
+    let log: Vec<&str> = arr(update, "log")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     if phase == "failed" && !log.is_empty() {
         let (title, text) = (uta("logTitle", &[("name", &name)]), log.join("\n"));
         let show = handler(move |s, _| {

@@ -40,7 +40,8 @@ impl Output {
             if self.head.len() <= LIMIT {
                 return;
             }
-            self.tail.extend(&self.head[self.head.len() - tail_budget..]);
+            self.tail
+                .extend(&self.head[self.head.len() - tail_budget..]);
             self.head.truncate(head_budget);
             self.truncated = true;
         } else if chunk.len() >= tail_budget {
@@ -726,22 +727,33 @@ mod tests {
                 let mut truncated = false;
                 let env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
                 let start = Instant::now();
-                setup.execute_commands(
-                    CommandEnvironment {
-                        observation: observed.then_some(("fixture", &workspace)),
-                        directory: directory.path(),
-                        env,
-                        kind: if observed { "setup" } else { "teardown" },
-                    },
-                    vec!["cat build.log".into()], &CancellationToken::new(),
-                    &mut commands, &mut truncated,
-                ).await.unwrap();
-                eprintln!("workspace command logs observed={observed}: {:?}", start.elapsed());
+                setup
+                    .execute_commands(
+                        CommandEnvironment {
+                            observation: observed.then_some(("fixture", &workspace)),
+                            directory: directory.path(),
+                            env,
+                            kind: if observed { "setup" } else { "teardown" },
+                        },
+                        vec!["cat build.log".into()],
+                        &CancellationToken::new(),
+                        &mut commands,
+                        &mut truncated,
+                    )
+                    .await
+                    .unwrap();
+                eprintln!(
+                    "workspace command logs observed={observed}: {:?}",
+                    start.elapsed()
+                );
                 let output = commands[0]["log"].as_str().unwrap();
                 assert!(truncated && output.contains(MARKER) && output.ends_with("완료\n"));
                 assert_eq!(commands[0]["exitCode"], 0);
                 if observed {
-                    assert_eq!(setup.cached("fixture").unwrap()["detail"]["commands"][0]["log"], output);
+                    assert_eq!(
+                        setup.cached("fixture").unwrap()["detail"]["commands"][0]["log"],
+                        output
+                    );
                 }
             }
         }

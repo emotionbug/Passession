@@ -29,8 +29,10 @@ fn emit_catalog(out: &mut impl Write, name: &str, root: &Value) -> std::io::Resu
             .as_str()
             .expect("string discriminator");
         assert!(
-            branch["type"] == "object" && branch["required"].as_array()
-                .is_some_and(|required| required.iter().any(|field| field == "type")),
+            branch["type"] == "object"
+                && branch["required"]
+                    .as_array()
+                    .is_some_and(|required| required.iter().any(|field| field == "type")),
             "{name}/{tag}: discriminator must be required"
         );
         assert!(
@@ -43,10 +45,11 @@ fn emit_catalog(out: &mut impl Write, name: &str, root: &Value) -> std::io::Resu
         // After lookup, the value is already an object with this exact string
         // tag. Only omit a validator if that proves the entire checked-in schema.
         let tag_only = branch["properties"].as_object().unwrap().len() == 1
-            && *branch == serde_json::json!({
-                "type": "object", "properties": {"type": {"type": "string", "const": tag}},
-                "required": ["type"]
-            });
+            && *branch
+                == serde_json::json!({
+                    "type": "object", "properties": {"type": {"type": "string", "const": tag}},
+                    "required": ["type"]
+                });
         let schema = (!tag_only).then(|| branch.to_string());
         writeln!(out, "SchemaEntry::new({tag:?}, {schema:?}),")?;
     }
@@ -62,7 +65,10 @@ fn main() -> std::io::Result<()> {
     ] {
         let session = union(&format!("session-{direction}"));
         let mut ws = union(&format!("ws-{direction}"));
-        let wrapper = ws["oneOf"].as_array_mut().unwrap().iter_mut()
+        let wrapper = ws["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
             .find(|b| b["properties"]["type"]["const"] == "session")
             .expect("session envelope");
         let message = &mut wrapper["properties"]["message"];

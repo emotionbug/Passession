@@ -273,7 +273,11 @@ fn suspicious(bytes: &[u8]) -> bool {
     control_count(bytes).is_none_or(|count| count as f64 > bytes.len() as f64 * 0.3)
 }
 fn text_mime(ext: &str) -> &'static str {
-    if ext == "json" { "application/json" } else { "text/plain" }
+    if ext == "json" {
+        "application/json"
+    } else {
+        "text/plain"
+    }
 }
 fn classify(ext: &str, bytes: &[u8], prefix: bool) -> (&'static str, &'static str, bool) {
     if let Some(mime) = image_mime(ext) {
@@ -384,7 +388,11 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
             Ok(DirectoryEntry {
                 name,
                 path: relative_name(&scope.root, &requested),
-                kind: if metadata.is_dir() { "directory" } else { "file" },
+                kind: if metadata.is_dir() {
+                    "directory"
+                } else {
+                    "file"
+                },
                 size: metadata.len(),
                 modified_at: modified(&metadata)?,
             })
@@ -1508,7 +1516,10 @@ mod tests {
             }
             let start = std::time::Instant::now();
             let info = read(cwd, "catalog", home, None, &cancel).unwrap();
-            eprintln!("explorer 4 MiB binary metadata response: {:?}", start.elapsed());
+            eprintln!(
+                "explorer 4 MiB binary metadata response: {:?}",
+                start.elapsed()
+            );
             assert_eq!(info["encoding"], "none");
             assert_eq!(info["size"], bytes.len());
             assert!(info.get("content").is_none());
@@ -1529,12 +1540,37 @@ mod tests {
             ("controls", diluted.as_slice(), "text", "text/plain"),
             ("utf8", boundary.as_slice(), "text", "text/plain"),
             ("text.json", b"{}".as_slice(), "text", "application/json"),
-            ("threshold", b"\x01\x02\x03abcdefg".as_slice(), "text", "text/plain"),
-            ("above", b"\x01\x02\x03\x04abcdef".as_slice(), "binary", "application/octet-stream"),
+            (
+                "threshold",
+                b"\x01\x02\x03abcdefg".as_slice(),
+                "text",
+                "text/plain",
+            ),
+            (
+                "above",
+                b"\x01\x02\x03\x04abcdef".as_slice(),
+                "binary",
+                "application/octet-stream",
+            ),
             ("image.png", b"\0\xff".as_slice(), "image", "image/png"),
-            ("archive.zip", b"ascii".as_slice(), "binary", "application/zip"),
-            ("invalid", b"a\xff".as_slice(), "binary", "application/octet-stream"),
-            ("cut", b"a\xe3".as_slice(), "binary", "application/octet-stream"),
+            (
+                "archive.zip",
+                b"ascii".as_slice(),
+                "binary",
+                "application/zip",
+            ),
+            (
+                "invalid",
+                b"a\xff".as_slice(),
+                "binary",
+                "application/octet-stream",
+            ),
+            (
+                "cut",
+                b"a\xe3".as_slice(),
+                "binary",
+                "application/octet-stream",
+            ),
         ] {
             fs::write(root.join(name), bytes).unwrap();
             let inline = read(cwd, name, root, None, &cancel).unwrap();

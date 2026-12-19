@@ -264,7 +264,8 @@ impl SubagentStore {
                     Ok(output) if !output.is_null() => outputs.push(output),
                     Ok(_) => {}
                     Err(error) => {
-                        let Some(unavailable) = error.downcast_ref::<SubagentStorageUnavailable>()
+                        let Some(unavailable) = error
+                            .downcast_ref::<SubagentStorageUnavailable>()
                             .filter(|unavailable| scope.skips(unavailable))
                         else {
                             return Err(error);
@@ -285,7 +286,9 @@ impl SubagentStore {
             let stored = match root {
                 Some(root) => {
                     if let Err(error) = self.ensure_parent(root, parent, true) {
-                        if matches!(scope, SubagentReplay::Parent) && error.is::<SubagentStorageUnavailable>() {
+                        if matches!(scope, SubagentReplay::Parent)
+                            && error.is::<SubagentStorageUnavailable>()
+                        {
                             return Ok(outputs);
                         }
                         return Err(error);
@@ -295,7 +298,9 @@ impl SubagentStore {
                     }
                     match self.ensure_child(root, parent, &id) {
                         Ok(stored) => stored,
-                        Err(error) if error.downcast_ref().is_some_and(|error| scope.skips(error)) => {
+                        Err(error)
+                            if error.downcast_ref().is_some_and(|error| scope.skips(error)) =>
+                        {
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -308,8 +313,13 @@ impl SubagentStore {
             } else {
                 HistoryCoverage::Unverified
             };
-            let removal = matches!(scope, SubagentReplay::Child { authoritative: true, .. })
-                && coverage == HistoryCoverage::Complete;
+            let removal = matches!(
+                scope,
+                SubagentReplay::Child {
+                    authoritative: true,
+                    ..
+                }
+            ) && coverage == HistoryCoverage::Complete;
             if stored && !replacement.reconcile_history(&self.timelines[&key], coverage, removal)? {
                 tracing::warn!(
                     parent_id = parent,
@@ -503,7 +513,9 @@ impl SubagentStore {
         }
         let output = match event["type"].as_str() {
             Some("timeline") => self.append_child(root, parent, provider, id, event),
-            Some("codex_moderation") if live => self.redact_child(root, parent, provider, id, event),
+            Some("codex_moderation") if live => {
+                self.redact_child(root, parent, provider, id, event)
+            }
             Some("upsert") => self.upsert_child(root, parent, provider, id, event, live),
             Some("remove") => self.remove_child(root, parent, provider, id, event),
             _ => Err(anyhow!("Unknown provider subagent event")),
@@ -673,14 +685,21 @@ impl SubagentStore {
             self.create_child(root, parent, id, None)?;
         }
         let key = (parent.to_owned(), id.to_owned());
-        let timeline = self.timelines.get_mut(&key).expect("hydrated subagent timeline");
+        let timeline = self
+            .timelines
+            .get_mut(&key)
+            .expect("hydrated subagent timeline");
         let path = timeline_path(root, parent, id);
         let identity = identity(parent, id);
-        if timeline.reconcile_message(event, Some((&path, &identity)))?.is_none() {
+        if timeline
+            .reconcile_message(event, Some((&path, &identity)))?
+            .is_none()
+        {
             return Ok(Value::Null);
         }
         let output = super::subagent_replacement(parent, provider, id, timeline);
-        self.residency.admit(key, timeline.rows.iter().map(storage::encoded_bytes).sum());
+        self.residency
+            .admit(key, timeline.rows.iter().map(storage::encoded_bytes).sum());
         Ok(output)
     }
 

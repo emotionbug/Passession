@@ -14,8 +14,8 @@ use crate::common::{
 use crate::shell::{PsessShell, hosts, ui::Ui};
 use editor::Page;
 use makepad_widgets::{Cx, Cx2d, Event, Scope};
-use psess_gui_core::{CoreError, CoreState};
 use preferences::Preferences;
+use psess_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 
 const PAGE: usize = 16;

@@ -152,10 +152,7 @@ async fn claim_is_durable_and_cannot_replay_after_uncertain_finalization() {
             .set(Ok(Store::open(dir.path().join("schedules")).await.unwrap()))
             .is_ok()
     );
-    restarted
-        .recover(restarted.store().unwrap())
-        .await
-        .unwrap();
+    restarted.recover(restarted.store().unwrap()).await.unwrap();
     let schedule = restarted.inspect(id).await.unwrap();
     assert_eq!(schedule["runs"][0]["status"], "failed");
     assert_eq!(
@@ -342,7 +339,10 @@ async fn unreadable_schedule_event_does_not_block_other_external_edits() {
     let (dir, service) = service().await;
     let created = service.create(&input()).await.unwrap();
     let store = service.store().unwrap();
-    let mut schedule = store.require(created["id"].as_str().unwrap()).await.unwrap();
+    let mut schedule = store
+        .require(created["id"].as_str().unwrap())
+        .await
+        .unwrap();
     schedule.prompt = "edited externally".into();
     let schedules = dir.path().join("schedules");
     let path = schedules.join(format!("{}.json", schedule.id));

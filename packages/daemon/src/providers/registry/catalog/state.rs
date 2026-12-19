@@ -252,7 +252,9 @@ pub(super) fn initial(entry: &ProviderEntry) -> Arc<SnapshotRecord> {
     if entry.manual_catalog() {
         value["catalogDiscovery"] = json!("manual");
     }
-    if entry.enabled && entry.spec.family == "omp" && entry.spec.options.get("setupCommand").is_some()
+    if entry.enabled
+        && entry.spec.family == "omp"
+        && entry.spec.options.get("setupCommand").is_some()
     {
         value["setupAvailable"] = json!(true);
     }

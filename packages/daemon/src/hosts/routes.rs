@@ -111,7 +111,9 @@ impl HostsService {
             let failure = error.downcast_ref::<HostError>();
             route.stop(
                 failure.map(|e| e.code.as_str()).unwrap_or("host_offline"),
-                failure.map(|e| e.message.as_str()).unwrap_or("Host transport closed"),
+                failure
+                    .map(|e| e.message.as_str())
+                    .unwrap_or("Host transport closed"),
             );
         }
         Ok(true)
@@ -558,7 +560,9 @@ type PendingRequests = HashMap<String, (String, oneshot::Sender<Result<Value>>)>
 
 fn host_request_timeout(kind: Option<&str>) -> Option<Duration> {
     match kind {
-        Some("agent.create.request" | "workspace.create.request" | "wait_for_finish_request") => None,
+        Some("agent.create.request" | "workspace.create.request" | "wait_for_finish_request") => {
+            None
+        }
         // Older destinations still wait for review before starting the command window.
         Some("terminal.peer.perform.request") => Some(Duration::from_secs(250)),
         _ => Some(Duration::from_secs(60)),
@@ -839,7 +843,12 @@ mod tests {
                 failure: Mutex::new(None),
                 owner: None,
             });
-            service.inner.routes.lock().unwrap().insert(id.into(), route.clone());
+            service
+                .inner
+                .routes
+                .lock()
+                .unwrap()
+                .insert(id.into(), route.clone());
             (route, incoming)
         };
         let (blocked, _blocked_reader) = make_route("blocked");
@@ -850,12 +859,19 @@ mod tests {
         assert!(service.handle_binary(&source, frame).await.unwrap());
 
         assert!(blocked.cancel.is_cancelled());
-        assert_eq!(blocked.failure.lock().unwrap().as_ref().unwrap().0, "resource_limit");
-        assert!(service
-            .handle_binary(&source, encode_frame("healthy", &[2, 8, 42]).unwrap())
-            .await
-            .unwrap());
-        assert!(matches!(healthy_reader.try_recv().unwrap().frame, HostFrame::Binary(bytes) if bytes.as_ref() == [2, 8, 42]));
+        assert_eq!(
+            blocked.failure.lock().unwrap().as_ref().unwrap().0,
+            "resource_limit"
+        );
+        assert!(
+            service
+                .handle_binary(&source, encode_frame("healthy", &[2, 8, 42]).unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(
+            matches!(healthy_reader.try_recv().unwrap().frame, HostFrame::Binary(bytes) if bytes.as_ref() == [2, 8, 42])
+        );
         assert!(!healthy.cancel.is_cancelled());
     }
 

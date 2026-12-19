@@ -387,7 +387,9 @@ impl CatalogService {
             if !allow_manual {
                 ensure!(
                     providers.is_none_or(<[_]>::is_empty)
-                        || selected.iter().all(|id| !cache.providers[id].entry.manual_catalog()),
+                        || selected
+                            .iter()
+                            .all(|id| !cache.providers[id].entry.manual_catalog()),
                     "Manual catalog refresh requires an authenticated daemon owner with daemon.manage"
                 );
                 selected.retain(|id| !cache.providers[id].entry.manual_catalog());
@@ -428,7 +430,10 @@ impl CatalogService {
         // Retain the direct RPC error for an explicit, single manual refresh.
         if let Some([id]) = providers {
             let cache = self.inner.cache.lock().unwrap();
-            if cache.providers.get(id).is_some_and(|state| state.entry.manual_catalog())
+            if cache
+                .providers
+                .get(id)
+                .is_some_and(|state| state.entry.manual_catalog())
                 && let Some(target) = cache.targets.get(&cwd)
                 && let Some(binding) = target.bindings.get(id)
             {
@@ -668,7 +673,9 @@ impl CatalogService {
         }
         let ready = result.entry["status"] == "ready";
         let refresh = load.manual_refresh;
-        let manual_global = refresh.as_ref().is_some_and(|refresh| refresh.cwd == GLOBAL);
+        let manual_global = refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.cwd == GLOBAL);
         catalog.manual_result = refresh.is_some();
         catalog.result = Some(result);
         // A successful explicit manual refresh supersedes an older live read,

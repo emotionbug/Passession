@@ -54,7 +54,9 @@ impl RowCell {
     /// Erased: no visible text, default background and not inverse, so it
     /// renders exactly like the area past the end of the row.
     pub fn is_erased(&self) -> bool {
-        (self.text.is_empty() || self.text == " ") && self.style.bg == Color::Default && !self.style.inverse
+        (self.text.is_empty() || self.text == " ")
+            && self.style.bg == Color::Default
+            && !self.style.inverse
     }
 }
 
@@ -126,7 +128,10 @@ impl Line {
     /// Last character and exclusive end of the cell under `col`, including
     /// the trailing column of a wide grapheme.
     pub fn cell_at_column(&self, col: usize) -> Option<(usize, usize)> {
-        let index = self.columns.partition_point(|&start| start <= col).checked_sub(1)?;
+        let index = self
+            .columns
+            .partition_point(|&start| start <= col)
+            .checked_sub(1)?;
         let end = self.cell_end(index);
         (col < end).then_some((index, end))
     }
@@ -144,7 +149,10 @@ impl Line {
                 length -= 1;
             }
         }
-        let mut line = Line { wraps_next: row.wrapped, ..Default::default() };
+        let mut line = Line {
+            wraps_next: row.wrapped,
+            ..Default::default()
+        };
         let mut current: Option<Run> = None;
         for (col, cell) in row.cells[..length].iter().enumerate() {
             if cell.width == CellWidth::Spacer {
@@ -154,10 +162,18 @@ impl Line {
                 if let Some(run) = current.take() {
                     line.runs.push(run);
                 }
-                current = Some(Run { text: String::new(), cells: 0, style: cell.style });
+                current = Some(Run {
+                    text: String::new(),
+                    cells: 0,
+                    style: cell.style,
+                });
             }
             let run = current.as_mut().expect("run started above");
-            let text = if cell.text.is_empty() { " " } else { cell.text.as_str() };
+            let text = if cell.text.is_empty() {
+                " "
+            } else {
+                cell.text.as_str()
+            };
             for ch in text.chars() {
                 line.columns.push(col);
                 run.text.push(ch);
@@ -201,22 +217,37 @@ mod tests {
     use super::*;
 
     fn cell(text: &str, width: CellWidth, style: CellStyle) -> RowCell {
-        RowCell { text: text.to_owned(), width, style }
+        RowCell {
+            text: text.to_owned(),
+            width,
+            style,
+        }
     }
 
     #[test]
     fn trailing_erased_cells_trim_but_coloured_and_wrapped_cells_stay() {
         let plain = CellStyle::default();
-        let red_bg = CellStyle { bg: Color::Indexed(1), ..plain };
+        let red_bg = CellStyle {
+            bg: Color::Indexed(1),
+            ..plain
+        };
         let row = Row {
-            cells: vec![cell("a", CellWidth::Narrow, plain), cell("", CellWidth::Narrow, plain), cell("", CellWidth::Narrow, red_bg), cell("", CellWidth::Narrow, plain)],
+            cells: vec![
+                cell("a", CellWidth::Narrow, plain),
+                cell("", CellWidth::Narrow, plain),
+                cell("", CellWidth::Narrow, red_bg),
+                cell("", CellWidth::Narrow, plain),
+            ],
             wrapped: false,
         };
         let line = Line::from_row(&row);
         assert_eq!(line.text, "a  ");
         assert_eq!(line.columns, vec![0, 1, 2]);
         assert_eq!(line.runs.len(), 2);
-        let wrapped = Line::from_row(&Row { wrapped: true, ..row });
+        let wrapped = Line::from_row(&Row {
+            wrapped: true,
+            ..row
+        });
         assert_eq!(wrapped.text, "a   ");
         assert!(wrapped.wraps_next);
     }
@@ -225,7 +256,11 @@ mod tests {
     fn final_wide_glyph_keeps_its_tail_but_not_erased_or_soft_wrap_padding() {
         let plain = CellStyle::default();
         let mut row = Row {
-            cells: vec![cell("e\u{301}", CellWidth::Narrow, plain), cell("한", CellWidth::Wide, plain), cell("", CellWidth::Spacer, plain)],
+            cells: vec![
+                cell("e\u{301}", CellWidth::Narrow, plain),
+                cell("한", CellWidth::Wide, plain),
+                cell("", CellWidth::Spacer, plain),
+            ],
             wrapped: false,
         };
         let line = Line::from_row(&row);
@@ -237,7 +272,10 @@ mod tests {
         row.cells.push(cell("", CellWidth::Narrow, plain));
         assert_eq!(Line::from_row(&row), line);
         let wrapped = Row {
-            cells: vec![cell("a", CellWidth::Narrow, plain), cell("", CellWidth::Spacer, plain)],
+            cells: vec![
+                cell("a", CellWidth::Narrow, plain),
+                cell("", CellWidth::Spacer, plain),
+            ],
             wrapped: true,
         };
         assert_eq!(Line::from_row(&wrapped).cell_end(0), 1);
@@ -247,7 +285,11 @@ mod tests {
     fn wide_spacers_widen_their_run_and_combining_marks_share_a_column() {
         let plain = CellStyle::default();
         let row = Row {
-            cells: vec![cell("한", CellWidth::Wide, plain), cell("", CellWidth::Spacer, plain), cell("e\u{301}", CellWidth::Narrow, plain)],
+            cells: vec![
+                cell("한", CellWidth::Wide, plain),
+                cell("", CellWidth::Spacer, plain),
+                cell("e\u{301}", CellWidth::Narrow, plain),
+            ],
             wrapped: false,
         };
         let line = Line::from_row(&row);

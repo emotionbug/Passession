@@ -774,7 +774,11 @@ async fn provider_tasks(
         };
         let empty = tasks.is_empty();
         let output = Output::new(Value::Array(tasks))
-            .columns(&[("TASK TOKEN", "token"), ("TYPE", "kind"), ("DESCRIPTION", "description")])
+            .columns(&[
+                ("TASK TOKEN", "token"),
+                ("TYPE", "kind"),
+                ("DESCRIPTION", "description"),
+            ])
             .id("token");
         return Ok(if empty {
             output.human("No individually stoppable tasks.")
@@ -784,14 +788,18 @@ async fn provider_tasks(
     }
     let token = required(m, "task-token")?;
     let response = rpc(
-        client, context,
+        client,
+        context,
         json!({"type":"agent.provider_tasks.stop.request","agentId":id,"taskToken":token}),
         "agent.provider_tasks.stop.response",
-    ).await?;
+    )
+    .await?;
     if let Some(message) = response["error"].as_str() {
         return Err(error("TASK_STOP_FAILED", message));
     }
-    Ok(message_output(json!({"agentId":id,"taskToken":token,"message":"Task stop requested."})))
+    Ok(message_output(
+        json!({"agentId":id,"taskToken":token,"message":"Task stop requested."}),
+    ))
 }
 
 async fn stop_delete(

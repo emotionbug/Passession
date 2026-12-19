@@ -2743,7 +2743,8 @@ mod modal_input_tests {
         assert_eq!(frame.pos.y + frame.size.y, 756.0);
         // Narrow windows clamp the dropdown inside the margins.
         let narrow = rect(12.0, 12.0, 300.0, 600.0);
-        let (frame, _) = overlay::dropdown_frame(rect(250.0, 50.0, 40.0, 28.0), 420.0, 120.0, narrow);
+        let (frame, _) =
+            overlay::dropdown_frame(rect(250.0, 50.0, 40.0, 28.0), 420.0, 120.0, narrow);
         assert_eq!((frame.pos.x, frame.size.x), (12.0, 300.0));
     }
 

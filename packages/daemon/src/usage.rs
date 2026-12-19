@@ -786,15 +786,22 @@ pub(crate) fn measured_usage(context: &UsageContext, agent: Option<&str>) -> Opt
             continue;
         }
         let analytics = &session["usageAnalytics"];
-        let Some(tokens) = analytics["totalTokens"].as_u64().filter(|tokens| *tokens > 0) else {
+        let Some(tokens) = analytics["totalTokens"]
+            .as_u64()
+            .filter(|tokens| *tokens > 0)
+        else {
             continue;
         };
-        let Some(native) = session["nativeUsageSession"].as_str() else { continue };
+        let Some(native) = session["nativeUsageSession"].as_str() else {
+            continue;
+        };
         if !seen.insert(native) {
             continue;
         }
         let project = session["cwd"].as_str().unwrap_or_default();
-        let label = session["usageTitle"].as_str().filter(|title| !title.trim().is_empty())
+        let label = session["usageTitle"]
+            .as_str()
+            .filter(|title| !title.trim().is_empty())
             .unwrap_or(id);
         partial |= analytics["partial"] == true;
         sessions.push((label, tokens));
@@ -824,8 +831,10 @@ pub(crate) fn measured_usage(context: &UsageContext, agent: Option<&str>) -> Opt
             json!({"label":label.replace(char::is_control, " "), "tokens":tokens})
         }).collect::<Vec<_>>()
     };
-    Some(json!({"sessions":top(sessions),"models":top(models.into_iter().collect()),
-        "projects":top(projects.into_iter().collect()),"partial":partial}))
+    Some(
+        json!({"sessions":top(sessions),"models":top(models.into_iter().collect()),
+        "projects":top(projects.into_iter().collect()),"partial":partial}),
+    )
 }
 
 fn now_iso() -> String {
@@ -927,7 +936,10 @@ async fn discover_source(
             invalid_accounts,
         }) => {
             if invalid_accounts {
-                tracing::warn!(source_id = source.id(), "Usage source returned invalid accounts");
+                tracing::warn!(
+                    source_id = source.id(),
+                    "Usage source returned invalid accounts"
+                );
             }
             let incomplete = invalid_accounts || !failed_omp_launches.is_empty();
             for (id, report) in previous {
@@ -995,7 +1007,10 @@ fn valid_account(account: &UsageAccount) -> bool {
             .key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        && account.harness.as_ref().is_none_or(|harness| !harness.is_empty())
+        && account
+            .harness
+            .as_ref()
+            .is_none_or(|harness| !harness.is_empty())
 }
 async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedReport {
     let mut attempts = FuturesOrdered::new();
@@ -1011,7 +1026,9 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                 Ok(Ok(mut report)) => {
                     let (measured_at, analytics) = if known.source == Source::Omp {
                         let at = report["fetchedAt"].as_str().map(str::to_owned);
-                        let analytics = report.as_object_mut().and_then(|report| report.remove("analytics"));
+                        let analytics = report
+                            .as_object_mut()
+                            .and_then(|report| report.remove("analytics"));
                         (at, analytics)
                     } else {
                         (None, None)
@@ -1024,7 +1041,11 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                         analytics,
                     )
                 }
-                Ok(Err(error)) => (json!({"status":"error","error":error.to_string()}), None, None),
+                Ok(Err(error)) => (
+                    json!({"status":"error","error":error.to_string()}),
+                    None,
+                    None,
+                ),
                 Err(_) => (
                     json!({"status":"error","error":"Usage fetch timed out"}),
                     None,
@@ -1044,7 +1065,11 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                 login_errors: None,
             };
         }
-        errors.push((json!({"harness":harness,"report":report}), measured_at, analytics));
+        errors.push((
+            json!({"harness":harness,"report":report}),
+            measured_at,
+            analytics,
+        ));
     }
     let (report, measured_at, analytics) = errors.last().map_or_else(
         || {
@@ -1054,7 +1079,13 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                 None,
             )
         },
-        |(error, measured_at, analytics)| (error["report"].clone(), measured_at.clone(), analytics.clone()),
+        |(error, measured_at, analytics)| {
+            (
+                error["report"].clone(),
+                measured_at.clone(),
+                analytics.clone(),
+            )
+        },
     );
     FetchedReport {
         report,

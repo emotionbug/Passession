@@ -159,11 +159,10 @@ pub(crate) fn start_services(_cx: &mut Cx, shared: &Arc<Shared>, _state: &mut Pl
         let _: Id = msg_send![token, retain];
         let _: Id = msg_send![token2, retain];
         let _: Id = msg_send![token4, retain];
-        OBSERVERS.lock().unwrap().extend([
-            token as usize,
-            token2 as usize,
-            token4 as usize,
-        ]);
+        OBSERVERS
+            .lock()
+            .unwrap()
+            .extend([token as usize, token2 as usize, token4 as usize]);
     }
     publish_insets(None);
 }

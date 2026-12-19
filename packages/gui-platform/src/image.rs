@@ -12,9 +12,11 @@ pub fn sniff_image_mime_with_hint(bytes: &[u8], hint: Option<&str>) -> Option<&'
         "image/png" => has_png_image_data(&bytes[33..]),
         "image/jpeg" => bytes[3..].windows(2).rev().any(|pair| pair == b"\xff\xd9"),
         "image/gif" => bytes.last() == Some(&0x3b),
-        "image/heic" | "image/heic-sequence" | "image/heif" | "image/heif-sequence" | "image/avif" => {
-            has_bmff_image_box(bytes)
-        }
+        "image/heic"
+        | "image/heic-sequence"
+        | "image/heif"
+        | "image/heif-sequence"
+        | "image/avif" => has_bmff_image_box(bytes),
         _ => true,
     };
     framed.then_some(mime)
@@ -55,7 +57,7 @@ fn image_header_mime(bytes: &[u8], len: usize, hint: Option<&str>) -> Option<&'s
             && size <= len.saturating_sub(8)
             && chunk > 0
             && chunk <= size.saturating_sub(12))
-            .then_some("image/webp");
+        .then_some("image/webp");
     }
     if bytes.starts_with(b"BM") {
         let offset = u32::from_le_bytes(bytes.get(10..14)?.try_into().ok()?) as usize;
@@ -130,17 +132,21 @@ fn bmff_image_mime(bytes: &[u8], len: usize, hint: Option<&str>) -> Option<&'sta
         .find(|brand| matches!(*brand, b"mif1" | b"msf1"))?;
     let hint = hint.and_then(|hint| hint.split(';').next()).map(str::trim);
     if generic == b"msf1" {
-        Some(if hint.is_some_and(|mime| mime.eq_ignore_ascii_case("image/heic-sequence")) {
-            "image/heic-sequence"
-        } else {
-            "image/heif-sequence"
-        })
+        Some(
+            if hint.is_some_and(|mime| mime.eq_ignore_ascii_case("image/heic-sequence")) {
+                "image/heic-sequence"
+            } else {
+                "image/heif-sequence"
+            },
+        )
     } else {
-        Some(if hint.is_some_and(|mime| mime.eq_ignore_ascii_case("image/heic")) {
-            "image/heic"
-        } else {
-            "image/heif"
-        })
+        Some(
+            if hint.is_some_and(|mime| mime.eq_ignore_ascii_case("image/heic")) {
+                "image/heic"
+            } else {
+                "image/heif"
+            },
+        )
     }
 }
 
@@ -261,8 +267,14 @@ mod tests {
             (*b"avis", vec![], "image/avif"),
         ] {
             let bytes = bmff_fixture(&major, &compatible);
-            assert_eq!(sniff_image_mime_with_hint(&bytes, Some("image/png")), Some(expected));
-            assert_eq!(sniff_image_header(&bytes[..16 + 4 * compatible.len()], bytes.len()), Some(expected));
+            assert_eq!(
+                sniff_image_mime_with_hint(&bytes, Some("image/png")),
+                Some(expected)
+            );
+            assert_eq!(
+                sniff_image_header(&bytes[..16 + 4 * compatible.len()], bytes.len()),
+                Some(expected)
+            );
         }
     }
 
@@ -298,7 +310,10 @@ mod tests {
             &b"unknown"[..],
         ] {
             assert_eq!(sniff_image_mime_with_hint(bytes, Some("image/heic")), None);
-            assert_eq!(sniff_image_mime_with_hint(bytes, Some("application/pdf")), None);
+            assert_eq!(
+                sniff_image_mime_with_hint(bytes, Some("application/pdf")),
+                None
+            );
         }
     }
 }

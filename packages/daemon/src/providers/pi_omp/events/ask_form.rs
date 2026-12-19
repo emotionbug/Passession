@@ -41,14 +41,20 @@ pub(super) enum CardAnswer<'a> {
 impl<'a> CardAnswers<'a> {
     pub(super) fn new(response: &'a Value, known: impl Fn(&str) -> bool) -> Result<Self, String> {
         let input = object(response.get("updatedInput"), "updatedInput")?;
-        let selections = object(input.and_then(|input| input.get("selections")), "selections")?;
+        let selections = object(
+            input.and_then(|input| input.get("selections")),
+            "selections",
+        )?;
         let answers = object(input.and_then(|input| input.get("answers")), "answers")?;
         for (header, _) in selections.into_iter().chain(answers).flatten() {
             if !known(header) {
                 return Err(format!("No question with header “{header}”"));
             }
         }
-        Ok(Self { selections, answers })
+        Ok(Self {
+            selections,
+            answers,
+        })
     }
 
     pub(super) fn get(&self, header: &str) -> Result<Option<CardAnswer<'a>>, String> {
@@ -129,12 +135,12 @@ impl Deck {
             .sections
             .iter()
             .flat_map(|section| {
-                std::iter::once(section.title.as_str()).chain(
-                    section.blocks.iter().filter_map(|block| match block {
+                std::iter::once(section.title.as_str()).chain(section.blocks.iter().filter_map(
+                    |block| match block {
                         Block::Text(text) | Block::Other(text) => Some(text.as_str()),
                         Block::Field(_) => None,
-                    }),
-                )
+                    },
+                ))
             })
             .filter(|text| !text.trim().is_empty())
             .collect();
@@ -185,12 +191,14 @@ impl Deck {
         if response.get("formData").is_some() {
             return Err("Answer the booldeck by selecting a side or skipping each card".into());
         }
-        let answers = CardAnswers::new(response, |header| self.headers.iter().any(|h| h == header))?;
+        let answers =
+            CardAnswers::new(response, |header| self.headers.iter().any(|h| h == header))?;
         let mut data = Map::new();
         for (card, header) in self.cards.iter().zip(&self.headers) {
             let invalid = || {
                 format!(
-                    "Choose “{}” or “{}” for “{}”", card.yes, card.no, card.question
+                    "Choose “{}” or “{}” for “{}”",
+                    card.yes, card.no, card.question
                 )
             };
             let side = match answers.get(header)? {
@@ -311,10 +319,12 @@ pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> 
         let lines: Vec<_> = deck
             .cards
             .iter()
-            .map(|card| match answers.iter().find(|entry| entry["name"] == card.name) {
-                Some(entry) => format!("{}\n{}", card.context, answer(entry)),
-                None => card.context.clone(),
-            })
+            .map(
+                |card| match answers.iter().find(|entry| entry["name"] == card.name) {
+                    Some(entry) => format!("{}\n{}", card.context, answer(entry)),
+                    None => card.context.clone(),
+                },
+            )
             .collect();
         return Some((deck.title, lines.join("\n\n")));
     }
@@ -553,7 +563,8 @@ impl AskForm {
                 // The web view uses FormData, which includes hidden inputs. OMP already
                 // supplies their values itself; an echo is not a checked option or typed text.
                 for (_, hidden) in self.hidden.iter().filter(|(name, _)| *name == plan.name) {
-                    if let Some(index) = entries.iter().position(|value| *value == hidden.as_str()) {
+                    if let Some(index) = entries.iter().position(|value| *value == hidden.as_str())
+                    {
                         entries.remove(index);
                     }
                 }
@@ -613,32 +624,30 @@ impl Plan {
                 labels,
                 defaults,
                 ..
-            } => {
-                match answer {
-                    None => self.choice_value(defaults, None, true),
-                    Some(CardAnswer::Selection { options, other }) => {
-                        let picks =
-                            self.picks(options.iter().map(|label| label.as_str().unwrap()), labels)?;
-                        if picks.len() != options.len() {
-                            return Err(format!("“{}” selected the same option twice", self.title));
-                        }
-                        self.choice_value(&picks, other.and_then(nonblank), false)
+            } => match answer {
+                None => self.choice_value(defaults, None, true),
+                Some(CardAnswer::Selection { options, other }) => {
+                    let picks =
+                        self.picks(options.iter().map(|label| label.as_str().unwrap()), labels)?;
+                    if picks.len() != options.len() {
+                        return Err(format!("“{}” selected the same option twice", self.title));
                     }
-                    Some(CardAnswer::Legacy(text)) => {
-                        if *multi {
-                            let refs: Vec<_> = labels.iter().map(String::as_str).collect();
-                            let answer = question_answers::split(text, &refs);
-                            let picks =
-                                self.picks(answer.options.iter().map(String::as_str), labels)?;
-                            self.choice_value(&picks, answer.other.as_deref(), false)
-                        } else if let Some(index) = labels.iter().position(|label| label == text) {
-                            self.choice_value(&BTreeSet::from([index]), None, false)
-                        } else {
-                            self.choice_value(&BTreeSet::new(), nonblank(text), false)
-                        }
+                    self.choice_value(&picks, other.and_then(nonblank), false)
+                }
+                Some(CardAnswer::Legacy(text)) => {
+                    if *multi {
+                        let refs: Vec<_> = labels.iter().map(String::as_str).collect();
+                        let answer = question_answers::split(text, &refs);
+                        let picks =
+                            self.picks(answer.options.iter().map(String::as_str), labels)?;
+                        self.choice_value(&picks, answer.other.as_deref(), false)
+                    } else if let Some(index) = labels.iter().position(|label| label == text) {
+                        self.choice_value(&BTreeSet::from([index]), None, false)
+                    } else {
+                        self.choice_value(&BTreeSet::new(), nonblank(text), false)
                     }
                 }
-            }
+            },
         }
     }
 
@@ -654,15 +663,18 @@ impl Plan {
             array,
             other,
             ..
-        } = &self.kind else {
+        } = &self.kind
+        else {
             unreachable!("only choice fields have option indices")
         };
-        if !*array && !use_defaults && (picks.len() > 1 || (!picks.is_empty() && custom.is_some())) {
+        if !*array && !use_defaults && (picks.len() > 1 || (!picks.is_empty() && custom.is_some()))
+        {
             return Err(self.single_choice_error());
         }
         if let Some(text) = custom
-            && (!*other || (!values.iter().any(|value| value == text)
-                && disabled_values.iter().any(|value| value == text)))
+            && (!*other
+                || (!values.iter().any(|value| value == text)
+                    && disabled_values.iter().any(|value| value == text)))
         {
             return Err(self.unknown_option(text));
         }

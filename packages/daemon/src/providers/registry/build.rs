@@ -260,7 +260,9 @@ fn derived(id: &str, base_id: &str, overrides: &Value, resolved: &[Resolved]) ->
         let base = resolved
             .iter()
             .find(|entry| entry.definition["id"] == base_id)
-            .ok_or_else(|| anyhow!("Custom provider '{id}' extends unknown provider '{base_id}'"))?;
+            .ok_or_else(|| {
+                anyhow!("Custom provider '{id}' extends unknown provider '{base_id}'")
+            })?;
         if !has_factory(base_id) {
             bail!("No provider client factory registered for '{base_id}'");
         }
@@ -318,7 +320,9 @@ pub(super) fn plugin_entries(
             resolved.push(entry);
         }
     }
-    let mut built = instantiate(app, resolved, &previous, &app.config.environment(), &|_| true)?;
+    let mut built = instantiate(app, resolved, &previous, &app.config.environment(), &|_| {
+        true
+    })?;
     // A worker failure may have already refreshed external contributions while
     // startup was publishing them. Reuse those entries, without duplicating them.
     previous.retain(|entry| entry.identity["external"].is_null());
@@ -597,7 +601,12 @@ mod tests {
             vec![json!({"id":"vanished","label":"Vanished"})],
         )?;
         assert!(merged.entries.iter().any(|entry| entry.spec.id == "claude"));
-        assert!(!merged.entries.iter().any(|entry| entry.spec.id == "vanished"));
+        assert!(
+            !merged
+                .entries
+                .iter()
+                .any(|entry| entry.spec.id == "vanished")
+        );
         Ok(())
     }
 

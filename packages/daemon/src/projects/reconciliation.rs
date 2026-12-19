@@ -353,7 +353,10 @@ mod tests {
         );
         assert_eq!(start.elapsed(), RECONCILE_FALLBACK);
         cancel.cancel();
-        assert_eq!(next_reconciliation(&cancel, &mut timer, &mut changes).await, None);
+        assert_eq!(
+            next_reconciliation(&cancel, &mut timer, &mut changes).await,
+            None
+        );
     }
     #[tokio::test]
     async fn missing_observation_differs_from_present_file() {

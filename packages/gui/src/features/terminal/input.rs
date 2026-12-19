@@ -348,10 +348,7 @@ impl ImeBridge {
 
 /// Keep the composing caret in the row without splitting a wide glyph or
 /// laying out an arbitrarily long, invisible prefix on every redraw.
-pub fn preedit_cells(
-    text: &str,
-    cols: usize,
-) -> (usize, impl Iterator<Item = (&str, usize)>) {
+pub fn preedit_cells(text: &str, cols: usize) -> (usize, impl Iterator<Item = (&str, usize)>) {
     let width = |grapheme: &str| grapheme.width().clamp(1, 2);
     let mut cells = 0;
     let mut start = text.len();

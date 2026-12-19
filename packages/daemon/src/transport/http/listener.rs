@@ -460,7 +460,10 @@ mod tests {
             };
             assert_eq!(proxy.is_some(), available);
             app.transport.start().await.unwrap();
-            assert_eq!(health(&app.transport.listen_string().unwrap()).await, StatusCode::OK);
+            assert_eq!(
+                health(&app.transport.listen_string().unwrap()).await,
+                StatusCode::OK
+            );
             if let Some(proxy) = proxy {
                 assert_eq!(health(&proxy).await, StatusCode::NOT_FOUND);
             }

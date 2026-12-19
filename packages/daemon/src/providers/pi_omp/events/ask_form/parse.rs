@@ -276,17 +276,22 @@ impl<'a> Builder<'a> {
                 .collect();
             self.form.sections.push(Section::default());
             let name = card.attr("name").unwrap_or("").to_owned();
-            let heading = blocks.iter().enumerate().find_map(|(index, block)| match block {
-                Block::Text(text) => Some((index, collapse(text))),
-                _ => None,
-            });
+            let heading = blocks
+                .iter()
+                .enumerate()
+                .find_map(|(index, block)| match block {
+                    Block::Text(text) => Some((index, collapse(text))),
+                    _ => None,
+                });
             let (heading, question) = match heading {
                 Some((index, title)) => (Some(index), title),
                 None => (
                     None,
                     card.descendants(&["img", "svg"])
                         .find_map(|image| {
-                            image.attr("alt").or_else(|| image.attr("aria-label"))
+                            image
+                                .attr("alt")
+                                .or_else(|| image.attr("aria-label"))
                                 .filter(|alt| !alt.trim().is_empty())
                         })
                         .map_or_else(|| name.clone(), collapse),
@@ -297,7 +302,10 @@ impl<'a> Builder<'a> {
                 .enumerate()
                 .filter_map(|(index, block)| match block {
                     Block::Text(text) | Block::Other(text)
-                        if Some(index) != heading && !text.trim().is_empty() => Some(text.as_str()),
+                        if Some(index) != heading && !text.trim().is_empty() =>
+                    {
+                        Some(text.as_str())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -533,7 +541,9 @@ impl<'a> Builder<'a> {
                 let value = el.attr("value");
                 if input_type == "hidden" {
                     if !name.is_empty() && el.attr("disabled").is_none() {
-                        self.form.hidden.push((name, value.unwrap_or("").to_owned()));
+                        self.form
+                            .hidden
+                            .push((name, value.unwrap_or("").to_owned()));
                     }
                     return;
                 }

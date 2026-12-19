@@ -497,9 +497,11 @@ mod tests {
 
     #[test]
     fn failed_muse_session_keeps_newest_usage_from_healthy_sessions() {
-        let sample = |observed_at| json!({"usage":{"observedAtMs":observed_at,"tier":"Pro",
+        let sample = |observed_at| {
+            json!({"usage":{"observedAtMs":observed_at,"tier":"Pro",
             "window":{"resetsAtMs":100,"usedPercent":23,"windowDurationMins":60},
-            "weekly":{"resetsAtMs":200,"usedPercent":42}}});
+            "weekly":{"resetsAtMs":200,"usedPercent":42}}})
+        };
         let usage = newest_usage([
             validate_usage(sample(8)),
             Err(anyhow!("closed")),

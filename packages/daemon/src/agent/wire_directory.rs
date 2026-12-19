@@ -391,7 +391,11 @@ fn follow(
                     provider_visible(owner.context(), text(&entry["agent"], "provider"))
                 });
                 let unchanged = if matches {
-                    visible && !followed.get_mut(id).unwrap().remember(entry.as_ref().unwrap())
+                    visible
+                        && !followed
+                            .get_mut(id)
+                            .unwrap()
+                            .remember(entry.as_ref().unwrap())
                 } else {
                     if let Some(state) = followed.get_mut(id) {
                         state.sent = None;
@@ -410,7 +414,8 @@ fn follow(
                 } else {
                     json!({"kind":"remove","agentId":id})
                 };
-                let payload = directory.sequence_agent_update(payload, entry, id, sync, background)?;
+                let payload =
+                    directory.sequence_agent_update(payload, entry, id, sync, background)?;
                 owner.emit(response_message("agent_update", payload)).await
             }
             .await;
@@ -526,8 +531,10 @@ fn paginate(entries: Vec<Value>, request: &Value) -> Result<Value> {
                     .collect(),
             );
             URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&json!({"sort":sort,"values":keys,"id":row.entry["agent"]["id"]}))
-                    .expect("JSON cursor"),
+                serde_json::to_vec(
+                    &json!({"sort":sort,"values":keys,"id":row.entry["agent"]["id"]}),
+                )
+                .expect("JSON cursor"),
             )
         })
     } else {
@@ -535,7 +542,8 @@ fn paginate(entries: Vec<Value>, request: &Value) -> Result<Value> {
     };
     let mut result = json!({});
     result["entries"] = Value::Array(entries.into_iter().map(|row| row.entry).collect());
-    result["pageInfo"] = json!({"nextCursor":cursor,"prevCursor":request["page"]["cursor"],"hasMore":has_more});
+    result["pageInfo"] =
+        json!({"nextCursor":cursor,"prevCursor":request["page"]["cursor"],"hasMore":has_more});
     Ok(result)
 }
 

@@ -131,7 +131,8 @@ fn decode_handle(provider: &str, handle: &Value) -> Result<Value> {
 }
 
 fn importable_sessions(provider: &str, response: &Value, limit: usize) -> Result<Vec<Value>> {
-    let rows = response["sessions"].as_array()
+    let rows = response["sessions"]
+        .as_array()
         .ok_or_else(|| anyhow!("ACP session/list omitted sessions"))?;
     let sessions = rows.iter().filter_map(|session| {
         let native = super::acp::importable_session_id(provider, session)?;
@@ -231,13 +232,23 @@ impl AgentProvider for HopliteProvider {
         let inner = self
             .spawn(None, CancellationToken::new(), None, json!({}))
             .await?;
-        let result=async {
-            if !inner.supports_listing(){bail!("Provider '{}' does not support session.list",self.spec.id);}
-            let mut params=json!({});if let Some(cwd)=options.get("cwd"){params["cwd"]=cwd.clone();}
-            let response=inner.rpc.request("session/list",params,None).await?;
-            let limit=options["limit"].as_u64().filter(|limit|*limit>0).unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+        let result = async {
+            if !inner.supports_listing() {
+                bail!("Provider '{}' does not support session.list", self.spec.id);
+            }
+            let mut params = json!({});
+            if let Some(cwd) = options.get("cwd") {
+                params["cwd"] = cwd.clone();
+            }
+            let response = inner.rpc.request("session/list", params, None).await?;
+            let limit = options["limit"]
+                .as_u64()
+                .filter(|limit| *limit > 0)
+                .unwrap_or(u64::MAX)
+                .min(usize::MAX as u64) as usize;
             importable_sessions(&self.spec.id, &response, limit)
-        }.await;
+        }
+        .await;
         let close = inner.close().await;
         match result {
             Err(error) => Err(error),

@@ -827,7 +827,9 @@ impl LogView {
         let mut dirty = false;
         if !self.flows.is_empty() {
             for event in &ui.events {
-                if let CoreEvent::Response { request_id, result, .. } = event
+                if let CoreEvent::Response {
+                    request_id, result, ..
+                } = event
                     && let Some(flow) = self.flows.remove(request_id)
                 {
                     let result = wire::git_result(result);

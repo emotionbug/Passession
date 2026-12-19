@@ -767,7 +767,9 @@ fn reported_os(value: &Value) -> Option<&str> {
         let bytes = os.as_bytes();
         (1..=32).contains(&bytes.len())
             && bytes[0].is_ascii_lowercase()
-            && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     })
 }
 

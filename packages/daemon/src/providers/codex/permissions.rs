@@ -166,11 +166,17 @@ pub fn request(
         let message = string(&params, "message")?;
         let parsed = match string(&params, "mode")? {
             mode @ ("form" | "openaiForm" | "openai/form") => {
-                ensure!(params["url"].is_null() && params["elicitationId"].is_null(), "Unexpected URL fields in Codex MCP form");
+                ensure!(
+                    params["url"].is_null() && params["elicitationId"].is_null(),
+                    "Unexpected URL fields in Codex MCP form"
+                );
                 Elicitation::form(&params["requestedSchema"], &Value::Null, mode != "form")?
             }
             "url" => {
-                ensure!(params["requestedSchema"].is_null(), "Unexpected schema in Codex MCP URL request");
+                ensure!(
+                    params["requestedSchema"].is_null(),
+                    "Unexpected schema in Codex MCP URL request"
+                );
                 Elicitation::url(&params["url"], &params["elicitationId"])?
             }
             _ => bail!("Unsupported Codex MCP elicitation mode"),
@@ -178,9 +184,13 @@ pub fn request(
         id = format!("permission-{}", uuid::Uuid::new_v4());
         req = parsed.request(server, message);
         if params["_meta"]["codex_approval_kind"] == "mcp_tool_call" {
-            let tool = mcp_elicitation::required_text(&params["_meta"]["tool_name"], "Codex tool name")?;
+            let tool =
+                mcp_elicitation::required_text(&params["_meta"]["tool_name"], "Codex tool name")?;
             let arguments = &params["_meta"]["tool_params"];
-            ensure!(arguments.is_object(), "Missing Codex MCP tool arguments for approval");
+            ensure!(
+                arguments.is_object(),
+                "Missing Codex MCP tool arguments for approval"
+            );
             let description = format!("{message}\n\nTool: {tool}\nArguments: {arguments}");
             req["description"] = json!(description);
         }
@@ -347,7 +357,8 @@ pub fn reply(pending: &PendingPermission, response: &Value) -> Result<Value> {
                     .as_str()
                     .and_then(|id| id.strip_prefix("network_policy_"))
                     .and_then(|index| index.parse::<usize>().ok())
-                && let Some(amendment) = pending.params["proposedNetworkPolicyAmendments"].get(index)
+                && let Some(amendment) =
+                    pending.params["proposedNetworkPolicyAmendments"].get(index)
                 && let Some((action, _)) = network_amendment(amendment)
                 && response["behavior"] == action
             {
@@ -358,7 +369,9 @@ pub fn reply(pending: &PendingPermission, response: &Value) -> Result<Value> {
             let decision = match response["selectedActionId"].as_str().filter(|_| allow) {
                 Some("accept_session") => json!("acceptForSession"),
                 Some("accept_always") => match execpolicy_amendment(&pending.params) {
-                    Some(prefix) => json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":prefix}}),
+                    Some(prefix) => {
+                        json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":prefix}})
+                    }
                     None => json!(decision),
                 },
                 _ => json!(decision),
@@ -381,23 +394,43 @@ pub fn reply(pending: &PendingPermission, response: &Value) -> Result<Value> {
             .ok_or_else(|| anyhow::anyhow!("Missing Codex MCP elicitation state"))?
             .answer(response)
             .map(|answer| answer.native(true)),
-        "plan" => Ok(if allow { json!({"followUpPrompt":plan_prompt(pending.params["planText"].as_str().unwrap_or(""))}) } else { Value::Null }),
+        "plan" => Ok(if allow {
+            json!({"followUpPrompt":plan_prompt(pending.params["planText"].as_str().unwrap_or(""))})
+        } else {
+            Value::Null
+        }),
         "item/tool/requestUserInput" | "tool/requestUserInput" => {
             let questions = normalize_questions(&pending.params["questions"]);
             let mut answers = Map::new();
             if allow {
                 for q in &questions {
                     let header = q["header"].as_str().unwrap_or("");
-                    let labels: Vec<&str> = q["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str()).collect();
-                    if let Some(answer) = crate::providers::question_answers::read(response, header, &labels, q["multiSelect"] == true) {
-                        let values: Vec<String> = answer.options.into_iter().chain(answer.other).collect();
-                        if !values.is_empty() { answers.insert(q["id"].as_str().unwrap_or("").into(),json!({"answers":values})); }
+                    let labels: Vec<&str> = q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| o["label"].as_str())
+                        .collect();
+                    if let Some(answer) = crate::providers::question_answers::read(
+                        response,
+                        header,
+                        &labels,
+                        q["multiSelect"] == true,
+                    ) {
+                        let values: Vec<String> =
+                            answer.options.into_iter().chain(answer.other).collect();
+                        if !values.is_empty() {
+                            answers.insert(
+                                q["id"].as_str().unwrap_or("").into(),
+                                json!({"answers":values}),
+                            );
+                        }
                     }
                 }
             }
             Ok(json!({"answers":answers}))
-        },
-        _ => bail!("Unknown Codex permission method {}",pending.method),
+        }
+        _ => bail!("Unknown Codex permission method {}", pending.method),
     }
 }
 

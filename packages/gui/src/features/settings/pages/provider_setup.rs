@@ -197,10 +197,20 @@ struct Step {
 #[derive(PartialEq, Eq)]
 enum Kind {
     Select(Vec<Choice>),
-    Input { masked: bool },
-    Verify { url: Url, code: Option<String> },
-    Done { refresh_needed: bool, detail: Option<&'static str> },
-    Error { detail: Option<&'static str> },
+    Input {
+        masked: bool,
+    },
+    Verify {
+        url: Url,
+        code: Option<String>,
+    },
+    Done {
+        refresh_needed: bool,
+        detail: Option<&'static str>,
+    },
+    Error {
+        detail: Option<&'static str>,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -267,7 +277,9 @@ fn decode_step(value: &Value) -> Option<Option<Step>> {
                     .collect::<Option<_>>()?,
             )
         }
-        "input" => Kind::Input { masked: value["masked"].as_bool() != Some(false) },
+        "input" => Kind::Input {
+            masked: value["masked"].as_bool() != Some(false),
+        },
         "verify" => Kind::Verify {
             url: verify_url(nonempty(&value["url"])?)?,
             code: nonempty(&value["code"]).map(str::to_owned),
@@ -276,7 +288,9 @@ fn decode_step(value: &Value) -> Option<Option<Step>> {
             refresh_needed: value["refreshNeeded"] == true,
             detail: terminal_detail(&value["reason"], true),
         },
-        "error" => Kind::Error { detail: terminal_detail(&value["reason"], false) },
+        "error" => Kind::Error {
+            detail: terminal_detail(&value["reason"], false),
+        },
         _ => return None,
     };
     // A terminal message only uses locally rendered text, never the helper label.
@@ -676,8 +690,15 @@ pub(super) fn body(
             ui.gap(8.0);
             ui.para(&text("waitingForVerification"), 12.0, ui.pal.muted);
         }
-        Kind::Done { refresh_needed, detail } => ui.para(
-            &text(detail.unwrap_or(if *refresh_needed { "refreshNeeded" } else { "complete" })),
+        Kind::Done {
+            refresh_needed,
+            detail,
+        } => ui.para(
+            &text(detail.unwrap_or(if *refresh_needed {
+                "refreshNeeded"
+            } else {
+                "complete"
+            })),
             14.0,
             ui.pal.muted,
         ),
@@ -824,17 +845,32 @@ mod tests {
     fn provider_setup_only_explicit_false_unmasks_an_input() {
         let mut input = json!({"id":"input","kind":"input","label":"Enter"});
         let masked = |input: &Value| {
-            matches!(decode_step(input), Some(Some(Step { kind: Kind::Input { masked: true }, .. })))
+            matches!(
+                decode_step(input),
+                Some(Some(Step {
+                    kind: Kind::Input { masked: true },
+                    ..
+                }))
+            )
         };
         assert!(masked(&input));
-        for value in [Value::Null, json!(true), json!("false"), json!(0), json!({})] {
+        for value in [
+            Value::Null,
+            json!(true),
+            json!("false"),
+            json!(0),
+            json!({}),
+        ] {
             input["masked"] = value;
             assert!(masked(&input));
         }
         input["masked"] = json!(false);
         assert!(matches!(
             decode_step(&input),
-            Some(Some(Step { kind: Kind::Input { masked: false }, .. }))
+            Some(Some(Step {
+                kind: Kind::Input { masked: false },
+                ..
+            }))
         ));
     }
 
@@ -847,18 +883,40 @@ mod tests {
         ] {
             let Phase::Step(step) = phase(json!({
                 "id":"done","kind":"done","label":"helper label","reason":reason,"refreshNeeded":true,
-            })) else { unreachable!() };
+            })) else {
+                unreachable!()
+            };
             assert!(step.label.is_empty());
-            assert!(matches!(step.kind, Kind::Done { refresh_needed: true, detail: Some(detail) } if detail == key));
+            assert!(
+                matches!(step.kind, Kind::Done { refresh_needed: true, detail: Some(detail) } if detail == key)
+            );
             assert_eq!(terminal_detail(&json!(reason), false), None);
         }
-        let mut error = json!({"id":"error","kind":"error","label":"helper label","reason":"tls_error"});
-        let Phase::Step(step) = phase(error.clone()) else { unreachable!() };
+        let mut error =
+            json!({"id":"error","kind":"error","label":"helper label","reason":"tls_error"});
+        let Phase::Step(step) = phase(error.clone()) else {
+            unreachable!()
+        };
         assert!(step.label.is_empty());
-        assert!(matches!(step.kind, Kind::Error { detail: Some("reason.tlsError") }));
-        for reason in [Value::Null, json!("secret text"), json!({"code":"tls_error"})] {
+        assert!(matches!(
+            step.kind,
+            Kind::Error {
+                detail: Some("reason.tlsError")
+            }
+        ));
+        for reason in [
+            Value::Null,
+            json!("secret text"),
+            json!({"code":"tls_error"}),
+        ] {
             error["reason"] = reason;
-            assert!(matches!(phase(error.clone()), Phase::Step(Step { kind: Kind::Error { detail: None }, .. })));
+            assert!(matches!(
+                phase(error.clone()),
+                Phase::Step(Step {
+                    kind: Kind::Error { detail: None },
+                    ..
+                })
+            ));
         }
     }
 }

@@ -171,9 +171,7 @@ mod tests {
         assert!(omp.pending_permissions().is_empty());
         assert!(pi.map(&status).is_empty());
         assert!(pi.map(&widget).is_empty());
-        assert!(
-            patch(&json!({"method":"setStatus","statusKey":"ext","statusText":42})).is_none()
-        );
+        assert!(patch(&json!({"method":"setStatus","statusKey":"ext","statusText":42})).is_none());
         assert!(
             patch(&json!({"method":"setWidget","widgetKey":"ext","widgetLines":[true]})).is_none()
         );

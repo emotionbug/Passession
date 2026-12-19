@@ -321,7 +321,10 @@ async fn direct_access(apply: bool, ctx: &Context) -> Result<Output> {
     let request = if apply {
         ensure!(
             !std::io::stdin().is_terminal(),
-            error("DIRECT_ACCESS_INPUT", "Provide the direct access change via a pipe.")
+            error(
+                "DIRECT_ACCESS_INPUT",
+                "Provide the direct access change via a pipe."
+            )
         );
         let input = tokio::task::spawn_blocking(|| {
             let mut input = zeroize::Zeroizing::new(Vec::new());
@@ -329,7 +332,12 @@ async fn direct_access(apply: bool, ctx: &Context) -> Result<Output> {
                 .lock()
                 .take(direct_access::MAX_REQUEST_BYTES + 1)
                 .read_to_end(&mut input)
-                .map_err(|_| error("DIRECT_ACCESS_INPUT", "Cannot read the direct access change."))?;
+                .map_err(|_| {
+                    error(
+                        "DIRECT_ACCESS_INPUT",
+                        "Cannot read the direct access change.",
+                    )
+                })?;
             Ok::<_, anyhow::Error>(input)
         })
         .await??;

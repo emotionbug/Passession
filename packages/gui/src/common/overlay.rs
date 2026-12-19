@@ -690,7 +690,12 @@ impl AnchoredPopover {
             if let Some(p) = popovers.borrow_mut().iter_mut().find(|p| p.id == self.0) {
                 p.trigger = trigger;
                 p.peers.clear();
-                p.peers.extend(peers.iter().copied().filter(|area| *area != trigger && !area.is_empty()));
+                p.peers.extend(
+                    peers
+                        .iter()
+                        .copied()
+                        .filter(|area| *area != trigger && !area.is_empty()),
+                );
                 p.body = body;
             }
         });
@@ -1012,11 +1017,7 @@ pub(crate) fn dropdown_frame(anchor: Rect, width: f64, natural: f64, bounds: Rec
         bounds.pos.x,
         (bounds.pos.x + bounds.size.x - width).max(bounds.pos.x),
     );
-    let y = if above {
-        above_end - height
-    } else {
-        below_y
-    };
+    let y = if above { above_end - height } else { below_y };
     let frame = Rect {
         pos: dvec2(x, y),
         size: dvec2(width, height),
@@ -1431,9 +1432,7 @@ mod tests {
         let mut slot = None;
         let [page, trigger, body] = areas;
         AnchoredPopover::toggle(&mut slot, &mut cx, trigger);
-        slot.as_ref()
-            .unwrap()
-            .drawn_with_peers(trigger, &[], body);
+        slot.as_ref().unwrap().drawn_with_peers(trigger, &[], body);
         shield_content(&mut cx, "main", page, true);
         test(&mut cx, areas, slot);
     }

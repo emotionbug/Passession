@@ -885,7 +885,9 @@ impl Context<'_> {
                 },
             ));
         }
-        let has_section = requested.iter().any(|(_, result)| matches!(result, Ok(Some(_))));
+        let has_section = requested
+            .iter()
+            .any(|(_, result)| matches!(result, Ok(Some(_))));
         let mut items = Vec::new();
         for (kind, result) in results {
             match result {

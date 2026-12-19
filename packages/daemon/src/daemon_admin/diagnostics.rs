@@ -46,7 +46,10 @@ fn entries<const N: usize>(items: [(&str, String); N]) -> Vec<(String, String)> 
     items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
-pub(super) fn workspace_section(projects: Result<Vec<Value>>, workspaces: Result<Vec<Value>>) -> String {
+pub(super) fn workspace_section(
+    projects: Result<Vec<Value>>,
+    workspaces: Result<Vec<Value>>,
+) -> String {
     fn counts(items: &[Value]) -> String {
         let active = items.iter().filter(|v| v["archivedAt"].is_null()).count();
         format!("{active} active / {} total", items.len())
@@ -62,7 +65,10 @@ pub(super) fn workspace_section(projects: Result<Vec<Value>>, workspaces: Result
             rows.push(("Workspaces".into(), counts(&workspaces)));
             rows.push((
                 "Workspaces by kind".into(),
-                count(workspaces.iter().filter(|v| v["archivedAt"].is_null()), "kind"),
+                count(
+                    workspaces.iter().filter(|v| v["archivedAt"].is_null()),
+                    "kind",
+                ),
             ));
         }
         Err(error) => rows.push(("Workspaces error".into(), error.to_string())),

@@ -19,7 +19,11 @@ pub(crate) struct LaunchOverrides {
 }
 
 impl LaunchOverrides {
-    pub(crate) fn new(listen: Option<String>, port: Option<String>, password: Option<&str>) -> Self {
+    pub(crate) fn new(
+        listen: Option<String>,
+        port: Option<String>,
+        password: Option<&str>,
+    ) -> Self {
         Self {
             listen,
             port,
@@ -113,7 +117,10 @@ pub(crate) async fn configure(
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let mut config = storage::read(&home, false, true).map_err(|_| {
-            ClientError::new("DIRECT_ACCESS_CONFIG", "Cannot read the daemon configuration.")
+            ClientError::new(
+                "DIRECT_ACCESS_CONFIG",
+                "Cannot read the daemon configuration.",
+            )
         })?;
         let mut listen = resolve::daemon_listen(
             &config,
@@ -166,9 +173,10 @@ pub(crate) async fn configure(
                 listen = new_listen;
             }
             if let Some(password) = password {
-                let hash = bcrypt::hash(password.as_bytes(), bcrypt::DEFAULT_COST).map_err(|_| {
-                    ClientError::new("DIRECT_ACCESS_CONFIG", "Cannot hash the daemon password.")
-                })?;
+                let hash =
+                    bcrypt::hash(password.as_bytes(), bcrypt::DEFAULT_COST).map_err(|_| {
+                        ClientError::new("DIRECT_ACCESS_CONFIG", "Cannot hash the daemon password.")
+                    })?;
                 set(&mut config, "daemon.auth.password", Some(&json!(hash)));
                 password_saved = true;
             }
@@ -178,7 +186,10 @@ pub(crate) async fn configure(
                     ClientError::new("DIRECT_ACCESS_CANCELLED", "Direct access change cancelled.")
                 );
                 storage::save(&home, &config).map_err(|_| {
-                    ClientError::new("DIRECT_ACCESS_CONFIG", "Cannot save the daemon configuration.")
+                    ClientError::new(
+                        "DIRECT_ACCESS_CONFIG",
+                        "Cannot save the daemon configuration.",
+                    )
                 })?;
             }
         }

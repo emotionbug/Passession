@@ -562,9 +562,10 @@ async fn build_entries_ref(
         );
         let archiving = state.archiving.get(id).map_or(Value::Null, |at| json!(at));
         if let Some(at) = &at
-            && !state.buckets.get(id).is_some_and(|old| {
-                old.0 == contribution.bucket && old.1.as_str() == at.as_str()
-            })
+            && !state
+                .buckets
+                .get(id)
+                .is_some_and(|old| old.0 == contribution.bucket && old.1.as_str() == at.as_str())
         {
             state
                 .buckets
@@ -593,7 +594,9 @@ impl WorkspaceObserver {
     fn publish(&self, observation: Observation, joined: bool) -> bool {
         self.sender.send_if_modified(|current| {
             if !joined
-                && current.as_ref().is_some_and(|value| value.same_records(&observation))
+                && current
+                    .as_ref()
+                    .is_some_and(|value| value.same_records(&observation))
             {
                 return false;
             }
@@ -1188,13 +1191,17 @@ mod tests {
         let start = Instant::now();
         let (earliest, fallback) = deadlines(start);
         agent_tx
-            .send(Arc::new(json!({"type":"provider_subagent","event":{"type":"timeline"}})))
+            .send(Arc::new(
+                json!({"type":"provider_subagent","event":{"type":"timeline"}}),
+            ))
             .unwrap();
         assert!(observer.wait(&mut agents, earliest, fallback).await);
         assert_eq!(start.elapsed(), WORKSPACE_REFRESH_MAX);
 
         let (earliest, fallback) = deadlines(Instant::now());
-        agent_tx.send(Arc::new(json!({"type":"agent_state"}))).unwrap();
+        agent_tx
+            .send(Arc::new(json!({"type":"agent_state"})))
+            .unwrap();
         assert!(observer.wait(&mut agents, earliest, fallback).await);
         assert_eq!(Instant::now(), earliest);
 

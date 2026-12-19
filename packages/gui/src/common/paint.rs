@@ -171,8 +171,8 @@ pub(crate) fn draw_fixed_layout(
     laid: &LaidoutText,
 ) {
     let size = laid.size_in_lpxs;
-    let walk = Walk::fixed(size.width.max(1.0) as f64, size.height.max(1.0) as f64)
-        .with_abs_pos(pos);
+    let walk =
+        Walk::fixed(size.width.max(1.0) as f64, size.height.max(1.0) as f64).with_abs_pos(pos);
     if let Some(viewport) = cx.turtle_paint_clip() {
         let origin = cx.walk_turtle(walk).pos;
         drawer.draw_abs_laidout_viewport(cx, origin, laid, viewport);

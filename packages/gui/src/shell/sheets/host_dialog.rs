@@ -2203,7 +2203,9 @@ impl Sheet for PairingSheet {
         match id {
             "retry" => self.load(ops),
             "docs" => {
-                platform::open_external("https://github.com/emotionbug/Passession/blob/main/SECURITY.md");
+                platform::open_external(
+                    "https://github.com/emotionbug/Passession/blob/main/SECURITY.md",
+                );
             }
             "cancel" => return SheetFlow::Close,
             "primary" => {

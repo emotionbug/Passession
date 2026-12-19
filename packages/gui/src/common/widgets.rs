@@ -820,7 +820,11 @@ impl Widget for PLabel {
                 ..walk
             });
             let first = text.lines().next().unwrap_or("");
-            let line = if first.len() == text.len() { laid } else { layout(cx, first) };
+            let line = if first.len() == text.len() {
+                laid
+            } else {
+                layout(cx, first)
+            };
             let shown = fit_line(line, rect.size.x + 0.5, |s| layout(cx, s));
             drawer.draw_abs_laidout(cx, rect.pos, &shown);
             rect

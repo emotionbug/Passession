@@ -81,7 +81,11 @@ impl SetupBroker {
     ) -> anyhow::Result<()> {
         let Some(request_id) = message["requestId"].as_str().filter(|id| text(id, 128)) else {
             return context
-                .protocol_failure(&Value::Null, "invalid_message", "Invalid provider setup request ID")
+                .protocol_failure(
+                    &Value::Null,
+                    "invalid_message",
+                    "Invalid provider setup request ID",
+                )
                 .await;
         };
         let mut setup_id = decode_id(&message["setupId"]);
@@ -124,7 +128,9 @@ impl SetupBroker {
             Ok(_) => payload["error"] = json!(DENIED),
             Err(error) => payload["error"] = json!(error),
         }
-        context.send(json!({"type":"provider_setup_response","payload":payload})).await
+        context
+            .send(json!({"type":"provider_setup_response","payload":payload}))
+            .await
     }
 
     fn start_configured(
@@ -138,17 +144,27 @@ impl SetupBroker {
         if !entry.enabled || entry.spec.family != "omp" {
             return Err(UNAVAILABLE);
         }
-        let command = super::pi_omp::omp_helper_command(&entry.spec, &live.user_home, "setupCommand")
-            .map_err(|_| UNAVAILABLE)?
-            .ok_or(UNAVAILABLE)?;
+        let command =
+            super::pi_omp::omp_helper_command(&entry.spec, &live.user_home, "setupCommand")
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)?;
         let daemon = app.clone();
         let entry = Arc::downgrade(&entry);
         self.start(context, provider, command, move || {
-            let Some(entry) = entry.upgrade() else { return false; };
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
             daemon.upgrade().is_some_and(|app| {
                 !app.cancel.is_cancelled()
-                    && app.agents.update_admission.operation().is_ok_and(|active| active.is_none())
-                    && app.providers.entry(&entry.spec.id).is_ok_and(|current| Arc::ptr_eq(&entry, &current))
+                    && app
+                        .agents
+                        .update_admission
+                        .operation()
+                        .is_ok_and(|active| active.is_none())
+                    && app
+                        .providers
+                        .entry(&entry.spec.id)
+                        .is_ok_and(|current| Arc::ptr_eq(&entry, &current))
             })
         })
     }
@@ -180,7 +196,10 @@ impl SetupBroker {
             provider: provider.to_owned(),
             enabled: Box::new(enabled),
             expires: now + LIFETIME,
-            state: Mutex::new(State { step: None, touched: now }),
+            state: Mutex::new(State {
+                step: None,
+                touched: now,
+            }),
             answers,
             cancel: CancellationToken::new(),
             closed: CancellationToken::new(),
@@ -195,13 +214,25 @@ impl SetupBroker {
         Ok(id)
     }
 
-    fn owned(&self, context: &RequestContext, provider: &str, id: Uuid) -> RequestResult<Arc<Session>> {
+    fn owned(
+        &self,
+        context: &RequestContext,
+        provider: &str,
+        id: Uuid,
+    ) -> RequestResult<Arc<Session>> {
         if !context.allows_provider_setup() {
             return Err(DENIED);
         }
-        self.inner.sessions.lock().unwrap().get(&id).filter(|session| {
-            session.provider == provider && Arc::ptr_eq(&session.source.source, &context.source)
-        }).cloned().ok_or(GONE)
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .filter(|session| {
+                session.provider == provider && Arc::ptr_eq(&session.source.source, &context.source)
+            })
+            .cloned()
+            .ok_or(GONE)
     }
 
     pub(super) async fn shutdown(&self) {
@@ -287,7 +318,9 @@ impl Session {
         // The broker's parser version, never a value from the requesting client.
         // Windows environment names are case-insensitive.
         #[cfg(windows)]
-        command.env.retain(|key, _| !key.eq_ignore_ascii_case(UI_VERSION_ENV));
+        command
+            .env
+            .retain(|key, _| !key.eq_ignore_ascii_case(UI_VERSION_ENV));
         command.env.insert(UI_VERSION_ENV.into(), "2".into());
         let invalidated = self.invalidated(shutdown);
         tokio::pin!(invalidated);
@@ -310,7 +343,9 @@ impl Session {
             // Child exit errors and stderr never appear on the wire or in logs.
             let _ = process.terminate(Duration::ZERO).await;
             drop(discard);
-            let Some(terminal) = terminal else { return; };
+            let Some(terminal) = terminal else {
+                return;
+            };
             terminal
         } else {
             Step::failed()
@@ -366,11 +401,18 @@ impl Session {
     }
 }
 
-async fn read_step(stdout: &mut BufReader<impl AsyncRead + Unpin>, line: &mut Vec<u8>) -> Option<Step> {
+async fn read_step(
+    stdout: &mut BufReader<impl AsyncRead + Unpin>,
+    line: &mut Vec<u8>,
+) -> Option<Step> {
     // read_until preserves partial bytes if the answer branch wins. Take bounds
     // memory even if the helper writes an endless stream without a newline.
     let remaining = MAX_LINE + 1 - line.len();
-    stdout.take(remaining as u64).read_until(b'\n', line).await.ok()?;
+    stdout
+        .take(remaining as u64)
+        .read_until(b'\n', line)
+        .await
+        .ok()?;
     if line.len() > MAX_LINE || line.last() != Some(&b'\n') {
         return None;
     }
@@ -382,32 +424,56 @@ async fn read_step(stdout: &mut BufReader<impl AsyncRead + Unpin>, line: &mut Ve
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum Step {
-    Select { id: String, label: String, options: Vec<Choice> },
+    Select {
+        id: String,
+        label: String,
+        options: Vec<Choice>,
+    },
     Input {
         id: String,
         label: String,
-        #[serde(default, deserialize_with = "optional_metadata", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "optional_metadata",
+            skip_serializing_if = "Option::is_none"
+        )]
         masked: Option<bool>,
     },
     Verify {
         id: String,
         label: String,
         url: String,
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         code: Option<String>,
     },
     Done {
         id: String,
         label: String,
-        #[serde(default, rename = "refreshNeeded", skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            rename = "refreshNeeded",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
         refresh_needed: bool,
-        #[serde(default, deserialize_with = "optional_reason", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "optional_reason",
+            skip_serializing_if = "Option::is_none"
+        )]
         reason: Option<Reason>,
     },
     Error {
         id: String,
         label: String,
-        #[serde(default, deserialize_with = "optional_reason", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "optional_reason",
+            skip_serializing_if = "Option::is_none"
+        )]
         reason: Option<Reason>,
     },
 }
@@ -465,41 +531,55 @@ where
     })
 }
 
-fn optional_reason<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Reason>, D::Error> {
+fn optional_reason<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Reason>, D::Error> {
     use serde::de::value::{Error, StrDeserializer};
 
     #[derive(Deserialize)]
     struct Code<'a>(#[serde(borrow)] Cow<'a, str>);
 
     // Decode only strings; serde's unit enums also accept externally tagged objects.
-    Ok(optional_metadata(decoder)?.and_then(|Code(code)| {
-        Reason::deserialize(StrDeserializer::<Error>::new(&code)).ok()
-    }))
+    Ok(optional_metadata(decoder)?
+        .and_then(|Code(code)| Reason::deserialize(StrDeserializer::<Error>::new(&code)).ok()))
 }
 
 impl Step {
     fn id(&self) -> &str {
         match self {
-            Self::Select { id, .. } | Self::Input { id, .. } | Self::Verify { id, .. }
-                | Self::Done { id, .. } | Self::Error { id, .. } => id,
+            Self::Select { id, .. }
+            | Self::Input { id, .. }
+            | Self::Verify { id, .. }
+            | Self::Done { id, .. }
+            | Self::Error { id, .. } => id,
         }
     }
 
     fn valid(&self) -> bool {
         let label = match self {
-            Self::Select { label, .. } | Self::Input { label, .. } | Self::Verify { label, .. }
-                | Self::Done { label, .. } | Self::Error { label, .. } => label,
+            Self::Select { label, .. }
+            | Self::Input { label, .. }
+            | Self::Verify { label, .. }
+            | Self::Done { label, .. }
+            | Self::Error { label, .. } => label,
         };
-        token(self.id()) && text(label, 1024) && match self {
-            Self::Select { options, .. } => {
-                let mut values = HashSet::with_capacity(options.len().min(32));
-                (1..=32).contains(&options.len()) && options.iter().all(|option| {
-                    text(&option.value, 1024) && text(&option.label, 1024) && values.insert(&option.value)
-                })
+        token(self.id())
+            && text(label, 1024)
+            && match self {
+                Self::Select { options, .. } => {
+                    let mut values = HashSet::with_capacity(options.len().min(32));
+                    (1..=32).contains(&options.len())
+                        && options.iter().all(|option| {
+                            text(&option.value, 1024)
+                                && text(&option.label, 1024)
+                                && values.insert(&option.value)
+                        })
+                }
+                Self::Verify { url, code, .. } => {
+                    https(url) && code.as_deref().is_none_or(|code| text(code, 128))
+                }
+                _ => true,
             }
-            Self::Verify { url, code, .. } => https(url) && code.as_deref().is_none_or(|code| text(code, 128)),
-            _ => true,
-        }
     }
 
     fn accepts(&self, value: &str) -> bool {
@@ -515,16 +595,27 @@ impl Step {
     }
 
     fn failed() -> Self {
-        Self::Error { id: "error".into(), label: "Provider setup failed".into(), reason: None }
+        Self::Error {
+            id: "error".into(),
+            label: "Provider setup failed".into(),
+            reason: None,
+        }
     }
 
     fn sanitize_terminal(&mut self) {
         match self {
-            Self::Done { label, refresh_needed, .. } => *label = if *refresh_needed {
-                "Provider setup completed. Refresh models to continue."
-            } else {
-                "Provider setup completed"
-            }.into(),
+            Self::Done {
+                label,
+                refresh_needed,
+                ..
+            } => {
+                *label = if *refresh_needed {
+                    "Provider setup completed. Refresh models to continue."
+                } else {
+                    "Provider setup completed"
+                }
+                .into()
+            }
             Self::Error { label, .. } => *label = "Provider setup failed".into(),
             _ => {}
         }
@@ -538,7 +629,9 @@ impl Step {
                 Self::Done { .. } | Self::Error { .. } => "reason",
                 _ => return step,
             };
-            step.as_object_mut().expect("a setup step serializes as an object").remove(field);
+            step.as_object_mut()
+                .expect("a setup step serializes as an object")
+                .remove(field);
         }
         step
     }
@@ -548,10 +641,15 @@ fn https(value: &str) -> bool {
     if !text(value, 4096) || value.chars().any(|c| c.is_whitespace() || c == '\\') {
         return false;
     }
-    let Some(authority) = value.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next()) else {
+    let Some(authority) = value
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+    else {
         return false;
     };
-    !authority.is_empty() && !authority.contains('@') && url::Url::parse(value).is_ok_and(|url| url.has_host())
+    !authority.is_empty()
+        && !authority.contains('@')
+        && url::Url::parse(value).is_ok_and(|url| url.has_host())
 }
 
 fn text(value: &str, max: usize) -> bool {
@@ -559,9 +657,11 @@ fn text(value: &str, max: usize) -> bool {
 }
 
 fn token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && value.bytes().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':')
-    })
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
 }
 
 fn decode_id(value: &Value) -> Option<Uuid> {
@@ -577,7 +677,10 @@ enum Operation<'a> {
 }
 
 fn decode(message: &Value) -> RequestResult<(&str, Operation<'_>)> {
-    let provider = message["provider"].as_str().filter(|value| text(value, 128)).ok_or("Invalid provider")?;
+    let provider = message["provider"]
+        .as_str()
+        .filter(|value| text(value, 128))
+        .ok_or("Invalid provider")?;
     let fields = message.as_object().map_or(0, |object| object.len());
     let setup = || decode_id(&message["setupId"]).ok_or("Invalid provider setup ID");
     let operation = match (message["operation"].as_str(), fields) {
@@ -586,8 +689,14 @@ fn decode(message: &Value) -> RequestResult<(&str, Operation<'_>)> {
         (Some("cancel"), 5) => Operation::Cancel(setup()?),
         (Some("answer"), 7) => Operation::Answer(
             setup()?,
-            message["stepId"].as_str().filter(|value| token(value)).ok_or("Invalid provider setup step ID")?,
-            message["value"].as_str().filter(|value| value.is_empty() || text(value, 4096)).ok_or("Invalid provider setup answer")?,
+            message["stepId"]
+                .as_str()
+                .filter(|value| token(value))
+                .ok_or("Invalid provider setup step ID")?,
+            message["value"]
+                .as_str()
+                .filter(|value| value.is_empty() || text(value, 4096))
+                .ok_or("Invalid provider setup answer")?,
         ),
         _ => return Err("Invalid provider setup operation or fields"),
     };

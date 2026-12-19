@@ -231,7 +231,11 @@ async fn receipt_write_failure_only_permits_retry_before_effects() -> Result<()>
     assert_eq!(unknown["phase"], "outcome_unknown");
     assert_eq!(unknown["canRetry"], false);
     assert_eq!(
-        manager.send(&actor, id, input).await.unwrap_err().to_string(),
+        manager
+            .send(&actor, id, input)
+            .await
+            .unwrap_err()
+            .to_string(),
         OUTCOME_UNKNOWN
     );
     assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], active);
@@ -354,7 +358,9 @@ async fn native_ack_before_local_settlement_wins_and_is_scoped_to_one_agent() ->
                 let retry = restarted.get(agent, "same").await?;
                 assert!(retry["result"].is_null() && retry["correlation"].is_null());
             }
-            Admission::Replay(receipt) if phase != "not_delivered" => assert_eq!(receipt, *terminal),
+            Admission::Replay(receipt) if phase != "not_delivered" => {
+                assert_eq!(receipt, *terminal)
+            }
             _ => panic!("incorrect retry policy for {phase}"),
         }
     }
@@ -841,7 +847,9 @@ async fn unrelated_creation_and_recovery_do_not_queue_behind_a_pending_claim() -
             bail!("Unrelated creation did not run");
         };
         guard.begin_stage("workspace").await?;
-        let observer = store.subscribe("workspace", &independent.key, &hooks).await?;
+        let observer = store
+            .subscribe("workspace", &independent.key, &hooks)
+            .await?;
         assert_eq!(observer.snapshot.as_ref(), Some(guard.snapshot()));
         Ok::<_, anyhow::Error>(())
     })

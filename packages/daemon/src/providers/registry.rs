@@ -173,7 +173,10 @@ impl ProviderRegistry {
     }
 
     pub(super) async fn refresh_after_update(&self, entry: &Arc<ProviderEntry>) -> Result<()> {
-        if self.entry(&entry.spec.id).is_ok_and(|current| Arc::ptr_eq(&current, entry)) {
+        if self
+            .entry(&entry.spec.id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, entry))
+        {
             self.catalogs
                 .refresh(None, Some(std::slice::from_ref(&entry.spec.id)), true)
                 .await?;

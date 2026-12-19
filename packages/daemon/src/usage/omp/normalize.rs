@@ -321,16 +321,20 @@ fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
                 Some(tone),
             ));
             let retry_after = source.and_then(|w| w.id.as_deref()) == Some("retry-after");
-            let rolling = source.and_then(|w| w.reset_label.as_deref())
+            let rolling = source
+                .and_then(|w| w.reset_label.as_deref())
                 .is_some_and(|label| label != "resets");
-            window_metadata.insert(id.clone(), json!({
-                "durationMs": duration,
-                "status": limit.status,
-                "retryAfter": retry_after,
-                "rolling": rolling,
-                "modelId": limit.scope.model_id.as_deref().map(display_text),
-                "projectId": limit.scope.identity.project_id.as_deref().map(display_text),
-            }));
+            window_metadata.insert(
+                id.clone(),
+                json!({
+                    "durationMs": duration,
+                    "status": limit.status,
+                    "retryAfter": retry_after,
+                    "rolling": rolling,
+                    "modelId": limit.scope.model_id.as_deref().map(display_text),
+                    "projectId": limit.scope.identity.project_id.as_deref().map(display_text),
+                }),
+            );
         }
         if amount.used.is_none() && amount.limit.is_none() && remaining.is_none() {
             continue;
@@ -354,7 +358,8 @@ fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
     if windows.is_empty() && balances.is_empty() && details.is_empty() {
         return no_quota(NO_QUOTA);
     }
-    let mut report = json!({"status":"available","windows":windows,"windowMetadata":window_metadata});
+    let mut report =
+        json!({"status":"available","windows":windows,"windowMetadata":window_metadata});
     if let Some(plan) = plan {
         report["planLabel"] = json!(display_text(plan));
     }
@@ -420,7 +425,9 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 label.unwrap_or_else(|| format!("Account {ordinal}")),
             )
         };
-        let merged_ids = report.as_object_mut().and_then(|report| report.remove("credentialIds"));
+        let merged_ids = report
+            .as_object_mut()
+            .and_then(|report| report.remove("credentialIds"));
         let row = rows.entry(key).or_insert_with(|| Row {
             provider: provider.to_owned(),
             label,
@@ -429,7 +436,10 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
             identity,
         });
         for id in id.into_iter().chain(merged_ids.iter().flat_map(|ids| {
-            ids.as_array().into_iter().flatten().filter_map(Value::as_i64)
+            ids.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
         })) {
             if !row.credentials.contains(&id) {
                 row.credentials.push(id);
@@ -469,7 +479,9 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
     }
     // OMP can retain the last good quota after an authorization failure.
     // For a matching identity, show the failure instead of that stale quota.
-    for credential in usage.accounts_without_usage.iter()
+    for credential in usage
+        .accounts_without_usage
+        .iter()
         .filter(|credential| credential.auth_rejection().is_some())
         .chain(&usage.disabled_credentials)
         .filter(|credential| native_provider(&credential.provider))
@@ -479,15 +491,31 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
             None => no_quota("This OMP login is disabled. Sign in again using /login in OMP."),
         };
         rejected["authFailure"] = json!(true);
-        let cached = credential.id.and_then(|id| usage.reports.iter().find(|report| {
-            report.provider == credential.provider
-                && report.metadata.as_ref().is_some_and(|meta| meta.credential_id == Some(id))
-        })).and_then(|report| report.metadata.as_ref());
-        let identity = credential.identity.key(&credential.provider)
+        let cached = credential
+            .id
+            .and_then(|id| {
+                usage.reports.iter().find(|report| {
+                    report.provider == credential.provider
+                        && report
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|meta| meta.credential_id == Some(id))
+                })
+            })
+            .and_then(|report| report.metadata.as_ref());
+        let identity = credential
+            .identity
+            .key(&credential.provider)
             .or_else(|| cached?.identity.key(&credential.provider));
         let label = credential.label().or_else(|| cached?.identity.label());
         measured_providers.insert(credential.provider.clone());
-        add(&credential.provider, identity, credential.id, label, rejected);
+        add(
+            &credential.provider,
+            identity,
+            credential.id,
+            label,
+            rejected,
+        );
     }
     let mut candidates = HashMap::<String, usize>::new();
     for report in &usage.reports {
@@ -519,10 +547,12 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         {
             continue;
         }
-        let label = meta
-            .identity
-            .label()
-            .or_else(|| report.limits.iter().find_map(|limit| limit.scope.identity.label()));
+        let label = meta.identity.label().or_else(|| {
+            report
+                .limits
+                .iter()
+                .find_map(|limit| limit.scope.identity.label())
+        });
         let plan = meta
             .subscription_plan
             .as_deref()
@@ -547,12 +577,15 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         measured_providers.insert(report.provider.clone());
         add(&report.provider, identity, meta.credential_id, label, quota);
     }
-    for credential in usage.accounts_without_usage
+    for credential in usage
+        .accounts_without_usage
         .into_iter()
         .filter(|row| native_provider(&row.provider) && row.auth_rejection().is_none())
     {
         if credential.id.is_some_and(|id| {
-            report_ids.get(&credential.provider).is_some_and(|ids| ids.contains(&id))
+            report_ids
+                .get(&credential.provider)
+                .is_some_and(|ids| ids.contains(&id))
         }) {
             continue;
         }
@@ -614,20 +647,28 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         }
     }
     for (provider, mut capacity) in usage.capacity {
-        let Some(row) = rows.values_mut()
+        let Some(row) = rows
+            .values_mut()
             .find(|row| row.provider == provider && row.report["status"] == "available")
         else {
             continue;
         };
         capacity.sort_by_key(|stat| stat.duration_ms.unwrap_or(u64::MAX));
-        row.report["poolCapacity"] = Value::Array(capacity.into_iter().take(12)
-            .filter(|stat| stat.accounts > 0 && stat.remaining_accounts >= 0.0)
-            .map(|stat| json!({
-                "window":display_text(&stat.window),
-                "meter":stat.meter.as_deref().map(display_text),
-                "accounts":stat.accounts,
-                "remainingAccounts":stat.remaining_accounts,
-            })).collect());
+        row.report["poolCapacity"] = Value::Array(
+            capacity
+                .into_iter()
+                .take(12)
+                .filter(|stat| stat.accounts > 0 && stat.remaining_accounts >= 0.0)
+                .map(|stat| {
+                    json!({
+                        "window":display_text(&stat.window),
+                        "meter":stat.meter.as_deref().map(display_text),
+                        "accounts":stat.accounts,
+                        "remainingAccounts":stat.remaining_accounts,
+                    })
+                })
+                .collect(),
+        );
     }
     rows
 }

@@ -88,11 +88,17 @@ fn register_ui(plugin: &mut Plugin, settings: Settings, created: Arc<AtomicU64>)
                         title: Text::bilingual("File inspection", "파일 검사"),
                         rows: vec![Metric {
                             label: Text::bilingual("Current byte limit", "현재 바이트 제한"),
-                            value: Text { en: bytes.to_string(), ko: None },
+                            value: Text {
+                                en: bytes.to_string(),
+                                ko: None,
+                            },
                         }],
                     },
                     Widget::Progress {
-                        label: Text::bilingual("Configured share of the 1 MiB maximum", "최대 1 MiB 대비 설정 비율"),
+                        label: Text::bilingual(
+                            "Configured share of the 1 MiB maximum",
+                            "최대 1 MiB 대비 설정 비율",
+                        ),
                         percent: (bytes * 100 / 1048576) as u8,
                     },
                 ],
@@ -106,7 +112,10 @@ fn register_ui(plugin: &mut Plugin, settings: Settings, created: Arc<AtomicU64>)
                 widgets: vec![Widget::Chart {
                     title: Text::bilingual("Since plugin startup", "플러그인 시작 이후"),
                     bars: vec![Bar {
-                        label: Text::bilingual("Agent creations observed", "관찰한 에이전트 생성 수"),
+                        label: Text::bilingual(
+                            "Agent creations observed",
+                            "관찰한 에이전트 생성 수",
+                        ),
                         value: u32::try_from(observed).unwrap_or(u32::MAX),
                     }],
                 }],

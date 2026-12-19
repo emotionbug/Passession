@@ -46,7 +46,11 @@ pub(crate) struct Core {
     pub cancel: CancellationToken,
     pub app_visible: tokio::sync::watch::Sender<bool>,
     pause_background_network: bool,
-    #[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, not(target_arch = "wasm32"))
+    ))]
     network_change: RefCell<Option<tokio::task::AbortHandle>>,
     /// Relay daemon keys seen protected in this process (Flutter `_protectedIdentities`).
     pub protected_keys: RefCell<HashSet<String>>,
@@ -86,7 +90,11 @@ impl Core {
             cancel: CancellationToken::new(),
             app_visible: tokio::sync::watch::channel(true).0,
             pause_background_network: cfg!(any(target_os = "android", target_os = "ios")),
-            #[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                all(test, not(target_arch = "wasm32"))
+            ))]
             network_change: RefCell::new(None),
             protected_keys: RefCell::new(HashSet::new()),
             #[cfg(not(target_arch = "wasm32"))]

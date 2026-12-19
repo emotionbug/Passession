@@ -425,7 +425,10 @@ mod tests {
                 pending,
                 &Ok(json!({"error": "Commit metadata unavailable"})),
             );
-            assert_eq!(controller.error.as_deref(), Some("Commit metadata unavailable"));
+            assert_eq!(
+                controller.error.as_deref(),
+                Some("Commit metadata unavailable")
+            );
             assert!(!controller.loading);
             assert_eq!(controller.files, vec![json!({"path": "working.rs"})]);
             let (_, request) = controller.pending.drain().next().unwrap();
@@ -434,7 +437,8 @@ mod tests {
             assert_eq!(controller.patches.get("working.rs"), Some(&patch));
         }
 
-        Rc::make_mut(&mut ui.server_infos).insert("host".into(), json!({"features": {"gitLog": true}}));
+        Rc::make_mut(&mut ui.server_infos)
+            .insert("host".into(), json!({"features": {"gitLog": true}}));
         let mut controller = DiffController::new(&target, &GitStore::default());
         controller.on_response(
             &ui,

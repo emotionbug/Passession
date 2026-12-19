@@ -837,7 +837,10 @@ mod tests {
             let mut ids = records.dirty_activity.iter().cloned();
             (ids.next().unwrap(), ids.next().unwrap())
         };
-        let path = home.path().join("agents/project").join(format!("{blocked}.json"));
+        let path = home
+            .path()
+            .join("agents/project")
+            .join(format!("{blocked}.json"));
         let backup = path.with_extension("backup");
         tokio::fs::rename(&path, &backup).await?;
         tokio::fs::create_dir(&path).await?;

@@ -240,7 +240,10 @@ pub(super) async fn handle(
         }
         "provider_diagnostic_request" => {
             let provider = message["provider"].as_str().context("Missing provider")?;
-            match service.diagnostic(provider, can_refresh_manual(context)).await {
+            match service
+                .diagnostic(provider, can_refresh_manual(context))
+                .await
+            {
                 Ok(diagnostic) => {
                     reply(
                         context,

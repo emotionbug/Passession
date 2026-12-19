@@ -238,7 +238,10 @@ impl Selector {
 
     fn can_probe(&self) -> bool {
         !self.stopped.get()
-            && self.host.upgrade().is_some_and(|host| host.reconnect_enabled())
+            && self
+                .host
+                .upgrade()
+                .is_some_and(|host| host.reconnect_enabled())
             && self
                 .core
                 .upgrade()
@@ -495,7 +498,8 @@ impl Selector {
                 (id, outcome)
             });
         }
-        self.complete_probes(&core, &host, version, tasks, probes).await;
+        self.complete_probes(&core, &host, version, tasks, probes)
+            .await;
     }
 
     async fn complete_probes(
@@ -836,7 +840,10 @@ mod tests {
                     ("slow".into(), Ok(Some(Probe::UNAVAILABLE)))
                 });
                 probes.spawn_local(async {
-                    ("ready".into(), Ok(Some(Probe::available(Duration::from_millis(1)))))
+                    (
+                        "ready".into(),
+                        Ok(Some(Probe::available(Duration::from_millis(1)))),
+                    )
                 });
                 let cycle = selector.complete_probes(
                     &core,

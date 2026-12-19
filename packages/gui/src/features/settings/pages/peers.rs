@@ -728,11 +728,11 @@ pub fn body(ui: &mut Ui, id: u64, p: &PeerSheet) {
             })
         });
         ui.card_begin();
-        ui.row(
-            row(pt("enabled"))
-                .hint(pt("enabledHint"))
-                .control(switch(format!("sheet.{id}.enabled"), on, flip)),
-        );
+        ui.row(row(pt("enabled")).hint(pt("enabledHint")).control(switch(
+            format!("sheet.{id}.enabled"),
+            on,
+            flip,
+        )));
         ui.card_end();
         ui.gap(16.0);
     }

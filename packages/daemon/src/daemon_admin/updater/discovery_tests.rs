@@ -113,7 +113,10 @@ impl GitHub {
             format!("{API}/git/ref/tags/{tag}"),
             &json!({"object":{"type":"commit","sha":"e".repeat(40)}}),
         );
-        self.json(format!("{API}/git/commits/{source}"), &json!({"sha":source}));
+        self.json(
+            format!("{API}/git/commits/{source}"),
+            &json!({"sha":source}),
+        );
         self.responses
             .insert(format!("{base}/{inventory_name}"), Metadata::Bytes(bytes));
         self.responses.insert(
@@ -323,7 +326,10 @@ async fn release_discovery_list_checks_missing_target_inventory_identity() {
             error.to_string().contains("collection identity mismatch"),
             "{error:#}"
         );
-        assert_eq!(github.take_requests(), [LIST.to_owned(), newest_url.clone()]);
+        assert_eq!(
+            github.take_requests(),
+            [LIST.to_owned(), newest_url.clone()]
+        );
     }
 }
 

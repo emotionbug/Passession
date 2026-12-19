@@ -25,7 +25,7 @@ use crate::shell::commands::{self, ShellOverlay};
 use crate::shell::hosts::{self, Host, Status};
 use crate::shell::sheets::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, spinner};
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{PsessShell, Pending, response_message, sidebar};
+use crate::shell::{Pending, PsessShell, response_message, sidebar};
 use crate::theme::{ControlSize, with_alpha};
 
 /// Pseudo sheet id the page's requests are registered under: no sheet carries it, so

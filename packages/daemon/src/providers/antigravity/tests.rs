@@ -178,11 +178,7 @@ fn catalogs_require_a_valid_model_and_validate_exact_model_selection() {
     assert!(catalog::validate(&json!({"model":"other"}), &catalog).is_err());
     assert!(catalog::validate(&json!({"modeId":"plan"}), &catalog).is_err());
     assert!(catalog::validate(&json!({"thinkingOptionId":"high"}), &catalog).is_err());
-    for malformed in [
-        "",
-        "model",
-        "model\tlabel\textra",
-    ] {
+    for malformed in ["", "model", "model\tlabel\textra"] {
         assert!(catalog::parse_models(malformed, "custom").is_err());
     }
 }

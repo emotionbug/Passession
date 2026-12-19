@@ -1,6 +1,6 @@
 pub mod hooks;
-mod peer_command;
 mod peer_actions;
+mod peer_command;
 mod runtime;
 mod screen;
 pub(crate) mod scripts;

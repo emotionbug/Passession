@@ -1235,7 +1235,9 @@ pub fn draw_metadata_page(ui: &mut Ui, s: &Settings, host: &HostView) {
     let docs = Ctl::Link {
         key: format!("metadata.{id}.docs"),
         label: mt("docs"),
-        url: "https://github.com/emotionbug/Passession/blob/main/public-docs/metadata-generation.md".into(),
+        url:
+            "https://github.com/emotionbug/Passession/blob/main/public-docs/metadata-generation.md"
+                .into(),
         leading: false,
     };
     ui.section_title(

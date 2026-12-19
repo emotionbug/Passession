@@ -63,11 +63,13 @@ pub(super) fn cursor_models(
     for (index, row) in rows.iter().enumerate() {
         let id = row["value"].as_str().filter(|id| !id.is_empty());
         let config_options = &row["configOptions"];
-        let (Some(id), Some(label), true) = (id, row["name"].as_str(), config_options.is_array()) else {
+        let (Some(id), Some(label), true) = (id, row["name"].as_str(), config_options.is_array())
+        else {
             tracing::warn!(%provider, model_index = index, "Skipping malformed Cursor model");
             continue;
         };
-        let mut model = json!({"provider":provider,"id":id,"label":label,"isDefault":current==Some(id)});
+        let mut model =
+            json!({"provider":provider,"id":id,"label":label,"isDefault":current==Some(id)});
         apply_thinking(&mut model, &selectors(config_options, "thought_level"));
         models.push(model);
     }

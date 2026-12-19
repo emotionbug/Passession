@@ -327,7 +327,8 @@ fn direct_access_errors_leave_non_tcp_and_invalid_config_intact() {
         direct_access_error(output, code);
         assert_eq!(fs::read(&path).unwrap(), persisted.as_slice());
     }
-    let too_long = serde_json::to_vec(&json!({"mode":"unchanged","password":"é".repeat(37)})).unwrap();
+    let too_long =
+        serde_json::to_vec(&json!({"mode":"unchanged","password":"é".repeat(37)})).unwrap();
     direct_access_error(
         direct_access(&fixture, &fixture.home, Some(&too_long), &[]),
         "DIRECT_ACCESS_INVALID_PASSWORD",
@@ -522,7 +523,12 @@ fn direct_access_saved_listen_is_used_on_managed_service_restart() {
     let started = success(fixture.ensure(true).output().unwrap());
     assert_eq!(started["state"], "installed");
     assert_eq!(started["owner"], "systemd-user");
-    assert!(started["listen"].as_str().unwrap().starts_with("localhost:"));
+    assert!(
+        started["listen"]
+            .as_str()
+            .unwrap()
+            .starts_with("localhost:")
+    );
     let unit = fixture.units().join("psess.service");
     let content = fs::read_to_string(&unit).unwrap();
     let selection = fixture.selection();

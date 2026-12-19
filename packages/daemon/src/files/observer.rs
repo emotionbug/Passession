@@ -87,8 +87,10 @@ impl Observers {
                 match event {
                     Ok(event) => {
                         if event.need_rescan()
-                            || (matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
-                                && event.paths.contains(&parent))
+                            || (matches!(
+                                event.kind,
+                                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                            ) && event.paths.contains(&parent))
                         {
                             failure.store(true, Ordering::Release);
                         } else if matches!(event.kind, EventKind::Access(_))

@@ -12,7 +12,14 @@ use tokio_util::sync::CancellationToken;
 use crate::{state::AppState, terminals::CreateTerminal};
 
 pub(super) fn is_terminal(name: &str) -> bool {
-    matches!(name, "list_terminals" | "create_terminal" | "capture_terminal" | "send_terminal_keys" | "kill_terminal")
+    matches!(
+        name,
+        "list_terminals"
+            | "create_terminal"
+            | "capture_terminal"
+            | "send_terminal_keys"
+            | "kill_terminal"
+    )
 }
 
 pub(super) fn definitions() -> Vec<Value> {

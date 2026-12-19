@@ -761,7 +761,13 @@ fn model_section(
 pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, v: &View, id: u64, p: &ProviderSheet) {
     let entry = provider_entry(s, &p.host, &p.provider);
     if let Some(setup) = &p.setup {
-        provider_setup::body(ui, id, setup, v.host(&p.host), str_or(entry, "label", &p.provider));
+        provider_setup::body(
+            ui,
+            id,
+            setup,
+            v.host(&p.host),
+            str_or(entry, "label", &p.provider),
+        );
         return;
     }
     let pal = ui.pal;
@@ -781,7 +787,9 @@ pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, v: &View, id: u64, p: &Pro
         ui.card_end();
         ui.gap(16.0);
     }
-    if v.host(&p.host).is_some_and(|host| provider_setup::available(host, entry)) {
+    if v.host(&p.host)
+        .is_some_and(|host| provider_setup::available(host, entry))
+    {
         ui.place(
             button(
                 format!("sheet.{id}.setup"),
@@ -911,7 +919,8 @@ pub fn tick(s: &mut Settings, env: &mut Env, hosts: &[HostView]) {
                 .as_mut()
                 .is_some_and(|setup| setup.invalidate(available, host_view))
             {
-                env.fields.forget_prefix(env.cx, &format!("sheet.{sheet_id}.setup."));
+                env.fields
+                    .forget_prefix(env.cx, &format!("sheet.{sheet_id}.setup."));
                 s.sheets[index].scroll = 0.0;
             }
         }

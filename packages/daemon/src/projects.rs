@@ -184,7 +184,9 @@ impl ProjectService {
     pub async fn list_workspaces(&self) -> Result<Vec<Value>> {
         Ok(self.storage().await?.list_workspaces().await)
     }
-    pub(crate) async fn subscribe_checkout_changes(&self) -> Result<tokio::sync::watch::Receiver<()>> {
+    pub(crate) async fn subscribe_checkout_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<()>> {
         Ok(self.storage().await?.subscribe_checkout_changes())
     }
     pub(crate) async fn active_checkout_paths(&self) -> Result<std::collections::HashSet<PathBuf>> {
@@ -426,7 +428,9 @@ impl ProjectService {
         let cwd = self.absolute(cwd)?;
         require_directory(&cwd).await?;
         let checkout = self.checkout(&cwd).await?;
-        let project_id = input["source"].get("projectId").unwrap_or(&input["projectId"]);
+        let project_id = input["source"]
+            .get("projectId")
+            .unwrap_or(&input["projectId"]);
         let project = if let Some(id) = project_id.as_str() {
             self.active_project(id).await?
         } else {

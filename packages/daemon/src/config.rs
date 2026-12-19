@@ -52,7 +52,12 @@ impl ConfigService {
 
     /// The stored settings startup could not use, as `path: reason`; reported once.
     pub fn take_startup_ignored(&self) -> Vec<String> {
-        std::mem::take(&mut *self.startup_ignored.lock().expect("ignored settings poisoned"))
+        std::mem::take(
+            &mut *self
+                .startup_ignored
+                .lock()
+                .expect("ignored settings poisoned"),
+        )
     }
 
     pub async fn initialize(&self) -> Result<()> {

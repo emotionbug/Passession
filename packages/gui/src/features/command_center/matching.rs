@@ -244,7 +244,10 @@ impl Token {
         }
         substring_match(query, text)
             .or_else(|| subsequence_match(query, text))
-            .or_else(|| self.fuzzy.and_then(|policy| fuzzy_match(query, text, policy)))
+            .or_else(|| {
+                self.fuzzy
+                    .and_then(|policy| fuzzy_match(query, text, policy))
+            })
     }
 
     fn best(&self, fields: &[Vec<char>]) -> Option<MatchScore> {

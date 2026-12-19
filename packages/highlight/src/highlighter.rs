@@ -332,7 +332,8 @@ fn append_range(ranges: &mut Vec<StyledRange>, range: Range<usize>, style: Optio
         return;
     }
     if let Some(last) = ranges.last_mut()
-        && last.style == style && last.range.end == range.start
+        && last.style == style
+        && last.range.end == range.start
     {
         last.range.end = range.end;
         return;

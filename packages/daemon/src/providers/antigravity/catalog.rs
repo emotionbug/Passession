@@ -66,9 +66,10 @@ pub fn parse_models(output: &str, provider: &str) -> Result<Value> {
     let mut models = Vec::new();
     let mut ids = HashSet::new();
     for (index, line) in output.trim_matches(['\r', '\n']).lines().enumerate() {
-        let Some((id, label)) = line.split_once('\t').filter(|(id, label)| {
-            !id.is_empty() && !label.is_empty() && !label.contains('\t')
-        }) else {
+        let Some((id, label)) = line
+            .split_once('\t')
+            .filter(|(id, label)| !id.is_empty() && !label.is_empty() && !label.contains('\t'))
+        else {
             tracing::warn!(%provider, model_index = index, "Skipping malformed Antigravity model");
             continue;
         };

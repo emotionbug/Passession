@@ -61,7 +61,7 @@ use serde_json::Value;
 use crate::common::widgets::PTextFieldWidgetRefExt;
 use crate::common::{UiContext, UiEffect};
 use crate::shell::ui::Ui;
-use crate::shell::{Page, PsessShell, Pending};
+use crate::shell::{Page, Pending, PsessShell};
 
 pub fn live_design(_cx: &mut Cx) {}
 

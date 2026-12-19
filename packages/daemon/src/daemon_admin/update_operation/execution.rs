@@ -389,7 +389,11 @@ pub async fn execute(home: &Path, operation_id: &str) -> Result<i32> {
             tracing::warn!(operation_id, %error, "Native update store cleanup failed");
         }
     }
-    Ok(if operation.phase == Phase::Committed { 0 } else { 1 })
+    Ok(if operation.phase == Phase::Committed {
+        0
+    } else {
+        1
+    })
 }
 
 /// Removes store material that neither the selection, a running process nor an

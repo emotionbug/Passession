@@ -394,7 +394,8 @@ impl TextField {
             self.scroll_follows_anchor = action.endpoint == TextHandleEndpoint::Anchor;
             self.blink.restart(cx);
             self.update_text_input(cx);
-            self.show_actions = action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
+            self.show_actions =
+                action.phase == TextHandlePhase::End && TextInteraction::is_mobile();
         }
         true
     }
@@ -818,7 +819,10 @@ pub(super) mod touch_tests {
         field.focused = true;
         field.frame = frame;
         field.text_rect = frame;
-        let selected = Selection { anchor: 5, head: 11 };
+        let selected = Selection {
+            anchor: 5,
+            head: 11,
+        };
         field.buffer.set_selection(selected);
         let mut release = up();
         release.device = DigitDevice::Mouse {
@@ -895,7 +899,10 @@ pub(super) mod touch_tests {
             key_code: KeyCode::ReturnKey,
             ..Default::default()
         });
-        assert_eq!(field.handle_hit(&mut cx, &mut kit, &enter), FieldEvent::None);
+        assert_eq!(
+            field.handle_hit(&mut cx, &mut kit, &enter),
+            FieldEvent::None
+        );
         assert_eq!(field.text(), "/새ㅎ");
         assert!(field.buffer.is_composing());
     }

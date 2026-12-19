@@ -240,8 +240,14 @@ pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
         graphics_mode(prefs),
         vec![
             ("low".into(), t("settings.appearance.graphics.options.low")),
-            ("basic".into(), t("settings.appearance.graphics.options.basic")),
-            ("high".into(), t("settings.appearance.graphics.options.high")),
+            (
+                "basic".into(),
+                t("settings.appearance.graphics.options.basic"),
+            ),
+            (
+                "high".into(),
+                t("settings.appearance.graphics.options.high"),
+            ),
         ],
         220.0,
         true,

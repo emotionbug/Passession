@@ -154,9 +154,11 @@ fn shell(cwd: &Path, command: &str) -> Result<CommandSpec> {
 
     let mut buffer = vec![0u16; 260];
     let system = loop {
-        let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        let size =
+            unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
         if size == 0 {
-            return Err(std::io::Error::last_os_error()).context("locating Windows system directory");
+            return Err(std::io::Error::last_os_error())
+                .context("locating Windows system directory");
         }
         if size < buffer.len() {
             break PathBuf::from(OsString::from_wide(&buffer[..size]));
@@ -173,7 +175,10 @@ fn shell(cwd: &Path, command: &str) -> Result<CommandSpec> {
             .map_err(|_| anyhow!("Windows system path is not Unicode"))
     };
     let root = text(root.as_os_str().to_owned())?;
-    let path = text(std::env::join_paths([system.as_path(), powershell.as_path()])?)?;
+    let path = text(std::env::join_paths([
+        system.as_path(),
+        powershell.as_path(),
+    ])?)?;
     // Windows PowerShell takes -EncodedCommand in UTF-16LE. Encoding passes
     // the supplied script without argv quoting or joining rewriting its text.
     let utf16: Vec<_> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -241,9 +246,14 @@ exit 7"#;
     #[tokio::test]
     async fn signal_is_not_an_exit_code_or_timeout() {
         let fixture = tempfile::tempdir().unwrap();
-        let result = run(fixture.path(), r#"kill -TERM "$$""#, 5, CancellationToken::new())
-            .await
-            .unwrap();
+        let result = run(
+            fixture.path(),
+            r#"kill -TERM "$$""#,
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["exitCode"], Value::Null);
         assert_eq!(result["timedOut"], false);
     }
@@ -290,10 +300,7 @@ exit 7"#;
         .await
         .unwrap();
         ready.unwrap();
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Remote command cancelled"
-        );
+        assert_eq!(result.unwrap_err().to_string(), "Remote command cancelled");
     }
 
     #[tokio::test]

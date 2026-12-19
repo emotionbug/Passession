@@ -189,7 +189,10 @@ fn omp_disabled_login_beats_cached_quota_even_when_only_id_is_available() {
         "id":4,"type":"oauth","provider":"anthropic","cause":"private-cause"
     }]);
     let rows = normalize::project(serde_json::from_value(payload).unwrap(), None, "fixture");
-    let matching = rows.values().filter(|row| row.credentials.contains(&4)).collect::<Vec<_>>();
+    let matching = rows
+        .values()
+        .filter(|row| row.credentials.contains(&4))
+        .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1);
     assert_eq!(matching[0].report["status"], "unavailable");
     assert_eq!(matching[0].report["authFailure"], true);
@@ -347,7 +350,10 @@ printf '%s\n' "$kind" >> calls
                 &script,
                 [
                     ("HOME".into(), home.path().to_string_lossy().into_owned()),
-                    ("GLOBAL_HOME".into(), home.path().to_string_lossy().into_owned()),
+                    (
+                        "GLOBAL_HOME".into(),
+                        home.path().to_string_lossy().into_owned(),
+                    ),
                     ("PSESS_NODE_ENV".into(), "private-wrapper-env".into()),
                 ],
             ),
@@ -441,7 +447,10 @@ printf '%s\n' "$kind" >> calls
             .contains("refresh")
     );
     assert!(!failed.to_string().contains("private-native-error"));
-    assert_eq!(failed[0]["lastSuccessful"]["report"], refreshed[0]["report"]);
+    assert_eq!(
+        failed[0]["lastSuccessful"]["report"],
+        refreshed[0]["report"]
+    );
 
     std::fs::remove_file(agent_home.join("fail-invalidate")).unwrap();
     let normal = json!({"agentId":"agent"});
@@ -515,7 +524,9 @@ async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let script = home.join("fixture.sh");
-    std::fs::write(&script, r#"
+    std::fs::write(
+        &script,
+        r#"
         set -eu
         [ "$3" = usage ]
         case "$4" in
@@ -524,7 +535,9 @@ async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another
             --json) /bin/cat usage.json ;;
             *) exit 1 ;;
         esac
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let mut payload = usage();
     let mut personal = payload["reports"][0].clone();
     personal["metadata"] = json!({
@@ -543,19 +556,41 @@ async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another
         }));
     }
     let service = UsageService::new(home.into());
-    for (agent, plan, target) in [("a", "Work", "anthropic/4"), ("b", "Personal", "anthropic/9")] {
-        let reports = service.list_reports(
-            &json!({"agentId":agent,"analytics":true}), &context, CancellationToken::new(),
-        ).await.unwrap();
+    for (agent, plan, target) in [
+        ("a", "Work", "anthropic/4"),
+        ("b", "Personal", "anthropic/9"),
+    ] {
+        let reports = service
+            .list_reports(
+                &json!({"agentId":agent,"analytics":true}),
+                &context,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let rows = reports.as_array().unwrap();
-        let active: Vec<_> = rows.iter().filter(|row| row["analytics"]["active"] == true).collect();
+        let active: Vec<_> = rows
+            .iter()
+            .filter(|row| row["analytics"]["active"] == true)
+            .collect();
         assert_eq!(active.len(), 1);
-        assert!(active[0]["account"]["label"].as_str().unwrap().ends_with(plan));
+        assert!(
+            active[0]["account"]["label"]
+                .as_str()
+                .unwrap()
+                .ends_with(plan)
+        );
         assert_eq!(active[0]["analytics"]["switchTargets"], json!([target]));
-        assert!(rows.iter().filter(|row| row["analytics"]["active"] != true)
-            .all(|row| row["analytics"]["switchTargets"] == json!([])));
+        assert!(
+            rows.iter()
+                .filter(|row| row["analytics"]["active"] != true)
+                .all(|row| row["analytics"]["switchTargets"] == json!([]))
+        );
     }
-    assert_eq!(std::fs::read_to_string(home.join("calls")).unwrap(), "history\n");
+    assert_eq!(
+        std::fs::read_to_string(home.join("calls")).unwrap(),
+        "history\n"
+    );
 }
 
 #[cfg(unix)]
@@ -1030,7 +1065,10 @@ async fn omp_broker_profiles_keep_local_rows_and_resume_uses_the_session_files_s
     let mut context = fixture_context(home, vec![default, work]);
     context.env.extend(BTreeMap::from([
         ("PI_CONFIG_DIR".into(), "prefs".into()),
-        ("OMP_AUTH_BROKER_URL".into(), "https://broker.example.test".into()),
+        (
+            "OMP_AUTH_BROKER_URL".into(),
+            "https://broker.example.test".into(),
+        ),
         ("OMP_AUTH_BROKER_TOKEN".into(), "fixture-token".into()),
     ]));
     let resumed = home.join("prefs/profiles/work/agent/sessions/existing.jsonl");
@@ -1048,7 +1086,8 @@ async fn omp_broker_profiles_keep_local_rows_and_resume_uses_the_session_files_s
     let global = global.entries.as_array().unwrap();
     assert_eq!(global.len(), 2);
     let by_quota = |used: f64| {
-        global.iter()
+        global
+            .iter()
             .find(|row| row["report"]["windows"][0]["usedPct"] == used)
             .unwrap()
     };
@@ -1120,14 +1159,21 @@ async fn omp_partial_inventory_failure_keeps_quota_and_retries_inventory() {
     let context = fixture_context(home, vec![spec("omp", &script, [])]);
     let service = UsageService::new(home.into());
     let account = |reports: crate::usage::UsageReports, label: &str| {
-        reports.entries.as_array().unwrap().iter()
+        reports
+            .entries
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|row| row["account"]["label"] == label)
             .unwrap()["report"]
             .clone()
     };
     let inventory_only = "octocat";
     let first = only_omp(&service, &context, false).await;
-    assert_eq!(account(first, inventory_only)["problem"]["kind"], "no_quota");
+    assert_eq!(
+        account(first, inventory_only)["problem"]["kind"],
+        "no_quota"
+    );
     std::fs::write(home.join("no-inventory"), "").unwrap();
 
     let partial = only_omp(&service, &context, true).await;
@@ -1142,5 +1188,8 @@ async fn omp_partial_inventory_failure_keeps_quota_and_retries_inventory() {
     std::fs::remove_file(home.join("no-inventory")).unwrap();
     let recovered = only_omp(&service, &context, false).await;
     assert!(recovered.unavailable_sources.is_empty());
-    assert_eq!(account(recovered, inventory_only)["problem"]["kind"], "no_quota");
+    assert_eq!(
+        account(recovered, inventory_only)["problem"]["kind"],
+        "no_quota"
+    );
 }

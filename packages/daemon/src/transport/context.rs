@@ -1321,7 +1321,9 @@ mod tests {
                 provenance,
             );
             let owner = context
-                .for_request(json!({"type":"agent.timeline.set_subscription.request","requestId":"r"}))
+                .for_request(
+                    json!({"type":"agent.timeline.set_subscription.request","requestId":"r"}),
+                )
                 .begin_subscription("timelines", None, None)
                 .unwrap();
             owner.emit(message.clone()).await.unwrap();

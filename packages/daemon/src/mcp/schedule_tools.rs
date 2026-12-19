@@ -101,7 +101,10 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
             "resume_schedule",
             "Resume cron runs for a paused new-agent schedule.",
         ),
-        ("delete_schedule", "Permanently delete a new-agent schedule."),
+        (
+            "delete_schedule",
+            "Permanently delete a new-agent schedule.",
+        ),
         (
             "schedule_logs",
             "Read recorded runs and their output or errors for a new-agent schedule.",
@@ -467,9 +470,20 @@ mod tests {
         assert_eq!(bound.len(), 2);
         assert_eq!(bound[0]["name"], "create_heartbeat");
         assert_eq!(bound[1]["name"], "delete_heartbeat");
-        assert_eq!(bound[0]["inputSchema"]["required"], json!(["prompt", "cron"]));
-        assert!(bound[0]["inputSchema"]["properties"].get("agentId").is_none());
-        assert!(bound[0]["inputSchema"]["properties"].get("provider").is_none());
+        assert_eq!(
+            bound[0]["inputSchema"]["required"],
+            json!(["prompt", "cron"])
+        );
+        assert!(
+            bound[0]["inputSchema"]["properties"]
+                .get("agentId")
+                .is_none()
+        );
+        assert!(
+            bound[0]["inputSchema"]["properties"]
+                .get("provider")
+                .is_none()
+        );
 
         let owner = definitions(false);
         let names = owner

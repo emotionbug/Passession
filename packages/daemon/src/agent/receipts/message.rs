@@ -125,7 +125,10 @@ async fn read_record(
         || !identity_valid
         || contradictory_error
         || wrong_turn
-        || record.result.get("messageId").is_some_and(|id| id != message_id)
+        || record
+            .result
+            .get("messageId")
+            .is_some_and(|id| id != message_id)
         || (record.ack_pending && record.phase != "submitted")
         || (record.phase == "not_delivered" && record.error.is_none())
         || !(record.result.is_object() || record.result.is_null())
@@ -668,8 +671,13 @@ impl MessageReceipts {
             let missing = failure.is_some().then(|| gate.correlation());
             tokio::spawn(async move {
                 let mut outcome = Settlement::from(acknowledgement.await);
-                if let (Some(mut start), Settlement::Accepted { result, correlation }) =
-                    (missing, &mut outcome)
+                if let (
+                    Some(mut start),
+                    Settlement::Accepted {
+                        result,
+                        correlation,
+                    },
+                ) = (missing, &mut outcome)
                 {
                     *result = Some(json!({"disposition":"turn_started","turnId":start["turnId"]}));
                     merge(&mut start, correlation.take());

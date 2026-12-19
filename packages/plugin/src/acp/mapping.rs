@@ -73,8 +73,8 @@ impl Mapping {
                 content.push_str(chunk);
                 let mut item = json!({"type":item_type,"id":id,"text":content});
                 if item_type != "reasoning"
-                    && let Some(id) = explicit_id
-                        .filter(|id| item_type == "assistant_message" || !id.is_empty())
+                    && let Some(id) =
+                        explicit_id.filter(|id| item_type == "assistant_message" || !id.is_empty())
                 {
                     item["messageId"] = json!(id);
                 }

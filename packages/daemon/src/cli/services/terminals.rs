@@ -1,7 +1,5 @@
 use crate::cli::{
-    Context, flag, option,
-    output::Output,
-    positional, required, string, strings, switch,
+    Context, flag, option, output::Output, positional, required, string, strings, switch,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{ArgAction, ArgMatches, Command};
@@ -148,7 +146,10 @@ async fn terminal(
         }
         let result = request(client, message, "create_terminal_response", context).await?;
         let terminal = &result["terminal"];
-        ensure!(terminal["cwd"].is_string(), "Invalid terminal metadata: cwd");
+        ensure!(
+            terminal["cwd"].is_string(),
+            "Invalid terminal metadata: cwd"
+        );
         return Ok(terminal_output(project_terminal(terminal)?));
     }
     let selector = required(m, "terminal-id")?;
@@ -437,10 +438,13 @@ mod tests {
             {"id":"healthy","name":"Build","cwd":"/workspace"}
         ]}))
         .unwrap();
-        assert_eq!(output.data, json!([
-            {"id":"no-cwd","name":"Shell","cwd":null},
-            {"id":"healthy","name":"Build","cwd":"/workspace"}
-        ]));
+        assert_eq!(
+            output.data,
+            json!([
+                {"id":"no-cwd","name":"Shell","cwd":null},
+                {"id":"healthy","name":"Build","cwd":"/workspace"}
+            ])
+        );
     }
     #[test]
     fn ambiguous_terminal_prefix_does_not_fall_back_to_title() {

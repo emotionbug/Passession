@@ -157,7 +157,10 @@ impl Transport {
                                 .into())
                             } else {
                                 // A thread/read result can contain the entire transcript.
-                                Ok(message.get_mut("result").map(Value::take).unwrap_or_default())
+                                Ok(message
+                                    .get_mut("result")
+                                    .map(Value::take)
+                                    .unwrap_or_default())
                             };
                             let _ = pending.send(result);
                         }

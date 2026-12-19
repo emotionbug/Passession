@@ -360,7 +360,8 @@ impl Session {
         published
     }
     pub(super) async fn read_usage(&self) -> Result<Value> {
-        let result = self.host
+        let result = self
+            .host
             .request_with_timeout("usage/read", json!({}), Duration::from_secs(10))
             .await
             .and_then(super::validate_usage);

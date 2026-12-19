@@ -497,10 +497,7 @@ pub fn draw_connections_page(ui: &mut Ui, _s: &Settings, _v: &View, host: &HostV
     draw_connection_error(ui, host);
     let muted = ui.pal.muted;
     ui.para(
-        &ta(
-            "settingsNative.connectionsIntro",
-            &[("name", &host.label)],
-        ),
+        &ta("settingsNative.connectionsIntro", &[("name", &host.label)]),
         14.0,
         muted,
     );

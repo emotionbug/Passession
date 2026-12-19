@@ -84,7 +84,12 @@ pub(super) struct BatchCache {
 }
 
 impl BatchCache {
-    async fn load(&self, launch: &Arc<Launch>, refresh: Refresh, cancel: &CancellationToken) -> Batch {
+    async fn load(
+        &self,
+        launch: &Arc<Launch>,
+        refresh: Refresh,
+        cancel: &CancellationToken,
+    ) -> Batch {
         if cancel.is_cancelled() {
             return Err("The OMP usage request was cancelled.");
         }
@@ -93,7 +98,9 @@ impl BatchCache {
             slots.retain(|_, slot| match &*slot.receiver.borrow() {
                 Some((at, outcome)) => {
                     at.elapsed() < BATCH_TTL
-                        && outcome.as_ref().is_ok_and(|batch| batch.inventory_error.is_none())
+                        && outcome
+                            .as_ref()
+                            .is_ok_and(|batch| batch.inventory_error.is_none())
                 }
                 None => slot.receiver.has_changed().is_ok(),
             });
@@ -211,11 +218,20 @@ impl Runtime {
             })
             .collect();
         let session = selected_agent.and_then(|id| {
-            context.sessions.iter().find(|session| session["agentId"] == id)
+            context
+                .sessions
+                .iter()
+                .find(|session| session["agentId"] == id)
         });
-        let selected_credential = session.and_then(|session| session["activeUsageCredential"].as_i64());
-        let oauth_targets = session.and_then(|session| session["oauthTargets"].as_array())
-            .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let selected_credential =
+            session.and_then(|session| session["activeUsageCredential"].as_i64());
+        let oauth_targets = session
+            .and_then(|session| session["oauthTargets"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         Self(Arc::new(Launches {
             global,
             agents,
@@ -230,7 +246,9 @@ impl Runtime {
     }
 
     pub(super) fn enable_analytics(&mut self) {
-        Arc::get_mut(&mut self.0).expect("usage runtime not shared yet").analytics = true;
+        Arc::get_mut(&mut self.0)
+            .expect("usage runtime not shared yet")
+            .analytics = true;
     }
 
     pub(super) fn has_scoped_launch(&self) -> bool {
@@ -295,7 +313,9 @@ fn command_args(prefix: &[String]) -> (Vec<String>, Option<&str>, Option<&str>) 
     let mut subcommand = true;
     let mut prefix = prefix.iter().map(String::as_str).peekable();
     while let Some(arg) = prefix.next() {
-        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
         match flag {
             "launch" if subcommand && inline.is_none() => subcommand = false,
             "--profile" => {
@@ -309,7 +329,9 @@ fn command_args(prefix: &[String]) -> (Vec<String>, Option<&str>, Option<&str>) 
             "--mode" if matches!(inline, Some("rpc" | "rpc-ui")) => {}
             "--mode"
                 if inline.is_none()
-                    && prefix.peek().is_some_and(|mode| matches!(*mode, "rpc" | "rpc-ui")) =>
+                    && prefix
+                        .peek()
+                        .is_some_and(|mode| matches!(*mode, "rpc" | "rpc-ui")) =>
             {
                 prefix.next();
             }
@@ -319,9 +341,12 @@ fn command_args(prefix: &[String]) -> (Vec<String>, Option<&str>, Option<&str>) 
                 let value = match inline {
                     Some("") => continue,
                     Some(value) => Some(value),
-                    None if prefix.peek().is_some_and(|value| {
-                        !value.is_empty() && !value.starts_with('-')
-                    }) => prefix.next(),
+                    None if prefix
+                        .peek()
+                        .is_some_and(|value| !value.is_empty() && !value.starts_with('-')) =>
+                    {
+                        prefix.next()
+                    }
                     None => None,
                 };
                 if value.is_some() || flag != "--restore" {
@@ -556,7 +581,9 @@ impl Launch {
         let (program, present) = resolve_program(program, &env, &cwd);
         let namespace = if present {
             let profile = explicit_profile.or_else(|| {
-                inferred_flag.as_deref().and_then(|flag| flag.strip_prefix("--profile="))
+                inferred_flag
+                    .as_deref()
+                    .and_then(|flag| flag.strip_prefix("--profile="))
             });
             store_namespace(profile, &env, &cwd, home)
         } else {
@@ -588,7 +615,9 @@ impl Launch {
         cancel: &CancellationToken,
     ) -> Result<CommandOutput, &'static str> {
         let mut command = self.command.clone();
-        command.args.extend(args.iter().map(|arg| (*arg).to_owned()));
+        command
+            .args
+            .extend(args.iter().map(|arg| (*arg).to_owned()));
         process::run(command, MAX_OUTPUT, timeout, cancel.clone())
             .await
             .map_err(|error| {
@@ -650,7 +679,11 @@ impl Launch {
             }
         };
         let failed_provider = if let Some(args) = invalidate
-            && self.output(args, INVALIDATION_TIMEOUT, cancel).await?.status != 0
+            && self
+                .output(args, INVALIDATION_TIMEOUT, cancel)
+                .await?
+                .status
+                != 0
         {
             if let Refresh::Provider(provider) = refresh {
                 Some(provider.as_str())
@@ -744,7 +777,8 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Di
             failed_omp_launches.insert(launch.id.clone());
         }
         discovered.extend(
-            rows.rows.iter()
+            rows.rows
+                .iter()
                 .filter(|(_, row)| provider.is_none_or(|id| row.provider.eq_ignore_ascii_case(id)))
                 .map(|(key, row)| UsageAccount {
                     key: key.clone(),
@@ -779,7 +813,10 @@ pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
         // Group its accounts by provider without clearing other providers' quota.
         let cell = {
             let mut batches = launch.provider_batches.lock().unwrap();
-            batches.entry(input.provider.to_owned()).or_default().clone()
+            batches
+                .entry(input.provider.to_owned())
+                .or_default()
+                .clone()
         };
         cell.get_or_init(|| {
             rt.omp.0.cache.load(
@@ -800,31 +837,45 @@ pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
             let active = rt.omp.0.selected_credential.is_some_and(|credential| {
                 row.credentials.contains(&credential)
                     && !rows.rows.values().any(|other| {
-                        !std::ptr::eq(other, row) && other.provider == row.provider
+                        !std::ptr::eq(other, row)
+                            && other.provider == row.provider
                             && other.credentials.contains(&credential)
                     })
             });
             let history = if report["status"] == "available" && row.identity.is_some() {
-                rows.history.get_or_init(|| async {
-                    // History reads local or broker snapshots only. Cache even
-                    // an unsupported command for this batch; never retry per row.
-                    launch.report(
-                        &["--history", "--days", "7", "--json", "--no-extensions"],
-                        ACCOUNTS_TIMEOUT,
-                        &rt.cancel,
-                    ).await.ok()
-                }).await.as_ref().map(|history| {
-                    analytics::series(row, history, chrono::Utc::now().timestamp_millis())
-                })
+                rows.history
+                    .get_or_init(|| async {
+                        // History reads local or broker snapshots only. Cache even
+                        // an unsupported command for this batch; never retry per row.
+                        launch
+                            .report(
+                                &["--history", "--days", "7", "--json", "--no-extensions"],
+                                ACCOUNTS_TIMEOUT,
+                                &rt.cancel,
+                            )
+                            .await
+                            .ok()
+                    })
+                    .await
+                    .as_ref()
+                    .map(|history| {
+                        analytics::series(row, history, chrono::Utc::now().timestamp_millis())
+                    })
             } else {
                 None
             };
-            let windows = report.as_object_mut().and_then(|report| report.remove("windowMetadata"));
-            let capacity = report.as_object_mut().and_then(|report| report.remove("poolCapacity"));
+            let windows = report
+                .as_object_mut()
+                .and_then(|report| report.remove("windowMetadata"));
+            let capacity = report
+                .as_object_mut()
+                .and_then(|report| report.remove("poolCapacity"));
             // A quota report may include API keys or credentials from an
             // account that can no longer accept requests. Only advertise
             // target IDs the live session currently offers for OAuth.
-            let switch_targets = row.credentials.iter()
+            let switch_targets = row
+                .credentials
+                .iter()
                 .filter(|_| !rt.omp.0.oauth_targets.is_empty() && report["authFailure"] != true)
                 .map(|id| format!("{}/{id}", row.provider))
                 .filter(|target| rt.omp.0.oauth_targets.contains(target))

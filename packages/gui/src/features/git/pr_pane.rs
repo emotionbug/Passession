@@ -145,7 +145,8 @@ impl PrPane {
         let state = store.checkout(&self.host, &self.cwd);
         // On activation wait for the new snapshot rather than querying the
         // previous branch's timeline and pipeline from the toolbar cache.
-        if self.timeline_key.is_none() && self.pipeline_revision.is_none()
+        if self.timeline_key.is_none()
+            && self.pipeline_revision.is_none()
             && state.is_some_and(|state| state.refreshing_status())
         {
             return;

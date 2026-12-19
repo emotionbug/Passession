@@ -99,14 +99,16 @@ impl ListRequest<'_> {
                 Some("ready") => {}
                 _ => continue,
             }
-            let catalog = entry["models"]
-                .as_array()
-                .with_context(|| format!("Destination provider '{provider}' has no models array"))?;
+            let catalog = entry["models"].as_array().with_context(|| {
+                format!("Destination provider '{provider}' has no models array")
+            })?;
             for model in catalog {
                 match &model["isSelectable"] {
                     Value::Bool(false) => continue,
                     Value::Bool(true) | Value::Null => {}
-                    _ => bail!("Destination provider '{provider}' has an invalid isSelectable value"),
+                    _ => {
+                        bail!("Destination provider '{provider}' has an invalid isSelectable value")
+                    }
                 }
                 let id = model["id"]
                     .as_str()
@@ -275,8 +277,12 @@ mod tests {
             {"provider":"codex","enabled":true,"status":"ready","models":models}
         ]});
         let default_page = project(&snapshot, json!({"serverId":"peer"})).unwrap();
-        assert_eq!(default_page["models"].as_array().unwrap().len(), DEFAULT_LIMIT);
-        let largest_page = project(&snapshot, json!({"serverId":"peer","limit":MAX_LIMIT})).unwrap();
+        assert_eq!(
+            default_page["models"].as_array().unwrap().len(),
+            DEFAULT_LIMIT
+        );
+        let largest_page =
+            project(&snapshot, json!({"serverId":"peer","limit":MAX_LIMIT})).unwrap();
         assert_eq!(largest_page["models"].as_array().unwrap().len(), MAX_LIMIT);
         assert_eq!(largest_page["nextCursor"]["offset"], MAX_LIMIT);
     }
@@ -292,7 +298,11 @@ mod tests {
         ] {
             assert!(project(&snapshot, input).is_err());
         }
-        for snapshot in [json!({}), json!({"entries":[],"compactSnapshot":{}}), json!({"entries":[{"provider":"a","enabled":true,"status":"ready"}]})] {
+        for snapshot in [
+            json!({}),
+            json!({"entries":[],"compactSnapshot":{}}),
+            json!({"entries":[{"provider":"a","enabled":true,"status":"ready"}]}),
+        ] {
             assert!(project(&snapshot, json!({"serverId":"peer"})).is_err());
         }
     }

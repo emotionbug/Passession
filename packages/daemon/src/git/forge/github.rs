@@ -539,13 +539,23 @@ impl Context<'_> {
             .ok_or_else(|| anyhow!("gh JSON did not match the expected array schema"))?;
         let mut values = Vec::with_capacity(rows.len());
         for (row, v) in rows.iter().enumerate() {
-            let full = v["nameWithOwner"].as_str().or(v["fullName"].as_str()).unwrap_or("").trim();
+            let full = v["nameWithOwner"]
+                .as_str()
+                .or(v["fullName"].as_str())
+                .unwrap_or("")
+                .trim();
             if !full.contains('/') {
                 tracing::warn!(row, "Skipping GitHub repository without owner identity");
                 continue;
             }
-            let ssh = v["sshUrl"].as_str().map(str::to_owned).unwrap_or_else(|| format!("git@github.com:{full}.git"));
-            let id = v["id"].as_str().map(str::to_owned).unwrap_or_else(|| v["id"].to_string());
+            let ssh = v["sshUrl"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("git@github.com:{full}.git"));
+            let id = v["id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v["id"].to_string());
             values.push(json!({"id":id.trim(),"name":s(v,"name").trim(),"nameWithOwner":full,"description":v["description"],"visibility":if b(v,"isPrivate") {"private"} else {"public"},"updatedAt":s(v,"updatedAt"),"cloneUrl":if protocol=="ssh" {ssh.trim()} else {s(v,"url").trim()}}));
         }
         Ok(values.into())

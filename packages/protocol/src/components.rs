@@ -265,7 +265,8 @@ fn numeric_identifier(value: &str) -> bool {
 fn version_precedence(a: &str, b: &str) -> Ordering {
     fn parts(v: &str) -> (&str, Option<&str>) {
         let v = v.split_once('+').map_or(v, |(core, _)| core);
-        v.split_once('-').map_or((v, None), |(core, pre)| (core, Some(pre)))
+        v.split_once('-')
+            .map_or((v, None), |(core, pre)| (core, Some(pre)))
     }
     fn number(s: &str) -> (usize, &str) {
         (s.len(), s)
@@ -280,14 +281,18 @@ fn version_precedence(a: &str, b: &str) -> Ordering {
 
     let (a, a_pre) = parts(a);
     let (b, b_pre) = parts(b);
-    a.split('.').map(number).cmp(b.split('.').map(number)).then_with(|| {
-        match (a_pre, b_pre) {
+    a.split('.')
+        .map(number)
+        .cmp(b.split('.').map(number))
+        .then_with(|| match (a_pre, b_pre) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.split('.').map(identifier).cmp(b.split('.').map(identifier)),
-        }
-    })
+            (Some(a), Some(b)) => a
+                .split('.')
+                .map(identifier)
+                .cmp(b.split('.').map(identifier)),
+        })
 }
 
 /// Order one GitHub releases page for target discovery. A tag predicts only
@@ -311,7 +316,9 @@ pub fn rank_release_page(
         r["draft"] != true
             && (channel != "stable" || r["prerelease"] != true)
             && r["assets"].as_array().is_some_and(|assets| {
-                assets.iter().any(|a| a["name"].as_str() == Some(asset_name))
+                assets
+                    .iter()
+                    .any(|a| a["name"].as_str() == Some(asset_name))
             })
     });
     for release in releases.iter() {
@@ -943,9 +950,17 @@ mod tests {
         let release = |tag: &str| json!({"tag_name": tag, "assets": [{"name": "inventory"}]});
         let mut page: Vec<_> = tags.iter().map(|tag| release(tag)).collect();
         rank_release_page(&mut page, "beta", "inventory", Some("2.0.0-beta.2")).unwrap();
-        let ranked: Vec<_> = page.iter().map(|r| r["tag_name"].as_str().unwrap()).collect();
-        assert_eq!(ranked, [tags[5], tags[1], tags[4], tags[6], tags[2], tags[3]]);
-        assert!(rank_release_page(&mut vec![release("v1.02.3")], "beta", "inventory", None).is_err());
+        let ranked: Vec<_> = page
+            .iter()
+            .map(|r| r["tag_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ranked,
+            [tags[5], tags[1], tags[4], tags[6], tags[2], tags[3]]
+        );
+        assert!(
+            rank_release_page(&mut vec![release("v1.02.3")], "beta", "inventory", None).is_err()
+        );
     }
 
     #[test]

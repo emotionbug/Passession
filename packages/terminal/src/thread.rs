@@ -24,7 +24,10 @@ pub struct ThreadBound<T: 'static> {
 impl<T: 'static> ThreadBound<T> {
     /// Builds the value on its owning thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn spawn<E: Send + 'static>(name: &str, init: impl FnOnce() -> Result<T, E> + Send + 'static) -> Result<Self, E> {
+    pub fn spawn<E: Send + 'static>(
+        name: &str,
+        init: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<Self, E> {
         let (jobs, receiver) = mpsc::channel::<Job<T>>();
         let (ready, started) = mpsc::sync_channel::<Result<(), E>>(1);
         let thread = std::thread::Builder::new()
@@ -45,8 +48,13 @@ impl<T: 'static> ThreadBound<T> {
                 }
             })
             .expect("spawn terminal emulator thread");
-        started.recv().expect("terminal emulator thread reports startup")?;
-        Ok(Self { jobs: Some(jobs), thread: Some(thread) })
+        started
+            .recv()
+            .expect("terminal emulator thread reports startup")?;
+        Ok(Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
     }
 
     /// Builds the value on the current thread.
@@ -107,7 +115,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn non_send_values_stay_on_their_thread() {
-        let bound = ThreadBound::spawn("bound-test", || Ok::<_, ()>(Rc::new(std::thread::current().id()))).unwrap();
+        let bound = ThreadBound::spawn("bound-test", || {
+            Ok::<_, ()>(Rc::new(std::thread::current().id()))
+        })
+        .unwrap();
         let owner = bound.call(|value| **value);
         assert_ne!(owner, std::thread::current().id());
         assert_eq!(bound.call(|_| std::thread::current().id()), owner);
@@ -115,7 +126,10 @@ mod tests {
 
     #[test]
     fn startup_errors_are_returned() {
-        assert_eq!(ThreadBound::<Rc<u8>>::spawn("bound-fail", || Err("no")).err(), Some("no"));
+        assert_eq!(
+            ThreadBound::<Rc<u8>>::spawn("bound-fail", || Err("no")).err(),
+            Some("no")
+        );
     }
 
     #[test]

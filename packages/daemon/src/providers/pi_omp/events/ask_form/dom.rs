@@ -101,11 +101,13 @@ impl<'a> Element<'a> {
     }
 
     pub(super) fn children(self) -> impl Iterator<Item = Child<'a>> {
-        self.node.children().filter_map(|child| match child.value() {
-            Node::Text(text) => Some(Child::Text(text)),
-            Node::Element { .. } => Element::wrap(child).map(Child::Element),
-            Node::Other => None,
-        })
+        self.node
+            .children()
+            .filter_map(|child| match child.value() {
+                Node::Text(text) => Some(Child::Text(text)),
+                Node::Element { .. } => Element::wrap(child).map(Child::Element),
+                Node::Other => None,
+            })
     }
 
     pub(super) fn child_elements(self) -> impl Iterator<Item = Element<'a>> {
@@ -130,10 +132,12 @@ impl<'a> Element<'a> {
 
     /// Every descendant text node, in document order.
     pub(super) fn text(self) -> impl Iterator<Item = &'a str> {
-        self.node.descendants().filter_map(|node| match node.value() {
-            Node::Text(text) => Some(&**text),
-            _ => None,
-        })
+        self.node
+            .descendants()
+            .filter_map(|node| match node.value() {
+                Node::Text(text) => Some(&**text),
+                _ => None,
+            })
     }
 }
 

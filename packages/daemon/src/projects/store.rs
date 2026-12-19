@@ -128,7 +128,9 @@ impl Store {
         self.persist_change(records(&state, workspace), workspace, &id, Some(&record))
             .await?;
         let checkout_changed = workspace
-            && records(&state, workspace).get(&id).and_then(active_checkout_path)
+            && records(&state, workspace)
+                .get(&id)
+                .and_then(active_checkout_path)
                 != active_checkout_path(&record);
         records_mut(&mut state, workspace).insert(id, record);
         if checkout_changed {

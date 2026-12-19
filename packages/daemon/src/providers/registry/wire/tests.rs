@@ -259,7 +259,9 @@ fn manual_omp_refresh_requires_direct_owner_authority() {
     assert!(allowed(
         &RequestContext::attach_test_authenticated_owner(source("owner", false, true)).0
     ));
-    assert!(!allowed(&RequestContext::attach(source("owner", false, true)).0));
+    assert!(!allowed(
+        &RequestContext::attach(source("owner", false, true)).0
+    ));
     assert!(!allowed(
         &RequestContext::attach_test_host_channel(source("owner", false, true)).0
     ));

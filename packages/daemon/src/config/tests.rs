@@ -86,7 +86,11 @@ fn unusable_settings_are_left_out_on_read_and_kept_beside_the_file_on_save() {
     assert!(!kept.exists());
 
     // A setting that fails closed is never left out: nothing loads.
-    std::fs::write(&path, r#"{"daemon":{"auth":{"password":"plain"},"tray":1}}"#).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"daemon":{"auth":{"password":"plain"},"tray":1}}"#,
+    )
+    .unwrap();
     assert!(storage::read_reporting(home.path(), true, true).is_err());
 }
 

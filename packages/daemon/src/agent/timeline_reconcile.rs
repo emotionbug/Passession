@@ -43,7 +43,8 @@ impl Timeline {
         let previews = event["previewSources"].as_array();
         let mut notice = if previews.is_none() {
             Some(
-                event.get("item")
+                event
+                    .get("item")
                     .filter(|item| {
                         kind(item) == "notification"
                             && item["metadata"]["codexModeration"] == true
@@ -70,7 +71,9 @@ impl Timeline {
             {
                 if kind(item) == "assistant_message" {
                     edits.push((index, None));
-                } else if kind(item) == "notification" && item["metadata"]["codexModeration"] == true {
+                } else if kind(item) == "notification"
+                    && item["metadata"]["codexModeration"] == true
+                {
                     notice = None;
                 }
             }

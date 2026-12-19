@@ -472,7 +472,11 @@ impl LogState {
         let mut search = None;
         for (id, pending) in self.pending.drain() {
             core.cancel_request(&id);
-            if let Pending::Goto { generation, explicit, .. } = pending
+            if let Pending::Goto {
+                generation,
+                explicit,
+                ..
+            } = pending
                 && generation == self.goto_generation
             {
                 search = Some(explicit);
@@ -483,8 +487,10 @@ impl LogState {
         self.active = false;
         self.stale = true;
         self.page_loading = false;
-        self.details.retain(|_, detail| !matches!(detail, Detail::Loading));
-        self.detail_order.retain(|sha| self.details.contains_key(sha));
+        self.details
+            .retain(|_, detail| !matches!(detail, Detail::Loading));
+        self.detail_order
+            .retain(|sha| self.details.contains_key(sha));
         self.status_print = None;
         search
     }

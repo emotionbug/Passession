@@ -341,14 +341,22 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
             vec![json!({"id":"extension/live","label":"Configured label"})],
             "/bin/sh",
         ),
-        ("manual-unavailable", manual_options, vec![], "/missing/omp-fixture"),
+        (
+            "manual-unavailable",
+            manual_options,
+            vec![],
+            "/missing/omp-fixture",
+        ),
     ] {
         let spec = ProviderSpec {
             id: id.into(),
             family: "omp".into(),
             command: vec![program.into(), "-c".into(), omp.into()],
             env: [
-                ("ACTIVITY".into(), root.path().join(id).to_str().unwrap().into()),
+                (
+                    "ACTIVITY".into(),
+                    root.path().join(id).to_str().unwrap().into(),
+                ),
                 ("CONTROL".into(), control.to_str().unwrap().into()),
             ]
             .into(),
@@ -405,25 +413,48 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
     assert_eq!(initial["setupAvailable"], true);
     assert_eq!(initial["models"], json!([]));
     assert_eq!(
-        service.catalog(&manual[0], Some(&inherited), true).await.unwrap()["models"],
+        service
+            .catalog(&manual[0], Some(&inherited), true)
+            .await
+            .unwrap()["models"],
         json!([])
     );
     assert_eq!(super::state::availability(&initial)["available"], true);
-    let configured = service.catalog("manual-configured", Some(&cwd), true).await.unwrap();
+    let configured = service
+        .catalog("manual-configured", Some(&cwd), true)
+        .await
+        .unwrap();
     assert_eq!(configured["models"][0]["id"], "extension/live");
-    let unavailable = service.catalog("manual-unavailable", Some(&cwd), true).await.unwrap();
+    let unavailable = service
+        .catalog("manual-unavailable", Some(&cwd), true)
+        .await
+        .unwrap();
     assert_eq!(unavailable["status"], "unavailable");
-    service.refresh(Some(&cwd), Some(&["manual-unavailable".into()]), true).await.unwrap();
+    service
+        .refresh(Some(&cwd), Some(&["manual-unavailable".into()]), true)
+        .await
+        .unwrap();
     assert!(!root.path().join("manual-unavailable").exists());
     assert!(!manual_log.exists() && !auto_log.exists() && !configured_log.exists());
-    assert!(service.refresh(Some(&cwd), Some(&manual), false).await.is_err());
+    assert!(
+        service
+            .refresh(Some(&cwd), Some(&manual), false)
+            .await
+            .is_err()
+    );
     assert!(!manual_log.exists(), "unauthorized request started refresh");
 
     fs::write(&control, "empty").unwrap();
-    service.refresh(Some(&cwd), Some(&manual), true).await.unwrap();
+    service
+        .refresh(Some(&cwd), Some(&manual), true)
+        .await
+        .unwrap();
     let expected = format!("helper:{}\n", cwd.display());
     assert_eq!(fs::read_to_string(&manual_log).unwrap(), expected);
-    assert_eq!(service.catalog(&manual[0], Some(&cwd), true).await.unwrap()["models"], json!([]));
+    assert_eq!(
+        service.catalog(&manual[0], Some(&cwd), true).await.unwrap()["models"],
+        json!([])
+    );
 
     // Overlapping explicit refreshes join one helper. A live catalog delivered
     // before that helper completes must not be replaced by its cold result.
@@ -439,10 +470,16 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.unwrap();
-        service.omp_catalog_changed(
-            &manual[0], &cwd, vec![json!({"id":"new-session/model","label":"Live session"})],
-        ).unwrap();
+        })
+        .await
+        .unwrap();
+        service
+            .omp_catalog_changed(
+                &manual[0],
+                &cwd,
+                vec![json!({"id":"new-session/model","label":"Live session"})],
+            )
+            .unwrap();
         let release = async {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -456,10 +493,13 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             fs::write(control.with_extension("release"), "").unwrap();
         };
-        let (refreshed, ()) = tokio::join!(service.refresh(Some(&cwd), Some(&manual), true), release);
+        let (refreshed, ()) =
+            tokio::join!(service.refresh(Some(&cwd), Some(&manual), true), release);
         refreshed.unwrap();
     };
     let (refreshed, ()) = tokio::join!(first_refresh, concurrent_refresh);
@@ -474,52 +514,91 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
     );
 
     fs::write(&control, "success").unwrap();
-    service.refresh(Some(&cwd), Some(&manual), true).await.unwrap();
+    service
+        .refresh(Some(&cwd), Some(&manual), true)
+        .await
+        .unwrap();
     let fresh = service.catalog(&manual[0], Some(&cwd), true).await.unwrap();
     assert_eq!(fresh["models"].as_array().unwrap().len(), 2);
     assert_eq!(fresh["models"][0]["id"], "extension/live");
     assert_eq!(fresh["models"][1]["id"], "extension/extra");
-    assert!(!auto_log.exists(), "scoped refresh started another provider");
+    assert!(
+        !auto_log.exists(),
+        "scoped refresh started another provider"
+    );
 
-    service.refresh(Some(&cwd), Some(&["manual-configured".into()]), true).await.unwrap();
-    let configured = service.catalog("manual-configured", Some(&cwd), true).await.unwrap();
+    service
+        .refresh(Some(&cwd), Some(&["manual-configured".into()]), true)
+        .await
+        .unwrap();
+    let configured = service
+        .catalog("manual-configured", Some(&cwd), true)
+        .await
+        .unwrap();
     assert_eq!(configured["models"].as_array().unwrap().len(), 2);
     assert_eq!(configured["models"][0]["label"], "Configured label");
     let before_global = fs::read_to_string(&manual_log).unwrap();
     service.refresh(None, Some(&manual), true).await.unwrap();
     let after_global = fs::read_to_string(&manual_log).unwrap();
     assert!(after_global.starts_with(&before_global));
-    assert_eq!(after_global.lines().count(), before_global.lines().count() + 2);
-    assert_eq!(service.catalog(&manual[0], Some(&cwd), true).await.unwrap(), fresh);
     assert_eq!(
-        service.catalog(&manual[0], Some(&inherited), true).await.unwrap()["models"],
+        after_global.lines().count(),
+        before_global.lines().count() + 2
+    );
+    assert_eq!(
+        service.catalog(&manual[0], Some(&cwd), true).await.unwrap(),
+        fresh
+    );
+    assert_eq!(
+        service
+            .catalog(&manual[0], Some(&inherited), true)
+            .await
+            .unwrap()["models"],
         fresh["models"],
     );
     // A newly opened target also inherits the explicit global catalog.
     assert_eq!(
-        service.catalog(&manual[0], Some(&explicit_empty), false).await.unwrap()["models"],
+        service
+            .catalog(&manual[0], Some(&explicit_empty), false)
+            .await
+            .unwrap()["models"],
         fresh["models"],
     );
     fs::write(&control, "empty").unwrap();
-    service.refresh(Some(&explicit_empty), Some(&manual), true).await.unwrap();
+    service
+        .refresh(Some(&explicit_empty), Some(&manual), true)
+        .await
+        .unwrap();
     assert_eq!(
-        service.catalog(&manual[0], Some(&explicit_empty), true).await.unwrap()["models"],
+        service
+            .catalog(&manual[0], Some(&explicit_empty), true)
+            .await
+            .unwrap()["models"],
         json!([]),
         "an explicitly refreshed empty catalog takes precedence over global models",
     );
     service.refresh(None, Some(&manual), true).await.unwrap();
     assert_eq!(
-        service.catalog(&manual[0], Some(&inherited), true).await.unwrap()["models"],
+        service
+            .catalog(&manual[0], Some(&inherited), true)
+            .await
+            .unwrap()["models"],
         json!([]),
         "an empty global refresh after logout must clear inherited models",
     );
 
     for (mode, expected) in [
         ("error", "OMP catalog refresh command exited with status 13"),
-        ("malformed", "OMP catalog refresh command must return a JSON array"),
+        (
+            "malformed",
+            "OMP catalog refresh command must return a JSON array",
+        ),
     ] {
         fs::write(&control, mode).unwrap();
-        let error = service.refresh(Some(&cwd), Some(&manual), true).await.unwrap_err();
+        let error = service
+            .refresh(Some(&cwd), Some(&manual), true)
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), expected);
         let failure = service.catalog(&manual[0], Some(&cwd), true).await.unwrap();
         assert_eq!(failure["status"], "error");
@@ -530,14 +609,23 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
         after_global.lines().count() + 4,
         "failed helpers must not start OMP or rerun on cached reads",
     );
-    assert_eq!(service.catalog("auto-omp", Some(&cwd), true).await.unwrap()["status"], "ready");
+    assert_eq!(
+        service.catalog("auto-omp", Some(&cwd), true).await.unwrap()["status"],
+        "ready"
+    );
     assert!(fs::read_to_string(&auto_log).unwrap().starts_with("rpc:"));
 
     let batch = [manual[0].clone(), "auto-omp".to_owned()];
-    service.refresh(Some(&cwd), Some(&batch), true).await.unwrap();
+    service
+        .refresh(Some(&cwd), Some(&batch), true)
+        .await
+        .unwrap();
     let failed = service.catalog(&manual[0], Some(&cwd), true).await.unwrap();
     assert_eq!(failed["status"], "error");
-    assert_eq!(failed["error"], "OMP catalog refresh command must return a JSON array");
+    assert_eq!(
+        failed["error"],
+        "OMP catalog refresh command must return a JSON array"
+    );
     let healthy = service.catalog("auto-omp", Some(&cwd), true).await.unwrap();
     assert_eq!(healthy["status"], "ready");
     assert_eq!(healthy["models"][0]["id"], "extension/live");

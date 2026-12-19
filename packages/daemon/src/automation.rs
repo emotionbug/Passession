@@ -2,9 +2,9 @@ mod cron;
 mod execution;
 pub mod skills;
 mod store;
-mod workflow;
 #[cfg(test)]
 mod tests;
+mod workflow;
 
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -192,13 +192,15 @@ impl AutomationService {
             return Ok(());
         }
         ensure!(!self.stop.is_cancelled(), "Automation service is stopped");
-        self.workflows.initialize(self.app.clone(), self.stop.clone()).await;
+        self.workflows
+            .initialize(self.app.clone(), self.stop.clone())
+            .await;
         if self.store.get().is_none() {
             let dir = self.app()?.home.join("schedules");
             let store: Result<Store> = async {
-                let store = Store::open(dir.clone())
-                    .await
-                    .with_context(|| format!("Could not open schedule store at {}", dir.display()))?;
+                let store = Store::open(dir.clone()).await.with_context(|| {
+                    format!("Could not open schedule store at {}", dir.display())
+                })?;
                 self.recover(&store)
                     .await
                     .context("Could not recover schedules")?;
@@ -836,8 +838,7 @@ impl AutomationService {
                 continue;
             }
             if let Target::NewAgent { config } = &s.target
-                && (run.agent_id.is_none()
-                    || config["archiveOnFinish"].as_bool().unwrap_or(true))
+                && (run.agent_id.is_none() || config["archiveOnFinish"].as_bool().unwrap_or(true))
                 && let Some(id) = run.workspace_id.as_ref().and_then(Value::as_str)
             {
                 cleanup.push(id.to_owned());
@@ -850,7 +851,9 @@ impl AutomationService {
         if dirty && s.should_complete(now) {
             s.complete(now);
         }
-        if s.status == "active" && let Some(next) = &s.next_run_at {
+        if s.status == "active"
+            && let Some(next) = &s.next_run_at
+        {
             let next = date(next)?;
             if next <= now {
                 s.next_run_at = Some(timestamp(

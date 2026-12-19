@@ -68,8 +68,14 @@ fn field(source: &str, min: u32, max: u32, name: &str) -> Result<u64> {
 
 fn parse(expression: &str) -> Result<[u64; 5]> {
     let mut parts = expression.split_whitespace();
-    let [Some(min), Some(hour), Some(day), Some(month), Some(weekday), None] =
-        std::array::from_fn(|_| parts.next())
+    let [
+        Some(min),
+        Some(hour),
+        Some(day),
+        Some(month),
+        Some(weekday),
+        None,
+    ] = std::array::from_fn(|_| parts.next())
     else {
         bail!("Cron expressions must have 5 fields");
     };
@@ -113,7 +119,11 @@ struct Cron<'a> {
 
 impl<'a> Cron<'a> {
     fn new(expression: &'a str, timezone: Option<&str>) -> Result<Self> {
-        Ok(Self { expression, fields: parse(expression)?, tz: zone(timezone)? })
+        Ok(Self {
+            expression,
+            fields: parse(expression)?,
+            tz: zone(timezone)?,
+        })
     }
 
     fn matches_date(&self, date: &impl Datelike) -> bool {
@@ -142,7 +152,9 @@ impl<'a> Cron<'a> {
     // The grid is UTC minutes, even for historical offsets containing seconds.
     fn first_within(&self, after: DateTime<Utc>, mut left: u32) -> Result<Option<DateTime<Utc>>> {
         let timestamp = (after.timestamp().div_euclid(60) + 1) * 60;
-        let mut cursor = Utc.timestamp_opt(timestamp, 0).single()
+        let mut cursor = Utc
+            .timestamp_opt(timestamp, 0)
+            .single()
             .ok_or_else(|| anyhow!("Schedule timestamp overflow"))?;
         while left > 0 {
             let date = cursor.date_naive();
@@ -183,7 +195,10 @@ impl<'a> Cron<'a> {
 
     fn next(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>> {
         self.first_within(after, HORIZON)?.ok_or_else(|| {
-            anyhow!("Unable to compute next run time for cron expression: {}", self.expression)
+            anyhow!(
+                "Unable to compute next run time for cron expression: {}",
+                self.expression
+            )
         })
     }
 
@@ -251,15 +266,22 @@ impl Cadence {
         match self {
             Self::Every { every_ms } => {
                 ensure!(*every_ms > 0, "everyMs must be a positive integer");
-                let slots = now.signed_duration_since(cursor).num_milliseconds().div_euclid(*every_ms) + 1;
-                let delta = slots.checked_mul(*every_ms)
+                let slots = now
+                    .signed_duration_since(cursor)
+                    .num_milliseconds()
+                    .div_euclid(*every_ms)
+                    + 1;
+                let delta = slots
+                    .checked_mul(*every_ms)
                     .ok_or_else(|| anyhow!("Schedule timestamp overflow"))?;
-                cursor.checked_add_signed(Duration::milliseconds(delta))
+                cursor
+                    .checked_add_signed(Duration::milliseconds(delta))
                     .ok_or_else(|| anyhow!("Schedule timestamp overflow"))
             }
-            Self::Cron { expression, timezone } => {
-                Cron::new(expression, timezone.as_deref())?.advance_past(cursor, now)
-            }
+            Self::Cron {
+                expression,
+                timezone,
+            } => Cron::new(expression, timezone.as_deref())?.advance_past(cursor, now),
         }
     }
     pub fn inherit_timezone(&mut self, current: &Self) {
@@ -322,16 +344,27 @@ mod tests {
 
     #[test]
     fn sparse_catch_up_preserves_unreachable_gaps_and_inclusive_horizon() {
-        let leap = Cadence::Cron { expression: "0 0 29 2 *".into(), timezone: None };
+        let leap = Cadence::Cron {
+            expression: "0 0 29 2 *".into(),
+            timezone: None,
+        };
         let start = at("2023-02-28T00:00:00Z");
         let goal = at("2024-02-29T00:00:00Z");
         assert_eq!(leap.next(start).unwrap(), goal);
         assert!(leap.next(start - Duration::minutes(1)).is_err());
         // Looking only after `now` would resurrect a schedule that failed years earlier.
-        assert!(leap.advance_past(at("2020-02-29T00:00:00Z"), start).is_err());
-        let annual = Cadence::Cron { expression: "0 0 1 3 *".into(), timezone: None };
+        assert!(
+            leap.advance_past(at("2020-02-29T00:00:00Z"), start)
+                .is_err()
+        );
+        let annual = Cadence::Cron {
+            expression: "0 0 1 3 *".into(),
+            timezone: None,
+        };
         assert_eq!(
-            annual.advance_past(at("2020-03-01T00:00:00Z"), at("2026-03-01T00:00:00Z")).unwrap(),
+            annual
+                .advance_past(at("2020-03-01T00:00:00Z"), at("2026-03-01T00:00:00Z"))
+                .unwrap(),
             at("2027-03-01T00:00:00Z")
         );
     }
@@ -353,12 +386,35 @@ mod tests {
     #[test]
     fn utc_minute_schedule_preserves_historical_and_non_hour_offsets() {
         for (zone, expression, after, expected) in [
-            ("Asia/Kathmandu", "0 0 1 1 *", "2025-12-30T00:00:00Z", "2025-12-31T18:15:00Z"),
-            ("Australia/Lord_Howe", "45 1 * * *", "2026-04-04T14:45:00Z", "2026-04-04T15:15:00Z"),
-            ("Africa/Monrovia", "0 0 * * *", "1971-02-12T00:44:00Z", "1971-02-12T00:45:00Z"),
-            ("Pacific/Apia", "0 0 30 12 *", "2011-12-29T12:00:00Z", "2012-12-29T10:00:00Z"),
+            (
+                "Asia/Kathmandu",
+                "0 0 1 1 *",
+                "2025-12-30T00:00:00Z",
+                "2025-12-31T18:15:00Z",
+            ),
+            (
+                "Australia/Lord_Howe",
+                "45 1 * * *",
+                "2026-04-04T14:45:00Z",
+                "2026-04-04T15:15:00Z",
+            ),
+            (
+                "Africa/Monrovia",
+                "0 0 * * *",
+                "1971-02-12T00:44:00Z",
+                "1971-02-12T00:45:00Z",
+            ),
+            (
+                "Pacific/Apia",
+                "0 0 30 12 *",
+                "2011-12-29T12:00:00Z",
+                "2012-12-29T10:00:00Z",
+            ),
         ] {
-            let cadence = Cadence::Cron { expression: expression.into(), timezone: Some(zone.into()) };
+            let cadence = Cadence::Cron {
+                expression: expression.into(),
+                timezone: Some(zone.into()),
+            };
             assert_eq!(cadence.next(at(after)).unwrap(), at(expected), "{zone}");
         }
     }
@@ -367,15 +423,41 @@ mod tests {
     #[ignore = "scheduler wall-clock timing; excludes executing the scheduled agent"]
     fn perf_automation_cron_deadlines() {
         for (label, expression, zone, start, now, expected) in [
-            ("48-hour restart", "* * * * *", Some("America/New_York"), "2026-03-06T12:00:00Z", "2026-03-08T12:00:00Z", "2026-03-08T12:01:00Z"),
-            ("seasonal UTC", "0 9 1 12 *", None, "2026-05-01T00:00:00Z", "2026-05-01T00:00:00Z", "2026-12-01T09:00:00Z"),
-            ("seasonal New York", "0 9 1 12 *", Some("America/New_York"), "2026-05-01T00:00:00Z", "2026-05-01T00:00:00Z", "2026-12-01T14:00:00Z"),
+            (
+                "48-hour restart",
+                "* * * * *",
+                Some("America/New_York"),
+                "2026-03-06T12:00:00Z",
+                "2026-03-08T12:00:00Z",
+                "2026-03-08T12:01:00Z",
+            ),
+            (
+                "seasonal UTC",
+                "0 9 1 12 *",
+                None,
+                "2026-05-01T00:00:00Z",
+                "2026-05-01T00:00:00Z",
+                "2026-12-01T09:00:00Z",
+            ),
+            (
+                "seasonal New York",
+                "0 9 1 12 *",
+                Some("America/New_York"),
+                "2026-05-01T00:00:00Z",
+                "2026-05-01T00:00:00Z",
+                "2026-12-01T14:00:00Z",
+            ),
         ] {
-            let cadence = Cadence::Cron { expression: expression.into(), timezone: zone.map(str::to_owned) };
+            let cadence = Cadence::Cron {
+                expression: expression.into(),
+                timezone: zone.map(str::to_owned),
+            };
             let (start, now, expected) = (at(start), at(now), at(expected));
             for _ in 0..5 {
                 let began = std::time::Instant::now();
-                let result = std::hint::black_box(&cadence).advance_past(start, now).unwrap();
+                let result = std::hint::black_box(&cadence)
+                    .advance_past(start, now)
+                    .unwrap();
                 let elapsed = began.elapsed();
                 assert_eq!(result, expected);
                 eprintln!("automation cron {label}: {elapsed:?}");

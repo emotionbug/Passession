@@ -810,7 +810,10 @@ impl AgentManager {
                 Some(&root),
                 &owner,
                 events.into_iter().map(Ok),
-                timeline::SubagentReplay::Child { id: &child, authoritative: finished },
+                timeline::SubagentReplay::Child {
+                    id: &child,
+                    authoritative: finished,
+                },
             )?;
             Ok::<_, anyhow::Error>((outputs, finished))
         })
