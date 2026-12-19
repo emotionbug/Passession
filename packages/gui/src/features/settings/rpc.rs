@@ -108,7 +108,7 @@ impl Env<'_> {
     }
 
     pub fn host(&self, server_id: &str) -> Option<HostView> {
-        self.hosts().into_iter().find(|h| h.server_id == server_id)
+        host::host(&self.ctx.state, server_id)
     }
 
     pub fn preferences(&self) -> Value {

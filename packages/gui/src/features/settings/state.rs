@@ -75,6 +75,7 @@ pub struct Settings {
     /// (reported by an embedded panel's `EditorClosed`).
     pub saved_profile_host: Option<String>,
     pub prefs_pending: HashMap<String, Option<Value>>,
+    pub(super) prefs_revision: u64,
     pub last_status: HashMap<String, Status>,
     next_id: u64,
     pending: HashMap<String, Then>,
@@ -312,6 +313,7 @@ impl Settings {
                 value: value.clone().unwrap_or(Value::Null),
             });
         self.prefs_pending.insert(key.to_string(), value);
+        self.prefs_revision += 1;
     }
 
     // ------------------------------------------------------------ sheets

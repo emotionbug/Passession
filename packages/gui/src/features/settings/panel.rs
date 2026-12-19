@@ -5,8 +5,11 @@
 //! Makepad `TextInput`s hosted by `ui::field`; menus and sheets draw into an
 //! overlay draw list.
 
+use psess_gui_core::{CoreEvent, CoreState};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use makepad_widgets::makepad_draw::event::TouchState;
 use makepad_widgets::scroll_bars::TouchScroll;
@@ -110,11 +113,7 @@ const APP_SECTIONS: &[(&str, &str, Icon, bool)] = &[
 ];
 
 const HOST_SECTIONS: &[(&str, &str, Icon)] = &[
-    (
-        "host",
-        "settings.hostSections.host",
-        Icon::LayoutDashboard,
-    ),
+    ("host", "settings.hostSections.host", Icon::LayoutDashboard),
     (
         "projects",
         "settings.hostSections.projects",
@@ -233,6 +232,14 @@ pub enum SettingsPanelAction {
     None,
 }
 
+/// Share one projection across page loads, scroll frames and overlays. The
+/// weak key doesn't keep a replaced core publication (or its directories) alive.
+struct CachedView {
+    source: Weak<CoreState>,
+    prefs_revision: u64,
+    view: Rc<View>,
+}
+
 #[derive(Live, LiveHook, Widget)]
 pub struct SettingsPanel {
     #[walk]
@@ -286,6 +293,8 @@ pub struct SettingsPanel {
     #[rust]
     st: Settings,
     #[rust]
+    cached_view: Option<CachedView>,
+    #[rust]
     fields: FieldHost,
     #[rust]
     bridge: Bridge,
@@ -320,15 +329,26 @@ enum Region {
 }
 
 impl SettingsPanel {
-    fn view(&self, ui: &UiContext) -> View {
-        let hosts = host::hosts(&ui.state);
-        let prefs = self.st.prefs(&host::preferences(&ui.state));
-        View {
-            hosts,
-            prefs,
-            tailnet: ui.state.get("tailnet").cloned().unwrap_or(Value::Null),
-            compact: ui.compact,
+    fn settings_view(&mut self, ui: &UiContext) -> Rc<View> {
+        if let Some(cache) = &self.cached_view
+            && cache.source.as_ptr() == Arc::as_ptr(&ui.state)
+            && cache.prefs_revision == self.st.prefs_revision
+            && cache.view.compact == ui.compact
+        {
+            return cache.view.clone();
         }
+        let view = Rc::new(View {
+            hosts: host::hosts(&ui.state),
+            prefs: self.st.prefs(&ui.state["preferences"]),
+            tailnet: ui.state["tailnet"].clone(),
+            compact: ui.compact,
+        });
+        self.cached_view = Some(CachedView {
+            source: Arc::downgrade(&ui.state),
+            prefs_revision: self.st.prefs_revision,
+            view: view.clone(),
+        });
+        view
     }
 
     /// The layer and depth whose fields take pointer input: the menu over
@@ -348,19 +368,26 @@ impl SettingsPanel {
     }
 
     /// Route → section/host (first mount and external navigation).
-    fn sync_route(&mut self, ui: &UiContext) {
-        if let Route::Settings { host_id, page } = &ui.route {
-            let seen = (host_id.clone(), page.clone());
-            if self.st.route_seen.as_ref() != Some(&seen) {
-                self.st.route_seen = Some(seen);
-                if host_id.is_some() {
-                    self.st.host = host_id.clone();
-                }
-                self.st.section = (!page.is_empty()).then(|| page.clone());
-                self.st.project_root = None;
-                self.st.scroll = 0.0;
-            }
+    fn sync_route(&mut self, ui: &UiContext) -> bool {
+        let Route::Settings { host_id, page } = &ui.route else {
+            return false;
+        };
+        if self
+            .st
+            .route_seen
+            .as_ref()
+            .is_some_and(|(host, section)| host == host_id && section == page)
+        {
+            return false;
         }
+        self.st.route_seen = Some((host_id.clone(), page.clone()));
+        if host_id.is_some() {
+            self.st.host = host_id.clone();
+        }
+        self.st.section = (!page.is_empty()).then(|| page.clone());
+        self.st.project_root = None;
+        self.st.scroll = 0.0;
+        true
     }
 
     fn with_env<R>(
@@ -454,9 +481,19 @@ impl SettingsPanel {
     /// Core batch, connection changes, intents and loads.
     fn handle_core(&mut self, cx: &mut Cx, ui: &mut UiContext) -> bool {
         let closed_editor = self.sheet_only && !self.overlay_open();
-        let mut dirty = !self.sheet_only;
         let events = std::mem::take(&mut ui.events);
-        let hosts = host::hosts(&ui.state);
+        let changed = !self.started
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    CoreEvent::State { .. }
+                        | CoreEvent::Connected { .. }
+                        | CoreEvent::Disconnected { .. }
+                        | CoreEvent::HostResync { .. }
+                )
+            });
+        self.started = true;
+        let mut dirty = changed && !self.sheet_only;
         for event in &events {
             match event {
                 psess_gui_core::CoreEvent::Response {
@@ -486,19 +523,26 @@ impl SettingsPanel {
                 }
                 // Events during a reconnect are not replayed: every admitted
                 // connection re-reads config, provider snapshot, usage, plugins.
-                psess_gui_core::CoreEvent::Connected { host_id, .. } if !closed_editor => {
-                    let id = host_id.clone();
+                CoreEvent::Connected { host_id, .. } if !closed_editor => {
+                    // The same batch can also publish Connected in the host list.
+                    // A second reset would discard the in-flight editor reload.
+                    self.st
+                        .last_status
+                        .insert(host_id.clone(), Status::Connected);
                     #[cfg(not(target_arch = "wasm32"))]
                     let local = self.st.local_daemon.loaded
-                        && hosts.iter().any(|h| h.local && h.server_id == id);
+                        && self
+                            .settings_view(ui)
+                            .host(host_id)
+                            .is_some_and(|host| host.local);
                     self.with_env(cx, ui, |s, env| {
                         // The replacement may listen elsewhere or check another password.
                         #[cfg(not(target_arch = "wasm32"))]
                         if local {
                             pages::system::refresh_local_daemon(s, env);
                         }
-                        pages::on_status_change(s, &id);
-                        pages::profiles::on_reconnect(s, env, &id);
+                        pages::on_status_change(s, host_id);
+                        pages::profiles::on_reconnect(s, env, host_id);
                     });
                     dirty = true;
                 }
@@ -507,18 +551,22 @@ impl SettingsPanel {
         }
         ui.events = events;
         // Connection status changes reload host-bound flows.
-        for h in &hosts {
-            let previous = self.st.last_status.insert(h.server_id.clone(), h.status);
-            if !closed_editor && previous.is_some() && previous != Some(h.status) {
-                let id = h.server_id.clone();
-                let connected = h.status == Status::Connected;
-                self.with_env(cx, ui, |s, env| {
-                    pages::on_status_change(s, &id);
-                    if connected {
-                        pages::profiles::on_reconnect(s, env, &id);
-                    }
-                });
-                dirty = true;
+        if changed {
+            let state = ui.state.clone();
+            for (id, status) in host::statuses(&state) {
+                if self.st.last_status.get(id) == Some(&status) {
+                    continue;
+                }
+                let known = self.st.last_status.insert(id.to_owned(), status).is_some();
+                if known && !closed_editor {
+                    self.with_env(cx, ui, |s, env| {
+                        pages::on_status_change(s, id);
+                        if status == Status::Connected {
+                            pages::profiles::on_reconnect(s, env, id);
+                        }
+                    });
+                    dirty = true;
+                }
             }
         }
         // Keep pending response ownership and status tracking alive without running
@@ -526,14 +574,16 @@ impl SettingsPanel {
         if closed_editor {
             return dirty;
         }
-        let prefs = host::preferences(&ui.state);
-        self.st.settle_prefs(&prefs);
+        if changed {
+            self.st.settle_prefs(&ui.state["preferences"]);
+        }
         // An embedded editor never takes the Settings page's queued intents.
         let intents = if self.sheet_only {
             Vec::new()
         } else {
             take_intents()
         };
+        dirty |= !intents.is_empty();
         for intent in intents {
             match intent {
                 Intent::ProfileEditor {
@@ -552,15 +602,6 @@ impl SettingsPanel {
                 }
             }
         }
-        self.with_env(cx, ui, |s, env| pages::providers::tick(s, env, &hosts));
-        if self.sheet_only {
-            return dirty;
-        }
-        let view = self.view(ui);
-        if self.st.section.as_deref() == Some("shortcuts") {
-            pages::shortcuts::ensure(&mut self.st);
-        }
-        self.with_env(cx, ui, |s, env| pages::ensure(s, env, &view));
         dirty
     }
 
@@ -593,7 +634,7 @@ fn nav(section: &'static str) -> Handler {
 /// Flutter `selectHostSection`: no host opens the host dialog.
 fn nav_host(section: &'static str) -> Handler {
     handler(move |s, env| {
-        if env.hosts().is_empty() {
+        if host::statuses(&env.ctx.state).next().is_none() {
             env.ctx.effects.push(UiEffect::OpenHostDialog);
             return;
         }
@@ -607,13 +648,9 @@ impl Widget for SettingsPanel {
             return;
         };
         self.compact = ui.compact;
-        if !self.sheet_only {
-            self.sync_route(ui);
-        }
+        let mut dirty = !self.sheet_only && self.sync_route(ui);
         let was_open = self.overlay_open();
-        let mut dirty = false;
-        if !self.started || !ui.events.is_empty() {
-            self.started = true;
+        if !self.started || !ui.events.is_empty() || dirty {
             dirty |= self.handle_core(cx, ui);
         }
         dirty |= self.with_env(cx, ui, |s, env| platform::handle_event(s, env, event));
@@ -893,12 +930,12 @@ impl Widget for SettingsPanel {
                 .iter()
                 .any(|sheet| matches!(sheet.kind, SheetKind::Provider(_)))
             {
-                let hosts = host::hosts(&ui.state);
-                self.with_env(cx, ui, |s, env| pages::providers::tick(s, env, &hosts));
+                let view = self.settings_view(ui);
+                self.with_env(cx, ui, |s, env| pages::providers::tick(s, env, &view.hosts));
             }
             // A tap may have opened another section or host: start its loads.
             if !self.sheet_only {
-                let view = self.view(ui);
+                let view = self.settings_view(ui);
                 if self.st.section.as_deref() == Some("shortcuts") {
                     pages::shortcuts::ensure(&mut self.st);
                 }
@@ -935,7 +972,7 @@ impl Widget for SettingsPanel {
         let open = self.overlay_open();
         crate::common::overlay::WindowModal::sync(&mut self.window_modal, ui, owner, open);
         self.compact = ui.compact;
-        let view = self.view(ui);
+        let view = self.settings_view(ui);
         let pal = palette();
         self.fields.set_templates(
             self.field_template,
@@ -1130,10 +1167,6 @@ impl Widget for SettingsPanel {
         }
 
         // Overlay: menus and sheets.
-        let Some(ui) = scope.data.get_mut::<UiContext>() else {
-            return DrawStep::done();
-        };
-        let view = self.view(ui);
         if self.overlay_open() || self.st.tip.is_some() {
             // One draw list per stacked layer: a list keeps every primitive of
             // its layer (boxes, text, glyphs and native text fields) above the
@@ -1427,7 +1460,7 @@ fn sidebar_item(
 
 /// Original `_sidebarBody`: App group, then the Host group (picker + host
 /// sections) or Add host / Start the local daemon.
-fn draw_sidebar_body(kit: &mut Ui, s: &Settings, v: &View, mobile: bool) {
+fn draw_sidebar_body(kit: &mut Ui, s: &Settings, v: &Rc<View>, mobile: bool) {
     let pal = kit.pal;
     let current = s
         .section
@@ -1550,12 +1583,12 @@ fn draw_sidebar_body(kit: &mut Ui, s: &Settings, v: &View, mobile: bool) {
             14.0,
             pal.muted,
         );
-        let hosts = v.hosts.clone();
-        let active_id = active.map(|h| h.server_id.clone());
+        let choices = v.clone();
         let picker = handler(move |s, _| {
-            let mut items = Vec::new();
+            let active_id = choices.active_host(s).map(|host| host.server_id.as_str());
+            let mut items = Vec::with_capacity(choices.hosts.len() + 2);
             let dark = palette();
-            for h in &hosts {
+            for h in &choices.hosts {
                 let id = h.server_id.clone();
                 items.push(
                     item(
@@ -1575,7 +1608,7 @@ fn draw_sidebar_body(kit: &mut Ui, s: &Settings, v: &View, mobile: bool) {
                     )
                     .hint(pages::host::picker_hint(h))
                     .lead(super::ui::kit::Lead::Dot(status_color(&dark, h)))
-                    .selected(active_id.as_deref() == Some(h.server_id.as_str())),
+                    .selected(active_id == Some(h.server_id.as_str())),
                 );
             }
             let mut add = item(
@@ -1687,6 +1720,7 @@ impl SettingsPanelRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        inner.cached_view = None;
         inner.st.menu = None;
         inner.with_env(cx, ui, |s, env| {
             while !s.sheets.is_empty() {
@@ -1796,6 +1830,28 @@ mod platform_tests {
             (12.0, 12.0)
         );
         assert_eq!(dispatch(1, PlatformValue::Bool(false), &[]), (12.0, 12.0));
+
+        ui.events.push(CoreEvent::HostEvent {
+            host_id: "other".into(),
+            event: serde_json::json!({"type":"agent_stream"}),
+        });
+        assert!(!settings.handle_core(&mut cx, &mut ui));
+        ui.state = Arc::new(CoreState::new(serde_json::json!({
+            "preferences":{"language":"en"}, "hosts":[{"serverId":"first"}]
+        })));
+        let original = settings.settings_view(&ui);
+        settings.with_env(&mut cx, &mut ui, |s, env| {
+            s.save_pref(env, "language", Some(Value::from("ko")));
+        });
+        assert_eq!(settings.settings_view(&ui).prefs["language"], "ko");
+        Arc::make_mut(&mut ui.state).value_mut()["hosts"][0]["serverId"] = Value::from("second");
+        let updated = settings.settings_view(&ui);
+        assert_eq!(
+            updated.active_host(&settings.st).unwrap().server_id,
+            "second"
+        );
+        assert_eq!(updated.prefs["language"], "ko");
+        assert_eq!(original.prefs["language"], "en");
 
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();

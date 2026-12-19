@@ -91,55 +91,48 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, v: &View, section: &str) {
 
 /// Starts the loads the visible section needs (once per connection).
 pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
-    let section = s.section.clone().unwrap_or_else(|| {
-        if v.compact {
-            String::new()
-        } else {
-            "general".into()
-        }
-    });
+    let section = s.section.as_deref().unwrap_or_default();
     if let Some(host_section) = section.strip_prefix("host/") {
-        let Some(host) = v.active_host(s).cloned() else {
+        let Some(host) = v.active_host(s) else {
             return;
         };
         match host_section {
-            // The overview only names how many daemons are linked.
-            "host" => peers::ensure(s, env, &host),
+            "host" => peers::ensure(s, env, host),
             "server" => {
-                daemon::ensure_daemon(s, env, &host);
+                daemon::ensure_daemon(s, env, host);
                 #[cfg(not(target_arch = "wasm32"))]
                 if host.local && super::platform::DESKTOP {
                     system::ensure_local_daemon(s, env);
                 }
             }
             "version" => {
-                host::ensure_version_page(s, env, &host);
-                daemon::ensure_daemon(s, env, &host);
-                provider_update::ensure(s, env, &host);
+                host::ensure_version_page(s, env, host);
+                daemon::ensure_daemon(s, env, host);
+                provider_update::ensure(s, env, host);
             }
             "peers" => {
-                peers::ensure(s, env, &host);
-                daemon::ensure_hub(s, env, &host);
+                peers::ensure(s, env, host);
+                daemon::ensure_hub(s, env, host);
             }
             "agents" => {
-                daemon::ensure_daemon(s, env, &host);
-                daemon::ensure_skills(s, env, &host);
+                daemon::ensure_daemon(s, env, host);
+                daemon::ensure_skills(s, env, host);
             }
             "metadata" => {
-                daemon::ensure_daemon(s, env, &host);
-                profiles::ensure_metadata(s, env, &host);
+                daemon::ensure_daemon(s, env, host);
+                profiles::ensure_metadata(s, env, host);
             }
-            "projects" | "terminals" | "providers" => daemon::ensure_daemon(s, env, &host),
-            "usage" => usage::ensure_usage(s, env, &host),
+            "projects" | "terminals" | "providers" => daemon::ensure_daemon(s, env, host),
+            "usage" => usage::ensure_usage(s, env, host),
             "plugins" => {
-                daemon::ensure_daemon(s, env, &host);
-                plugins::ensure_plugins(s, env, &host);
+                daemon::ensure_daemon(s, env, host);
+                plugins::ensure_plugins(s, env, host);
             }
             _ => {}
         }
         return;
     }
-    match section.as_str() {
+    match section {
         #[cfg(not(target_arch = "wasm32"))]
         "local-daemon" => system::ensure_local_daemon(s, env),
         "notifications" => system::ensure_notifications(s, env),

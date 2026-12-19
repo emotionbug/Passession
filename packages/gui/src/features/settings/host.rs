@@ -89,58 +89,79 @@ fn error_text(value: &Value) -> Option<String> {
     }
 }
 
+fn server_id(entry: &Value) -> &str {
+    let config = get(entry, "config");
+    [
+        str_of(entry, "serverId"),
+        str_of(entry, "id"),
+        str_of(config, "expectedServerId"),
+        str_of(config, "id"),
+    ]
+    .into_iter()
+    .find(|id| !id.is_empty())
+    .unwrap_or("")
+}
+
+/// A closed profile editor still tracks reconnects, not host payloads.
+pub(super) fn statuses(state: &CoreState) -> impl Iterator<Item = (&str, Status)> {
+    arr(state, "hosts")
+        .iter()
+        .map(|entry| (server_id(entry), Status::parse(str_of(entry, "status"))))
+}
+
+fn project(state: &CoreState, entry: &Value) -> HostView {
+    let config = entry.get("config").cloned().unwrap_or_else(|| json!({}));
+    let label = crate::common::host_display_name(entry).to_owned();
+    let server_info = entry
+        .get("serverInfo")
+        .or_else(|| entry.get("server_info"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut connections: Vec<Value> = arr(entry, "connections").to_vec();
+    if connections.is_empty() && config.is_object() {
+        connections.push(config.clone());
+    }
+    let loading_lists = arr(entry, "loadingLists");
+    HostView {
+        label,
+        status: Status::parse(str_of(entry, "status")),
+        server_info,
+        connection_generation: entry["connectionGeneration"].as_u64().unwrap_or_default(),
+        routed: entry["originServerId"].is_string(),
+        error: error_text(get(entry, "error")),
+        local: connections.iter().any(|config| {
+            config["localCredentialPath"]
+                .as_str()
+                .is_some_and(|path| !path.is_empty())
+        }),
+        connections,
+        projects: state
+            .directory(entry)
+            .map(|directory| directory.projects.clone())
+            .unwrap_or_default(),
+        loading_projects: super::json::is_true(entry, "loading")
+            || loading_lists.iter().any(|v| v.as_str() == Some("project")),
+        project_error: error_text(get(get(entry, "listErrors"), "project")),
+        maintenance_operation: Some(str_of(entry, "maintenanceOperationId").to_string())
+            .filter(|s| !s.is_empty()),
+        config,
+        server_id: server_id(entry).to_owned(),
+    }
+}
+
+pub(super) fn host(state: &CoreState, id: &str) -> Option<HostView> {
+    arr(state, "hosts")
+        .iter()
+        .find(|entry| server_id(entry) == id)
+        .map(|entry| project(state, entry))
+}
+
 /// Saved hosts, local hosts first (Flutter `_sortedHosts`).
 pub fn hosts(state: &CoreState) -> Vec<HostView> {
     let mut local = Vec::new();
     let mut remote = Vec::new();
     for entry in arr(state, "hosts") {
-        let config = entry.get("config").cloned().unwrap_or_else(|| json!({}));
-        let server_id = [
-            str_of(entry, "serverId"),
-            str_of(entry, "id"),
-            str_of(&config, "expectedServerId"),
-            str_of(&config, "id"),
-        ]
-        .into_iter()
-        .find(|id| !id.is_empty())
-        .unwrap_or("")
-        .to_string();
-        let label = crate::common::host_display_name(entry).to_owned();
-        let server_info = entry
-            .get("serverInfo")
-            .or_else(|| entry.get("server_info"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let mut connections: Vec<Value> = arr(entry, "connections").to_vec();
-        if connections.is_empty() && config.is_object() {
-            connections.push(config.clone());
-        }
-        let loading_lists = arr(entry, "loadingLists");
-        let view = HostView {
-            label,
-            status: Status::parse(str_of(entry, "status")),
-            server_info,
-            connection_generation: entry["connectionGeneration"].as_u64().unwrap_or_default(),
-            routed: entry["originServerId"].is_string(),
-            error: error_text(get(entry, "error")),
-            local: connections.iter().any(|config| {
-                config["localCredentialPath"]
-                    .as_str()
-                    .is_some_and(|path| !path.is_empty())
-            }),
-            connections,
-            projects: state
-                .directory(entry)
-                .map(|directory| directory.projects.clone())
-                .unwrap_or_default(),
-            loading_projects: super::json::is_true(entry, "loading")
-                || loading_lists.iter().any(|v| v.as_str() == Some("project")),
-            project_error: error_text(get(get(entry, "listErrors"), "project")),
-            maintenance_operation: Some(str_of(entry, "maintenanceOperationId").to_string())
-                .filter(|s| !s.is_empty()),
-            config,
-            server_id,
-        };
+        let view = project(state, entry);
         if view.local {
             local.push(view)
         } else {
