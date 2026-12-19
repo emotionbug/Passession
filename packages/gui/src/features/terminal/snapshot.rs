@@ -225,6 +225,6 @@ mod tests {
             .replace(&render_terminal_snapshot(&state), Some((2, 10)), None)
             .unwrap();
         assert!(screen.modes().alternate_screen);
-        assert_eq!(screen.read(0, 1)[0].text, "x");
+        assert_eq!(screen.line(0).unwrap().text, "x");
     }
 }

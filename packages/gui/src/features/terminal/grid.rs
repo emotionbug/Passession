@@ -246,7 +246,7 @@ impl CellGrid {
         origin: DVec2,
         line: &Line,
         paint: &GridPaint<'_>,
-        highlights: &[(usize, usize, bool)],
+        highlights: impl Iterator<Item = (usize, usize, bool)>,
         selection: Option<(usize, usize)>,
     ) -> Option<Rect> {
         let (width, height) = self.cell().unwrap_or((8.0, 14.0));
@@ -264,7 +264,7 @@ impl CellGrid {
             col += run.cells;
         }
         // Find highlights in char offsets, painted under the glyphs.
-        for &(start, end, active) in highlights {
+        for (start, end, active) in highlights {
             let from = line.columns[start];
             let to = line.cell_end(end - 1);
             let base = if active { paint.ansi[4] } else { paint.ansi[3] };
@@ -369,15 +369,11 @@ pub fn grapheme_column(line: &Line, col: usize, next: bool) -> usize {
     cells
 }
 
-/// The text of the selection `start..end` over `lines` (presented rows from `start.row`),
-/// logical lines joined like `renderedText`.
-pub fn selected_text(lines: &[&Line], start: CellPos, end: CellPos) -> String {
+/// Copy can span the whole scrollback; borrow cached rows without filling the cache.
+pub fn selected_text(screen: &Screen, start: CellPos, end: CellPos) -> String {
     let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
-        let row = start.row + index;
-        if row > end.row {
-            break;
-        }
+    let mut row = start.row;
+    screen.visit_lines(start.row, end.row + 1, |line| {
         let from = if row == start.row { start.col } else { 0 };
         let to = if row == end.row { end.col } else { usize::MAX };
         out.extend(
@@ -390,7 +386,8 @@ pub fn selected_text(lines: &[&Line], start: CellPos, end: CellPos) -> String {
         if row != end.row && !line.wraps_next {
             out.push('\n');
         }
-    }
+        row += 1;
+    });
     out
 }
 
@@ -450,7 +447,7 @@ impl GridInput<'_> {
         let rows = kind.rows(screen);
         pos.row = pos.row.min(rows.checked_sub(1)?);
         if caret {
-            pos.col = grapheme_column(screen.read(pos.row, 1).first()?, pos.col, false);
+            pos.col = grapheme_column(screen.line(pos.row)?, pos.col, false);
         }
         Some((screen, rows, pos))
     }
@@ -476,16 +473,9 @@ fn cell_span(
     if unit == TextSelectionUnit::Character {
         return (hit, hit);
     }
-    let wraps = |screen: &mut Screen, row| screen.read(row, 1)[0].wraps_next;
-    let mut first = hit.row;
-    while first > 0 && wraps(screen, first - 1) {
-        first -= 1;
-    }
-    let mut last = hit.row;
-    while last + 1 < rows && wraps(screen, last) {
-        last += 1;
-    }
+    let (first, lines) = screen.wrapped_line(hit.row, 0..rows).unwrap();
     if unit == TextSelectionUnit::Paragraph {
+        let last = first + lines.len() - 1;
         // Include the hard newline, never a newline at a soft wrap or past EOF.
         let end = if last + 1 < rows {
             CellPos {
@@ -495,20 +485,23 @@ fn cell_span(
         } else {
             CellPos {
                 row: last,
-                col: screen.read(last, 1)[0].cell_count(),
+                col: lines.last().unwrap().cell_count(),
             }
         };
         return (CellPos { row: first, col: 0 }, end);
     }
-    let lines = screen.read(first, last - first + 1);
-    word_span(&lines, first, hit)
+    word_span(lines, first, hit)
 }
 
 /// Unicode word boundaries are byte offsets in a logical line. Convert back
 /// through the emulator's columns, not character counts or a guessed width.
-fn word_span(lines: &[&Line], first: usize, hit: CellPos) -> (CellPos, CellPos) {
+fn word_span<'a>(
+    lines: impl ExactSizeIterator<Item = &'a Line> + Clone,
+    first: usize,
+    hit: CellPos,
+) -> (CellPos, CellPos) {
     let index = hit.row - first;
-    let line = lines[index];
+    let line = lines.clone().nth(index).unwrap();
     let Some((char_index, _)) = line.cell_at_column(hit.col) else {
         let caret = CellPos {
             row: hit.row,
@@ -517,8 +510,9 @@ fn word_span(lines: &[&Line], first: usize, hit: CellPos) -> (CellPos, CellPos) 
         return (caret, caret);
     };
     let byte = line.text.char_indices().nth(char_index).unwrap().0;
-    let offset = lines[..index]
-        .iter()
+    let offset = lines
+        .clone()
+        .take(index)
         .map(|line| line.text.len())
         .sum::<usize>()
         + byte;
@@ -527,14 +521,14 @@ fn word_span(lines: &[&Line], first: usize, hit: CellPos) -> (CellPos, CellPos) 
         &line.text
     } else {
         joined = lines
-            .iter()
+            .clone()
             .map(|line| line.text.as_str())
             .collect::<String>();
         &joined
     };
     let (start, end) = TextSelectionUnit::Word.span(text, offset);
     let position = |mut byte: usize, trailing: bool| {
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in lines.clone().enumerate() {
             if byte < line.text.len() || (trailing && byte == line.text.len()) {
                 let n = line.text[..byte].chars().count();
                 let col = if trailing && n > 0 {
@@ -637,7 +631,7 @@ impl GridSelection {
         };
         let end = CellPos {
             row,
-            col: screen.read(row, 1)[0].cell_count(),
+            col: screen.line(row).unwrap().cell_count(),
         };
         self.clear(cx, owner);
         self.source = Some(GridSource::new(screen));
@@ -714,9 +708,7 @@ impl GridSelection {
             return;
         };
         let mut seed = cell_span(screen, rows, hit, unit);
-        if shift
-            && let Some((anchor, _)) = self.range
-        {
+        if shift && let Some((anchor, _)) = self.range {
             seed.0 = anchor;
         }
         self.source = Some(GridSource::new(screen));
@@ -927,13 +919,7 @@ impl GridSelection {
     }
 
     /// Draws the touch handles and requests the floating text actions after the rows.
-    pub fn draw_overlays(
-        &mut self,
-        cx: &mut Cx2d,
-        owner: Area,
-        origin: DVec2,
-        cell: (f64, f64),
-    ) {
+    pub fn draw_overlays(&mut self, cx: &mut Cx2d, owner: Area, origin: DVec2, cell: (f64, f64)) {
         if !TextInteraction::is_mobile() {
             return;
         }
@@ -1009,13 +995,12 @@ mod tests {
 
     #[test]
     fn selected_text_joins_soft_wraps_only() {
-        let mut first = line("abcd", &[0, 1, 2, 3], 4);
-        first.wraps_next = true;
-        let second = line("ef", &[0, 1], 2);
-        let third = line("gh", &[0, 1], 2);
-        let lines = [&first, &second, &third];
+        let mut screen = Screen::new(10).unwrap();
+        screen
+            .replace("\x1b[?7habcdef\r\ngh", Some((2, 4)), None)
+            .unwrap();
         let text = selected_text(
-            &lines,
+            &screen,
             CellPos { row: 0, col: 2 },
             CellPos { row: 2, col: 1 },
         );
@@ -1024,16 +1009,17 @@ mod tests {
 
     #[test]
     fn wrapped_words_map_combining_marks_and_wide_glyphs_to_whole_cells() {
-        let mut first = line("x e\u{301}c", &[0, 1, 2, 2, 3], 4);
-        first.wraps_next = true;
-        let last = line("lair 🙂", &[0, 1, 2, 3, 4, 5], 7);
-        let lines = [&first, &last];
-        for hit in [CellPos { row: 5, col: 2 }, CellPos { row: 6, col: 1 }] {
-            let (start, end) = word_span(&lines, 5, hit);
-            assert_eq!(selected_text(&lines, start, end), "e\u{301}clair");
+        let mut screen = Screen::new(10).unwrap();
+        screen
+            .replace("\x1b[?7hpre x e\u{301}clair 🙂\r\nlast", Some((2, 8)), None)
+            .unwrap();
+        for hit in [CellPos { row: 0, col: 6 }, CellPos { row: 1, col: 1 }] {
+            let (start, end) = cell_span(&mut screen, 3, hit, TextSelectionUnit::Word);
+            assert_eq!(selected_text(&screen, start, end), "e\u{301}clair");
         }
-        let (start, end) = word_span(&lines, 5, CellPos { row: 6, col: 6 });
-        assert_eq!(selected_text(&[&last], start, end), "🙂");
+        let hit = CellPos { row: 1, col: 6 };
+        let (start, end) = cell_span(&mut screen, 3, hit, TextSelectionUnit::Word);
+        assert_eq!(selected_text(&screen, start, end), "🙂");
         assert_eq!((start.col, end.col), (5, 7));
     }
 
@@ -1058,12 +1044,7 @@ mod tests {
         };
         let copy = |selection: &GridSelection, input: &mut GridInput| {
             let (a, b) = selection.ordered().unwrap();
-            let lines = input
-                .session
-                .as_deref_mut()
-                .unwrap()
-                .read(a.row, b.row - a.row + 1);
-            selected_text(&lines, a, b)
+            selected_text(&input.session.as_deref().unwrap().screen, a, b)
         };
         // The final pixel of the first visual row still belongs to "defgh".
         selection.begin(

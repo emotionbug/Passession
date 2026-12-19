@@ -396,11 +396,6 @@ impl Stream {
         self.screen.publish();
     }
 
-    /// Reads presented rows `start..start+count` (scrollback first, then the screen).
-    pub fn read(&mut self, start: usize, count: usize) -> Vec<&psess_terminal::Line> {
-        self.screen.read(start, count)
-    }
-
     /// `renderedText`: every counted row as logical lines.
     pub fn rendered_text(&self) -> String {
         self.screen.rendered_text(self.screen.line_count())
@@ -508,7 +503,7 @@ mod tests {
         assert!(!stream.frame(&json!({"slot": 3, "opcode": "output", "text": "!"})));
         assert!(stream.output_pending);
         stream.publish();
-        assert_eq!(stream.read(0, 1)[0].text, "hi!");
+        assert_eq!(stream.screen.line(0).unwrap().text, "hi!");
         assert!(!stream.frame(&json!({"slot": 4, "opcode": "output", "text": "x"})));
     }
 
@@ -529,14 +524,12 @@ mod tests {
         assert_eq!(stream.title(), title);
         assert!(stream.screen.modes().bracketed_paste);
         assert!(!stream.screen.cursor().visible);
-        let history = stream.read(0, 2);
-        assert_eq!(history[0].text, "abcd");
-        assert!(history[0].wraps_next);
-        assert_eq!(history[1].text, "한");
-        assert_eq!(
-            history[1].runs[0].style.fg,
-            psess_terminal::Color::Indexed(1)
-        );
+        let first = stream.screen.line(0).unwrap();
+        assert_eq!(first.text, "abcd");
+        assert!(first.wraps_next);
+        let second = stream.screen.line(1).unwrap();
+        assert_eq!(second.text, "한");
+        assert_eq!(second.runs[0].style.fg, psess_terminal::Color::Indexed(1));
 
         assert!(stream.frame(&json!({
             "slot":3, "opcode":"snapshot",
@@ -558,7 +551,7 @@ mod tests {
     fn hidden_running_screen_is_rebuilt_but_exited_output_is_kept() {
         let mut stream = stream();
         stream.replace("old\r\noutput", Some((2, 20)), Some("shell"));
-        stream.read(0, 2);
+        assert_eq!(stream.screen.line(0).unwrap().text, "old");
         assert!(!stream.evict_hidden_screen());
         stream.visible = false;
         stream.release();
@@ -568,6 +561,10 @@ mod tests {
         assert_eq!(stream.line_count(), 2);
         assert_eq!((stream.screen.rows(), stream.screen.cols()), (2, 20));
         assert!(stream.rendered_text().is_empty());
+        assert!(stream.screen.line(0).is_none());
+        stream
+            .screen
+            .read(0, 2, |_, _| panic!("released screen painted a row"));
         assert!(stream.replay.is_some());
         stream.set_visible_for_test();
         stream.fail("unrelated observation error".into());

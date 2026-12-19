@@ -7,6 +7,7 @@
 //! separately from the active rows programs can rewrite.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use psess_terminal::{Cursor, Emulator, Error, HistoryStart, Key, Line, Modes, Modifiers, Options};
@@ -62,6 +63,38 @@ impl LineCache {
         self.history.clear();
         self.start = None;
         self.first = 0;
+    }
+
+    fn prepare(&mut self) {
+        if self.history.len() + self.active.len() > CACHE_LIMIT {
+            self.clear();
+        }
+    }
+
+    fn line(&mut self, emulator: &Emulator, row: usize, history: usize) -> &Line {
+        let entry = if row < history {
+            if self.history.is_empty() {
+                self.start = emulator.history_start();
+            }
+            self.history.entry(self.first + row)
+        } else {
+            self.active.entry(row)
+        };
+        entry.or_insert_with(|| emulator.line(row))
+    }
+
+    fn count_lines(&mut self, emulator: &mut Emulator) -> usize {
+        let history = emulator.history();
+        let mut count = history + usize::from(emulator.rows());
+        let minimum = history + usize::from(emulator.cursor().row) + 1;
+        while count > minimum {
+            self.prepare();
+            if !self.line(emulator, count - 1, history).is_blank() {
+                break;
+            }
+            count -= 1;
+        }
+        count
     }
 
     fn get(&self, row: usize, history: usize) -> Option<&Line> {
@@ -173,7 +206,7 @@ impl Screen {
         if let Some(title) = emulator.take_title() {
             self.title = title;
         }
-        self.line_count = self.count_lines();
+        self.line_count = self.lines.count_lines(emulator);
         self.revision += 1;
     }
 
@@ -308,52 +341,61 @@ impl Screen {
             .map_or_else(Vec::new, |emulator| emulator.encode_paste(text))
     }
 
-    fn count_lines(&mut self) -> usize {
-        let history = self.history();
-        let total = self.total_rows();
-        let cursor = usize::from(self.cursor().row);
-        let minimum = total.min(history + cursor + 1);
-        let mut count = total;
-        while count > minimum {
-            if !self
-                .read(count - 1, 1)
-                .first()
-                .is_some_and(|line| line.is_blank())
-            {
-                break;
-            }
-            count -= 1;
+    pub fn line(&mut self, row: usize) -> Option<&Line> {
+        let emulator = self.emulator.as_ref()?;
+        let history = emulator.history();
+        if row >= history + usize::from(emulator.rows()) {
+            return None;
         }
-        count
+        self.lines.prepare();
+        Some(self.lines.line(emulator, row, history))
     }
 
-    /// Presented rows `start..start+count` (scrollback first, then the screen), cached.
-    pub fn read(&mut self, start: usize, count: usize) -> Vec<&Line> {
+    /// The cursor is painted after all viewport rows, from the same active row.
+    pub(super) fn cursor_line(&self, row: usize) -> Option<&Line> {
+        self.lines.active.get(&row)
+    }
+
+    /// Visit viewport rows by presented index across both history and active rows.
+    pub fn read(&mut self, start: usize, count: usize, mut visit: impl FnMut(usize, &Line)) {
         let Some(emulator) = self.emulator.as_ref() else {
-            return Vec::new();
+            return;
         };
         let history = emulator.history();
         let end = start
             .saturating_add(count)
             .min(history + usize::from(emulator.rows()));
-        let cache = &mut self.lines;
-        if cache.history.len() + cache.active.len() > CACHE_LIMIT {
-            cache.clear();
-        }
-        if start < history && start < end && cache.history.is_empty() {
-            cache.start = emulator.history_start();
-        }
+        self.lines.prepare();
         for row in start..end {
-            let entry = if row < history {
-                cache.history.entry(cache.first + row)
-            } else {
-                cache.active.entry(row)
-            };
-            entry.or_insert_with(|| emulator.line(row));
+            visit(row, self.lines.line(emulator, row, history));
         }
-        (start..end)
-            .map(|row| self.lines.get(row, history).unwrap())
-            .collect()
+    }
+
+    /// Word selection and links need several passes over the same logical line.
+    /// Cache the rows while following wraps, without evicting them mid-scan.
+    pub(super) fn wrapped_line(
+        &mut self,
+        row: usize,
+        bounds: Range<usize>,
+    ) -> Option<(usize, impl ExactSizeIterator<Item = &Line> + Clone)> {
+        let emulator = self.emulator.as_ref()?;
+        let history = emulator.history();
+        let end = bounds.end.min(history + usize::from(emulator.rows()));
+        if !(bounds.start..end).contains(&row) {
+            return None;
+        }
+        self.lines.prepare();
+        let mut first = row;
+        while first > bounds.start && self.lines.line(emulator, first - 1, history).wraps_next {
+            first -= 1;
+        }
+        let mut last = row;
+        while self.lines.line(emulator, last, history).wraps_next && last + 1 < end {
+            last += 1;
+        }
+        let cache = &self.lines;
+        let lines = (first..last + 1).map(move |row| cache.get(row, history).unwrap());
+        Some((first, lines))
     }
 
     /// Bulk reads borrow any cached rows without populating the viewport cache.
@@ -406,9 +448,8 @@ mod tests {
     fn carriage_returns_and_erasure_are_interpreted() {
         let mut screen = screen_with("progress 10%\rprogress 99%\r\nnext\x1b[2K\rdone\r\n");
         assert_eq!(screen.line_count(), 3);
-        let lines = screen.read(0, 2);
-        assert_eq!(lines[0].text, "progress 99%");
-        assert_eq!(lines[1].text, "done");
+        assert_eq!(screen.line(0).unwrap().text, "progress 99%");
+        assert_eq!(screen.line(1).unwrap().text, "done");
     }
 
     #[test]
@@ -419,18 +460,28 @@ mod tests {
         }
         let mut screen = screen_with(&text);
         assert_eq!(screen.line_count(), 41);
-        let lines = screen.read(0, 41);
-        assert_eq!(lines[0].text, "line 0");
-        assert_eq!(lines[39].text, "line 39");
+        let mut next = 16;
+        screen.read(next, usize::MAX, |row, line| {
+            assert_eq!(row, next);
+            if row < 40 {
+                assert_eq!(line.text, format!("line {row}"));
+            } else {
+                assert!(line.is_blank());
+            }
+            next += 1;
+        });
+        assert_eq!(next, 41);
+        assert_eq!(screen.cursor_line(39).unwrap().text, "line 39");
+        assert!(screen.line(41).is_none());
         assert!(screen.rendered_text(41).starts_with("line 0\nline 1\n"));
     }
 
     #[test]
     fn cached_rows_follow_new_output() {
         let mut screen = screen_with("old");
-        assert_eq!(screen.read(0, 1)[0].text, "old");
+        assert_eq!(screen.line(0).unwrap().text, "old");
         screen.write(b"\rnew");
-        assert_eq!(screen.read(0, 1)[0].text, "new");
+        assert_eq!(screen.line(0).unwrap().text, "new");
     }
 
     #[test]
@@ -443,19 +494,24 @@ mod tests {
                 None,
             )
             .unwrap();
-        let text = screen.read(0, 5)[2].text.as_ptr();
+        let mut text = None;
+        screen.read(0, 5, |row, line| {
+            if row == 2 {
+                text = Some(line.text.as_ptr());
+            }
+        });
+        let text = text.unwrap();
 
         screen.write(b"\x1b[Hnew");
         assert_eq!(screen.lines.history.len(), 3);
-        let lines = screen.read(2, 2);
-        assert_eq!(lines[0].text.as_ptr(), text);
-        assert_eq!(lines[1].text, "new");
+        assert_eq!(screen.line(2).unwrap().text.as_ptr(), text);
+        assert_eq!(screen.line(3).unwrap().text, "new");
         assert_eq!(screen.cursor().row, 0);
 
         for (row, suffix) in [(1, "A"), (0, "B")] {
             screen.write(format!("\x1b[2;1H\r\n{suffix}").as_bytes());
             screen.publish();
-            let line = screen.read(row, 1)[0];
+            let line = screen.line(row).unwrap();
             assert_eq!(line.text.as_ptr(), text);
             assert_eq!(line.columns, [0, 2]);
             assert_eq!(line.runs[0].style.fg, psess_terminal::Color::Indexed(1));
@@ -463,13 +519,13 @@ mod tests {
         assert_eq!(screen.rendered_text(5), "한글\nnew\nlast\nA\nB");
 
         screen.write(b"\x1b[3J\r\nC\r\nD\r\nE");
-        assert_eq!(screen.read(0, 1)[0].text, "A");
+        assert_eq!(screen.line(0).unwrap().text, "A");
     }
 
     #[test]
     fn styled_runs_split_on_sgr() {
         let mut screen = screen_with("a\x1b[31mb\x1b[0mc");
-        let line = screen.read(0, 1)[0].clone();
+        let line = screen.line(0).unwrap();
         assert_eq!(line.runs.len(), 3);
         assert_eq!(line.runs[1].style.fg, psess_terminal::Color::Indexed(1));
         assert_eq!(line.text, "abc");
@@ -478,7 +534,7 @@ mod tests {
     #[test]
     fn strikethrough_hidden_and_wide_cells_are_kept() {
         let mut screen = screen_with("a\x1b[9mb\x1b[29;8mc\x1b[0m好d");
-        let line = screen.read(0, 1)[0].clone();
+        let line = screen.line(0).unwrap();
         let runs = &line.runs;
         assert!(runs[1].style.strike && !runs[1].style.hidden);
         assert!(runs[2].style.hidden && !runs[2].style.strike);
@@ -497,7 +553,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let line = screen.read(0, 1)[0].clone();
+        let line = screen.line(0).unwrap();
         let styled = &line.runs[0].style;
         assert!(styled.bold && styled.dim && styled.italic && styled.underline);
         assert!(styled.inverse && styled.hidden && styled.strike);
@@ -519,11 +575,11 @@ mod tests {
         }
         screen.publish();
         assert!(screen.history() <= 100);
-        assert_eq!(screen.read(screen.total_rows() - 2, 1)[0].text, "399");
+        assert_eq!(screen.line(screen.total_rows() - 2).unwrap().text, "399");
         let primary = screen.rendered_text(screen.line_count());
         screen.write(b"\x1b[?1049h\x1b[Halt");
         screen.publish();
-        assert_eq!(screen.read(0, 1)[0].text, "alt");
+        assert_eq!(screen.line(0).unwrap().text, "alt");
         screen.write(b"\x1b[?1049l");
         screen.publish();
         assert_eq!(screen.rendered_text(screen.line_count()), primary);
@@ -538,7 +594,7 @@ mod tests {
     #[test]
     fn queries_are_never_answered() {
         let mut screen = screen_with("\x1b[c\x1b[6n");
-        assert_eq!(screen.read(0, 1)[0].text, "");
+        assert_eq!(screen.line(0).unwrap().text, "");
         let emulator = screen
             .emulator
             .as_ref()

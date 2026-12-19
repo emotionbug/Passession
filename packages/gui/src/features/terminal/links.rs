@@ -24,16 +24,20 @@ fn url_at_byte(text: &str, byte: usize) -> Option<String> {
 
 /// The link under cell `col` of `rows[target]`, where `rows` are consecutive presented rows of
 /// one logical line (each but the last wrapping into the next).
-fn link_in_rows(rows: &[&Line], target: usize, col: usize) -> Option<String> {
-    let line = rows.get(target)?;
+fn link_in_rows<'a>(
+    rows: impl ExactSizeIterator<Item = &'a Line> + Clone,
+    target: usize,
+    col: usize,
+) -> Option<String> {
+    let line = rows.clone().nth(target)?;
     let (index, _) = line.cell_at_column(col)?;
     if rows.len() == 1 {
         return url_at(&line.text, index);
     }
     let (byte, _) = line.text.char_indices().nth(index)?;
-    let before: usize = rows[..target].iter().map(|row| row.text.len()).sum();
-    let mut text =
-        String::with_capacity(before + rows[target..].iter().map(|r| r.text.len()).sum::<usize>());
+    let mut sizes = rows.clone().map(|row| row.text.len());
+    let before: usize = sizes.by_ref().take(target).sum();
+    let mut text = String::with_capacity(before + sizes.sum::<usize>());
     for row in rows {
         text.push_str(&row.text);
     }
@@ -42,26 +46,9 @@ fn link_in_rows(rows: &[&Line], target: usize, col: usize) -> Option<String> {
 
 /// The link at presented `row`, cell `col` of a stream, following the row's soft wraps.
 pub fn link_at(stream: &mut Stream, row: usize, col: usize) -> Option<String> {
-    let total = stream.screen.total_rows();
-    if row >= total {
-        return None;
-    }
-    let wraps = |stream: &mut Stream, row: usize| {
-        stream
-            .read(row, 1)
-            .first()
-            .is_some_and(|line| line.wraps_next)
-    };
-    let mut first = row;
-    while first > 0 && row - first < MAX_WRAPPED_ROWS && wraps(stream, first - 1) {
-        first -= 1;
-    }
-    let mut last = row;
-    while last + 1 < total && last - row < MAX_WRAPPED_ROWS && wraps(stream, last) {
-        last += 1;
-    }
-    let rows = stream.read(first, last - first + 1);
-    link_in_rows(&rows, row - first, col)
+    let bounds = row.saturating_sub(MAX_WRAPPED_ROWS)..row.saturating_add(MAX_WRAPPED_ROWS + 1);
+    let (first, rows) = stream.screen.wrapped_line(row, bounds)?;
+    link_in_rows(rows, row - first, col)
 }
 
 #[cfg(test)]
@@ -116,14 +103,14 @@ mod tests {
             &line("mple.com/x now", false),
         ];
         assert_eq!(
-            link_in_rows(&rows, 1, 2).as_deref(),
+            link_in_rows(rows.into_iter(), 1, 2).as_deref(),
             Some("https://example.com/x")
         );
         assert_eq!(
-            link_in_rows(&rows, 0, 7).as_deref(),
+            link_in_rows(rows.into_iter(), 0, 7).as_deref(),
             Some("https://example.com/x")
         );
-        assert_eq!(link_in_rows(&rows, 1, 12), None);
+        assert_eq!(link_in_rows(rows.into_iter(), 1, 12), None);
         let wide = Line {
             text: "한 http://a.b".into(),
             columns: vec![0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
@@ -132,18 +119,21 @@ mod tests {
         };
         assert_eq!(wide.cell_at_column(1), Some((0, 2)));
         assert_eq!(wide.cell_at_column(3), Some((2, 4)));
-        assert_eq!(link_in_rows(&[&wide], 0, 5).as_deref(), Some("http://a.b"));
         assert_eq!(
-            link_in_rows(&[&wide, &line("/ok tail", false)], 1, 2).as_deref(),
+            link_in_rows([&wide].into_iter(), 0, 5).as_deref(),
+            Some("http://a.b")
+        );
+        assert_eq!(
+            link_in_rows([&wide, &line("/ok tail", false)].into_iter(), 1, 2).as_deref(),
             Some("http://a.b/ok")
         );
 
         let mut joined = line("https://x.y/한\u{301}", false);
         *joined.columns.last_mut().unwrap() = 12;
         assert_eq!(
-            link_in_rows(&[&joined], 0, 13).as_deref(),
+            link_in_rows([&joined].into_iter(), 0, 13).as_deref(),
             Some(joined.text.as_str())
         );
-        assert_eq!(link_in_rows(&[&joined], 0, 14), None);
+        assert_eq!(link_in_rows([&joined].into_iter(), 0, 14), None);
     }
 }

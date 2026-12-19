@@ -284,15 +284,14 @@ impl WaTerminalView {
         self.send(cx, core, &bytes);
     }
 
-    fn selected_text(&mut self) -> String {
+    fn selected_text(&self) -> String {
         let Some((start, end)) = self.selection.ordered() else {
             return String::new();
         };
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.session.as_ref() else {
             return String::new();
         };
-        let lines = session.read(start.row, end.row - start.row + 1);
-        selected_text(&lines, start, end)
+        selected_text(&session.screen, start, end)
     }
 
     /// An error draft must never fall back to the entire scrollback like toolbar copy.
@@ -306,11 +305,7 @@ impl WaTerminalView {
             start.row = end.row - 95;
             start.col = 0;
         }
-        let lines = self
-            .session
-            .as_mut()?
-            .read(start.row, end.row - start.row + 1);
-        let mut text = selected_text(&lines, start, end);
+        let mut text = selected_text(&self.session.as_ref()?.screen, start, end);
         if text.trim().is_empty() {
             return None;
         }
@@ -704,8 +699,8 @@ impl Widget for WaTerminalView {
                 self.redraw(cx);
             }
             Hit::FingerDown(down) => {
-                self.touch_pan = (self.wheel_route() != WheelRoute::Scrollback)
-                    .then_some((down.abs.y, 0.0));
+                self.touch_pan =
+                    (self.wheel_route() != WheelRoute::Scrollback).then_some((down.abs.y, 0.0));
             }
             Hit::FingerMove(moved) => {
                 if moved.device.is_touch()
@@ -741,8 +736,12 @@ impl Widget for WaTerminalView {
             }
             Hit::KeyDown(key) => {
                 let core = core_of(scope);
-                consumed =
-                    self.key_down(cx, core.as_ref(), &key, matches!(event, Event::TextSelectAll));
+                consumed = self.key_down(
+                    cx,
+                    core.as_ref(),
+                    &key,
+                    matches!(event, Event::TextSelectAll),
+                );
                 if std::mem::take(&mut self.find_pending) {
                     cx.widget_action(uid, &scope.path, WaTerminalViewAction::FindRequested);
                 }
@@ -822,11 +821,11 @@ impl Widget for WaTerminalView {
         self.scroll_bars.begin(cx, walk, self.layout);
         let origin = cx.turtle().pos();
         let (rows, cols, history) = match self.session.as_ref() {
-            Some(session) => (
-                session.screen.total_rows(),
-                session.cols(),
-                session.screen.history(),
-            ),
+            Some(session) => {
+                let history = session.screen.history();
+                let rows = history + usize::from(session.screen.rows());
+                (rows, session.cols(), history)
+            }
             None => (0, 0, 0),
         };
         // Following keeps the screen's first row at the viewport top, like a terminal window:
@@ -861,9 +860,8 @@ impl Widget for WaTerminalView {
             let cursor = session.screen.cursor();
             let exited = session.exited;
             if first < rows {
-                let lines = session.read(first, count.min(rows - first));
-                for (index, line) in lines.iter().enumerate() {
-                    let row = first + index;
+                let count = count.min(rows - first);
+                session.screen.read(first, count, |row, line| {
                     let span = self.selection.span(row, line.cell_count());
                     let highlights = self.find.row(row, line.columns.len());
                     if let Some(rect) = self.grid.draw_line(
@@ -871,16 +869,17 @@ impl Widget for WaTerminalView {
                         dvec2(origin.x, origin.y + row as f64 * height),
                         line,
                         &paint,
-                        &highlights,
+                        highlights,
                         span,
                     ) {
                         self.selection.painted(rect, hit_rect);
                     }
-                }
+                });
                 let row = history + usize::from(cursor.row);
                 let col = usize::from(cursor.col).min(cols.saturating_sub(1));
-                if (first..first + lines.len()).contains(&row) {
-                    let line = lines[row - first];
+                if (first..first + count).contains(&row)
+                    && let Some(line) = session.screen.cursor_line(row)
+                {
                     let y = origin.y + row as f64 * height;
                     // A separate, opaque layer covers the row's glyphs, including
                     // colour emoji that cannot be erased by changing their tint.
@@ -1257,9 +1256,11 @@ mod tests {
             let [italic, plain, mixed, emoji, overlay] = glyphs.as_slice() else {
                 panic!("unexpected terminal glyphs: {glyphs:?}");
             };
-            assert!(fills
-                .iter()
-                .any(|&(i, w)| i < italic.0 && (w - 2.0 * width as f32).abs() < 0.01));
+            assert!(
+                fills
+                    .iter()
+                    .any(|&(i, w)| i < italic.0 && (w - 2.0 * width as f32).abs() < 0.01)
+            );
             assert!((italic.2 - plain.2 - 0.2 * plain.3).abs() < 0.01);
             assert_eq!((mixed.1, emoji.1, overlay.1), (0.0, 1.0, 0.0));
             assert!(fills.iter().any(|&(i, _)| emoji.0 < i && i < overlay.0));

@@ -70,8 +70,8 @@ impl FindMatch {
     /// Resolve only the match being revealed, not every hit in scrollback.
     pub fn start_column(&self, stream: &mut Stream) -> usize {
         stream
-            .read(self.start_row, 1)
-            .first()
+            .screen
+            .line(self.start_row)
             .and_then(|line| line.columns.get(self.start_offset))
             .copied()
             .unwrap_or(0)
@@ -365,30 +365,25 @@ fn row_highlights(
     active: Option<usize>,
     row: usize,
     length: usize,
-) -> Vec<(usize, usize, bool)> {
+) -> impl Iterator<Item = (usize, usize, bool)> {
     let first = matches.partition_point(|m| m.end_row < row);
-    let mut out = Vec::new();
-    for (index, m) in matches.iter().enumerate().skip(first) {
-        if m.start_row > row {
-            break;
-        }
-        let start = if row == m.start_row {
-            m.start_offset
-        } else {
-            0
-        }
-        .min(length);
-        let end = if row == m.end_row {
-            m.end_offset
-        } else {
-            length
-        }
-        .clamp(start, length);
-        if end > start {
-            out.push((start, end, Some(index) == active));
-        }
-    }
-    out
+    matches
+        .range(first..)
+        .take_while(move |m| m.start_row <= row)
+        .enumerate()
+        .filter_map(move |(index, m)| {
+            let start = if row == m.start_row {
+                m.start_offset
+            } else {
+                0
+            };
+            let end = if row == m.end_row {
+                m.end_offset.min(length)
+            } else {
+                length
+            };
+            (start < end).then_some((start, end, Some(first + index) == active))
+        })
 }
 
 /// How a search picks the active match.
@@ -435,7 +430,7 @@ impl FindHits {
         self.matches.len()
     }
 
-    pub fn row(&self, row: usize, length: usize) -> Vec<(usize, usize, bool)> {
+    pub fn row(&self, row: usize, length: usize) -> impl Iterator<Item = (usize, usize, bool)> {
         row_highlights(
             &self.matches,
             self.active,
@@ -879,12 +874,10 @@ mod tests {
                 position: 9,
             },
         ]);
-        assert_eq!(row_highlights(&matches, Some(1), 0, 4), vec![(2, 4, false)]);
-        assert_eq!(
-            row_highlights(&matches, Some(1), 1, 10),
-            vec![(0, 3, false), (5, 7, true)]
-        );
-        assert!(row_highlights(&matches, None, 2, 10).is_empty());
+        assert!(row_highlights(&matches, Some(1), 0, 4).eq([(2, 4, false)]));
+        assert!(row_highlights(&matches, Some(1), 1, 10).eq([(0, 3, false), (5, 7, true)]));
+        assert!(row_highlights(&matches, Some(1), 1, 4).eq([(0, 3, false)]));
+        assert!(row_highlights(&matches, None, 2, 10).next().is_none());
     }
 
     #[test]
@@ -1123,7 +1116,7 @@ mod tests {
             assert_eq!(hits.active, Some(13usize.saturating_sub(dropped)));
             assert_eq!(hits.index.rows_read - reads, 3);
             assert_eq!(hits.chars_scanned - scanned, 8);
-            assert_eq!(hits.row(0, 5), [(2, 5, dropped >= 13)]);
+            assert!(hits.row(0, 5).eq([(2, 5, dropped >= 13)]));
             let last = hits.presented(13);
             assert_eq!((last.start_row, last.start_offset), (13, 2));
             assert_eq!(last.start_column(&mut terminal), 3);

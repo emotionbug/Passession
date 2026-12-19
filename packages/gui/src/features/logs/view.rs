@@ -69,15 +69,14 @@ pub struct WaLogView {
 
 impl WaLogView {
     /// The selected text, with logical lines joined like `renderedText`.
-    fn selected_text(&mut self) -> String {
+    fn selected_text(&self) -> String {
         let Some((start, end)) = self.selection.ordered() else {
             return String::new();
         };
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.session.as_ref() else {
             return String::new();
         };
-        let lines = session.read(start.row, end.row - start.row + 1);
-        selected_text(&lines, start, end)
+        selected_text(&session.screen, start, end)
     }
 
     /// Searches the output for the panel's find card and reveals the chosen match.
@@ -185,22 +184,22 @@ impl Widget for WaLogView {
         if let Some(session) = self.session.as_mut()
             && first < rows
         {
-            let lines = session.read(first, count.min(rows - first));
-            for (index, line) in lines.iter().enumerate() {
-                let row = first + index;
-                let highlights = self.find.row(row, line.columns.len());
-                let span = self.selection.span(row, line.cell_count());
-                if let Some(rect) = self.grid.draw_line(
-                    cx,
-                    dvec2(origin.x, origin.y + row as f64 * height),
-                    line,
-                    &paint,
-                    &highlights,
-                    span,
-                ) {
-                    self.selection.painted(rect, hit_rect);
-                }
-            }
+            session
+                .screen
+                .read(first, count.min(rows - first), |row, line| {
+                    let highlights = self.find.row(row, line.columns.len());
+                    let span = self.selection.span(row, line.cell_count());
+                    if let Some(rect) = self.grid.draw_line(
+                        cx,
+                        dvec2(origin.x, origin.y + row as f64 * height),
+                        line,
+                        &paint,
+                        highlights,
+                        span,
+                    ) {
+                        self.selection.painted(rect, hit_rect);
+                    }
+                });
         }
         cx.walk_turtle(Walk::size(
             Size::Fixed(content.x.max(1.0)),
