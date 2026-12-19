@@ -233,7 +233,9 @@ impl ComposerPanel {
             .st
             .suggest_revealed
             .as_ref()
-            .is_none_or(|(index, shown)| *index != selected || *shown != options);
+            .is_none_or(|(index, shown)| {
+                *index != selected || !std::rc::Rc::ptr_eq(shown, &options)
+            });
         if reveal {
             if let Some(index) = selected {
                 let top = 4.0 + index as f64 * row_h;
@@ -1343,8 +1345,7 @@ impl ComposerPanel {
                     0.0,
                 );
             } else {
-                let lh = self.painter.line_height(cx, body);
-                let sh = self.painter.line_height(cx, small);
+                let (lh, sh) = (body_h, small_h);
                 let top = r.pos.y + (r.size.y - lh - sh) * 0.5;
                 self.painter.text_in(
                     cx,
@@ -1605,6 +1606,9 @@ impl ComposerPanel {
                 list.size.x,
                 row_h,
             );
+            if r.pos.y + r.size.y <= list.pos.y || r.pos.y >= list.pos.y + list.size.y {
+                continue;
+            }
             let key = crate::features::composer::attachments::forge_item_key(item);
             let change = key.starts_with("change_request");
             let prefix = if change && s(get(item, "forge")) == "gitlab" {
@@ -1643,8 +1647,7 @@ impl ComposerPanel {
                     0.0,
                 );
             } else {
-                let lh = self.painter.line_height(cx, body);
-                let sh = self.painter.line_height(cx, small);
+                let (lh, sh) = (body_h, small_h);
                 let top = r.pos.y + (r.size.y - lh - sh) * 0.5;
                 self.painter.text_in(
                     cx,

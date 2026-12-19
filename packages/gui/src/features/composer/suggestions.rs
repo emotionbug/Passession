@@ -385,7 +385,9 @@ mod tests {
         let command = json!({"name": "/compact"});
         let name = command_name(&command).unwrap();
         let text = quick_prompt_text("", false, &format!("/{name}")).unwrap();
-        assert!(super::super::autocomplete::find_active_slash_command(&text, text.len()).is_none());
+        let mut menu = super::super::autocomplete::ComposerAutocomplete::new();
+        menu.update(&text, text.len());
+        assert!(!menu.visible());
     }
 
     #[test]

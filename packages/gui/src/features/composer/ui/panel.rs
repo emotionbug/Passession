@@ -208,6 +208,8 @@ pub struct PanelState {
     pub input_scroll: f64,
     pub input_manual_scroll: bool,
     pub input_natural: f64,
+    /// Preserve the host's dock footprint while the fullscreen editor covers it.
+    pub inline_height: f64,
     pub input_clip: Rect,
     /// This frame's input height bound from the slot capacity (layout.rs draw_composer).
     pub input_cap: Option<f64>,
@@ -239,7 +241,7 @@ pub struct PanelState {
     /// when either changes (keyboard navigation, a rebuilt list), so manual scrolls stay.
     pub suggest_revealed: Option<(
         Option<usize>,
-        Vec<crate::features::composer::autocomplete::AutocompleteOption>,
+        std::rc::Rc<[crate::features::composer::autocomplete::AutocompleteOption]>,
     )>,
     pub sheet_scroll: f64,
     pub suggest_scroll_max: f64,
@@ -698,11 +700,15 @@ impl ComposerPanel {
         let uid = self.widget_uid();
         let path = HeapLiveIdPath::default();
         if let Some(target) = self.st.pending_target.take() {
-            if self.ctl_ref().key != target.draft_key() {
-                if matches!(self.st.overlay(), Overlay::Preview(_)) {
-                    self.st.restore_input_focus = false;
-                    self.close_overlay(cx, ui);
-                }
+            let draft_changed = self.ctl_ref().key != target.draft_key();
+            if (draft_changed && matches!(self.st.overlay(), Overlay::Preview(_)))
+                || (matches!(self.st.overlay(), Overlay::Forge)
+                    && (draft_changed || self.ctl_ref().target.cwd != target.cwd))
+            {
+                self.st.restore_input_focus = false;
+                self.close_overlay(cx, ui);
+            }
+            if draft_changed {
                 self.ctl().agent.reply_activity = None;
                 self.st.last_usage_reset = 0;
                 self.st.usage_reset = None;
@@ -766,7 +772,7 @@ impl ComposerPanel {
         out: Outputs,
     ) {
         if let Some((text, caret)) = out.set_editor {
-            if self.input.text() != text {
+            if self.input.text_ref() != text {
                 self.input.set_text(cx, &text);
             }
             let caret = caret.min(text.len());
@@ -779,7 +785,12 @@ impl ComposerPanel {
                 false,
             );
             self.st.last_cursor = caret;
-            self.st.input_scroll = f64::MAX;
+            self.st.input_manual_scroll = false;
+            if caret == text.len() {
+                self.st.input_scroll = f64::MAX;
+            } else if self.st.input_scroll == f64::MAX {
+                self.st.input_scroll = 0.0;
+            }
         }
         if let Some(insert) = out.insert {
             self.insert_text(cx, ui, insert);
@@ -888,6 +899,7 @@ impl ComposerPanel {
                     self.st.search_text = text;
                     self.st.sheet_scroll = 0.0;
                     if matches!(self.st.overlay(), Overlay::Forge) {
+                        self.ctl().start_forge_picker();
                         cx.stop_timer(self.st.picker_timer);
                         self.st.picker_timer = cx.start_timeout(0.25);
                     }
@@ -1328,6 +1340,7 @@ impl ComposerPanel {
         self.search.set_text(cx, "");
         self.st.search_focus_pending = true;
         self.st.sheet_scroll = 0.0;
+        self.ctl().start_forge_picker();
         self.ctl().search_forge_picker(ui, "");
         self.draw_bg.redraw(cx);
     }
@@ -1361,6 +1374,7 @@ impl ComposerPanel {
 
     pub(super) fn open_fullscreen(&mut self, cx: &mut Cx) {
         self.st.cancel_gestures();
+        self.st.input_manual_scroll = false;
         self.st.overlay = Some(Overlay::Fullscreen);
         self.ctl().fullscreen_open = true;
         self.input.set_key_focus(cx);
@@ -1370,6 +1384,9 @@ impl ComposerPanel {
     pub(super) fn close_overlay(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         self.st.cancel_gestures();
         let was_fullscreen = matches!(self.st.overlay(), Overlay::Fullscreen);
+        if was_fullscreen {
+            self.st.input_manual_scroll = false;
+        }
         let restore_input = std::mem::take(&mut self.st.restore_input_focus);
         self.search.release_focus(cx);
         self.st.search_focused = false;

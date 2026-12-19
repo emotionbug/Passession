@@ -532,7 +532,10 @@ enum Req {
         cwd: String,
     },
     AttachmentForge((String, String)),
-    ForgePicker,
+    ForgePicker {
+        host: String,
+        cwd: String,
+    },
     Images,
     Upload,
     /// Dropped files were inspected off the GUI thread.
@@ -1067,17 +1070,6 @@ impl WaNewTabView {
         self.sync_forge(cx, ctx);
     }
 
-    fn forge_input(&self) -> forge::ForgeInput {
-        forge::ForgeInput {
-            text: self.prompt.clone(),
-            remote_url: self.remote_url.clone(),
-            attachments: self.attachments.clone(),
-            connected: self.connected,
-            server_id: self.target.host_id.clone(),
-            cwd: self.path.trim().to_owned(),
-        }
-    }
-
     fn apply_forge(&mut self, cx: &mut Cx, ctx: &UiContext, effects: forge::ForgeEffects) {
         if effects.cancel_timer || effects.start_timer {
             cx.stop_timer(self.forge_timer);
@@ -1121,7 +1113,14 @@ impl WaNewTabView {
     }
 
     fn sync_forge(&mut self, cx: &mut Cx, ctx: &UiContext) {
-        let effects = self.forge_auto.update(self.forge_input());
+        let effects = self.forge_auto.update(forge::ForgeInput {
+            text: &self.prompt,
+            remote_url: self.remote_url.as_deref(),
+            attachments: &self.attachments,
+            connected: self.connected,
+            server_id: &self.target.host_id,
+            cwd: self.path.trim(),
+        });
         self.apply_forge(cx, ctx, effects);
     }
 
@@ -1912,8 +1911,11 @@ impl WaNewTabView {
                 let effects = self.forge_auto.search_finished(lookup, index, &cwd, items);
                 self.apply_forge(cx, ctx, effects);
             }
-            Req::ForgePicker => {
+            Req::ForgePicker { host, cwd } => {
                 self.busy = false;
+                if host != self.target.host_id || cwd != self.path.trim() {
+                    return;
+                }
                 match result {
                     Ok(body) => {
                         self.forge_items = forge::forge_search_items(self.legacy_forge, &body);
@@ -3049,7 +3051,14 @@ impl WaNewTabView {
                     let (message, response) =
                         forge::forge_search_request(self.legacy_forge, self.path.trim(), "");
                     let id = ctx.core.request(&self.target.host_id, message, response);
-                    self.pending.track(id, "forge.picker", Req::ForgePicker);
+                    self.pending.track(
+                        id,
+                        "forge.picker",
+                        Req::ForgePicker {
+                            host: self.target.host_id.clone(),
+                            cwd: self.path.trim().to_owned(),
+                        },
+                    );
                 }
                 _ => {}
             },
@@ -3609,14 +3618,16 @@ impl WaNewTabView {
         if viewport.size.y <= 0.0 || editor.size.x <= 0.0 {
             return;
         }
-        let Some(inner) = input.borrow() else { return };
-        let vertical = if host::is_mobile() { 12.0 } else { 0.0 };
-        let text = if self.prompt.is_empty() {
-            inner.empty_text()
-        } else {
-            &self.prompt
+        let Some(mut inner) = input.borrow_mut() else {
+            return;
         };
-        let laid = inner.text_layout(cx, text, Some(editor.size.x as f32));
+        let vertical = if host::is_mobile() { 12.0 } else { 0.0 };
+        let width = Some(editor.size.x as f32);
+        let laid = if inner.text_ref().is_empty() {
+            inner.text_layout(cx, inner.empty_text(), width)
+        } else {
+            inner.retained_text_layout(cx, width)
+        };
         let scale = inner.text_scale() as f64;
         let natural = laid.size_in_lpxs.height as f64 * scale + vertical;
         let line =

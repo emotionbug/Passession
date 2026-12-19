@@ -11,7 +11,7 @@ use crate::features::composer::suggestions::{
     QuickPrompt, Reply, command_name, project_preference, quick_prompt_text, saved_prompts,
 };
 use crate::features::workspace::host;
-use makepad_widgets::{Rect, Widget};
+use makepad_widgets::Rect;
 use serde_json::{Value, json};
 
 struct Scope {
@@ -89,7 +89,7 @@ impl ComposerPanel {
 
     pub(super) fn accept_reply(&mut self, reply: Reply) -> Option<Outputs> {
         if !self.reply_options(&self.ctl_ref().draft()).contains(&reply)
-            || !self.input.text().is_empty()
+            || !self.input.text_ref().is_empty()
             || self.input.is_read_only()
         {
             return None;
@@ -492,7 +492,7 @@ impl ComposerPanel {
         }
         let draft = ctl.draft();
         let persisted = s(get(&draft, "text"));
-        if self.input.text() != persisted {
+        if self.input.text_ref() != persisted {
             ui.toast(t("quickPrompts.draftChanged"), true);
             return Outputs::default();
         }

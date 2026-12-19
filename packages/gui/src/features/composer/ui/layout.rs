@@ -103,8 +103,6 @@ impl ComposerPanel {
     ) {
         self.st.hits.clear();
         self.st.tips.clear();
-        self.st.mode_shortcut = crate::common::shortcut_label(ui, "cycle-agent-mode");
-        self.st.interrupt_shortcut = crate::common::shortcut_label(ui, "agent-interrupt");
         let ctl_sheet = self.ctl_ref().is_sheet();
         let subagent = self.ctl_ref().is_subagent();
         // Both hosts supply the usable viewport, excluding the keyboard and
@@ -118,6 +116,16 @@ impl ComposerPanel {
                 .draw_abs(cx, rect(viewport.pos.x, bottom, full_width, 0.0));
             return;
         }
+        // Measuring the covered dock at a different width would evict the
+        // fullscreen editor's retained rows on every redraw.
+        if matches!(self.st.overlay(), super::panel::Overlay::Fullscreen) {
+            let h = self.st.inline_height.min(viewport.size.y.max(0.0));
+            self.draw_bg
+                .draw_abs(cx, rect(viewport.pos.x, bottom - h, full_width, h));
+            return;
+        }
+        self.st.mode_shortcut = crate::common::shortcut_label(ui, "cycle-agent-mode");
+        self.st.interrupt_shortcut = crate::common::shortcut_label(ui, "agent-interrupt");
         let content_width = (full_width - 32.0).min(look.t.content_max_width).max(0.0);
         let left = viewport.pos.x + (full_width - content_width) * 0.5;
 
@@ -169,6 +177,7 @@ impl ComposerPanel {
         if show_replies {
             total += reply_height + reply_gap;
         }
+        self.st.inline_height = total;
         let r = rect(viewport.pos.x, bottom - total, full_width, total);
         self.draw_bg.draw_abs(cx, r);
 
@@ -736,11 +745,8 @@ impl ComposerPanel {
 
     /// capacity.ts resolveComposerSlotCapacity: the host's stationary viewport (keyboard
     /// coverage already removed by the shell) less 5, 60% of it on compact so conversation
-    /// stays visible above; fullscreen takes the whole viewport.
+    /// stays visible above.
     fn slot_capacity(&self, look: &Look, viewport: f64) -> f64 {
-        if matches!(self.st.overlay(), super::panel::Overlay::Fullscreen) {
-            return viewport;
-        }
         let capacity = (viewport - 5.0).max(0.0);
         if look.compact {
             capacity * 0.6
@@ -823,13 +829,9 @@ impl ComposerPanel {
         let compact = look.compact;
         let reserve = if compact { 36.0 } else { 0.0 };
         let (min, max, vertical) = self.input_bounds(cx, look);
-        let (natural, _) = self.editor_measure(cx, r.size.x - side * 2.0 - reserve, vertical, min);
-        let visible = natural.clamp(min, max);
+        let visible = self.st.input_natural.clamp(min, max);
         let text_rect = rect(r.pos.x + side, y, r.size.x - side * 2.0, visible);
-        let fullscreen = matches!(self.st.overlay(), super::panel::Overlay::Fullscreen);
-        if !fullscreen {
-            self.draw_input(cx, look, text_rect, reserve, vertical, min);
-        }
+        self.draw_input(cx, look, text_rect, reserve, vertical, min);
         self.draw_focus_hint(cx, ui, look, text_rect);
         let line = self.line(cx);
         if compact && self.st.input_natural > line * 2.0 + vertical * 2.0 + 0.5 {

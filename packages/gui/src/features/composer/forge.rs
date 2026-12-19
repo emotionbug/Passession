@@ -4,8 +4,11 @@
 //! owner runs the 300ms debounce timer and the search requests.
 
 use super::json::*;
+use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForgeRef {
@@ -145,50 +148,20 @@ const FORGE_REFERENCE_PATHS: &[(&str, bool, &str)] = &[
     ("gitlab", false, "/-/issues/"),
 ];
 
-fn web_urls(body: &str) -> Vec<&str> {
-    // https?://[^\s<>"'`)\]]+ (case-insensitive scheme)
-    let mut out = Vec::new();
-    let lower = body.to_ascii_lowercase();
-    let mut search = 0;
-    while search < body.len() {
-        let next = [
-            lower[search..].find("http://"),
-            lower[search..].find("https://"),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let Some(offset) = next else { break };
-        let start = search + offset;
-        let mut end = start;
-        for (index, ch) in body[start..].char_indices() {
-            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | ')' | ']') {
-                break;
-            }
-            end = start + index + ch.len_utf8();
-        }
-        let scheme_len = if lower[start..].starts_with("https://") {
-            8
-        } else {
-            7
-        };
-        if end > start + scheme_len {
-            out.push(&body[start..end]);
-        }
-        search = end.max(start + scheme_len);
-    }
-    out
+fn web_urls(body: &str) -> impl Iterator<Item = &str> {
+    // The forge grammar ends URLs at Markdown closing delimiters.
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i:https?)://[^\s<>"'`)\]]+"#).unwrap());
+    URL.find_iter(body).map(|m| m.as_str())
 }
 
-/// git/forge-refs.ts extractForgeRefs.
-pub fn extract_forge_refs(text: &str, remote_url: Option<&str>) -> Vec<ForgeRef> {
+fn extract_forge_refs(urls: &[String], remote_url: Option<&str>) -> Vec<ForgeRef> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
     let Some((remote_host, remote_path)) = remote_url.and_then(parse_git_remote_location) else {
         return Vec::new();
     };
-    let body = text.trim();
-    if body.is_empty() {
-        return Vec::new();
-    }
     let mut web_hosts: HashSet<String> = HashSet::from([remote_host.clone()]);
     let mut forge_ids: HashSet<&str> = HashSet::new();
     for (forge, hosts) in FORGE_CLOUD_HOSTS {
@@ -200,7 +173,8 @@ pub fn extract_forge_refs(text: &str, remote_url: Option<&str>) -> Vec<ForgeRef>
     }
     let mut refs = Vec::new();
     let mut seen = HashSet::new();
-    for raw in web_urls(body) {
+    let remote_path = remote_path.to_lowercase();
+    for raw in urls {
         let raw = raw.trim_end_matches(['.', ',', ';', ':', '!']);
         let Some((scheme, host, path)) = split_url(raw) else {
             continue;
@@ -214,17 +188,24 @@ pub fn extract_forge_refs(text: &str, remote_url: Option<&str>) -> Vec<ForgeRef>
         let Some(pathname) = percent_decode(&path) else {
             continue;
         };
+        // Case folding can change UTF-8 length. Never apply a folded
+        // prefix's byte offset to the original pathname.
+        let pathname = pathname.to_lowercase();
+        let Some(relative) = pathname
+            .strip_prefix('/')
+            .and_then(|p| p.strip_prefix(&remote_path))
+        else {
+            continue;
+        };
         for (forge, change, infix) in FORGE_REFERENCE_PATHS {
             if !forge_ids.is_empty() && !forge_ids.contains(forge) {
                 continue;
             }
-            let prefix = format!("/{remote_path}{infix}").to_lowercase();
-            if !pathname.to_lowercase().starts_with(&prefix) {
+            let Some(tail) = relative.strip_prefix(infix) else {
                 continue;
-            }
-            let tail = &pathname[prefix.len()..];
-            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-            let after = &tail[digits.len()..];
+            };
+            let (digits, after) =
+                tail.split_at(tail.bytes().take_while(u8::is_ascii_digit).count());
             if digits.is_empty() || !(after.is_empty() || after.starts_with('/')) {
                 continue;
             }
@@ -238,7 +219,7 @@ pub fn extract_forge_refs(text: &str, remote_url: Option<&str>) -> Vec<ForgeRef>
                 change_request: *change,
                 number,
             };
-            if seen.insert(reference.key()) {
+            if seen.insert(reference) {
                 refs.push(reference);
             }
             break;
@@ -270,15 +251,24 @@ pub fn forge_attachment_key(attachment: &Value) -> Option<String> {
     ))
 }
 
-/// The composer state the auto-attach follows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ForgeInput {
-    pub text: String,
-    pub remote_url: Option<String>,
-    pub attachments: Vec<Value>,
+/// Borrow the draft only for the scan. Pending lookups never retain the
+/// message or attachment payloads.
+pub struct ForgeInput<'a> {
+    pub text: &'a str,
+    pub remote_url: Option<&'a str>,
+    pub attachments: &'a [Value],
     pub connected: bool,
-    pub server_id: String,
-    pub cwd: String,
+    pub server_id: &'a str,
+    pub cwd: &'a str,
+}
+
+struct ForgeSnapshot {
+    refs: Vec<ForgeRef>,
+    remote_url: Option<String>,
+    attachments: Vec<String>,
+    connected: bool,
+    server_id: String,
+    cwd: String,
 }
 
 /// One forge search the owner must run (`searchForgeItems(cwd, number)`).
@@ -293,7 +283,7 @@ pub struct ForgeSearch {
 struct Lookup {
     id: u64,
     refs: Vec<ForgeRef>,
-    initial: ForgeInput,
+    initial: Rc<ForgeSnapshot>,
     settled: Vec<bool>,
     items: Vec<Option<Value>>,
     next: usize,
@@ -303,7 +293,7 @@ struct Lookup {
 struct Run {
     keys: Vec<String>,
     refs: Vec<ForgeRef>,
-    initial: ForgeInput,
+    initial: Rc<ForgeSnapshot>,
     lookup: Option<u64>,
 }
 
@@ -320,7 +310,7 @@ pub struct ForgeEffects {
 
 #[derive(Default)]
 pub struct ForgeAutoAttach {
-    latest: Option<ForgeInput>,
+    latest: Option<Rc<ForgeSnapshot>>,
     /// Only URLs can contribute references. Ordinary prose edits do not invalidate
     /// lookups, reparse repositories, or rebuild an unchanged auto-attach run.
     url_region: Vec<String>,
@@ -334,20 +324,11 @@ pub struct ForgeAutoAttach {
     next_lookup: u64,
 }
 
-fn attached(attachments: &[Value], reference: &ForgeRef) -> bool {
-    let key = reference.key();
-    attachments
-        .iter()
-        .any(|a| forge_attachment_key(a).as_deref() == Some(key.as_str()))
+fn attached(attachments: &[String], reference: &ForgeRef) -> bool {
+    attachments.contains(&reference.key())
 }
 
-fn present(reference: &ForgeRef, input: &ForgeInput) -> bool {
-    extract_forge_refs(&input.text, input.remote_url.as_deref())
-        .iter()
-        .any(|candidate| candidate.key() == reference.key())
-}
-
-fn same_target(a: &ForgeInput, b: &ForgeInput) -> bool {
+fn same_target(a: &ForgeSnapshot, b: &ForgeSnapshot) -> bool {
     a.server_id == b.server_id && a.cwd == b.cwd && a.remote_url == b.remote_url
 }
 
@@ -360,8 +341,9 @@ impl ForgeAutoAttach {
         }
     }
 
-    fn relevance_key(&self, input: &ForgeInput) -> String {
-        let mut keys: Vec<String> = extract_forge_refs(&input.text, input.remote_url.as_deref())
+    fn relevance_key(&self, input: &ForgeSnapshot) -> String {
+        let mut keys: Vec<String> = input
+            .refs
             .iter()
             .map(ForgeRef::key)
             .filter(|key| !self.removed.contains(key))
@@ -370,45 +352,65 @@ impl ForgeAutoAttach {
         keys.join("|")
     }
 
-    fn candidate_refs(&self, input: &ForgeInput) -> Vec<ForgeRef> {
-        extract_forge_refs(&input.text, input.remote_url.as_deref())
-            .into_iter()
+    fn candidate_refs(&self, input: &ForgeSnapshot) -> Vec<ForgeRef> {
+        input
+            .refs
+            .iter()
+            .copied()
             .filter(|r| !self.removed.contains(&r.key()) && !attached(&input.attachments, r))
             .collect()
     }
 
-    fn relevant(&self, reference: &ForgeRef, initial: &ForgeInput, current: &ForgeInput) -> bool {
+    fn relevant(
+        &self,
+        reference: &ForgeRef,
+        initial: &ForgeSnapshot,
+        current: &ForgeSnapshot,
+    ) -> bool {
         current.connected
             && !self.removed.contains(&reference.key())
             && same_target(initial, current)
-            && present(reference, current)
+            && current.refs.contains(reference)
     }
 
-    pub fn update(&mut self, input: ForgeInput) -> ForgeEffects {
+    pub fn update(&mut self, input: ForgeInput<'_>) -> ForgeEffects {
         let mut effects = ForgeEffects::default();
-        let text_changed = self
-            .latest
-            .as_ref()
-            .is_none_or(|last| last.text != input.text);
-        let urls = text_changed.then(|| web_urls(&input.text));
-        let region_changed = urls.as_ref().is_some_and(|urls| {
-            !urls
-                .iter()
-                .copied()
-                .eq(self.url_region.iter().map(String::as_str))
-        });
+        let body = if input.remote_url.is_some() {
+            input.text
+        } else {
+            ""
+        };
+        let same_urls = web_urls(body).eq(self.url_region.iter().map(String::as_str));
         let same_context = self.latest.as_ref().is_some_and(|last| {
-            same_target(last, &input)
+            last.server_id == input.server_id
+                && last.cwd == input.cwd
+                && last.remote_url.as_deref() == input.remote_url
                 && last.connected == input.connected
-                && last.attachments == input.attachments
+                && input
+                    .attachments
+                    .iter()
+                    .filter_map(forge_attachment_key)
+                    .eq(last.attachments.iter().map(String::as_str))
         });
-        if same_context && !region_changed && !self.removed_changed {
-            self.latest = Some(input);
+        if same_context && same_urls && !self.removed_changed {
             return effects;
         }
-        if let Some(urls) = urls {
-            self.url_region = urls.into_iter().map(str::to_owned).collect();
+        if !same_urls {
+            self.url_region.clear();
+            self.url_region.extend(web_urls(body).map(str::to_owned));
         }
+        let input = Rc::new(ForgeSnapshot {
+            refs: extract_forge_refs(&self.url_region, input.remote_url),
+            remote_url: input.remote_url.map(str::to_owned),
+            attachments: input
+                .attachments
+                .iter()
+                .filter_map(forge_attachment_key)
+                .collect(),
+            connected: input.connected,
+            server_id: input.server_id.to_owned(),
+            cwd: input.cwd.to_owned(),
+        });
         self.removed_changed = false;
         self.latest = Some(input.clone());
         let target = format!(
@@ -474,15 +476,17 @@ impl ForgeAutoAttach {
             && !initial.cwd.trim().is_empty()
             && (server != initial.server_id || cwd != initial.cwd)
         {
-            for reference in extract_forge_refs(&initial.text, initial.remote_url.as_deref()) {
+            for reference in &initial.refs {
                 self.removed.insert(reference.key());
             }
         }
         if !initial.connected || initial.cwd.trim().is_empty() {
             return;
         }
-        let refs: Vec<ForgeRef> = extract_forge_refs(&initial.text, initial.remote_url.as_deref())
-            .into_iter()
+        let refs: Vec<ForgeRef> = initial
+            .refs
+            .iter()
+            .copied()
             .filter(|r| {
                 !self.removed.contains(&r.key())
                     && !self.lookups.iter().any(|l| l.has_pending(&r.key()))
@@ -527,7 +531,7 @@ impl ForgeAutoAttach {
         });
         let snapshot = self.latest.clone().expect("latest input");
         for (index, reference) in refs.iter().enumerate() {
-            if !snapshot.connected || !present(reference, &snapshot) {
+            if !snapshot.connected || !snapshot.refs.contains(reference) {
                 self.settle(id, index, None, &mut effects);
             } else {
                 effects.searches.push(ForgeSearch {
@@ -568,7 +572,7 @@ impl ForgeAutoAttach {
             !self.removed.contains(&reference.key())
                 && same_target(&initial, &current)
                 && current.cwd == snapshot_cwd
-                && present(&reference, &current)
+                && current.refs.contains(&reference)
                 && !attached(&current.attachments, &reference)
         });
         self.settle(lookup, index, item, &mut effects);
@@ -597,9 +601,9 @@ impl ForgeAutoAttach {
         let latest_attachments = self
             .latest
             .as_ref()
-            .map(|l| l.attachments.clone())
+            .map(|l| l.attachments.as_slice())
             .unwrap_or_default();
-        let removed = self.removed.clone();
+        let removed = &self.removed;
         let Some(position) = self.lookups.iter().position(|l| l.id == lookup) else {
             return;
         };
@@ -609,7 +613,7 @@ impl ForgeAutoAttach {
             let reference = entry.refs[entry.next];
             entry.next += 1;
             if let Some(item) = item {
-                let already = attached(&latest_attachments, &reference)
+                let already = attached(latest_attachments, &reference)
                     || effects.attach.iter().any(|a| {
                         s(get(a, "kind")) == reference.kind()
                             && get(a, "number").as_i64() == Some(reference.number)
@@ -642,7 +646,7 @@ impl ForgeAutoAttach {
     fn invalidate_irrelevant(
         &mut self,
         lookup: u64,
-        current: &ForgeInput,
+        current: &ForgeSnapshot,
         effects: &mut ForgeEffects,
     ) {
         let Some(entry) = self.lookups.iter().find(|l| l.id == lookup) else {
@@ -660,6 +664,34 @@ impl ForgeAutoAttach {
             .collect();
         self.invalidate(lookup, &keys, effects);
     }
+}
+
+#[test]
+fn prose_edits_keep_pending_urls_and_removed_links_drop_late_results() {
+    let mut auto = ForgeAutoAttach::default();
+    let update = |text: &str, auto: &mut ForgeAutoAttach| {
+        auto.update(ForgeInput {
+            text,
+            connected: true,
+            remote_url: Some("git@github.com:team/İ.git"),
+            server_id: "host",
+            cwd: "/work",
+            attachments: &[],
+        })
+    };
+    let link = "HTTPS://github.com/team/İ/issues/7";
+    assert!(update(link, &mut auto).start_timer);
+    let request = auto.timer_fired().searches.pop().unwrap();
+    assert_eq!(request.query, "7");
+    let edit = update(&format!("첫 문장 ({link}) 내용"), &mut auto);
+    assert!(!edit.start_timer && !edit.cancel_timer);
+    update("더 이상 참조하지 않음", &mut auto);
+    let items = vec![serde_json::json!({"kind":"issue","number":7})];
+    assert!(
+        auto.search_finished(request.lookup, request.index, "/work", Ok(items))
+            .attach
+            .is_empty()
+    );
 }
 
 impl Lookup {

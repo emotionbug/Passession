@@ -4,119 +4,45 @@
 
 use super::json::*;
 use serde_json::Value;
+use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlashCommandRange {
-    pub start: usize,
-    pub end: usize,
-    pub query: String,
-    pub at_start: bool,
+#[derive(Debug)]
+struct Token {
+    mode: AutocompleteMode,
+    start: usize,
+    end: usize,
+    query: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileMentionRange {
-    pub start: usize,
-    pub end: usize,
-    pub query: String,
-}
-
-fn clamp_boundary(text: &str, cursor: usize) -> usize {
-    let mut cursor = cursor.min(text.len());
-    while cursor > 0 && !text.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    cursor
-}
-
-fn prev_char(text: &str, index: usize) -> Option<char> {
-    text[..index].chars().next_back()
-}
-
-/// findActiveSlashCommand: the nearest `/` before the cursor that starts the text or follows
-/// whitespace, with no slash, whitespace or quote after it.
-pub fn find_active_slash_command(text: &str, cursor: usize) -> Option<SlashCommandRange> {
-    let cursor = clamp_boundary(text, cursor);
-    let before = &text[..cursor];
-    for (slash, _) in before.rmatch_indices('/') {
-        if slash > 0 && !prev_char(text, slash).is_some_and(char::is_whitespace) {
-            continue;
+/// Scan only the word containing the caret. Slashes terminate commands, but
+/// not paths; an email-like @ can be part of an earlier file mention.
+fn active_token(before: &str) -> Option<(AutocompleteMode, usize)> {
+    let mut file = true;
+    let mut command = true;
+    let mut chars = before.char_indices().rev().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' | '\'' => break,
+            c if c.is_whitespace() => break,
+            '<' | '>' => file = false,
+            '@' if file => {
+                if !chars
+                    .peek()
+                    .is_some_and(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '+'))
+                {
+                    return Some((AutocompleteMode::File, at));
+                }
+            }
+            '/' => {
+                if command && chars.peek().is_none_or(|&(_, c)| c.is_whitespace()) {
+                    return Some((AutocompleteMode::Command, at));
+                }
+                command = false;
+            }
+            _ => {}
         }
-        let query = &before[slash + 1..];
-        if query
-            .chars()
-            .any(|c| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
-        {
-            continue;
-        }
-        return Some(SlashCommandRange {
-            start: slash,
-            end: cursor,
-            query: query.to_owned(),
-            at_start: slash == 0,
-        });
     }
     None
-}
-
-/// findActiveFileMention: the nearest `@` before the cursor that is not part of an email
-/// address, with no whitespace, quote or angle bracket after it.
-pub fn find_active_file_mention(text: &str, cursor: usize) -> Option<FileMentionRange> {
-    let cursor = clamp_boundary(text, cursor);
-    let before = &text[..cursor];
-    for (at, _) in before.rmatch_indices('@') {
-        if at > 0
-            && prev_char(before, at)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+')
-        {
-            continue;
-        }
-        let query = &before[at + 1..];
-        if query
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-        {
-            continue;
-        }
-        return Some(FileMentionRange {
-            start: at,
-            end: cursor,
-            query: query.to_owned(),
-        });
-    }
-    None
-}
-
-/// applySlashCommandReplacement: a trailing space only when the command ends the text.
-pub fn apply_slash_command_replacement(
-    text: &str,
-    command: &SlashCommandRange,
-    name: &str,
-) -> String {
-    let replaced = format!(
-        "{}/{}{}",
-        &text[..command.start],
-        name,
-        &text[command.end..]
-    );
-    if command.end == text.len() {
-        format!("{replaced} ")
-    } else {
-        replaced
-    }
-}
-
-/// applyFileMentionReplacement: the mention becomes the quoted relative path.
-pub fn apply_file_mention_replacement(
-    text: &str,
-    mention: &FileMentionRange,
-    path: &str,
-) -> String {
-    format!(
-        "{}\"{}\"{}",
-        &text[..mention.start],
-        path.replace('"', "\\\""),
-        &text[mention.end..]
-    )
 }
 
 pub struct ClientCommand {
@@ -176,8 +102,7 @@ fn boundary(ch: Option<char>) -> bool {
     }
 }
 
-fn score_match(query: &str, text: &str) -> Option<MatchScore> {
-    let q: Vec<char> = query.to_lowercase().chars().collect();
+fn score_match(q: &[char], text: &str) -> Option<MatchScore> {
     let t: Vec<char> = text.to_lowercase().chars().collect();
     if q.is_empty() || t == q {
         return Some(MatchScore {
@@ -252,35 +177,6 @@ pub fn compare_match_scores(a: &MatchScore, b: &MatchScore) -> std::cmp::Orderin
         .then(a.spread.cmp(&b.spread))
 }
 
-/// scoreTextFields: every query token must match one field; scores add up.
-pub fn score_text_fields(query: &str, fields: &[String]) -> Option<MatchScore> {
-    let lowered = query.trim().to_lowercase();
-    let (mut tier, mut offset, mut spread) = (0, 0, 0);
-    for token in lowered.split_whitespace() {
-        let mut best: Option<MatchScore> = None;
-        for field in fields {
-            if let Some(score) = score_match(token, field)
-                && best.is_none_or(|b| compare_match_scores(&score, &b).is_lt())
-            {
-                best = Some(score);
-            }
-        }
-        let best = best?;
-        tier += best.tier;
-        offset += best.offset;
-        spread += if best.tier == TIER_SUBSEQUENCE {
-            best.spread
-        } else {
-            token.chars().count() as i64
-        };
-    }
-    Some(MatchScore {
-        tier,
-        offset,
-        spread,
-    })
-}
-
 /// A command candidate: (name, aliases, argumentHint, description, client command).
 type CommandEntry = (String, Vec<String>, String, String, bool);
 
@@ -322,13 +218,10 @@ pub enum NavKey {
 }
 
 /// hooks/use-agent-autocomplete.ts + use-autocomplete.ts state. File lookups are issued by
-/// the owner: [`ComposerAutocomplete::update`] returns the query that needs a debounced fetch.
+/// the owner when [`ComposerAutocomplete::update`] requests a debounced fetch.
 #[derive(Default)]
 pub struct ComposerAutocomplete {
-    text: String,
-    cursor: usize,
-    pub slash: Option<SlashCommandRange>,
-    pub mention: Option<FileMentionRange>,
+    token: Option<Token>,
     pub provider_commands: Vec<Value>,
     pub commands_loading: bool,
     pub commands_error: Option<String>,
@@ -339,13 +232,9 @@ pub struct ComposerAutocomplete {
     file_entries: Vec<Value>,
     file_pending: bool,
     file_error: Option<String>,
-    loaded_file_query: Option<String>,
-    /// The file query whose debounce is running.
-    pub pending_file_query: Option<String>,
-    pub file_generation: u64,
+    file_generation: u64,
     pub selected_index: Option<usize>,
-    previous_query: String,
-    pub options: Vec<AutocompleteOption>,
+    pub options: Rc<[AutocompleteOption]>,
 }
 
 impl ComposerAutocomplete {
@@ -357,13 +246,7 @@ impl ComposerAutocomplete {
     }
 
     pub fn mode(&self) -> Option<AutocompleteMode> {
-        if self.mention.is_some() {
-            Some(AutocompleteMode::File)
-        } else if self.slash.is_some() {
-            Some(AutocompleteMode::Command)
-        } else {
-            None
-        }
+        self.token.as_ref().map(|t| t.mode)
     }
 
     pub fn visible(&self) -> bool {
@@ -409,72 +292,71 @@ impl ComposerAutocomplete {
         }
     }
 
-    fn query(&self) -> String {
-        match (&self.mention, &self.slash) {
-            (Some(mention), _) => mention.query.clone(),
-            (None, Some(slash)) => slash.query.clone(),
-            _ => String::new(),
+    /// The editor owns the text. Moving an unchanged token only moves the
+    /// replacement range, even if the text before or after it was edited.
+    pub fn update(&mut self, text: &str, cursor: usize) -> bool {
+        let end = text.floor_char_boundary(cursor.min(text.len()));
+        let next = active_token(&text[..end]);
+        if let Some((mode, start)) = next {
+            let query = &text[start + 1..end];
+            if let Some(token) = &mut self.token
+                && token.mode == mode
+                && token.query == query
+                && (mode == AutocompleteMode::File || (token.start == 0) == (start == 0))
+            {
+                token.start = start;
+                token.end = end;
+                return false;
+            }
+            self.token = Some(Token {
+                mode,
+                start,
+                end,
+                query: query.to_owned(),
+            });
+        } else if self.token.take().is_none() {
+            return false;
         }
+        self.refresh_token()
     }
 
-    /// Refresh replacement text on every edit, but only rebuild suggestions or restart
-    /// file lookup when the active token changed. Edits after the caret are irrelevant.
-    pub fn update(&mut self, text: &str, cursor: usize) -> Option<String> {
-        let cursor = clamp_boundary(text, cursor);
-        let prefix_changed = self.text.get(..self.cursor) != text.get(..cursor);
-        self.text.clear();
-        self.text.push_str(text);
-        self.cursor = cursor;
-        if !prefix_changed {
-            return None;
-        }
-        let slash = find_active_slash_command(&self.text, self.cursor);
-        let mention = find_active_file_mention(&self.text, self.cursor);
-        if self.slash == slash && self.mention == mention {
-            return None;
-        }
-        let query_changed = self.mention.as_ref().map(|range| &range.query)
-            != mention.as_ref().map(|range| &range.query);
-        self.slash = slash;
-        self.mention = mention;
-        let mut schedule = None;
-        if query_changed
-            && let Some(mention) = &self.mention
-            && self.loaded_file_query.as_deref() != Some(mention.query.as_str())
-        {
-            if self.loaded_file_query.is_none() {
-                self.file_pending = true;
-            }
-            schedule = Some(mention.query.clone());
-        }
-        if query_changed {
-            self.pending_file_query = schedule.clone();
-        }
+    /// Invalidate old responses immediately, not when the debounce expires.
+    pub(super) fn refresh_token(&mut self) -> bool {
+        self.file_generation += 1;
+        self.file_entries.clear();
+        self.file_error = None;
+        self.file_pending = self.can_load_files && self.mode() == Some(AutocompleteMode::File);
+        self.selected_index = None;
         self.rebuild();
-        schedule
+        self.file_pending
     }
 
     pub fn set_commands(&mut self, commands: Vec<Value>, loading: bool, error: Option<String>) {
         self.provider_commands = commands;
         self.commands_loading = loading;
         self.commands_error = error;
-        self.rebuild();
+        if self.mode() == Some(AutocompleteMode::Command) {
+            self.rebuild();
+        }
     }
 
-    /// Start a debounced file fetch; returns its generation for the response guard.
-    pub fn begin_file_fetch(&mut self) -> u64 {
-        self.file_generation += 1;
-        self.file_generation
+    pub fn pending_file_fetch(&self) -> Option<(u64, String)> {
+        let token = self.token.as_ref()?;
+        self.file_pending
+            .then(|| (self.file_generation, token.query.clone()))
     }
 
-    /// directory_suggestions_response for `query` (generation-guarded by the caller).
+    /// Accept only a response for the current token and workspace.
     pub fn files_loaded(
         &mut self,
         generation: u64,
         query: &str,
         result: Result<Vec<Value>, String>,
     ) {
-        if generation != self.file_generation {
+        if !self.file_pending
+            || generation != self.file_generation
+            || self.token.as_ref().is_none_or(|t| t.query != query)
+        {
             return;
         }
         match result {
@@ -487,19 +369,15 @@ impl ComposerAutocomplete {
             }
             Err(error) => self.file_error = Some(error),
         }
-        self.loaded_file_query = Some(query.to_owned());
         self.file_pending = false;
         self.rebuild();
     }
 
     fn rebuild(&mut self) {
-        self.options = self.build_options();
-        let query = self.query();
-        let changed = self.previous_query != query;
-        self.previous_query = query;
-        if !self.visible() || self.options.is_empty() {
+        self.options = self.build_options().into();
+        if self.options.is_empty() {
             self.selected_index = None;
-        } else if changed || self.selected_index.is_none_or(|i| i >= self.options.len()) {
+        } else if self.selected_index.is_none_or(|i| i >= self.options.len()) {
             self.selected_index = Some(self.options.len() - 1);
         }
     }
@@ -524,12 +402,12 @@ impl ComposerAutocomplete {
                 })
                 .collect();
         }
-        let Some(slash) = &self.slash else {
+        let Some(slash) = &self.token else {
             return Vec::new();
         };
         // (name, aliases, argumentHint, description, client)
         let mut entries: Vec<CommandEntry> = Vec::new();
-        if slash.at_start {
+        if slash.start == 0 {
             let mut claimed: Vec<String> = Vec::new();
             for command in CLIENT_SLASH_COMMANDS {
                 if !self.is_draft {
@@ -557,14 +435,16 @@ impl ComposerAutocomplete {
                 }
             }
         }
-        let query = slash.query.trim().to_lowercase();
-        if !query.is_empty() {
+        if !slash.query.is_empty() {
+            let query: Vec<_> = slash.query.to_lowercase().chars().collect();
             let mut scored: Vec<(MatchScore, CommandEntry)> = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    let mut fields = vec![entry.0.clone()];
-                    fields.extend(entry.1.iter().cloned());
-                    score_text_fields(&query, &fields).map(|score| (score, entry))
+                    let score = std::iter::once(&entry.0)
+                        .chain(&entry.1)
+                        .filter_map(|name| score_match(&query, name))
+                        .min_by(compare_match_scores)?;
+                    Some((score, entry))
                 })
                 .collect();
             scored.sort_by(|a, b| compare_match_scores(&a.0, &b.0).then_with(|| a.1.0.cmp(&b.1.0)));
@@ -617,7 +497,7 @@ impl ComposerAutocomplete {
             NavKey::Escape
                 if !repeat
                     && self.mode() == Some(AutocompleteMode::Command)
-                    && self.slash.as_ref().is_some_and(|s| s.at_start) =>
+                    && self.token.as_ref().is_some_and(|t| t.start == 0) =>
             {
                 AutocompleteKey::Escape
             }
@@ -625,17 +505,40 @@ impl ComposerAutocomplete {
         }
     }
 
-    /// The text after applying `option`; None when nothing applies.
-    pub fn applied(&self, option: &AutocompleteOption) -> Option<String> {
-        if option.kind == "command" {
-            return Some(match &self.slash {
-                None => format!("/{} ", option.id),
-                Some(range) => apply_slash_command_replacement(&self.text, range, &option.id),
-            });
+    /// Resolve against the current editor, not the snapshot from a lookup.
+    pub fn applied(&self, text: &str, option: &AutocompleteOption) -> Option<(String, usize)> {
+        let token = self.token.as_ref()?;
+        let marker = match token.mode {
+            AutocompleteMode::Command if option.kind == "command" => '/',
+            AutocompleteMode::File if option.entry_path.is_some() => '@',
+            _ => return None,
+        };
+        if text.get(token.start..token.end)?.strip_prefix(marker)? != token.query {
+            return None;
         }
-        let range = self.mention.as_ref()?;
-        let path = option.entry_path.as_ref()?;
-        Some(apply_file_mention_replacement(&self.text, range, path))
+        let suffix = &text[token.end..];
+        let replacement = option.entry_path.as_deref().unwrap_or(&option.id);
+        let mut next = String::with_capacity(token.start + replacement.len() + suffix.len() + 2);
+        next.push_str(&text[..token.start]);
+        if marker == '/' {
+            next.push('/');
+            next.push_str(replacement);
+            if suffix.is_empty() {
+                next.push(' ');
+            }
+        } else {
+            next.push('"');
+            for c in replacement.chars() {
+                if c == '"' {
+                    next.push('\\');
+                }
+                next.push(c);
+            }
+            next.push('"');
+        }
+        let caret = next.len();
+        next.push_str(suffix);
+        Some((next, caret))
     }
 }
 
@@ -658,4 +561,84 @@ pub fn clean_label(value: &str) -> String {
         .replace(['\u{26A1}', '\u{FE0F}'], "")
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completion_uses_the_current_utf8_range_without_restarting_the_same_lookup() {
+        let mut menu = ComposerAutocomplete::new();
+        assert!(menu.update("@src/a@host", 11));
+        let (generation, query) = menu.pending_file_fetch().unwrap();
+        assert_eq!(query, "src/a@host");
+        let prefix = "이전 @src/a@host";
+        let text = format!("{prefix}다음");
+        assert!(!menu.update(&text, prefix.len() + 1));
+        menu.files_loaded(
+            generation,
+            &query,
+            Ok(vec![json!({"kind":"file","path":"a\"b"})]),
+        );
+        let option = menu.options.last().unwrap();
+        assert_eq!(
+            menu.applied(&text, option),
+            Some(("이전 \"a\\\"b\"다음".into(), "이전 \"a\\\"b\"".len()))
+        );
+    }
+
+    #[test]
+    fn stale_results_cannot_be_selected_during_debounce_or_after_failure() {
+        let mut menu = ComposerAutocomplete::new();
+        assert!(menu.update("@old", 4));
+        let (first, _) = menu.pending_file_fetch().unwrap();
+        assert!(menu.update("@new", 4));
+        menu.files_loaded(
+            first,
+            "old",
+            Ok(vec![json!({"kind":"file","path":"old.rs"})]),
+        );
+        assert_eq!(
+            menu.handle_key(NavKey::Tab, false),
+            AutocompleteKey::Ignored
+        );
+        let (current, _) = menu.pending_file_fetch().unwrap();
+        menu.files_loaded(
+            current,
+            "new",
+            Ok(vec![json!({"kind":"file","path":"new.rs"})]),
+        );
+        assert_eq!(menu.options[0].label, "new.rs");
+        assert!(menu.update("@other", 6));
+        let (last, _) = menu.pending_file_fetch().unwrap();
+        menu.files_loaded(last, "other", Err("offline".into()));
+        assert_eq!(menu.error_message(), Some("offline"));
+        assert_eq!(
+            menu.handle_key(NavKey::Enter, false),
+            AutocompleteKey::Ignored
+        );
+    }
+
+    #[test]
+    fn only_the_current_word_can_open_a_menu() {
+        for text in [
+            "/one/two",
+            "/one 'two",
+            "@file>",
+            "a+b@host",
+            "before/after",
+            "한글\u{2003}",
+        ] {
+            assert_eq!(active_token(text), None, "{text}");
+        }
+        let mut menu = ComposerAutocomplete::new();
+        menu.set_commands(vec![json!({"name":"compact"})], false, None);
+        menu.update("/com 뒤", 4);
+        assert_eq!(
+            menu.applied("/com 뒤", menu.options.last().unwrap()),
+            Some(("/compact 뒤".into(), 8))
+        );
+    }
 }

@@ -226,11 +226,10 @@ pub struct Controller {
     pub usage_error: Option<String>,
     pub usage_refreshing: Vec<Value>,
     pub usage_refresh_failed: Vec<Value>,
-    pub forge_picker_items: Vec<Value>,
+    pub forge_picker_items: Rc<[Value]>,
     pub forge_picker_error: Option<String>,
     pub forge_picker_fetching: bool,
     forge_picker_generation: u64,
-    pub forge_picker_query: String,
     providers_request_pending: bool,
     pending_forge_searches: Vec<ForgeSearch>,
     /// A send-now that first needed an exact receipt check (Flutter awaited it).
@@ -294,11 +293,10 @@ impl Controller {
             usage_error: None,
             usage_refreshing: Vec::new(),
             usage_refresh_failed: Vec::new(),
-            forge_picker_items: Vec::new(),
+            forge_picker_items: Rc::from([]),
             forge_picker_error: None,
             forge_picker_fetching: false,
             forge_picker_generation: 0,
-            forge_picker_query: String::new(),
             providers_request_pending: false,
             pending_forge_searches: Vec::new(),
             pending_queue_now: None,
@@ -511,6 +509,30 @@ impl Controller {
         }
         let provider_scope_changed = target.host_id != self.target.host_id
             || provider_scope(&target.cwd) != provider_scope(&self.target.cwd);
+        let directory_changed = self.target.cwd != target.cwd;
+        if !same_identity || directory_changed {
+            self.requests.retain(|_, tag| {
+                !matches!(
+                    tag,
+                    Tag::Directory { .. }
+                        | Tag::CheckoutStatus
+                        | Tag::CheckoutForge
+                        | Tag::ForgeAuto { .. }
+                        | Tag::ForgePicker { .. }
+                )
+            });
+            self.forge_auto = ForgeAutoAttach::default();
+            self.pending_forge_searches.clear();
+            self.remote_url = None;
+            self.forge_loading = false;
+            "github".clone_into(&mut self.forge);
+            self.clear_forge_picker();
+            if same_identity {
+                self.autocomplete.can_load_files = !target.cwd.trim().is_empty();
+                out.start_file_debounce = self.autocomplete.refresh_token();
+                out.redraw = true;
+            }
+        }
         if provider_scope_changed || !same_identity {
             self.requests.retain(|_, tag| {
                 !matches!(
@@ -535,6 +557,9 @@ impl Controller {
             if provider_scope_changed && self.initialized {
                 self.reload_providers(ui);
                 self.load_commands(ui);
+            }
+            if directory_changed && self.initialized {
+                self.load_remote_url(ui);
             }
             return out;
         }
@@ -570,8 +595,6 @@ impl Controller {
         self.autocomplete = ComposerAutocomplete::new();
         self.autocomplete.is_draft = self.is_draft();
         self.autocomplete.can_load_files = !self.target.cwd.trim().is_empty();
-        self.forge_auto = ForgeAutoAttach::default();
-        self.remote_url = None;
         self.editor_generation_seen = None;
         self.error = None;
         self.initialize(ui, &mut out);
@@ -695,7 +718,7 @@ impl Controller {
     /// Flutter `_editorChanged`: the user's own edit.
     pub fn editor_changed(&mut self, text: &str, cursor: usize) -> Outputs {
         let mut out = Outputs::default();
-        if self.autocomplete.update(text, cursor).is_some() {
+        if self.autocomplete.update(text, cursor) {
             out.start_file_debounce = true;
         }
         if text != self.editor_text {
@@ -709,11 +732,7 @@ impl Controller {
 
     pub fn cursor_moved(&mut self, cursor: usize) -> Outputs {
         let mut out = Outputs::default();
-        if self
-            .autocomplete
-            .update(&self.editor_text, cursor)
-            .is_some()
-        {
+        if self.autocomplete.update(&self.editor_text, cursor) {
             out.start_file_debounce = true;
         }
         out.redraw = true;
@@ -1204,13 +1223,9 @@ impl Controller {
 
     /// The 180ms debounce for the @mention lookup elapsed.
     pub fn fetch_files(&mut self, ui: &mut UiContext) {
-        let Some(query) = self.autocomplete.pending_file_query.clone() else {
+        let Some((generation, query)) = self.autocomplete.pending_file_fetch() else {
             return;
         };
-        if !self.autocomplete.can_load_files {
-            return;
-        }
-        let generation = self.autocomplete.begin_file_fetch();
         self.request(
             ui,
             json!({"type": "directory_suggestions_request", "cwd": self.target.cwd, "query": query, "limit": 50, "includeFiles": true, "includeDirectories": true}),
@@ -1232,12 +1247,12 @@ impl Controller {
             return self.client_command(ui, &format!("/{}", option.id));
         }
         let mut out = Outputs::default();
-        if let Some(next) = self.autocomplete.applied(option) {
-            let caret = next.len();
-            out.set_editor = Some((next.clone(), caret));
-            self.editor_text = next.clone();
+        if let Some((next, caret)) = self.autocomplete.applied(&self.editor_text, option) {
+            self.autocomplete.update("", 0);
             self.update_draft(json!({"text": next}));
-            let _ = self.autocomplete.update(&next, caret);
+            out.set_editor = Some((next.clone(), caret));
+            self.editor_text = next;
+            self.sync_forge_auto_attach(&mut out);
             out.focus = true;
             out.redraw = true;
         }
@@ -1276,18 +1291,14 @@ impl Controller {
         if self.is_subagent() || !self.initialized {
             return;
         }
-        let attachments = list_ref(&self.draft()["attachments"])
-            .iter()
-            .filter(|a| forge_attachment_key(a).is_some())
-            .cloned()
-            .collect();
+        let draft = self.draft();
         let effects = self.forge_auto.update(ForgeInput {
-            text: self.editor_text.clone(),
-            remote_url: self.remote_url.clone(),
-            attachments,
+            text: &self.editor_text,
+            remote_url: self.remote_url.as_deref(),
+            attachments: list_ref(&draft["attachments"]),
             connected: self.connected(),
-            server_id: self.target.host_id.clone(),
-            cwd: self.target.cwd.clone(),
+            server_id: &self.target.host_id,
+            cwd: &self.target.cwd,
         });
         self.apply_forge_effects(effects, out);
     }
@@ -1346,17 +1357,23 @@ impl Controller {
         }
     }
 
-    /// The forge picker searched (250ms debounce owned by the overlay).
+    fn clear_forge_picker(&mut self) {
+        self.forge_picker_generation += 1;
+        self.forge_picker_items = Rc::from([]);
+        self.forge_picker_fetching = false;
+        self.forge_picker_error = None;
+    }
+
+    /// Retire both visible results and in-flight requests before the debounce.
+    pub(super) fn start_forge_picker(&mut self) {
+        self.clear_forge_picker();
+        self.forge_picker_fetching = !self.target.cwd.trim().is_empty();
+    }
+
     pub fn search_forge_picker(&mut self, ui: &mut UiContext, query: &str) {
-        if self.target.cwd.trim().is_empty() {
-            self.forge_picker_items.clear();
-            self.forge_picker_fetching = false;
+        if !self.forge_picker_fetching {
             return;
         }
-        self.forge_picker_generation += 1;
-        self.forge_picker_query = query.to_owned();
-        self.forge_picker_fetching = true;
-        self.forge_picker_error = None;
         let legacy = uses_legacy_forge(&self.server_info());
         let (message, response) = forge_search_request(legacy, &self.target.cwd, query);
         let generation = self.forge_picker_generation;
@@ -2252,7 +2269,9 @@ impl Controller {
                 self.forge_picker_fetching = false;
                 let legacy = uses_legacy_forge(&self.server_info());
                 match checked {
-                    Ok(payload) => self.forge_picker_items = forge_search_items(legacy, &payload),
+                    Ok(payload) => {
+                        self.forge_picker_items = forge_search_items(legacy, &payload).into()
+                    }
                     Err(error) => self.forge_picker_error = Some(error),
                 }
             }
@@ -2570,6 +2589,31 @@ mod tests {
         .unwrap();
         let ui = UiContext::new(core.handle());
         (dir, core, ui)
+    }
+
+    #[test]
+    fn changing_forge_search_rejects_the_old_page_before_the_debounce() {
+        let (dir, core, mut ui) = test_ui();
+        let mut composer = Controller::new(1);
+        composer.target.cwd = "/repo".into();
+        composer.start_forge_picker();
+        let previous = Tag::ForgePicker {
+            generation: composer.forge_picker_generation,
+        };
+        composer.forge_picker_items = Rc::from([json!({"number":12})]);
+        composer.start_forge_picker();
+        assert!(composer.forge_picker_items.is_empty());
+        composer.response(
+            &mut ui,
+            previous,
+            Ok(json!({"items":[{"number":13}]})),
+            &mut Outputs::default(),
+        );
+        assert!(composer.forge_picker_items.is_empty());
+        assert!(composer.forge_picker_fetching);
+        drop(ui);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
