@@ -1,6 +1,6 @@
 use {
     std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         hash::{DefaultHasher, Hash, Hasher},
     },
     crate::{
@@ -66,9 +66,38 @@ pub enum OverlayRank {
 #[derive(Default)]
 pub struct CxDrawListPool {
     pool: IdPool<CxDrawList>,
+    journal: Mutations,
+    trim: Vec<usize>,
+    idle_bytes: usize,
+    #[cfg(any(target_os = "linux", target_os = "android", target_arch = "wasm32"))]
+    pub(crate) retired: Vec<CxOsDrawCall>,
     // Reused for composition of each window's overlay.
     overlay_order: Vec<OverlayEntry>,
 }
+
+// The draw scheduler, hover resolver and presenters each consume a different
+// interval. Losing history always asks the reader to revalidate, never skip.
+#[derive(Default)]
+struct Mutations {
+    identity: std::cell::OnceCell<u64>,
+    epoch: u64,
+    observed: std::cell::Cell<u64>,
+    recent: VecDeque<DrawListId>,
+}
+
+impl Mutations {
+    const LIMIT: usize = 1024;
+
+    fn record(&mut self, id: DrawListId) {
+        if self.epoch != self.observed.get() && self.recent.back() == Some(&id) { return; }
+        if self.recent.len() == Self::LIMIT { self.recent.pop_front(); }
+        self.recent.push_back(id);
+        self.epoch += 1;
+    }
+}
+
+const IDLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IDLE_LIST: usize = IDLE_BYTES / 8;
 
 struct OverlayEntry {
     id: DrawListId,
@@ -77,11 +106,31 @@ struct OverlayEntry {
     next: Option<usize>,
 }
 impl CxDrawListPool {
+    pub fn pool_id(&self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        *self.journal.identity.get_or_init(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn slot_count(&self) -> usize { self.pool.pool.len() }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.journal.observed.set(self.journal.epoch);
+        self.journal.epoch
+    }
+
+    pub fn mutations_since(&self, epoch: u64) -> Option<impl Iterator<Item = DrawListId> + '_> {
+        let count = usize::try_from(self.mutation_epoch().checked_sub(epoch)?).ok()?;
+        let start = self.journal.recent.len().checked_sub(count)?;
+        Some(self.journal.recent.range(start..).copied())
+    }
+
     pub fn alloc(&mut self) -> DrawList {
         let id = self.pool.alloc();
         if id.generation != 0 {
             // A new owner can reuse the backing buffers, not their paint or viewport.
+            self.journal.record(DrawListId(id.id, id.generation - 1));
             let list = &mut self.pool.pool[id.id];
+            list.queue_trim(id.id, &mut self.trim);
             list.released = false;
             list.clear_draw_items(0);
             list.draw_list_uniforms = CxDrawListUniforms::default();
@@ -93,21 +142,70 @@ impl CxDrawListPool {
             list.overlay_order_index = 0;
             list.debug_id = LiveId::default();
         }
+        self.pool.pool[id.id].id = Some(DrawListId(id.id, id.generation));
         DrawList(id)
     }
 
     pub(crate) fn release_unused(&mut self) {
-        self.pool.for_each_newly_freed(|list| {
+        self.pool.for_each_newly_freed_slot(|slot, list| {
             // The pool generation doesn't advance until the next allocation.
+            self.journal.record(list.id.expect("allocated draw list"));
             list.released = true;
             list.clear_draw_items(0);
             list.pass_id = None;
             list.codeflow_parent_id = None;
+            list.queue_trim(slot, &mut self.trim);
         });
+        // Only examine the unused tail of lists touched since the previous
+        // draw. Small slots stay warm, but a closed session cannot pin its peak.
+        for index in self.trim.drain(..) {
+            let list = &mut self.pool.pool[index].item;
+            list.trim_queued = false;
+            self.idle_bytes -= std::mem::take(&mut list.idle_bytes);
+            let limit = MAX_IDLE_LIST.min(IDLE_BYTES - self.idle_bytes);
+            let items = &mut list.draw_items;
+            let mut keep = items.used;
+            for item in &items.buffer[items.used..] {
+                let size = std::mem::size_of::<CxDrawItem>() + item.instance_bytes();
+                if list.idle_bytes + size > limit { break; }
+                list.idle_bytes += size;
+                keep += 1;
+            }
+            self.idle_bytes += list.idle_bytes;
+            if keep < items.buffer.len() {
+                #[cfg(any(target_os = "linux", target_os = "android", target_arch = "wasm32"))]
+                for item in &mut items.buffer[keep..] {
+                    if item.os.instance_bytes() != 0 {
+                        self.retired.push(std::mem::take(&mut item.os));
+                    }
+                }
+                items.buffer.truncate(keep);
+                if items.buffer.capacity() > keep * 4 { items.buffer.shrink_to_fit(); }
+            }
+            if list.released {
+                if list.rect_areas.capacity() > 256 { list.rect_areas = Vec::new(); }
+                if items.materials.capacity() > 128 { items.materials = HashMap::new(); }
+                if items.call_heads.capacity() > 128 { items.call_heads = HashMap::new(); }
+                if items.pending_materials.capacity() > 128 { items.pending_materials = Vec::new(); }
+            }
+        }
+    }
+
+    pub(crate) fn instance_memory(&self) -> (usize, usize, usize) {
+        let mut cpu = 0;
+        let mut gpu = 0;
+        for list in &self.pool.pool {
+            for item in &list.draw_items.buffer {
+                cpu += item.cpu_bytes();
+                gpu += item.os.instance_bytes();
+            }
+        }
+        (cpu, gpu, self.idle_bytes)
     }
 
     #[cfg(any(target_os = "android", target_arch = "wasm32"))]
     pub(crate) fn invalidate_gl_resources(&mut self) {
+        self.retired.clear();
         for list in &mut self.pool.pool {
             list.os = Default::default();
             // Include unused entries: subsequent draws can reuse these slots.
@@ -235,6 +333,36 @@ impl std::ops::Index<DrawListId> for CxDrawListPool {
 
 impl std::ops::IndexMut<DrawListId> for CxDrawListPool {
     fn index_mut(&mut self, index: DrawListId) -> &mut Self::Output {
+        self.journal.record(index);
+        self.pool.pool[index.0].queue_trim(index.0, &mut self.trim);
+        self.render_list_mut(index)
+    }
+}
+
+impl CxDrawListPool {
+    /// Only publish an edit after comparing the actual shader bytes. The
+    /// closure reports (instance, uniform); only uniforms affect batching.
+    pub(crate) fn update_inputs(&mut self, inst: &crate::area::InstanceArea,
+        update: impl FnOnce(&mut InstanceBuffer, &mut [f32]) -> (bool, bool),
+    ) -> bool {
+        let index = inst.draw_item_id;
+        let items = &mut self.render_list_mut(inst.draw_list_id).draw_items;
+        let item = &mut items.buffer[index];
+        let call = item.kind.draw_call_mut().unwrap();
+        let (instances, uniforms) = update(item.instances.as_mut().unwrap(), &mut call.user_uniforms);
+        if !instances && !uniforms { return false; }
+        if instances {
+            items.edit_item_mut(index).kind.draw_call_mut().unwrap().mark_instances_changed();
+        }
+        if uniforms {
+            items[index].kind.draw_call_mut().unwrap().mark_uniforms_changed();
+        }
+        self.journal.record(inst.draw_list_id);
+        true
+    }
+
+    // Backend-only writes never alter layout, paint inputs or ancestry.
+    pub(crate) fn render_list_mut(&mut self, index: DrawListId) -> &mut CxDrawList {
         let d = &mut self.pool.pool[index.0];
         if d.generation != index.1 {
             error!("Drawlist id generation wrong {} {} {}", index.0, d.generation, index.1)
@@ -295,19 +423,51 @@ pub enum CxDrawKind{
     Empty
 }
 
-/// One conservative span of f32 slots. Disjoint edits cost one transfer, not
-/// a command per instance or a second CPU copy of the batch.
-#[derive(Clone, Copy, Debug, Default)]
+/// Keep the largest hole between writes. A cursor and a distant selection
+/// should not upload the document between them, nor issue a command per glyph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct InstanceChanges {
-    start: usize,
-    end: usize,
+    spans: [(usize, usize); 2],
 }
 
 impl InstanceChanges {
-    fn include(&mut self, start: usize, end: usize) {
-        if start == end { return; }
-        self.start = if self.end == 0 { start } else { self.start.min(start) };
-        self.end = self.end.max(end);
+    pub(crate) fn include(&mut self, start: usize, end: usize) {
+        if start >= end { return; }
+        let [mut a, mut b] = self.spans;
+        let mut c = (start, end);
+        if a.1 == 0 {
+            self.spans[0] = c;
+            return;
+        }
+        if b.1 == 0 {
+            std::mem::swap(&mut b, &mut c);
+        } else if c.0 < b.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        if b.0 < a.0 { std::mem::swap(&mut a, &mut b); }
+        if c.1 != 0 {
+            if b.0.saturating_sub(a.1) <= c.0.saturating_sub(b.1) {
+                a.1 = a.1.max(b.1);
+                b = c;
+            } else {
+                b.1 = b.1.max(c.1);
+            }
+        }
+        if b.0 <= a.1 {
+            a.1 = a.1.max(b.1);
+            b = (0, 0);
+        }
+        self.spans = [a, b];
+    }
+
+    pub(crate) fn ranges(self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        self.spans.into_iter().filter(|&(_, end)| end != 0).map(|(start, end)| start..end)
+    }
+
+    pub(crate) fn is_empty(self) -> bool { self.spans[0].1 == 0 }
+
+    pub(crate) fn intersects(self, start: usize, end: usize) -> bool {
+        self.spans.iter().any(|&(a, b)| a < end && start < b)
     }
 
     /// A rotating buffer missed all writes since its last turn, not just the
@@ -315,105 +475,150 @@ impl InstanceChanges {
     #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn for_slot(self, pending: &mut [Self], index: usize) -> Self {
         for slot in pending.iter_mut() {
-            slot.include(self.start, self.end);
+            for (start, end) in self.spans { slot.include(start, end); }
         }
         std::mem::take(&mut pending[index])
     }
 
-    pub(crate) fn for_buffer(self, len: usize, capacity: usize) -> (std::ops::Range<usize>, usize) {
-        if len > capacity {
-            // Reallocation has no valid prefix. Leave room for future appends.
-            (0..len, len.next_power_of_two())
+    pub(crate) fn for_buffer(self, len: usize, capacity: usize) -> (impl Iterator<Item = std::ops::Range<usize>>, usize) {
+        let [(a, b), (c, d)] = self.spans;
+        let (first, second, capacity) = if len > capacity || (capacity > 65536 && len < capacity / 4) {
+            // Storage replacement invalidates every byte, even on shrink.
+            (0..len, 0..0, len.next_power_of_two())
+        } else if d != 0 && c.saturating_sub(b) <= 64 {
+            // A second upload is not worth saving at most 256 bytes.
+            (a..d.min(len), 0..0, capacity)
         } else {
-            (self.start..self.end.min(len), capacity)
-        }
+            (a..b.min(len), c..d.min(len), capacity)
+        };
+        ([first, second].into_iter().filter(|range| !range.is_empty()), capacity)
     }
 }
 
-/// Moving a batch into and out of ManyInstances preserves its prefix. Any
-/// other mutable access (including a rebuild, truncation or area write) breaks
-/// that proof. Never infer it from a Vec address, length or upload dirty bit.
+/// Rebuild over initialized storage in place. Only the written prefix is
+/// exposed; comparisons against the old bytes need neither a second Vec nor
+/// guesses based on allocation identity. Layout may still adjust these writes.
 #[derive(Debug, Default)]
 pub struct InstanceBuffer {
     values: Vec<f32>,
+    len: usize,
     lineage: std::cell::Cell<u64>,
     observed: std::cell::Cell<usize>,
-    // Uploads and damage observations can happen in either order. The tail
-    // beyond `uploaded` is implicitly dirty, even after a Vec reallocation.
-    uploaded: usize,
+    base: u64,
     edits: InstanceChanges,
+    // Presentation, culling and upload advance independently. In particular a
+    // candidate that was never displayed can already have reached the GPU.
+    uploaded: usize,
+    uploaded_lineage: u64,
+    uploads: std::cell::Cell<InstanceChanges>,
 }
 
 impl InstanceBuffer {
     pub fn extend_from_slice(&mut self, tail: &[f32]) {
-        self.values.extend_from_slice(tail);
-    }
-
-    /// Layout can finish clipping or shifting a newly appended area without
-    /// touching any instance seen by a presenter (including an in-flight one).
-    pub fn suffix_mut(&mut self, start: usize) -> &mut [f32] {
-        self.range_mut(start..self.values.len())
-    }
-
-    pub(crate) fn range_mut(&mut self, range: std::ops::Range<usize>) -> &mut [f32] {
-        if !range.is_empty() {
-            self.record_edit(range.start, range.end);
+        let start = self.len;
+        let reused = tail.len().min(self.values.len() - start);
+        if reused != 0 {
+            let old = &mut self.values[start..start + reused];
+            if crate::area::update_slots(old, &tail[..reused]) {
+                self.record_edit(start, start + reused);
+            }
         }
-        &mut self.values[range]
+        if reused < tail.len() {
+            self.values.extend_from_slice(&tail[reused..]);
+            if start + reused < self.observed.get().max(self.uploaded) {
+                self.record_edit(start + reused, start + tail.len());
+            }
+        }
+        self.len += tail.len();
+    }
+
+    pub fn as_slice(&self) -> &[f32] { &self.values[..self.len] }
+
+    pub fn clear(&mut self) { self.len = 0; }
+
+    pub fn truncate(&mut self, len: usize) { self.len = self.len.min(len); }
+
+    pub fn range_mut(&mut self, range: std::ops::Range<usize>) -> &mut [f32] {
+        if !range.is_empty() { self.record_edit(range.start, range.end); }
+        &mut self.values[..self.len][range]
     }
 
     fn record_edit(&mut self, start: usize, end: usize) {
         if start < self.observed.get() {
-            *self.lineage.get_mut() = 0;
+            if self.lineage.get() != 0 {
+                self.base = self.lineage.replace(0);
+                self.edits = InstanceChanges::default();
+            }
+            self.edits.include(start, end);
         }
         if start < self.uploaded {
-            self.edits.include(start, end);
+            self.uploads.get_mut().include(start, end);
         }
     }
 
-    pub(crate) fn update_field(&mut self, start: usize, stride: usize, count: usize, value: &[f32]) -> bool {
-        let mut first = usize::MAX;
-        let mut end = 0;
+    pub fn update_field(&mut self, start: usize, stride: usize, count: usize, value: &[f32]) -> bool {
+        let mut changed = false;
         for i in 0..count {
             let offset = start + i * stride;
-            if crate::area::update_slots(&mut self.values[offset..], value) {
-                first = first.min(offset);
-                end = offset + value.len();
+            if crate::area::update_slots(&mut self.values[..self.len][offset..], value) {
+                changed = true;
+                self.record_edit(offset, offset + value.len());
             }
         }
-        if end == 0 { return false; }
-        self.record_edit(first, end);
-        true
+        changed
     }
 
     pub(crate) fn lineage(&self) -> u64 {
-        // Allocate one identity per observed stream, not per turtle write.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if self.lineage.get() == 0 {
             self.lineage.set(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         }
-        self.observed.set(self.values.len());
+        // Multiple presenters can still have longer baselines after truncation.
+        self.observed.set(self.observed.get().max(self.len));
         self.lineage.get()
+    }
+
+    pub(crate) fn changes_since(&self, lineage: u64, len: usize) -> InstanceChanges {
+        let mut changes = if lineage == self.lineage.get() {
+            InstanceChanges::default()
+        } else if lineage == self.base {
+            self.edits
+        } else {
+            // A skipped generation or a different batch has no common proof.
+            let mut all = InstanceChanges::default();
+            all.include(0, self.len);
+            all
+        };
+        changes.include(len, self.len);
+        changes
+    }
+
+    pub(crate) fn refine_upload(&self, lineage: u64, len: usize, changes: InstanceChanges) {
+        // Clip/align may have restored the original bytes. Only borrow the
+        // presenter's exact diff if the GPU contains that very snapshot.
+        if self.uploaded_lineage == lineage && self.uploaded == len {
+            self.uploads.set(changes);
+        }
     }
 }
 
 impl<T> Extend<T> for InstanceBuffer where Vec<f32>: Extend<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.values.truncate(self.len);
         self.values.extend(iter);
+        self.record_edit(self.len, self.values.len());
+        self.len = self.values.len();
     }
 }
 
 impl std::ops::Deref for InstanceBuffer {
-    type Target = Vec<f32>;
-    fn deref(&self) -> &Self::Target { &self.values }
+    type Target = [f32];
+    fn deref(&self) -> &Self::Target { self.as_slice() }
 }
 
 impl std::ops::DerefMut for InstanceBuffer {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        *self.lineage.get_mut() = 0;
-        self.uploaded = 0;
-        self.edits = InstanceChanges::default();
-        &mut self.values
+        self.range_mut(0..self.len)
     }
 }
 
@@ -424,6 +629,14 @@ pub struct CxDrawItem {
     pub draw_item_id: usize,
     pub instances: Option<InstanceBuffer>,
     pub os: CxOsDrawCall
+}
+
+impl CxDrawItem {
+    fn cpu_bytes(&self) -> usize {
+        self.instances.as_ref().map_or(0, |data| data.values.capacity() * std::mem::size_of::<f32>())
+    }
+
+    fn instance_bytes(&self) -> usize { self.cpu_bytes() + self.os.instance_bytes() }
 }
 
 impl std::ops::Deref for  CxDrawItem {
@@ -570,19 +783,27 @@ impl CxDrawCall {
         initialized: bool,
         write: impl FnOnce(&[f32], InstanceChanges),
     ) {
-        let len = instances.values.len();
+        let len = instances.len;
         if len == 0 { return; }
-        let mut changes = instances.edits;
-        changes.include(if initialized { instances.uploaded } else { 0 }, len);
-        if changes.end == 0 {
-            // Taking and returning a batch without writing any rows still
-            // marks the call, while a raw Vec mutation invalidates the prefix.
-            if self.instance_dirty { self.instance_dirty = false; }
-            return;
+        let mut changes = instances.uploads.take();
+        if !initialized {
+            changes.include(0, len);
+        } else if instances.uploaded > len {
+            // A shorter draw still needs to publish its new logical length on WebGL.
+            changes.include(len - 1, len);
+        } else {
+            changes.include(instances.uploaded, len);
         }
-        write(&instances.values, changes);
-        instances.edits = InstanceChanges::default();
+        // WebGL borrows the submitted slice until the command stream drains.
+        if instances.values.capacity() > 65536 && len < instances.values.capacity() / 4 {
+            instances.values.truncate(len);
+            instances.values.shrink_to(len.next_power_of_two());
+        }
+        if !changes.is_empty() {
+            write(instances.as_slice(), changes);
+        }
         instances.uploaded = len;
+        instances.uploaded_lineage = instances.lineage.get();
         self.instance_dirty = false;
     }
 
@@ -772,6 +993,9 @@ impl CxDrawItems{
 #[derive(Default)]
 pub struct CxDrawList {
     pub debug_id: LiveId,
+    id: Option<DrawListId>,
+    idle_bytes: usize,
+    trim_queued: bool,
     
     pub codeflow_parent_id: Option<DrawListId>, // the id of the parent we nest in, codeflow wise
     /// The parent's paint that last attached this list, including cached replays.
@@ -798,6 +1022,13 @@ pub struct CxRectArea{
 }
 
 impl CxDrawList {
+    fn queue_trim(&mut self, slot: usize, trim: &mut Vec<usize>) {
+        if !self.trim_queued && !self.draw_items.buffer.is_empty() {
+            self.trim_queued = true;
+            trim.push(slot);
+        }
+    }
+
 /*
     pub fn intersect_clip(&mut self, clip: (Vec2, Vec2)) -> (Vec2, Vec2) {
         if !self.unclipped {
@@ -1144,18 +1375,48 @@ mod tests {
         assert_eq!(lists.checked_index(fresh.id()).unwrap().draw_items.len(), 1);
     }
 
+    #[test]
+    fn idle_budget_releases_oversize_tails_without_discarding_live_instances() {
+        let (sh, vars) = draw_fixture();
+        let mut lists = CxDrawListPool::default();
+        let root = lists.alloc();
+        let id = root.id();
+        lists[id].append_draw_call(1, &sh, &vars).instances.as_mut().unwrap().extend([1.0; 4]);
+        lists[id].append_draw_call(1, &sh, &vars).instances.as_mut().unwrap()
+            .extend(std::iter::repeat_n(2.0, MAX_IDLE_LIST / 4));
+        lists.release_unused();
+        assert!(lists.instance_memory().0 > MAX_IDLE_LIST);
+        lists[id].clear_draw_items(2);
+        lists[id].append_draw_call(2, &sh, &vars).instances.as_mut().unwrap().extend([3.0; 4]);
+        lists.release_unused();
+        assert_eq!(lists[id].draw_items[0].instances.as_ref().unwrap().as_slice(), &[3.0; 4]);
+        assert!(lists.instance_memory().0 < MAX_IDLE_LIST);
+        drop(root);
+        lists.release_unused();
+        assert!(lists.idle_bytes > 0);
+        let next = lists.alloc();
+        lists[next.id()].append_draw_call(3, &sh, &vars);
+        lists.release_unused();
+        assert_eq!(lists.idle_bytes, 0);
+    }
+
     // Apply just the planned transfers to independent storage. Uninitialized
     // slots expose a partial first write or a lost prefix after reallocation.
     fn apply_upload(
         gpu: &mut Vec<f32>, data: &[f32], changes: InstanceChanges,
     ) -> std::ops::Range<usize> {
-        let (range, capacity) = changes.for_buffer(data.len(), gpu.len());
+        let (ranges, capacity) = changes.for_buffer(data.len(), gpu.len());
         if capacity != gpu.len() {
             *gpu = vec![f32::NAN; capacity];
         }
-        gpu[range.clone()].copy_from_slice(&data[range.clone()]);
+        let mut span = data.len()..0;
+        for range in ranges {
+            span.start = span.start.min(range.start);
+            span.end = range.end;
+            gpu[range.clone()].copy_from_slice(&data[range]);
+        }
         assert!(gpu.iter().zip(data).all(|(a, b)| a.to_bits() == b.to_bits()));
-        range
+        span
     }
 
     fn upload(item: &mut CxDrawItem, gpu: &mut Vec<f32>) -> Option<std::ops::Range<usize>> {
@@ -1227,7 +1488,7 @@ mod tests {
         let (_, stream) = list.draw_items.instance_stream_mut(0);
         let mut batch = stream.take().unwrap();
         batch.extend_from_slice(&[2.0; 4]);
-        batch.suffix_mut(12)[1] = 3.0;
+        batch.range_mut(12..16)[1] = 3.0;
         let _ = batch.lineage();
         *stream = Some(batch);
         assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(12..16));
@@ -1254,12 +1515,40 @@ mod tests {
         let batch = stream.as_mut().unwrap();
         batch.truncate(8);
         batch.extend_from_slice(&[5.0; 4]);
-        assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(0..12));
+        assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(8..12));
 
         list.clear_draw_items(2);
         let item = list.append_draw_call(2, &sh, &vars);
         item.instances.as_mut().unwrap().extend_from_slice(&[6.0; 12]);
         assert_eq!(upload(item, &mut gpu), Some(0..12));
+    }
+
+    #[test]
+    fn rebuilt_streams_keep_equal_bytes_and_split_distant_writes() {
+        let (sh, vars) = draw_fixture();
+        let mut list = CxDrawList::default();
+        let mut gpu = Vec::new();
+        let mut data = [1.0; 2048];
+        data[1] = f32::from_bits(0x7fc00001);
+        let item = list.append_draw_call(1, &sh, &vars);
+        item.instances.as_mut().unwrap().extend_from_slice(&data);
+        assert_eq!(upload(item, &mut gpu), Some(0..2048));
+        list.clear_draw_items(2);
+        let item = list.append_draw_call(2, &sh, &vars);
+        let buffer = item.instances.as_mut().unwrap();
+        for row in data.chunks_exact(4) { buffer.extend_from_slice(row); }
+        assert_eq!(upload(item, &mut gpu), None);
+        list.clear_draw_items(3);
+        let item = list.append_draw_call(3, &sh, &vars);
+        let buffer = item.instances.as_mut().unwrap();
+        data[1] = f32::from_bits(0x7fc00002);
+        data[2047] = -0.0;
+        for row in data.chunks_exact(4) { buffer.extend_from_slice(row); }
+        let (ranges, _) = buffer.uploads.get().for_buffer(data.len(), gpu.len());
+        assert_eq!(ranges.collect::<Vec<_>>(), [0..4, 2044..2048]);
+        upload(item, &mut gpu);
+        assert_eq!(gpu[1].to_bits(), data[1].to_bits());
+        assert_eq!(gpu[2047].to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]
@@ -1286,7 +1575,7 @@ mod tests {
         // The stale slot includes pending edits beyond the new end.
         data.truncate(4);
         call.mark_instances_changed();
-        assert_eq!(submit(&mut call, &mut data, 2), Some(0..4));
+        assert_eq!(submit(&mut call, &mut data, 2), Some(3..4));
     }
 
     #[test]
@@ -1307,10 +1596,14 @@ mod tests {
         });
         let revision = |cx: &Cx| cx.draw_lists[id].draw_items[0].kind.draw_call().unwrap().visual_revision;
         let before = revision(&cx);
+        let paint = cx.draw_lists[id].draw_items.paint_revision();
+        let epoch = cx.draw_lists.mutation_epoch();
         let mut rect = area.rect(&cx);
         area.set_rect(&mut cx, &rect);
         assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.5]));
         assert_eq!(revision(&cx), before);
+        assert_eq!(cx.draw_lists[id].draw_items.paint_revision(), paint);
+        assert_eq!(cx.draw_lists.mutation_epoch(), epoch);
         assert!(!cx.draw_lists[id].draw_items[0].kind.draw_call().unwrap().instance_dirty);
         assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.25]));
         assert_ne!(revision(&cx), before);

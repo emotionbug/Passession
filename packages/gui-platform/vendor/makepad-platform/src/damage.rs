@@ -2,7 +2,7 @@
 #![cfg_attr(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos", target_os = "ios")), allow(dead_code))]
 use crate::{
     cx::Cx,
-    draw_list::{CxDrawListUniforms, DrawListId},
+    draw_list::{CxDrawListUniforms, DrawListId, InstanceChanges},
     draw_shader::{CxDrawShaderMapping, DrawShader},
     geometry::{CxGeometry, GeometryId},
     makepad_math::{Mat4, Vec4},
@@ -10,7 +10,7 @@ use crate::{
     texture::{Texture, TextureId},
     SmallVec,
 };
-use std::{cell::Cell, collections::HashSet};
+use std::{cell::Cell, collections::{HashMap, HashSet}};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn log_oracle(args: std::fmt::Arguments<'_>) {
@@ -435,7 +435,7 @@ mod batch_tests {
             let mut batch = buffer.take().unwrap();
             let start = batch.len();
             batch.extend_from_slice(&[x, 100.0, 32.0, 64.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-            batch.suffix_mut(start)[6..8].fill(1024.0);
+            batch.range_mut(start + 6..start + 8).fill(1024.0);
             *buffer = Some(batch);
         }
 
@@ -501,8 +501,9 @@ mod batch_tests {
         scene.frame.commit();
         let item = &mut scene.cx.draw_lists[root].draw_items[0];
         let data = item.instances.as_mut().unwrap();
-        data.extend_from_within(..);
-        data[9] = 950.0;
+        let mut appended: [f32; 9] = data.as_slice().try_into().unwrap();
+        appended[0] = 950.0;
+        data.extend_from_slice(&appended);
         item.kind.draw_call_mut().unwrap().mark_instances_changed();
         let damage = scene.collect();
         assert!(!damage.intersects(strip(20)) && damage.intersects(strip(960)));
@@ -513,7 +514,7 @@ mod batch_tests {
         // A later rebuild can both append and change the existing prefix.
         let item = &mut scene.cx.draw_lists[root].draw_items[0];
         let data = item.instances.as_mut().unwrap();
-        data.extend_from_within(9..);
+        data.extend_from_slice(&appended);
         data[8] = 0.5;
         item.kind.draw_call_mut().unwrap().mark_instances_changed();
         let damage = scene.collect();
@@ -553,7 +554,7 @@ mod batch_tests {
         stream.stream(500.0);
         stream.collect();
         let item = &mut stream.cx.draw_lists[stream.root.id()].draw_items[0];
-        item.instances.as_mut().unwrap().suffix_mut(xs.len() * 9)[0] = 950.0;
+        item.instances.as_mut().unwrap().range_mut(xs.len() * 9..xs.len() * 9 + 1)[0] = 950.0;
         item.kind.draw_call_mut().unwrap().mark_instances_changed();
         stream.frame.commit();
         let damage = stream.collect();
@@ -570,7 +571,7 @@ mod batch_tests {
         scene.frame.commit();
 
         let item = &mut scene.cx.draw_lists[root].draw_items[0];
-        item.instances.as_mut().unwrap().suffix_mut(61 * 9)[4] = -0.0;
+        item.instances.as_mut().unwrap().range_mut(61 * 9..62 * 9)[4] = -0.0;
         scene.stream(950.0);
         let damage = scene.collect();
         assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
@@ -595,6 +596,66 @@ mod batch_tests {
         let damage = scene.collect();
         assert!(damage.intersects(strip(510)) && !damage.intersects(strip(960)));
         assert!(!damage.intersects(strip(20)));
+    }
+
+    #[test]
+    fn sparse_edits_project_only_touched_blocks_and_cull_using_the_candidate() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let mut xs = vec![500.0; 10_000];
+        xs[0] = 10.0;
+        xs[9999] = 950.0;
+        scene.append(root, &xs);
+        scene.collect();
+        scene.frame.commit();
+        let edit = |s: &mut Scene, index: usize, value| {
+            let (_, buffer) = s.cx.draw_lists[root].draw_items.instance_stream_mut(0);
+            buffer.as_mut().unwrap().update_field(index * 9, 9, 1, &[value]);
+        };
+        edit(&mut scene, 0, 12.0);
+        let patch = scene.collect();
+        assert_eq!(scene.frame.projected, BLOCK_INSTANCES + 1);
+        assert_eq!(scene.frame.updates[0].next.values, [12.0]);
+        assert!(patch.intersects(strip(11)) && !patch.intersects(strip(510)));
+        let range = |s: &Scene, x| {
+            let mut cursor = DamageCursor::new((&s.frame, strip(x)));
+            if cursor.cull_next() { return 0..0; }
+            cursor.instance_range(xs.len())
+        };
+        assert_eq!(range(&scene, 20), 0..64);
+        assert_eq!(range(&scene, 960), 9984..10000);
+        // Replace a staged paint, then commit it after the producer advances.
+        edit(&mut scene, 9999, 500.0);
+        let repair = scene.collect();
+        assert!(repair.intersects(strip(11)) && repair.intersects(strip(960)));
+        assert_eq!(range(&scene, 960), 0..0);
+        edit(&mut scene, 75, 950.0);
+        scene.frame.commit();
+        assert!(scene.collect().intersects(strip(960)));
+        assert_eq!(range(&scene, 960), 64..128);
+        scene.frame.commit();
+        let (_, data) = scene.cx.draw_lists[root].draw_items.instance_stream_mut(0);
+        data.as_mut().unwrap().truncate(64 * 9);
+        assert!(scene.collect().intersects(strip(960)));
+        assert!(scene.frame.should_cull(0, strip(960)));
+        scene.frame.commit();
+        scene.stream(950.0);
+        assert!(scene.collect().intersects(strip(960)));
+        assert_eq!(scene.frame.projected, 1);
+    }
+
+    #[test]
+    fn split_repairs_account_for_the_extra_submissions() {
+        let mut scene = Scene::new();
+        for _ in 0..256 { scene.append(scene.root.id(), &[10.0, 950.0]); }
+        scene.collect();
+        let mut region = DamageRegion::default();
+        for x in [10, 950] {
+            region.add(DamageRect { x0: x, x1: x + 16, y0: 865, y1: 885 });
+        }
+        let merged = scene.frame.replay_region(region.compact());
+        assert_eq!(merged.rects(), &[region.bounds()]);
+        assert_eq!(scene.frame.replay_region(DamageRegion([strip(20), strip(960)])).rects().len(), 2);
     }
 
     #[test]
@@ -833,6 +894,39 @@ mod batch_tests {
     }
 
     #[test]
+    fn sparse_preorder_falls_back_on_lost_history_and_recycled_descendants() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let mut leaves = Vec::new();
+        for i in 0..32 {
+            let list = DrawList::new(&mut scene.cx);
+            scene.cx.draw_lists[root].append_sub_list(1, list.id());
+            scene.append(list.id(), &[if i == 31 { 950.0 } else { 10.0 }]);
+            leaves.push(list);
+        }
+        scene.collect();
+        scene.frame.commit();
+        let moved = leaves[12].id();
+        scene.cx.draw_lists[moved].draw_list_uniforms.view_shift.x = 300.0;
+        let repair = scene.compare_walk();
+        assert_eq!(scene.frame.visited_calls, 1);
+        assert!(repair.intersects(strip(320)) && !repair.intersects(strip(960)));
+        scene.frame.commit();
+        scene.cx.draw_lists[moved].draw_list_uniforms.view_shift.x = 500.0;
+        for i in 0..1100 { scene.cx.draw_lists[leaves[i % 2].id()].debug_id = LiveId(i as u64); }
+        assert!(scene.compare_walk().intersects(strip(520)));
+        scene.frame.commit();
+        let removed = leaves.pop().unwrap();
+        let slot = removed.id().index();
+        drop(removed);
+        let recycled = DrawList::new(&mut scene.cx);
+        assert_eq!(recycled.id().index(), slot);
+        scene.append(recycled.id(), &[500.0]);
+        let repair = scene.compare_walk();
+        assert!(repair.intersects(strip(960)) && !repair.intersects(strip(510)));
+    }
+
+    #[test]
     fn retained_collection_rechecks_shader_depth_and_dynamic_pixels() {
         let mut scene = Scene::new();
         let root = scene.root.id();
@@ -1001,7 +1095,11 @@ impl ItemState {
 struct Inputs {
     textures: SmallVec<[Option<TextureId>; 2]>,
     values: Vec<f32>,
+    // Small calls use the item's own coverage, without a heap allocation.
+    blocks: Vec<DamageRegion>,
 }
+
+const BLOCK_INSTANCES: usize = 64;
 
 // A candidate can be replaced before presentation, or presented after the
 // producer has already written its next frame. Own only the changed inputs;
@@ -1009,35 +1107,56 @@ struct Inputs {
 #[derive(Clone, Default)]
 struct InputUpdate {
     ordinal: usize,
-    keep: usize,
-    changed_uniforms: usize,
+    len: usize,
+    writes: InstanceChanges,
+    replace_blocks: bool,
     next: Inputs,
 }
 
 impl InputUpdate {
-    fn capture(&mut self, bindings: impl Iterator<Item = Option<TextureId>>, uniforms: &[f32], instances: &[f32], common: usize, same_uniforms: bool) {
+    fn capture(&mut self, bindings: impl Iterator<Item = Option<TextureId>>, uniforms: &[f32],
+        instances: &[f32], changes: InstanceChanges, same_uniforms: bool,
+    ) {
         self.next.textures.clear();
         self.next.textures.extend(bindings);
-        self.keep = if common == 0 { 0 } else { uniforms.len() + common };
-        self.changed_uniforms = if self.keep != 0 && same_uniforms { 0 } else { uniforms.len() };
-        let tail = &instances[common..];
+        self.len = uniforms.len() + instances.len();
+        let mut writes = InstanceChanges::default();
+        if !same_uniforms { writes.include(0, uniforms.len()); }
+        for range in changes.ranges() {
+            writes.include(uniforms.len() + range.start, uniforms.len() + range.end);
+        }
+        self.writes = writes;
         let values = &mut self.next.values;
         values.clear();
-        values.reserve(self.changed_uniforms + tail.len());
-        values.extend_from_slice(&uniforms[..self.changed_uniforms]);
-        values.extend_from_slice(tail);
+        values.reserve(writes.ranges().map(|r| r.len()).sum());
+        for range in writes.ranges() {
+            if range.start < uniforms.len() {
+                values.extend_from_slice(&uniforms[range.start..range.end.min(uniforms.len())]);
+            }
+            if range.end > uniforms.len() {
+                values.extend_from_slice(&instances[range.start.saturating_sub(uniforms.len())..range.end - uniforms.len()]);
+            }
+        }
     }
 
     fn commit(&mut self, current: &mut Inputs) {
-        if self.keep == 0 {
-            std::mem::swap(current, &mut self.next);
+        std::mem::swap(&mut current.textures, &mut self.next.textures);
+        if self.replace_blocks {
+            std::mem::swap(&mut current.blocks, &mut self.next.blocks);
+        }
+        if self.next.values.len() == self.len {
+            std::mem::swap(&mut current.values, &mut self.next.values);
         } else {
-            std::mem::swap(&mut current.textures, &mut self.next.textures);
-            let (uniforms, tail) = self.next.values.split_at(self.changed_uniforms);
-            let values = &mut current.values;
-            values[..uniforms.len()].copy_from_slice(uniforms);
-            values.truncate(self.keep);
-            values.extend_from_slice(tail);
+            let mut staged = self.next.values.as_slice();
+            current.values.truncate(self.len);
+            for range in self.writes.ranges() {
+                let (patch, rest) = staged.split_at(range.len());
+                let end = range.end.min(current.values.len());
+                current.values[range.start..end].copy_from_slice(&patch[..end - range.start]);
+                current.values.extend_from_slice(&patch[end - range.start..]);
+                staged = rest;
+            }
+            debug_assert_eq!(current.values.len(), self.len);
         }
         // A collapsed document must not pin its former peak indefinitely.
         let values = &mut current.values;
@@ -1047,13 +1166,26 @@ impl InputUpdate {
     }
 }
 
-// Rebuilt buffers have no append proof. Compare exact bits (including signed
-// zero and NaN payloads) once, in blocks, and carry the result into projection
-// and snapshot capture. A matching hash would not suffice.
-fn common_values(a: &[f32], b: &[f32]) -> usize {
-    let blocks = a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0);
-    let start = blocks.take_while(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)).count() * 16;
-    start + a[start..].iter().zip(&b[start..]).take_while(|(a, b)| a.to_bits() == b.to_bits()).count()
+// A producer write may be undone by final alignment. Narrow its conservative
+// ranges against the displayed bytes, including NaN payloads and signed zeros.
+fn changed_values(a: &[f32], b: &[f32], candidates: InstanceChanges) -> InstanceChanges {
+    let mut changed = InstanceChanges::default();
+    let shared = a.len().min(b.len());
+    for range in candidates.ranges() {
+        let end = shared.min(range.end);
+        if range.start >= end { continue; }
+        let prev = &a[range.start..end];
+        let next = &b[range.start..end];
+        let blocks = prev.as_chunks::<16>().0.iter().zip(next.as_chunks::<16>().0);
+        let first = blocks.take_while(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits)).count() * 16;
+        let mut slots = prev[first..].iter().zip(&next[first..]).enumerate();
+        if let Some((start, _)) = slots.find(|(_, (x, y))| x.to_bits() != y.to_bits()) {
+            let last = slots.rfind(|(_, (x, y))| x.to_bits() != y.to_bits()).map_or(start, |(i, _)| i);
+            changed.include(range.start + first + start, range.start + first + last + 1);
+        }
+    }
+    changed.include(shared, b.len());
+    changed
 }
 
 fn same_bits(a: &[f32], b: &[f32]) -> bool {
@@ -1074,7 +1206,7 @@ enum Resource {
     Texture(TextureId),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct ShaderUse {
     id: usize,
     compiled: Option<usize>,
@@ -1100,6 +1232,74 @@ struct Subtree {
     resources: HashSet<Resource>,
 }
 
+impl ShaderUse {
+    fn current(self, cx: &Cx) -> bool {
+        let shader = &cx.draw_shaders[self.id];
+        shader.os_shader_id == self.compiled && shader.mapping.uses_time == self.uses_time
+    }
+}
+
+// Index the *displayed* preorder, not the codeflow ancestry. The write journal
+// is only a filter: a write that left the list unchanged needn't invalidate
+// its ancestors. Instanced subtrees and missed history use header validation.
+#[derive(Clone, Default)]
+struct SceneIndex {
+    by_id: HashMap<DrawListId, usize>,
+    shaders: HashSet<ShaderUse>,
+    rebuild: bool,
+    eligible: bool,
+    pool: u64,
+    epoch: u64,
+    dirty: Vec<usize>,
+}
+
+impl SceneIndex {
+    fn prepare(&mut self, cx: &Cx, trees: &[Subtree], retained: bool) -> bool {
+        let pool = cx.draw_lists.pool_id();
+        let epoch = cx.draw_lists.mutation_epoch();
+        let same_pool = std::mem::replace(&mut self.pool, pool) == pool;
+        let since = std::mem::replace(&mut self.epoch, epoch);
+        if !retained || !same_pool || trees.len() < 16 {
+            self.rebuild = true;
+            return false;
+        }
+        if self.rebuild {
+            self.by_id.clear();
+            self.shaders.clear();
+            self.eligible = true;
+            for (index, tree) in trees.iter().enumerate() {
+                if tree.dynamic || self.by_id.insert(tree.list, index).is_some() {
+                    self.eligible = false;
+                    break;
+                }
+                self.shaders.extend(tree.shaders.iter().copied());
+            }
+            self.rebuild = false;
+        }
+        if !self.eligible { return false; }
+        let Some(changes) = cx.draw_lists.mutations_since(since) else { return false };
+        if !self.shaders.iter().all(|shader| shader.current(cx)) {
+            self.rebuild = true;
+            return false;
+        }
+        self.dirty.clear();
+        for id in changes {
+            if let Some(&index) = self.by_id.get(&id) {
+                self.dirty.push(index);
+            }
+        }
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        self.dirty.retain(|&index| !trees[index].unchanged(cx, None));
+        true
+    }
+
+    fn clean(&self, start: usize, end: usize) -> bool {
+        let next = self.dirty.partition_point(|&dirty| dirty < start);
+        self.dirty.get(next).is_none_or(|&dirty| dirty >= end)
+    }
+}
+
 impl Subtree {
     fn unchanged(&self, cx: &Cx, since: Option<u64>) -> bool {
         let Some(list) = cx.draw_lists.checked_index(self.list) else { return false };
@@ -1109,12 +1309,7 @@ impl Subtree {
             return false;
         }
         // Compilation can complete without advancing the live shader generation.
-        for used in &self.shaders {
-            let shader = &cx.draw_shaders[used.id];
-            if shader.os_shader_id != used.compiled || shader.mapping.uses_time != used.uses_time {
-                return false;
-            }
-        }
+        if !self.shaders.iter().all(|used| used.current(cx)) { return false; }
         // Only inspect unique dependencies after a resource write. An unrelated
         // texture update need not touch a single batch in this list.
         if let Some(since) = since {
@@ -1148,6 +1343,9 @@ struct CollectedDamage {
     input_updates: usize,
     lists: usize,
     verified_to: usize,
+    indexed: bool,
+    headers: usize,
+    reused: usize,
 }
 
 impl CollectedDamage {
@@ -1189,6 +1387,17 @@ impl<'a> DamageCursor<'a> {
         self.ordinal += 1;
         cull
     }
+
+    /// After `cull_next`, trim the submitted instance stream to whole blocks.
+    /// Keep the intervening blocks in paint order; no extra draw or bias step.
+    pub(crate) fn instance_range(&self, count: usize) -> std::ops::Range<usize> {
+        if count <= BLOCK_INSTANCES { return 0..count; }
+        let blocks = self.frame.block_bounds(self.ordinal - 1);
+        if blocks.is_empty() { return 0..count; }
+        let Some(first) = blocks.iter().position(|bounds| bounds.intersects(self.rect)) else { return 0..0; };
+        let last = blocks.iter().rposition(|bounds| bounds.intersects(self.rect)).unwrap();
+        first * BLOCK_INSTANCES..count.min((last + 1) * BLOCK_INSTANCES)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1201,8 +1410,10 @@ pub(crate) struct DamageFrame {
     pending_len: usize,
     undo: Vec<(usize, Item)>,
     subtrees: Vec<Subtree>,
+    index: SceneIndex,
     #[cfg(test)]
     visited_calls: usize,
+    projected: usize,
     previous_resources: u64,
     pending_resources: u64,
     inputs: Vec<Inputs>,
@@ -1222,6 +1433,14 @@ impl DamageFrame {
         let mut scratch = 64 * 1024 / std::mem::size_of::<f32>();
         for update in &mut self.updates {
             update.commit(&mut self.inputs[update.ordinal]);
+            let blocks = &mut update.next.blocks;
+            let block_cost = blocks.capacity() * std::mem::size_of::<DamageRegion>() / std::mem::size_of::<f32>();
+            if block_cost <= scratch {
+                scratch -= block_cost;
+                blocks.clear();
+            } else {
+                *blocks = Vec::new();
+            }
             let values = &mut update.next.values;
             if values.capacity() <= scratch {
                 scratch -= values.capacity();
@@ -1245,6 +1464,37 @@ impl DamageFrame {
         *ordinal = subtree.end;
         *zbias = subtree.next_zbias;
         true
+    }
+
+    fn block_bounds(&self, index: usize) -> &[DamageRegion] {
+        if self.pending_state.is_some() {
+            if let Ok(i) = self.updates.binary_search_by_key(&index, |update| update.ordinal) {
+                if self.updates[i].replace_blocks { return &self.updates[i].next.blocks; }
+            }
+        }
+        &self.inputs[index].blocks
+    }
+
+    // A split only pays when it saves more than another trip through the same
+    // batches. Count shared draws, discounting those a merged scissor would add.
+    pub(crate) fn replay_region(&self, region: DamageRegion) -> DamageRegion {
+        let [a, b] = region.0;
+        if b.is_empty() { return region; }
+        let bounds = region.bounds();
+        let saved = bounds.area() - region.area();
+        // Skip the cost walk when even duplicating every call would be cheap.
+        const DRAW_PIXELS: u64 = 128;
+        if self.pending_len as u64 * DRAW_PIXELS <= saved { return region; }
+        let mut extra = 0i64;
+        for item in &self.items[..self.pending_len] {
+            let Some(coverage) = item.bounds else { extra += 1; continue; };
+            if coverage.intersects(a) && coverage.intersects(b) {
+                extra += 1;
+            } else if !coverage.intersects(a) && !coverage.intersects(b) && coverage.intersects(bounds) {
+                extra -= 1;
+            }
+        }
+        if extra.max(0) as u64 * DRAW_PIXELS > saved { DamageRegion::single(bounds) } else { region }
     }
 
     pub fn should_cull(&self, index: usize, repair: DamageRect) -> bool {
@@ -1297,6 +1547,9 @@ impl DamageFrame {
             input_updates: 0,
             lists: 0,
             verified_to: 0,
+            indexed: false,
+            headers: 0,
+            reused: 0,
             region: if has_baseline { DamageRegion::default() } else { DamageRegion::single(full) },
             reason: (EXPLAIN && !has_baseline).then_some(if self.previous_state.is_some() {
                 FullDamageReason::PaintStateChanged
@@ -1313,14 +1566,23 @@ impl DamageFrame {
             self.items.truncate(self.inputs.len());
         }
         self.pending_len = 0;
+        self.projected = 0;
         #[cfg(test)]
         { self.visited_calls = 0; }
         self.pending_resources = RESOURCE_REVISION.with(Cell::get);
+        damage.indexed = self.index.prepare(cx, &self.subtrees,
+            has_baseline && self.pending_state.is_none() && self.previous_resources == self.pending_resources);
+        if damage.indexed { damage.headers = self.index.dirty.len(); }
         if !draw_pass.dont_clear {
             self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
         }
+        if self.subtrees.len() != damage.lists { self.index.rebuild = true; }
         self.subtrees.truncate(damage.lists);
         self.updates.truncate(damage.input_updates);
+        if let Some(trace) = &cx.frame_trace {
+            let bytes = self.updates.iter().map(|update| update.next.values.len() * std::mem::size_of::<f32>()).sum();
+            trace.damage(self.projected, bytes, damage.headers, damage.reused);
+        }
         if has_baseline && damage.region != DamageRegion::single(full) {
             // Order is significant even if only depth bias changed. Comparison at the
             // paint ordinal conservatively damages the entire changed part of the sequence.
@@ -1336,7 +1598,7 @@ impl DamageFrame {
         } else if damage.region.bounds().is_empty() {
             damage.full::<EXPLAIN>(full, FullDamageReason::EmptyDamage);
         }
-        let region = damage.region.compact();
+        let region = self.replay_region(damage.region.compact());
         let reason = (EXPLAIN && region == DamageRegion::single(full))
             .then_some(damage.reason.unwrap_or(FullDamageReason::SceneCoverage));
         (region, reason)
@@ -1354,13 +1616,19 @@ impl DamageFrame {
                 let since = (self.previous_resources != self.pending_resources).then_some(self.previous_resources);
                 // If a descendant invalidates this range, earlier siblings are
                 // already proven. Never rescan the prefix at every nesting level.
-                damage.verified_to = damage.verified_to.max(index);
-                while damage.verified_to < tree.next_list
-                    && self.subtrees[damage.verified_to].unchanged(cx, since)
-                {
-                    damage.verified_to += 1;
-                }
-                if damage.verified_to >= tree.next_list {
+                let clean = if damage.indexed {
+                    self.index.clean(index, tree.next_list)
+                } else {
+                    damage.verified_to = damage.verified_to.max(index);
+                    while damage.verified_to < tree.next_list {
+                        damage.headers += 1;
+                        if !self.subtrees[damage.verified_to].unchanged(cx, since) { break; }
+                        damage.verified_to += 1;
+                    }
+                    damage.verified_to >= tree.next_list
+                };
+                if clean {
+                    damage.reused += tree.next_list - index;
                     // The first draw can also start a rebuilt ancestor's range.
                     // Keep only replay indices owned by this retained subtree.
                     if start < tree.end && self.items[start].subtree.is_some_and(|slot| slot.get() <= index) {
@@ -1383,9 +1651,11 @@ impl DamageFrame {
             shaders: SmallVec::new(), resources: HashSet::new(),
         };
         if index == self.subtrees.len() {
+            self.index.rebuild = true;
             self.subtrees.push(tree);
         } else {
             let old = &mut self.subtrees[index];
+            if old.list != id || old.dynamic { self.index.rebuild = true; }
             std::mem::swap(&mut tree.shaders, &mut old.shaders);
             std::mem::swap(&mut tree.resources, &mut old.resources);
             tree.shaders.clear();
@@ -1417,7 +1687,12 @@ impl DamageFrame {
             let used = ShaderUse {
                 id: call.draw_shader.draw_shader_id, compiled: shader.os_shader_id, uses_time: mapping.uses_time,
             };
-            if !tree.shaders.contains(&used) { tree.shaders.push(used); }
+            if !tree.shaders.contains(&used) {
+                tree.shaders.push(used);
+                if !self.index.rebuild && !self.index.shaders.contains(&used) {
+                    self.index.rebuild = true;
+                }
+            }
             if let Some(id) = call.geometry_id { tree.resources.insert(Resource::Geometry(id)); }
             for texture in textures.iter().flatten() {
                 tree.resources.insert(Resource::Texture(texture.texture_id()));
@@ -1447,6 +1722,7 @@ impl DamageFrame {
             let dynamic = state.drawable() && (resources.external || mapping.uses_time);
             if dynamic {
                 tree.dynamic = true;
+                self.index.rebuild = true;
                 let reason = if resources.external { FullDamageReason::ExternalTexture } else { FullDamageReason::TimeUniform };
                 damage.full::<EXPLAIN>(full, reason);
             }
@@ -1459,41 +1735,50 @@ impl DamageFrame {
                     state.drawable() && !dynamic && old.bounds.is_some() && old.state.drawable()
                         && old.state.batch.shader == batch.shader
                 });
-                let (same_uniforms, prev_instances, common) = if let Some(old) = prior {
+                let (same_uniforms, prev_instances, changes) = if let Some(old) = prior {
                     let (prev_uniforms, prev_instances) = self.inputs[ordinal].values.split_at(uniforms.len());
-                    let common = if old.state.lineage == lineage {
-                        prev_instances.len()
-                    } else {
-                        common_values(prev_instances, instances)
-                    };
-                    (same_bits(prev_uniforms, uniforms), prev_instances, common)
+                    let buffer = item.instances.as_ref().unwrap();
+                    let candidates = buffer.changes_since(old.state.lineage, prev_instances.len());
+                    let changes = changed_values(prev_instances, instances, candidates);
+                    buffer.refine_upload(old.state.lineage, prev_instances.len(), changes);
+                    (same_bits(prev_uniforms, uniforms), prev_instances, changes)
                 } else {
-                    (false, &[][..], 0)
+                    let mut changes = InstanceChanges::default();
+                    changes.include(0, instances.len());
+                    (false, &[][..], changes)
                 };
-                let same_instances = common == instances.len() && common == prev_instances.len();
+                let same_instances = changes.is_empty() && instances.len() == prev_instances.len();
                 let same_values = same_uniforms && same_instances;
                 let same_batch = same_bindings && prior.is_some_and(|old| old.state.batch == batch);
-                // Bias, material and texture writes can change every pixel
-                // without moving a vertex. Only geometry can change the quad contract.
-                let reuse_prefix = common == prev_instances.len() && prior.is_some_and(|old| {
+                // A new transform, clip, shader or geometry invalidates the
+                // projection cache. Color and texture updates need not do so.
+                let reusable = prior.filter(|old| {
                     let prev = old.state.batch;
                     prev.geometry == batch.geometry && prev.resources.geometry_revision == resources.geometry_revision
                         && prev.view == batch.view && prev.compiled == batch.compiled
                 });
                 let track_instances = same_batch && same_uniforms && !same_instances && damage.region != whole;
                 let mut delta = DamageRegion::default();
+                let next = damage.input_updates;
+                if self.updates.len() == next { self.updates.push(InputUpdate::default()); }
+                let update = &mut self.updates[next];
+                update.next.blocks.clear();
+                update.replace_blocks = reusable.is_none() || !same_instances;
                 let bounds = if !state.drawable() {
                     Some(DamageRegion::default())
                 } else if dynamic {
                     None
-                } else if reuse_prefix && same_instances {
+                } else if !update.replace_blocks {
                     old.unwrap().bounds
                 } else {
-                    let previous = (track_instances || reuse_prefix).then(|| {
-                        (prev_instances, prior.unwrap().bounds.unwrap(), common)
+                    let previous = reusable.map(|old| PreviousProjection {
+                        instances: prev_instances,
+                        bounds: old.bounds.unwrap(),
+                        blocks: &self.inputs[ordinal].blocks,
+                        changes,
                     });
                     item_bounds(mapping, instances, &cx.geometries[batch.geometry.unwrap()], view,
-                        &pass.pass_uniforms, full, previous, &mut delta)
+                        &pass.pass_uniforms, full, previous, &mut update.next.blocks, &mut delta, &mut self.projected)
                 };
                 if !(same_batch && same_values) {
                     list_changed = true;
@@ -1510,15 +1795,15 @@ impl DamageFrame {
                 let reuse_values = if store_values { same_values } else {
                     old.is_some() && self.inputs[ordinal].values.is_empty()
                 };
-                if !same_bindings || !reuse_values {
-                    let next = damage.input_updates;
-                    if self.updates.len() == next { self.updates.push(InputUpdate::default()); }
-                    let update = &mut self.updates[next];
+                let replace_cache = update.replace_blocks && (!update.next.blocks.is_empty()
+                    || self.inputs.get(ordinal).is_some_and(|old| !old.blocks.is_empty()));
+                if !same_bindings || !reuse_values || replace_cache {
                     update.ordinal = ordinal;
                     if store_values {
-                        update.capture(bindings, uniforms, instances, common, same_uniforms);
+                        update.capture(bindings, uniforms, instances, changes, same_uniforms);
                     } else {
-                        update.capture(bindings, &[], &[], 0, false);
+                        update.next.blocks.clear();
+                        update.capture(bindings, &[], &[], InstanceChanges::default(), false);
                     }
                     damage.input_updates += 1;
                 }
@@ -1555,8 +1840,17 @@ impl DamageFrame {
     }
 }
 
+struct PreviousProjection<'a> {
+    instances: &'a [f32],
+    bounds: DamageRegion,
+    blocks: &'a [DamageRegion],
+    changes: InstanceChanges,
+}
+
 fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGeometry, view: View, pass: &PassUniforms,
-    full: DamageRect, previous: Option<(&[f32], DamageRegion, usize)>, delta: &mut DamageRegion) -> Option<DamageRegion> {
+    full: DamageRect, previous: Option<PreviousProjection<'_>>, blocks: &mut Vec<DamageRegion>,
+    delta: &mut DamageRegion, projected: &mut usize,
+) -> Option<DamageRegion> {
     if !mapping.fragments_bounded_by_clip { return None; }
     let clip = mapping.draw_clip?;
     let position = mapping.rect_pos?;
@@ -1634,28 +1928,57 @@ fn item_bounds(mapping: &CxDrawShaderMapping, instances: &[f32], geometry: &CxGe
         })
     };
 
-    // Streaming text often appends to the same draw call. Keep the proven
-    // coverage of an identical prefix instead of reprojecting every glyph.
-    let (mut coverage, current, old, unchanged) = match previous {
-        Some((prev, bounds, common)) if common == prev.len() => {
-            (bounds, &instances[common..], &[][..], 0)
-        }
-        Some((prev, _, common)) => (DamageRegion::default(), instances, prev, common / stride),
-        None => (DamageRegion::default(), instances, &[][..], 0),
+    let block_size = stride * BLOCK_INSTANCES;
+    let cache = instances.len() > block_size;
+    let mut coverage = DamageRegion::default();
+    let old = previous.as_ref().map_or(&[][..], |p| p.instances);
+    let old_block = |index: usize| {
+        let p = previous.as_ref()?;
+        if old.len() <= block_size { return (index == 0).then_some(p.bounds); }
+        p.blocks.get(index).copied()
     };
-    let mut old = old.chunks_exact(stride);
-    for (index, instance) in current.chunks_exact(stride).enumerate() {
-        let rect = project(instance)?;
-        coverage.add(rect);
-        if previous.is_some() {
-            if let Some(prev) = old.next() {
-                if index < unchanged || (index > unchanged && same_bits(prev, instance)) { continue; }
-                delta.add(project(prev)?);
+    if cache { blocks.reserve(instances.len().div_ceil(block_size)); }
+    for (index, chunk) in instances.chunks(block_size).enumerate() {
+        let start = index * block_size;
+        let end = start + chunk.len();
+        let common_end = old.len().min(end);
+        let prefix = old_block(index).filter(|_| {
+            old.len().min(start + block_size) <= end
+                && !previous.as_ref().unwrap().changes.intersects(start, common_end)
+        });
+        let mut block = prefix.unwrap_or_default();
+        let first = if prefix.is_some() { common_end } else { start };
+        for offset in (first..end).step_by(stride) {
+            *projected += 1;
+            let instance = &instances[offset..offset + stride];
+            let rect = project(instance)?;
+            block.add(rect);
+            if let Some(prev) = &previous {
+                if offset < old.len() {
+                    let prior = &old[offset..offset + stride];
+                    if !prev.changes.intersects(offset, offset + stride) || same_bits(instance, prior) { continue; }
+                    *projected += 1;
+                    delta.add(project(prior)?);
+                }
+                delta.add(rect);
             }
-            delta.add(rect);
+        }
+        if cache { blocks.push(block); }
+        coverage.include(block);
+    }
+    // A truncated last block straddles the boundary. Entire removed blocks
+    // already have exact conservative coverage in the committed snapshot.
+    let mut offset = instances.len();
+    while offset < old.len() {
+        if offset % block_size == 0 {
+            delta.include(old_block(offset / block_size)?);
+            offset += block_size;
+        } else {
+            *projected += 1;
+            delta.add(project(&old[offset..offset + stride])?);
+            offset += stride;
         }
     }
-    for removed in old { delta.add(project(removed)?); }
     Some(coverage)
 }
 

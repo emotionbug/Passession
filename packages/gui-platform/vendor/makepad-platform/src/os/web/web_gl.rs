@@ -50,7 +50,7 @@ impl Cx {
                 self.render_web_region(pass_id, sub_list_id, zbias, zbias_step, damage);
             }
             else {
-                let draw_list = &mut self.draw_lists[draw_list_id];
+                let draw_list = self.draw_lists.render_list_mut(draw_list_id);
                 let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut(){
                     draw_call
@@ -75,23 +75,36 @@ impl Cx {
                 let instance_data = draw_item.instances.as_mut().unwrap();
                 if instance_data.is_empty() { continue; }
                 let os = &mut draw_item.os;
-                draw_call.upload_instances(instance_data, os.inst_vb_id.is_some(), |data, changes| {
-                    let buffer_id = *os.inst_vb_id.get_or_insert_with(|| {
-                        let id = self.os.vertex_buffers;
+                let initialized = os.inst_vb_id.is_some();
+                if !initialized {
+                    let (vao_id, buffer_id) = self.os.free_draw_ids.pop().unwrap_or_else(|| {
+                        let ids = (self.os.vaos, self.os.vertex_buffers);
+                        self.os.vaos += 1;
                         self.os.vertex_buffers += 1;
-                        id
+                        ids
                     });
-                    let (range, capacity) = changes.for_buffer(data.len(), os.instance_capacity);
-                    // Pass a pointer, not a copy. JS can initialize a missing
-                    // buffer in full even when Rust only changed a few slots.
-                    self.os.from_wasm(FromWasmUploadInstanceBuffer {
-                        buffer_id,
-                        data: WasmPtrF32::new(data),
-                        start: range.start,
-                        end: range.end,
-                        capacity,
-                    });
+                    os.inst_vb_id = Some(buffer_id);
+                    os.vao = Some(CxOsDrawCallVao { vao_id, ..Default::default() });
+                }
+                draw_call.upload_instances(instance_data, initialized, |data, changes| {
+                    let (ranges, capacity) = changes.for_buffer(data.len(), os.instance_capacity);
+                    let mut total_bytes = 0;
+                    for range in ranges {
+                        // Preserve the logical stream length independently of
+                        // the uploaded span, including after a truncation.
+                        total_bytes += range.len() * std::mem::size_of::<f32>();
+                        self.os.from_wasm(FromWasmUploadInstanceBuffer {
+                            buffer_id: os.inst_vb_id.unwrap(),
+                            data: WasmPtrF32::new(data),
+                            start: range.start,
+                            end: range.end,
+                            capacity,
+                        });
+                    }
                     os.instance_capacity = capacity;
+                    if let Some(trace) = &self.frame_trace {
+                        trace.instance_upload(total_bytes);
+                    }
                 });
                 
                 let mut textures = [None;DRAW_CALL_TEXTURE_SLOTS];
@@ -129,18 +142,6 @@ impl Cx {
                     });
                     
                     geometry.dirty = false;
-                }
-                
-                // lets check if our vao is still valid
-                if draw_item.os.vao.is_none() {
-                    draw_item.os.vao = Some(CxOsDrawCallVao {
-                        vao_id: self.os.vaos,
-                        shader_id: None,
-                        inst_vb_id: None,
-                        geom_vb_id: None,
-                        geom_ib_id: None,
-                    });
-                    self.os.vaos += 1;
                 }
                 
                 let vao = draw_item.os.vao.as_mut().unwrap();
@@ -192,10 +193,21 @@ impl Cx {
         }*/
     }
     
+    pub(crate) fn flush_retired_web_draw_calls(&mut self) {
+        for call in self.draw_lists.retired.drain(..) {
+            if let Some(vao) = call.vao {
+                let inst_vb_id = call.inst_vb_id.unwrap();
+                self.os.from_wasm(FromWasmReleaseDrawCall { vao_id: vao.vao_id, inst_vb_id });
+                self.os.free_draw_ids.push((vao.vao_id, inst_vb_id));
+            }
+        }
+    }
+
     pub fn setup_render_pass(&mut self, pass_id: PassId)->DVec2{
         // Direct pass renders must release the old slot before JS sees a new
         // allocation with the same numeric ID, even outside a Draw event.
         self.flush_retired_web_textures();
+        self.flush_retired_web_draw_calls();
         self.passes[pass_id].paint_dirty = false;
         let dpi_factor = self.passes[pass_id].dpi_factor.unwrap();
         let pass_rect = self.get_pass_rect(pass_id, dpi_factor).unwrap();
@@ -322,6 +334,7 @@ impl Cx {
         self.os.vertex_buffers = 0;
         self.os.index_buffers = 0;
         self.os.vaos = 0;
+        self.os.free_draw_ids.clear();
         self.draw_lists.invalidate_gl_resources();
         for geometry in &mut self.geometries.0.pool {
             geometry.os = Default::default();
@@ -523,6 +536,9 @@ pub struct CxOsGeometry {
 }
 
 impl CxOsDrawCall {
+    pub(crate) fn instance_bytes(&self) -> usize {
+        self.instance_capacity * std::mem::size_of::<f32>()
+    }
 }
 
 use std::process::{Child};

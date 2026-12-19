@@ -1,7 +1,7 @@
 use {
     std::{
         rc::Rc,
-        cell::Cell,
+        cell::{Cell, RefCell},
         collections::{HashSet, HashMap}
     },
     crate::{
@@ -25,7 +25,7 @@ use {
         audio::AudioDevicesEvent,
         midi::MidiPortsEvent,
         video::VideoInputsEvent,
-        draw_list::DrawListId,
+        draw_list::{CxDrawListPool, DrawListId},
     },
 };
 
@@ -470,56 +470,292 @@ pub struct MidiInputListEvent {
     pub inputs: Vec<MidiInputInfo>,
 }*/
 
+// Keep registration order, without allocating a table for the common single-list tick.
 #[derive(Clone, Debug, Default)]
-pub struct DrawEvent {
-    pub draw_lists: Vec<DrawListId>,
-    pub draw_lists_and_children: Vec<DrawListId>,
-    pub redraw_all: bool,
-    pub xr_state: Option<Rc<XrState>>
+struct RedrawRequests {
+    ids: Vec<DrawListId>,
+    index: Option<Box<HashSet<DrawListId>>>,
 }
 
-impl DrawEvent{
-    pub fn will_redraw(&self) -> bool {
-        self.redraw_all
-            || self.draw_lists.len() != 0
-            || self.draw_lists_and_children.len() != 0
+impl RedrawRequests {
+    const SMALL: usize = 8;
+
+    fn insert(&mut self, id: DrawListId) {
+        if self.ids.len() < Self::SMALL {
+            if self.ids.contains(&id) { return; }
+        } else {
+            let index = self.index.get_or_insert_with(Default::default);
+            if self.ids.len() == Self::SMALL && index.is_empty() {
+                index.extend(self.ids.iter().copied());
+            }
+            if !index.insert(id) { return; }
+        }
+        self.ids.push(id);
     }
 
-    pub fn draw_list_will_redraw(&self, cx:&Cx, draw_list_id:DrawListId)->bool{
-         if self.redraw_all {
-            return true;
+    fn contains(&self, id: DrawListId) -> bool {
+        if self.ids.len() <= Self::SMALL {
+            self.ids.contains(&id)
+        } else {
+            self.index.as_ref().unwrap().contains(&id)
         }
-        // figure out if areas are in some way a child of view_id, then we need to redraw
-        for check_draw_list_id in &self.draw_lists {
-            let mut next = Some(*check_draw_list_id);
-            while let Some(vw) = next{
-                if vw == draw_list_id {
-                    return true
-                }
-                if let Some(n) = cx.draw_lists.checked_index(vw){
-                    next = n.codeflow_parent_id;
-                }
-                else{ // a drawlist in our redraw lists was reused
-                    break;
-                }
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        if let Some(index) = &mut self.index {
+            index.clear();
+        }
+    }
+}
+
+// Redraw follows codeflow, not render sublists or the most recent parent paint.
+// A retained scene may deliberately stay linked while absent from composition.
+fn redraw_parent(lists: &CxDrawListPool, id: DrawListId) -> Option<DrawListId> {
+    lists.checked_index(id)?.codeflow_parent_id
+}
+
+fn any_ancestor(
+    lists: &CxDrawListPool,
+    mut id: DrawListId,
+    matches: impl Fn(DrawListId) -> bool,
+) -> bool {
+    for _ in 0..=lists.slot_count() {
+        if matches(id) { return true; }
+        let Some(parent) = redraw_parent(lists, id) else { break };
+        id = parent;
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+struct RedrawPath {
+    parent: Option<DrawListId>,
+    requests: usize,
+    visit: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RedrawAncestors {
+    paths: HashMap<DrawListId, RedrawPath>,
+    pool: u64,
+    epoch: u64,
+    indexed: usize,
+    visit: usize,
+    cyclic: bool,
+}
+
+impl RedrawAncestors {
+    fn clear(&mut self) {
+        self.paths.clear();
+        self.indexed = 0;
+        self.visit = 0;
+        self.cyclic = false;
+    }
+
+    fn add_path(&mut self, lists: &CxDrawListPool, mut next: Option<DrawListId>, requests: usize) {
+        self.visit += 1;
+        while let Some(id) = next {
+            let path = self.paths.entry(id).or_insert_with(|| RedrawPath {
+                parent: redraw_parent(lists, id),
+                requests: 0,
+                visit: 0,
+            });
+            if path.visit == self.visit {
+                self.cyclic = true;
+                break;
             }
+            path.visit = self.visit;
+            path.requests += requests;
+            next = path.parent;
         }
-        // figure out if areas are in some way a parent of view_id, then redraw
-        for check_draw_list_id in &self.draw_lists_and_children {
-            let mut next = Some(draw_list_id);
-            while let Some(vw) = next{
-                if vw == *check_draw_list_id {
-                    return true
-                }
-                if let Some(n) = cx.draw_lists.checked_index(vw){
-                    next = n.codeflow_parent_id;
-                }
-                else{ // a drawlist in our redraw lists was reused
-                    break;
-                }
+    }
+
+    // Change just the affected branch. Multiple dirty children can share an old
+    // ancestor, so removing the last request through it is what clears the mark.
+    fn refresh(&mut self, lists: &CxDrawListPool) -> bool {
+        let Some(changes) = lists.mutations_since(self.epoch) else { return false };
+        for id in changes {
+            let Some(path) = self.paths.get_mut(&id) else { continue };
+            let parent = redraw_parent(lists, id);
+            if parent == path.parent { continue; }
+            // A multi-edge move can transiently form a cycle in the old graph.
+            // Rebuild from live edges rather than subtracting through that cycle.
+            if self.cyclic { return false; }
+            let requests = path.requests;
+            let mut old = std::mem::replace(&mut path.parent, parent);
+            while let Some(id) = old {
+                let path = self.paths.get_mut(&id).unwrap();
+                path.requests -= requests;
+                old = path.parent;
+                if path.requests == 0 { self.paths.remove(&id); }
             }
+            self.add_path(lists, parent, requests);
+            if self.cyclic { return false; }
         }
-        false
+        true
+    }
+
+    fn contains(&mut self, lists: &CxDrawListPool, dirty: &[DrawListId], id: DrawListId) -> bool {
+        let epoch = lists.mutation_epoch();
+        if self.indexed != 0 && (self.pool != lists.pool_id()
+            || (self.epoch != epoch && !self.refresh(lists)))
+        {
+            self.clear();
+        }
+        self.pool = lists.pool_id();
+        self.epoch = epoch;
+        for &root in &dirty[self.indexed..] {
+            self.add_path(lists, Some(root), 1);
+        }
+        self.indexed = dirty.len();
+        self.paths.contains_key(&id)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DrawEvent {
+    draw_lists: RedrawRequests,
+    draw_lists_and_children: RedrawRequests,
+    ancestors: RefCell<Option<Box<RedrawAncestors>>>,
+    pub redraw_all: bool,
+    pub xr_state: Option<Rc<XrState>>,
+}
+
+impl DrawEvent {
+    pub fn draw_lists(&self) -> &[DrawListId] {
+        &self.draw_lists.ids
+    }
+
+    pub fn draw_lists_and_children(&self) -> &[DrawListId] {
+        &self.draw_lists_and_children.ids
+    }
+
+    pub fn redraw_list(&mut self, id: DrawListId) {
+        self.draw_lists.insert(id);
+    }
+
+    pub fn redraw_list_and_children(&mut self, id: DrawListId) {
+        self.draw_lists_and_children.insert(id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.draw_lists.clear();
+        self.draw_lists_and_children.clear();
+        if let Some(index) = self.ancestors.get_mut() {
+            index.clear();
+        }
+        self.redraw_all = false;
+        self.xr_state = None;
+    }
+
+    pub fn will_redraw(&self) -> bool {
+        self.redraw_all || !self.draw_lists().is_empty() || !self.draw_lists_and_children().is_empty()
+    }
+
+    pub fn draw_list_will_redraw(&self, cx: &Cx, id: DrawListId) -> bool {
+        if self.redraw_all { return true; }
+        let lists = &cx.draw_lists;
+        let selected = match self.draw_lists() {
+            [] => false,
+            [only] => any_ancestor(lists, *only, |ancestor| ancestor == id),
+            dirty => self.ancestors.borrow_mut().get_or_insert_with(Default::default)
+                .contains(lists, dirty, id),
+        };
+        selected || (!self.draw_lists_and_children().is_empty()
+            && any_ancestor(lists, id, |ancestor| self.draw_lists_and_children.contains(ancestor)))
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_redraw_tracks_shared_paths_reparenting_and_recycled_generations() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let old = cx.draw_lists.alloc();
+        let new = cx.draw_lists.alloc();
+        let branch = cx.draw_lists.alloc();
+        let leaf = cx.draw_lists.alloc();
+        let other = cx.draw_lists.alloc();
+        let unrelated = cx.draw_lists.alloc();
+        cx.draw_lists[leaf.id()].codeflow_parent_id = Some(branch.id());
+        cx.draw_lists[branch.id()].codeflow_parent_id = Some(old.id());
+        cx.draw_lists[other.id()].codeflow_parent_id = Some(old.id());
+        let mut event = DrawEvent::default();
+        event.redraw_list(leaf.id());
+        event.redraw_list(other.id());
+        assert!(event.draw_list_will_redraw(&cx, old.id()));
+        assert!(!event.draw_list_will_redraw(&cx, new.id()));
+        cx.draw_lists[branch.id()].codeflow_parent_id = Some(new.id());
+        assert!(event.draw_list_will_redraw(&cx, new.id()));
+        assert!(event.draw_list_will_redraw(&cx, old.id()));
+        cx.draw_lists[other.id()].codeflow_parent_id = None;
+        assert!(!event.draw_list_will_redraw(&cx, old.id()));
+        event.redraw_list(unrelated.id());
+        assert!(event.draw_list_will_redraw(&cx, unrelated.id()));
+
+        drop(branch);
+        let replacement = cx.draw_lists.alloc();
+        cx.draw_lists[replacement.id()].codeflow_parent_id = Some(old.id());
+        assert!(!event.draw_list_will_redraw(&cx, new.id()));
+        assert!(!event.draw_list_will_redraw(&cx, old.id()));
+        assert!(!event.draw_list_will_redraw(&cx, replacement.id()));
+        cx.draw_lists[leaf.id()].codeflow_parent_id = Some(replacement.id());
+        assert!(event.draw_list_will_redraw(&cx, old.id()));
+    }
+
+    #[test]
+    fn indexed_redraw_during_dispatch_only_schedules_explicit_next_frame_requests() {
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            let Event::Draw(draw) = event else { return };
+            if let &[first, second, ..] = draw.draw_lists() {
+                cx.redraw_list(first);
+                cx.redraw_list_and_children(first);
+                cx.redraw_list_in_draw(second);
+                cx.redraw_list_in_draw(second);
+            }
+        }));
+        let first = cx.draw_lists.alloc();
+        let second = cx.draw_lists.alloc();
+        cx.redraw_list(first.id());
+        cx.redraw_list(second.id());
+        cx.call_draw_event();
+        assert_eq!(cx.new_draw_event.draw_lists(), &[second.id()]);
+        assert!(cx.new_draw_event.draw_lists_and_children().is_empty());
+        cx.call_draw_event();
+        assert!(!cx.new_draw_event.will_redraw());
+    }
+
+    #[test]
+    fn indexed_redraw_keeps_request_directions_distinct_across_frames() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let lists: Vec<_> = (0..32).map(|_| cx.draw_lists.alloc()).collect();
+        let ids: Vec<_> = lists.iter().map(|list| list.id()).collect();
+        let parent = cx.draw_lists.alloc();
+        let child = cx.draw_lists.alloc();
+        cx.draw_lists[ids[0]].codeflow_parent_id = Some(parent.id());
+        cx.draw_lists[child.id()].codeflow_parent_id = Some(ids[0]);
+        for _ in 0..2 {
+            for &id in &ids { cx.redraw_list_and_children(id); }
+        }
+        assert_eq!(cx.new_draw_event.draw_lists_and_children(), ids.as_slice());
+        assert!(!cx.new_draw_event.draw_list_will_redraw(&cx, parent.id()));
+        assert!(cx.new_draw_event.draw_list_will_redraw(&cx, child.id()));
+        cx.draw_lists[child.id()].codeflow_parent_id = None;
+        assert!(!cx.new_draw_event.draw_list_will_redraw(&cx, child.id()));
+        for _ in 0..2 {
+            for &id in &ids { cx.redraw_list(id); }
+        }
+        assert_eq!(cx.new_draw_event.draw_lists(), ids.as_slice());
+        assert!(cx.new_draw_event.draw_list_will_redraw(&cx, parent.id()));
+        cx.redraw_all();
+        assert!(cx.new_draw_event.draw_list_will_redraw(&cx, child.id()));
+        cx.new_draw_event.clear();
+        assert!(!cx.new_draw_event.will_redraw());
+        for &id in &ids[1..] { cx.redraw_list(id); }
+        assert!(!cx.new_draw_event.draw_list_will_redraw(&cx, parent.id()));
     }
 }
 

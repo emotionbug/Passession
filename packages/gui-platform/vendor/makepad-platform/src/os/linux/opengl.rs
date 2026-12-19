@@ -168,7 +168,7 @@ impl Cx {
             else {
                 let gl = self.os.gl();
                 
-                let draw_list = &mut self.draw_lists[draw_list_id];
+                let draw_list = self.draw_lists.render_list_mut(draw_list_id);
                 let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
@@ -195,7 +195,9 @@ impl Cx {
                 draw_call.draw_call_uniforms.set_zbias(*zbias);
                 *zbias += zbias_step;
                 let instance_data = draw_item.instances.as_mut().unwrap();
-                let instances = (instance_data.len() / sh.mapping.instances.total_slots) as u64;
+                let count = instance_data.len() / sh.mapping.instances.total_slots;
+                let visible = damage.as_ref().map_or(0..count, |cursor| cursor.instance_range(count));
+                let instances = visible.len();
                 if instances == 0 {
                     continue;
                 }
@@ -218,7 +220,8 @@ impl Cx {
                 
                 let os = &mut draw_item.os;
                 draw_call.upload_instances(instance_data, os.inst_vb.gl_buffer.is_some(), |data, changes| {
-                    os.update_instances(gl, data, changes);
+                    let bytes = os.update_instances(gl, data, changes);
+                    if let Some(trace) = &self.frame_trace { trace.instance_upload(bytes); }
                 });
                                 
                 let geometry = &mut self.geometries[geometry_id];
@@ -264,10 +267,9 @@ impl Cx {
                                 (gl.glEnableVertexAttribArray)(loc);
                             }
                         }
-                        (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, vao.inst_vb.unwrap());
+                        vao.first_instance = None;
                         for attr in &shgl.instances {
                             if let Some(loc) = attr.loc{
-                                (gl.glVertexAttribPointer)(loc, attr.size, gl_sys::FLOAT, 0, attr.stride, attr.offset as *const () as *const _);
                                 (gl.glEnableVertexAttribArray)(loc);
                                 (gl.glVertexAttribDivisor)(loc, 1 as gl_sys::GLuint);
                             }
@@ -281,6 +283,19 @@ impl Cx {
                     state.bind_vao(gl, vao.vao.unwrap());
                 }
                 unsafe {
+                    // GLES 3.0 has no baseInstance. The offset is part of the VAO,
+                    // including the reset to zero on a subsequent full replay.
+                    if vao.first_instance != Some(visible.start) {
+                        (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, vao.inst_vb.unwrap());
+                        for attr in &shgl.instances {
+                            if let Some(loc) = attr.loc {
+                                let offset = attr.offset + visible.start * attr.stride as usize;
+                                (gl.glVertexAttribPointer)(loc, attr.size, gl_sys::FLOAT, 0, attr.stride, offset as *const _);
+                            }
+                        }
+                        (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
+                        vao.first_instance = Some(visible.start);
+                    }
                     let program_changed = state.switch_program(shgl.program);
                     if program_changed {
                         (gl.glUseProgram)(shgl.program);
@@ -390,7 +405,7 @@ impl Cx {
                     }
 
                     if let Some(trace) = &self.frame_trace {
-                        trace.draw_call(instances as usize);
+                        trace.draw_call(instances);
                     }
                     (gl.glDrawElementsInstanced)(
                         gl_sys::TRIANGLES,
@@ -423,10 +438,13 @@ impl Cx {
     
     // Only called by a renderer with the owning GL context current.
     pub(crate) fn flush_retired_gl_resources(&mut self) {
-        if self.passes.1.is_empty() && self.textures.1.is_empty() {
+        if self.passes.1.is_empty() && self.textures.1.is_empty() && self.draw_lists.retired.is_empty() {
             return;
         }
         let gl = self.os.gl();
+        for mut call in self.draw_lists.retired.drain(..) {
+            call.free_resources(gl);
+        }
         for mut pass in self.passes.1.drain(..) {
             pass.free_resources(gl);
         }
@@ -1424,6 +1442,7 @@ pub struct CxOsDrawList {
 #[derive(Default, Clone)]
 pub struct CxOsDrawCallVao {
     pub vao: Option<u32>,
+    first_instance: Option<usize>,
     pub program: Option<u32>,
     pub inst_vb: Option<u32>,
     pub geom_vb: Option<u32>,
@@ -1452,14 +1471,17 @@ pub struct CxOsDrawCall {
 }
 
 impl CxOsDrawCall {
-    fn update_instances(&mut self, gl: &LibGl, data: &[f32], changes: InstanceChanges) {
+    pub(crate) fn instance_bytes(&self) -> usize {
+        self.instance_capacity * mem::size_of::<f32>()
+    }
+
+    fn update_instances(&mut self, gl: &LibGl, data: &[f32], changes: InstanceChanges) -> usize {
         if self.inst_vb.gl_buffer.is_none() {
             self.inst_vb.alloc_gl_buffer(gl);
             self.instance_capacity = 0;
         }
-        let (range, capacity) = changes.for_buffer(data.len(), self.instance_capacity);
-        let offset = range.start * mem::size_of::<f32>();
-        let src = &data[range];
+        let (ranges, capacity) = changes.for_buffer(data.len(), self.instance_capacity);
+        let mut bytes = 0;
         unsafe {
             (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, self.inst_vb.gl_buffer.unwrap());
             if self.instance_capacity != capacity {
@@ -1469,12 +1491,18 @@ impl CxOsDrawCall {
                 );
                 self.instance_capacity = capacity;
             }
-            (gl.glBufferSubData)(
-                gl_sys::ARRAY_BUFFER, offset as gl_sys::GLintptr,
-                mem::size_of_val(src) as gl_sys::GLsizeiptr, src.as_ptr().cast(),
-            );
+            for range in ranges {
+                let offset = range.start * mem::size_of::<f32>();
+                let src = &data[range];
+                bytes += mem::size_of_val(src);
+                (gl.glBufferSubData)(
+                    gl_sys::ARRAY_BUFFER, offset as gl_sys::GLintptr,
+                    mem::size_of_val(src) as gl_sys::GLsizeiptr, src.as_ptr().cast(),
+                );
+            }
             (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
         }
+        bytes
     }
 
     pub fn free_resources(&mut self, gl:&LibGl){

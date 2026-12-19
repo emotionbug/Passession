@@ -10,6 +10,7 @@
 //!   stays hovered, its shape stays, so a widget may set it on `FingerHoverIn` alone.
 //! - After a button is released, a key changes the view or the view scrolls, the frames
 //!   drawn next re-test the hover at the pointer's last position as if it had moved.
+//!   The first test is unconditional; later draws can reuse it for an untouched window.
 //!   `Cx::refresh_hover` asks for the same after a change outside the input event loop.
 //!
 //! While a button is held, the pressed widget owns the shape and nothing is resolved.
@@ -19,6 +20,7 @@ use {
     crate::{
         cx::Cx,
         cursor::MouseCursor,
+        draw_list::DrawListId,
         event::{Event, KeyModifiers, MouseMoveEvent},
         makepad_live_id::{live_id, LiveId},
         makepad_math::DVec2,
@@ -26,7 +28,7 @@ use {
     },
 };
 
-/// How long after a release or scroll every drawn frame re-tests the hover; covers
+/// How long after a release or scroll changed frames re-test the hover; covers
 /// closing popups and scroll animations that settle over several frames.
 const REHOVER_WINDOW: Duration = Duration::from_millis(300);
 
@@ -38,8 +40,17 @@ pub(crate) struct CxPointer {
     last: Option<LastPointer>,
     /// Re-test the hover after the next drawn frame.
     rehover: bool,
-    /// Frames that start before this instant re-test the hover too.
+    /// Frames that start before this instant re-test the hover if needed.
     rehover_until: Option<Instant>,
+    tested: Option<HoverFrame>,
+}
+
+#[derive(Clone, Copy)]
+struct HoverFrame {
+    root: DrawListId,
+    redraw_id: u64,
+    size: DVec2,
+    epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +73,8 @@ impl Cx {
                 self.pointer.requested = false;
                 // A real move re-tests the hover itself.
                 self.pointer.rehover = false;
+                self.pointer.tested = self.pointer.rehover_until
+                    .and_then(|_| self.hover_frame(e.window_id));
                 Some((e.window_id, e.abs, e.modifiers, e.time))
             }
             Event::MouseDown(e) => Some((e.window_id, e.abs, e.modifiers, e.time)),
@@ -74,6 +87,9 @@ impl Cx {
             _ => return,
         };
         if let Some((window_id, abs, modifiers, time)) = last {
+            if !matches!(event, Event::MouseMove(_)) {
+                self.pointer.tested = None;
+            }
             self.pointer.last = Some(LastPointer { window_id, abs, modifiers, time });
         }
     }
@@ -97,14 +113,58 @@ impl Cx {
         }
     }
 
+    fn hover_frame(&self, window_id: WindowId) -> Option<HoverFrame> {
+        if !self.windows.is_created(window_id) || !self.fingers.unrestricted_hover()
+            || self.keyboard.text_actions.is_some()
+        {
+            return None;
+        }
+        let window = &self.windows[window_id];
+        let root = self.passes[window.main_pass_id?].main_draw_list_id?;
+        Some(HoverFrame {
+            root,
+            redraw_id: self.draw_lists.checked_index(root)?.redraw_id,
+            size: window.window_geom.inner_size,
+            epoch: self.draw_lists.mutation_epoch(),
+        })
+    }
+
+    fn reuse_hover(&mut self, window_id: WindowId) -> bool {
+        let Some(old) = self.pointer.tested else { return false };
+        let Some(new) = self.hover_frame(window_id) else { return false };
+        // A widget can redraw its own hit map inside an unchanged Area. And a
+        // retained child or overlay can move under the pointer without changing
+        // the root's redraw id. Only ignore writes known to be in other windows.
+        if old.root != new.root || old.redraw_id != new.redraw_id || old.size != new.size {
+            return false;
+        }
+        let untouched = self.draw_lists.mutations_since(old.epoch).is_some_and(|mut lists| {
+            lists.all(|id| {
+                self.draw_lists.checked_index(id)
+                    .and_then(|list| list.pass_id)
+                    .and_then(|pass| self.get_pass_window_id(pass))
+                    .is_some_and(|owner| owner != window_id)
+            })
+        });
+        if untouched {
+            self.pointer.tested = Some(new);
+        }
+        untouched
+    }
+
     /// Called once a frame is drawn; `started` is when drawing began.
     pub(crate) fn rehover_after_draw(&mut self, started: Instant) {
-        let due = self.pointer.rehover
-            || self.pointer.rehover_until.is_some_and(|until| started < until);
-        if !due || self.fingers.first_mouse_button.is_some() {
+        if self.pointer.rehover_until.is_some_and(|until| started >= until) {
+            self.pointer.rehover_until = None;
+            self.pointer.tested = None;
+        }
+        if self.fingers.first_mouse_button.is_some() {
             return;
         }
-        self.pointer.rehover = false;
+        let forced = std::mem::take(&mut self.pointer.rehover);
+        if !forced && self.pointer.rehover_until.is_none() {
+            return;
+        }
         let Some(last) = self.pointer.last else { return };
         // A release outside the window (the press grabbed the pointer) has nothing to hover.
         let size = self.windows.is_created(last.window_id)
@@ -113,6 +173,12 @@ impl Cx {
             last.abs.x >= 0.0 && last.abs.y >= 0.0 && last.abs.x < size.x && last.abs.y < size.y
         }) {
             return;
+        }
+        if !forced && self.reuse_hover(last.window_id) {
+            return;
+        }
+        if let Some(trace) = &self.frame_trace {
+            trace.synthetic_hover();
         }
         self.call_event_handler(&Event::MouseMove(MouseMoveEvent {
             abs: last.abs,
@@ -130,13 +196,14 @@ impl Cx {
 #[cfg(test)]
 mod tests {
     use {
-        std::{cell::RefCell, rc::Rc},
+        std::{cell::{Cell, RefCell}, rc::Rc},
         crate::{
             area::{Area, RectArea},
             cx_api::CxOsOp,
             draw_list::{CxRectArea, DrawList},
-            event::{Hit, MouseButton, MouseUpEvent},
+            event::{Hit, MouseButton, MouseUpEvent, ScrollEvent},
             makepad_math::{dvec2, Rect},
+            pass::Pass,
             live_traits::LiveNew,
             window::WindowHandle,
         },
@@ -196,6 +263,90 @@ mod tests {
             CxOsOp::SetCursor(cursor) => Some(cursor),
             _ => None,
         })
+    }
+
+    fn scroll(cx: &mut Cx, window: &WindowHandle) -> Instant {
+        let started = Instant::now();
+        cx.call_event_handler(&Event::Scroll(ScrollEvent {
+            abs: dvec2(5.0, 5.0),
+            scroll: dvec2(0.0, 10.0),
+            window_id: window.window_id(),
+            modifiers: Default::default(),
+            time: 0.0,
+            is_mouse: true,
+            handled_x: Default::default(),
+            handled_y: Default::default(),
+        }));
+        started
+    }
+
+    fn attach(cx: &mut Cx, window: &WindowHandle, list: &DrawList) -> Pass {
+        let pass = Pass::new(cx);
+        window.set_pass(cx, &pass);
+        cx.passes[pass.pass_id()].main_draw_list_id = Some(list.id());
+        cx.draw_lists[list.id()].pass_id = Some(pass.pass_id());
+        pass
+    }
+
+    #[test]
+    fn unrelated_frames_do_not_replay_moves_but_refresh_survives_capture() {
+        let moves = Rc::new(Cell::new(0));
+        let count = moves.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if matches!(event, Event::MouseMove(_)) {
+                count.set(count.get() + 1);
+            }
+        }));
+        let window = WindowHandle::new(&mut cx);
+        cx.windows[window.window_id()].is_created = true;
+        cx.windows[window.window_id()].window_geom.inner_size = dvec2(100.0, 100.0);
+        let list = cx.draw_lists.alloc();
+        let _pass = attach(&mut cx, &window, &list);
+        let lock = area(&mut cx, &list, 0.0);
+        let other = WindowHandle::new(&mut cx);
+        let other_list = cx.draw_lists.alloc();
+        let _other_pass = attach(&mut cx, &other, &other_list);
+
+        let started = scroll(&mut cx, &window);
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 1);
+        cx.draw_lists[other_list.id()].clear_draw_items(2);
+        cx.rehover_after_draw(started);
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 1);
+
+        cx.fingers.mouse_down(MouseButton::PRIMARY, window.window_id());
+        cx.refresh_hover();
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 1);
+        cx.fingers.mouse_up(MouseButton::PRIMARY);
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 2);
+        cx.fingers.sweep_lock(lock);
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 3);
+        cx.fingers.sweep_unlock(lock);
+        cx.rehover_after_draw(started);
+        assert_eq!(moves.get(), 4);
+    }
+
+    #[test]
+    fn retained_child_scrolling_under_a_still_pointer_retests_the_hover() {
+        let (mut cx, scene, window, root) = app();
+        let pass = attach(&mut cx, &window, &root);
+        let child = cx.draw_lists.alloc();
+        cx.draw_lists[child.id()].pass_id = Some(pass.pass_id());
+        cx.draw_lists[child.id()].codeflow_parent_id = Some(root.id());
+        let link = area(&mut cx, &child, 20.0);
+        let input = area(&mut cx, &root, 0.0);
+        scene.borrow_mut().extend([(link, Some(MouseCursor::Hand)), (input, Some(MouseCursor::Text))]);
+
+        let started = scroll(&mut cx, &window);
+        cx.rehover_after_draw(started);
+        assert_eq!(shown(&mut cx), Some(MouseCursor::Text));
+        cx.draw_lists[child.id()].rect_areas[0].rect.pos.x = 0.0;
+        cx.rehover_after_draw(started);
+        assert_eq!(shown(&mut cx), Some(MouseCursor::Hand));
     }
 
     #[test]

@@ -310,7 +310,7 @@ impl MacosWindow {
 
     pub(super) fn send_resize_event(&mut self) {
         let geometry = self.get_window_geom();
-        if self.last_window_geom.as_ref().is_some_and(|old| old.inner_size == geometry.inner_size) {
+        if self.last_window_geom.as_ref() == Some(&geometry) {
             return;
         }
         self.send_window_geom(geometry);

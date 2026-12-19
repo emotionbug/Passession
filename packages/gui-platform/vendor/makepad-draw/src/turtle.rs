@@ -735,9 +735,12 @@ impl<'a,'b> Cx2d<'a,'b> {
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                     if let Some(rect_pos) = sh.mapping.rect_pos {
-                        let instances = buffer.as_mut().unwrap().suffix_mut(inst.instance_offset);
+                        let stride = sh.mapping.instances.total_slots;
+                        let instances = buffer.as_mut().unwrap().range_mut(
+                            inst.instance_offset..inst.instance_offset + stride * inst.instance_count,
+                        );
                         let clip = sh.mapping.draw_clip.filter(|_| shift_clip);
-                        for row in instances.chunks_exact_mut(sh.mapping.instances.total_slots).take(inst.instance_count) {
+                        for row in instances.chunks_exact_mut(stride) {
                             row[rect_pos] += dx as f32;
                             row[rect_pos + 1] += dy as f32;
                             if let Some(draw_clip) = clip {
@@ -835,11 +838,10 @@ impl<'a,'b> Cx2d<'a,'b> {
                     let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                     if let Some(draw_clip) = sh.mapping.draw_clip {
-                        let instances = buffer.as_mut().unwrap().suffix_mut(inst.instance_offset);
                         let clip = [clip0.x as f32, clip0.y as f32, clip1.x as f32, clip1.y as f32];
-                        for row in instances.chunks_exact_mut(sh.mapping.instances.total_slots).take(inst.instance_count) {
-                            row[draw_clip..draw_clip + 4].copy_from_slice(&clip);
-                        }
+                        buffer.as_mut().unwrap().update_field(
+                            inst.instance_offset + draw_clip, sh.mapping.instances.total_slots, inst.instance_count, &clip,
+                        );
                     }
                 },
                 AlignEntry::Area(Area::Rect(ra)) => if let Some((clip0, clip1)) = self.turtle_clips.last(){

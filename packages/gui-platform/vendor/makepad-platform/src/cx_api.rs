@@ -5,14 +5,15 @@ use {
         area::Area,
         cursor::MouseCursor,
         cx::{Cx, CxRef, OsType, XrCapabilities},
-        draw_list::DrawListId,
+        draw_list::{CxDrawListPool, DrawListId},
         event::{DragItem, HttpRequest, NextFrame, TextActionCapabilities, TextInteraction, Timer, Trigger, VideoSource},
         gpu_info::GpuInfo,
         macos_menu::MacosMenu,
         makepad_futures::executor::Spawner,
         makepad_live_id::*,
         event::xr::XrAnchor,
-        makepad_math::{DVec2, Rect},
+        makepad_math::{DVec2, Mat4, Rect},
+        SmallVec,
         pass::{CxPassParent, CxPassRect, PassId},
         texture::Texture,
         window::WindowId,
@@ -20,9 +21,106 @@ use {
     },
     std::{
         any::{Any, TypeId},
+        collections::HashMap,
         rc::Rc,
     },
 };
+
+// A transform covers the actual render edges, not the codeflow parent chain.
+// Keep disjoint sets: setting a child independently or sharing it with another
+// render tree must revoke the old root's proof that *all* descendants agree.
+#[derive(Default)]
+pub(crate) struct ViewTransforms {
+    pool: u64,
+    epoch: u64,
+    trees: HashMap<DrawListId, TransformTree>,
+    membership: HashMap<DrawListId, (DrawListId, u64)>,
+    spare: SmallVec<[DrawListId; 1]>,
+}
+
+struct TransformTree {
+    matrix: Mat4,
+    lists: SmallVec<[DrawListId; 1]>,
+}
+
+impl ViewTransforms {
+    fn invalidate(&mut self, root: DrawListId) {
+        let mut tree = self.trees.remove(&root).unwrap();
+        for id in tree.lists.drain(..) {
+            self.membership.remove(&id);
+        }
+        if tree.lists.capacity() > self.spare.capacity() {
+            self.spare = tree.lists;
+        }
+    }
+
+    fn refresh(&mut self, lists: &CxDrawListPool) {
+        if self.pool == lists.pool_id() {
+            if self.epoch == lists.mutation_epoch() { return; }
+            if let Some(changes) = lists.mutations_since(self.epoch) {
+                for id in changes {
+                    let Some(&(root, revision)) = self.membership.get(&id) else { continue };
+                    // Retained replay writes pass and codeflow metadata, not paint.
+                    if !lists.checked_index(id).is_some_and(|list| {
+                        list.draw_items.paint_revision() == revision
+                            && list.draw_list_uniforms.view_transform.v == self.trees[&root].matrix.v
+                    }) {
+                        self.invalidate(root);
+                    }
+                }
+                return;
+            }
+        }
+        self.trees.clear();
+        self.membership.clear();
+        self.pool = lists.pool_id();
+    }
+
+    fn update(&mut self, cx: &mut Cx, root: DrawListId, mat: &Mat4) {
+        self.refresh(&cx.draw_lists);
+        if let Some(&(owner, _)) = self.membership.get(&root) {
+            let tree = self.trees.get_mut(&owner).unwrap();
+            if tree.matrix.v == mat.v { return; }
+            if owner == root {
+                tree.matrix = *mat;
+            } else {
+                self.invalidate(owner);
+            }
+        }
+        if !self.trees.contains_key(&root) {
+            let mut lists = std::mem::take(&mut self.spare);
+            lists.push(root);
+            self.membership.insert(root, (root, cx.draw_lists[root].draw_items.paint_revision()));
+            let mut index = 0;
+            while index < lists.len() {
+                let items = &cx.draw_lists[lists[index]].draw_items;
+                index += 1;
+                for slot in 0..items.len() {
+                    let Some(id) = items[slot].sub_list() else { continue };
+                    let Some(child) = cx.draw_lists.checked_index(id) else { continue };
+                    if let Some(&(owner, _)) = self.membership.get(&id) {
+                        if owner == root { continue; }
+                        self.invalidate(owner);
+                    }
+                    self.membership.insert(id, (root, child.draw_items.paint_revision()));
+                    lists.push(id);
+                }
+            }
+            self.trees.insert(root, TransformTree { matrix: *mat, lists });
+        }
+
+        // During motion the member list stays flat, even for deep retained trees.
+        for &id in &self.trees[&root].lists {
+            if cx.draw_lists[id].draw_list_uniforms.view_transform.v != mat.v {
+                let list = &mut cx.draw_lists[id];
+                list.draw_list_uniforms.view_transform = *mat;
+                if let Some(pass) = list.pass_id {
+                    cx.repaint_pass(pass);
+                }
+            }
+        }
+    }
+}
 
 /// Application-defined timer destination. The group routes to a service or
 /// window; the target identifies an owner inside that group.
@@ -671,6 +769,14 @@ impl Cx {
         &self.passes[pass_id].debug_name
     }
 
+    pub fn set_draw_list_transform(&mut self, root: DrawListId, mat: &Mat4) {
+        if self.draw_lists.checked_index(root).is_none() { return; }
+        let mut transforms = self.view_transforms.take().unwrap_or_default();
+        transforms.update(self, root, mat);
+        transforms.epoch = self.draw_lists.mutation_epoch();
+        self.view_transforms = Some(transforms);
+    }
+
     #[track_caller]
     pub fn repaint_pass(&mut self, pass_id: PassId) {
         if let Some(trace) = &self.frame_trace {
@@ -761,16 +867,7 @@ impl Cx {
         if let Some(trace) = &self.frame_trace {
             trace.redraw(std::panic::Location::caller());
         }
-        if self
-        .new_draw_event
-        .draw_lists
-        .iter()
-        .position(|v| *v == draw_list_id)
-        .is_some()
-        {
-            return;
-        }
-        self.new_draw_event.draw_lists.push(draw_list_id);
+        self.new_draw_event.redraw_list(draw_list_id);
     }
 
     #[track_caller]
@@ -781,18 +878,7 @@ impl Cx {
         if let Some(trace) = &self.frame_trace {
             trace.redraw(std::panic::Location::caller());
         }
-        if self
-            .new_draw_event
-            .draw_lists_and_children
-            .iter()
-            .position(|v| *v == draw_list_id)
-            .is_some()
-        {
-            return;
-        }
-        self.new_draw_event
-            .draw_lists_and_children
-            .push(draw_list_id);
+        self.new_draw_event.redraw_list_and_children(draw_list_id);
     }
 
     pub fn get_ime_area_rect(&self) -> Rect {

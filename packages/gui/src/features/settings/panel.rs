@@ -1778,8 +1778,8 @@ mod platform_tests {
             let mut scope = Scope::with_data(&mut ui);
             settings.handle_event(&mut cx, &event, &mut scope);
             editor.handle_event(&mut cx, &event, &mut scope);
-            assert_eq!(cx.new_draw_event.draw_lists, expected_lists);
-            assert!(cx.new_draw_event.draw_lists_and_children.is_empty());
+            assert_eq!(cx.new_draw_event.draw_lists(), expected_lists);
+            assert!(cx.new_draw_event.draw_lists_and_children().is_empty());
             assert!(!cx.new_draw_event.redraw_all);
             (settings.st.scroll, editor.st.scroll)
         };

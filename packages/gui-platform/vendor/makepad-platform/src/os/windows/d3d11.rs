@@ -7,6 +7,7 @@ use crate::{
     },
     texture::Texture,
     draw_list::{DrawListId, InstanceChanges},
+    draw_vars::DRAW_CALL_TEXTURE_SLOTS,
     event::WindowGeom,
     cx::Cx,
     damage::{DamageCursor, DamageFrame, DamageRect, DamageRegion},
@@ -95,7 +96,6 @@ use crate::{
                     ID3D11InputLayout,
                     ID3D11Buffer,
                     D3D11CreateDevice,
-                    ID3D11Resource,
                     ID3D11Query,
                 },
                 Direct3D::{
@@ -149,6 +149,49 @@ use crate::{
     },
 };
 
+// Only identities, never borrowed COM objects. The immediate context holds
+// references to its bindings. Its output targets (and hence SRV conflicts)
+// stay fixed until this traversal ends, including across nested lists.
+type ResourceId = *mut std::ffi::c_void;
+
+fn resource_id<T: Interface>(object: &Option<T>) -> ResourceId {
+    object.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw)
+}
+
+#[derive(Default)]
+struct PassBindings {
+    shader: Option<usize>,
+    index: ResourceId,
+    vertex: [(ResourceId, u32); 2],
+    // Unknown at entry is distinct from a slot explicitly bound to null.
+    constants: [Option<ResourceId>; 6],
+    textures: [Option<ResourceId>; DRAW_CALL_TEXTURE_SLOTS],
+}
+
+impl PassBindings {
+    fn bind_vertex(
+        &mut self, context: &ID3D11DeviceContext, slot: usize,
+        buffer: &Option<ID3D11Buffer>, stride: u32,
+    ) {
+        let key = (resource_id(buffer), stride);
+        if self.vertex[slot] == key { return; }
+        self.vertex[slot] = key;
+        // Borrow the Option in place, rather than cloning both COM references
+        // into a temporary array whenever only the instance stream changes.
+        unsafe { context.IASetVertexBuffers(slot as u32, 1, Some(buffer), Some(&stride), Some(&0)); }
+    }
+
+    fn bind_constant(&mut self, context: &ID3D11DeviceContext, slot: usize, buffer: &Option<ID3D11Buffer>) {
+        let id = resource_id(buffer);
+        if self.constants[slot].replace(id) == Some(id) { return; }
+        let buffers = std::slice::from_ref(buffer);
+        unsafe {
+            context.VSSetConstantBuffers(slot as u32, Some(buffers));
+            context.PSSetConstantBuffers(slot as u32, Some(buffers));
+        }
+    }
+}
+
 impl Cx {
     
     fn render_view(
@@ -159,6 +202,7 @@ impl Cx {
         zbias_step: f32,
         d3d11_cx: &D3d11Cx,
         damage: &mut Option<DamageCursor<'_>>,
+        bindings: &mut PassBindings,
     ) {
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
         if damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, zbias)) { return; }
@@ -174,10 +218,11 @@ impl Cx {
                     zbias_step,
                     d3d11_cx,
                     damage,
+                    bindings,
                 );
             }
             else {
-                let draw_list = &mut self.draw_lists[draw_list_id];
+                let draw_list = self.draw_lists.render_list_mut(draw_list_id);
                 let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
                     draw_call
@@ -186,19 +231,18 @@ impl Cx {
                 };
                 let cull = damage.as_mut().is_some_and(DamageCursor::cull_next);
                 let sh = &self.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                if sh.os_shader_id.is_none() { // shader didnt compile somehow
-                    continue;
-                }
+                let Some(shader_id) = sh.os_shader_id else { continue };
                 if sh.mapping.uses_time {
                     self.demo_time_repaint = true;
                 }
                 let bias = *zbias;
                 *zbias += zbias_step;
                 if cull || draw_item.instances.as_ref().unwrap().is_empty() { continue; }
-                let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
-                if instances == 0 { continue; }
+                let total = draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots;
+                let instances = damage.as_mut().map_or(0..total, |cursor| cursor.instance_range(total));
+                if instances.is_empty() { continue; }
                 let Some(geometry_id) = draw_call.geometry_id else { continue };
-                let shp = &self.draw_shaders.os_shaders[sh.os_shader_id.unwrap()];
+                let shp = &self.draw_shaders.os_shaders[shader_id];
 
                 // Lists have no dirty bit: a retained list can scroll without rebuilding its calls.
                 if first_draw {
@@ -213,13 +257,16 @@ impl Cx {
 
                 let buffer = &mut draw_item.os.inst_vbuf;
                 draw_call.upload_instances(draw_item.instances.as_mut().unwrap(), buffer.buffer.is_some(), |data, changes| {
-                    buffer.update_instances(d3d11_cx, data, changes);
+                    let total_bytes = buffer.update_instances(d3d11_cx, data, changes);
+                    if let Some(trace) = &self.frame_trace {
+                        trace.instance_upload(total_bytes);
+                    }
                 });
                 
                 let bias_changed = draw_call.draw_call_uniforms.draw_zbias != bias;
                 draw_call.draw_call_uniforms.set_zbias(bias);
                 
-                if draw_call.uniforms_dirty || bias_changed {
+                if draw_call.uniforms_dirty || bias_changed || draw_item.os.draw_call_uniforms.buffer.is_none() {
                     draw_item.os.draw_call_uniforms.update_with_f32_constant_data(d3d11_cx, draw_call.draw_call_uniforms.as_slice());
                 }
                 // The HLSL mapping includes register padding. Reused items may change shaders
@@ -238,37 +285,33 @@ impl Cx {
                     geometry.dirty = false;
                 }
                 
-                unsafe {
-                    d3d11_cx.context.VSSetShader(&shp.vertex_shader, None);
-                    d3d11_cx.context.PSSetShader(&shp.pixel_shader, None);
-                    d3d11_cx.context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    d3d11_cx.context.IASetInputLayout(&shp.input_layout);
-                    
-                    let geom_ibuf = geometry.os.geom_ibuf.buffer.as_ref().unwrap();
-                    d3d11_cx.context.IASetIndexBuffer(geom_ibuf, DXGI_FORMAT_R32_UINT, 0);
-                    
-                    let geom_slots = sh.mapping.geometries.total_slots;
-                    let inst_slots = sh.mapping.instances.total_slots;
-                    let strides = [(geom_slots * 4) as u32, (inst_slots * 4) as u32];
-                    let offsets = [0u32, 0u32];
-                    let buffers = [geometry.os.geom_vbuf.buffer.clone(), draw_item.os.inst_vbuf.buffer.clone()];
-                    d3d11_cx.context.IASetVertexBuffers(0, 2, Some(buffers.as_ptr()), Some(strides.as_ptr()), Some(offsets.as_ptr()));
-                    
-                    fn buffer_slot(d3d11_cx: &D3d11Cx, index: u32, buffer: &Option<ID3D11Buffer>) {
-                        unsafe {
-                            let buffers = std::slice::from_ref(buffer);
-                            d3d11_cx.context.VSSetConstantBuffers(index, Some(buffers));
-                            d3d11_cx.context.PSSetConstantBuffers(index, Some(buffers));
+                let context = &d3d11_cx.context;
+                if bindings.shader != Some(shader_id) {
+                    unsafe {
+                        if bindings.shader.is_none() {
+                            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         }
+                        context.VSSetShader(&shp.vertex_shader, None);
+                        context.PSSetShader(&shp.pixel_shader, None);
+                        context.IASetInputLayout(&shp.input_layout);
                     }
-                    buffer_slot(d3d11_cx, 0, &shp.live_uniforms.buffer);
-                    buffer_slot(d3d11_cx, 1, &shp.const_table_uniforms.buffer);
-                    buffer_slot(d3d11_cx, 2, &draw_item.os.draw_call_uniforms.buffer);
-                    buffer_slot(d3d11_cx, 3, &self.passes[pass_id].os.pass_uniforms.buffer);
-                    buffer_slot(d3d11_cx, 4, &draw_list.os.draw_list_uniforms.buffer);
-                    if !user.is_empty() {
-                        buffer_slot(d3d11_cx, 5, &draw_item.os.user_uniforms.buffer);
-                    }
+                    bindings.shader = Some(shader_id);
+                }
+
+                let indices = geometry.os.geom_ibuf.buffer.as_ref().unwrap();
+                if bindings.index != indices.as_raw() {
+                    unsafe { context.IASetIndexBuffer(indices, DXGI_FORMAT_R32_UINT, 0); }
+                    bindings.index = indices.as_raw();
+                }
+                bindings.bind_vertex(context, 0, &geometry.os.geom_vbuf.buffer, (sh.mapping.geometries.total_slots * 4) as u32);
+                bindings.bind_vertex(context, 1, &draw_item.os.inst_vbuf.buffer, (sh.mapping.instances.total_slots * 4) as u32);
+                bindings.bind_constant(context, 0, &shp.live_uniforms.buffer);
+                bindings.bind_constant(context, 1, &shp.const_table_uniforms.buffer);
+                bindings.bind_constant(context, 2, &draw_item.os.draw_call_uniforms.buffer);
+                bindings.bind_constant(context, 3, &self.passes[pass_id].os.pass_uniforms.buffer);
+                bindings.bind_constant(context, 4, &draw_list.os.draw_list_uniforms.buffer);
+                if !user.is_empty() {
+                    bindings.bind_constant(context, 5, &draw_item.os.user_uniforms.buffer);
                 }
                 
                 for i in 0..sh.mapping.textures.len() {
@@ -283,6 +326,8 @@ impl Cx {
                     } else {
                         &None
                     };
+                    let id = resource_id(view);
+                    if bindings.textures[i].replace(id) == Some(id) { continue; }
                     // A zero-length binding leaves the previous texture live.
                     let slot = std::slice::from_ref(view);
                     unsafe {
@@ -290,19 +335,16 @@ impl Cx {
                         d3d11_cx.context.VSSetShaderResources(i as u32, Some(slot));
                     }
                 }
-                //if self.passes[pass_id].debug{
-                // println!("DRAWING {} {}", geometry.indices.len(), instances);
-                //}
                 if let Some(trace) = &self.frame_trace {
-                    trace.draw_call(instances as usize);
+                    trace.draw_call(instances.len());
                 }
                 unsafe {
-                    d3d11_cx.context.DrawIndexedInstanced(
+                    context.DrawIndexedInstanced(
                         geometry.indices.len() as u32,
-                        instances as u32,
+                        instances.len() as u32,
                         0,
                         0,
-                        0
+                        instances.start as u32,
                     )
                 };
             }
@@ -327,7 +369,7 @@ impl Cx {
     fn setup_pass_render_targets(
         &mut self,
         pass_id: PassId,
-        first_target: Option<&ID3D11RenderTargetView>,
+        first_target: &Option<ID3D11RenderTargetView>,
         d3d11_cx: &D3d11Cx,
         (pass_rect, dpi_factor): (Rect, f64),
         scissor: Option<(&ID3D11DeviceContext1, RECT)>,
@@ -348,7 +390,7 @@ impl Cx {
             return
         }
         // set up the color texture array
-        let mut color_textures = smallvec::SmallVec::<[Option<ID3D11RenderTargetView>; 1]>::new();
+        let mut targets = smallvec::SmallVec::<[Option<ID3D11RenderTargetView>; 1]>::new();
         
         let clear = |render_target: &ID3D11RenderTargetView, color: Vec4| {
             let color = [color.x, color.y, color.z, color.w];
@@ -361,9 +403,9 @@ impl Cx {
                 }
             }
         };
-        if let Some(render_target) = first_target {
-            color_textures.push(Some(render_target.clone()));
+        let color_textures = if let Some(render_target) = first_target {
             clear(render_target, self.passes[pass_id].clear_color);
+            std::slice::from_ref(first_target)
         }
         else {
             for color_texture in self.passes[pass_id].color_textures.iter() {
@@ -373,7 +415,7 @@ impl Cx {
                 cxtexture.mark_content_changed();
                 let is_initial = cxtexture.take_initial();
                 let render_target = &cxtexture.os.render_target_view;
-                color_textures.push(render_target.clone());
+                targets.push(render_target.clone());
                 // possibly clear it
                 match color_texture.clear_color {
                     PassClearColor::InitWith(_) if !is_initial => {}
@@ -382,7 +424,8 @@ impl Cx {
                     }
                 }
             }
-        }
+            targets.as_slice()
+        };
         
         // attach/clear depth buffers, if any
         if let Some(depth_texture) = &self.passes[pass_id].depth_texture {
@@ -412,13 +455,13 @@ impl Cx {
                 }
             }
             unsafe {d3d11_cx.context.OMSetRenderTargets(
-                Some(&color_textures),
+                Some(color_textures),
                 cxtexture.os.depth_stencil_view.as_ref()
             )}
         }
         else {
             unsafe {d3d11_cx.context.OMSetRenderTargets(
-                Some(&color_textures),
+                Some(color_textures),
                 None
             )}
         }
@@ -450,7 +493,7 @@ impl Cx {
                 damage.frame.invalidate();
             }
         }
-        let target = d3d11_window.render_target_view.as_ref();
+        let target = &d3d11_window.render_target_view;
         let step = self.passes[pass_id].zbias_step;
         if let Some(damage) = d3d11_window.damage.as_ref().filter(|_| logical != full) {
             if let Some(trace) = &self.frame_trace { trace.repair(logical); }
@@ -459,7 +502,7 @@ impl Cx {
                 *out = repair_rect(rect, size[1]);
                 self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, Some((&damage.context, *out)));
                 let mut replay = Some(DamageCursor::new((&damage.frame, rect)));
-                self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut replay);
+                self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut replay, &mut PassBindings::default());
             }
             // DXGI retains the previous presentation outside the declared rectangles.
             let parameters = DXGI_PRESENT_PARAMETERS {
@@ -470,7 +513,7 @@ impl Cx {
                 // An implementation rejecting dirty presents must not see a
                 // partially rendered buffer through the ordinary full present.
                 self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, None);
-                self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut None);
+                self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut None, &mut PassBindings::default());
                 d3d11_window.damage = None;
                 d3d11_window.present(vsync);
             } else {
@@ -478,13 +521,13 @@ impl Cx {
             }
         } else {
             self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, None);
-            self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut None);
+            self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut None, &mut PassBindings::default());
             d3d11_window.present(vsync);
         }
         if let Some(damage) = &mut d3d11_window.damage {
             if eligible && !d3d11_window.occluded { damage.frame.commit(); }
         }
-        d3d11_cx.unbind_shader_textures();
+        d3d11_cx.unbind_pass_resources();
         if d3d11_window.first_draw {
             d3d11_window.win32_window.show();
             d3d11_window.first_draw = false;
@@ -505,11 +548,11 @@ impl Cx {
         if let Some(texture_id) = texture_id{
             let render_target_view = self.textures[texture_id].os.render_target_view.clone();
             self.textures[texture_id].mark_content_changed();
-            self.setup_pass_render_targets(pass_id, render_target_view.as_ref(), d3d11_cx, view, None);
+            self.setup_pass_render_targets(pass_id, &render_target_view, d3d11_cx, view, None);
         }
         else{
             let scissor = repair.map(|(_, rect)| (d3d11_cx.clear_context.as_ref().unwrap(), repair_rect(rect, size[1])));
-            self.setup_pass_render_targets(pass_id, None, d3d11_cx, view, scissor);
+            self.setup_pass_render_targets(pass_id, &None, d3d11_cx, view, scissor);
         }
             
         let mut zbias = 0.0;
@@ -521,12 +564,13 @@ impl Cx {
             zbias_step,
             d3d11_cx,
             &mut repair.map(DamageCursor::new),
+            &mut PassBindings::default(),
         );
         plan.finish(self, pass_id);
         // Unlike a flip-model swap chain, an offscreen pass has no Present
         // to release the output merger's render target references.
         unsafe { d3d11_cx.context.OMSetRenderTargets(None, None); }
-        d3d11_cx.unbind_shader_textures();
+        d3d11_cx.unbind_pass_resources();
     }
     
     pub (crate) fn hlsl_compile_shaders(&mut self, d3d11_cx: &D3d11Cx) {
@@ -826,13 +870,17 @@ pub struct D3d11Cx {
 }
 
 impl D3d11Cx {
-    fn unbind_shader_textures(&self) {
-        // The immediate context owns references to bound views, even after
-        // the pass and its last draw call have been retired from their pools.
-        let empty = [const { None }; crate::draw_vars::DRAW_CALL_TEXTURE_SLOTS];
+    fn unbind_pass_resources(&self) {
+        // The context must not keep the last draw's instance stream, constants
+        // or texture views alive after retirement from their pools.
+        let textures = [const { None }; DRAW_CALL_TEXTURE_SLOTS];
+        let constants = [const { None }; 6];
         unsafe {
-            self.context.PSSetShaderResources(0, Some(&empty));
-            self.context.VSSetShaderResources(0, Some(&empty));
+            self.context.IASetVertexBuffers(1, 1, Some(&None), Some(&0), Some(&0));
+            self.context.VSSetConstantBuffers(0, Some(&constants));
+            self.context.PSSetConstantBuffers(0, Some(&constants));
+            self.context.PSSetShaderResources(0, Some(&textures));
+            self.context.VSSetShaderResources(0, Some(&textures));
         }
     }
     
@@ -965,6 +1013,12 @@ pub struct CxOsDrawCall {
     pub inst_vbuf: D3d11Buffer
 }
 
+impl CxOsDrawCall {
+    pub(crate) fn instance_bytes(&self) -> usize {
+        self.inst_vbuf.last_size * std::mem::size_of::<f32>()
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct D3d11Buffer {
     pub last_size: usize,
@@ -972,11 +1026,11 @@ pub struct D3d11Buffer {
 }
 
 impl D3d11Buffer {
-    fn update_instances(&mut self, cx: &D3d11Cx, data: &[f32], changes: InstanceChanges) {
+    fn update_instances(&mut self, cx: &D3d11Cx, data: &[f32], changes: InstanceChanges) -> usize {
         // WRITE_DISCARD loses untouched bytes, and a retained edit may overlap
         // an in-flight draw. Let the immediate context order DEFAULT writes.
         let allocated = if self.buffer.is_some() { self.last_size } else { 0 };
-        let (range, capacity) = changes.for_buffer(data.len(), allocated);
+        let (ranges, capacity) = changes.for_buffer(data.len(), allocated);
         let bytes = |slots: usize| u32::try_from(slots * 4).expect("D3D11 instance buffer too large");
         if allocated != capacity {
             let desc = D3D11_BUFFER_DESC {
@@ -990,15 +1044,20 @@ impl D3d11Buffer {
             self.buffer = buffer;
             self.last_size = capacity;
         }
-        let region = D3D11_BOX {
-            left: bytes(range.start), right: bytes(range.end),
-            top: 0, bottom: 1, front: 0, back: 1,
-        };
-        unsafe {
-            cx.context.UpdateSubresource(
-                self.buffer.as_ref().unwrap(), 0, Some(&region), data[range].as_ptr().cast(), 0, 0,
-            );
+        let mut total_bytes = 0;
+        for range in ranges {
+            let region = D3D11_BOX {
+                left: bytes(range.start), right: bytes(range.end),
+                top: 0, bottom: 1, front: 0, back: 1,
+            };
+            total_bytes += (region.right - region.left) as usize;
+            unsafe {
+                cx.context.UpdateSubresource(
+                    self.buffer.as_ref().unwrap(), 0, Some(&region), data[range].as_ptr().cast(), 0, 0,
+                );
+            }
         }
+        total_bytes
     }
 
     fn create_buffer_or_update(&mut self, d3d11_cx: &D3d11Cx, buffer_desc: &D3D11_BUFFER_DESC, sub_data: &D3D11_SUBRESOURCE_DATA, len_slots: usize, data: *const std::ffi::c_void) {
@@ -1184,11 +1243,11 @@ impl CxTexture {
             
             let mut texture = None;
             unsafe {d3d11_cx.device.CreateTexture2D(&texture_desc, None, Some(&mut texture)).unwrap()};
-            let resource: ID3D11Resource = texture.clone().unwrap().cast().unwrap();
+            let resource = texture.as_ref().unwrap();
             let mut shader_resource_view = None;
-            unsafe {d3d11_cx.device.CreateShaderResourceView(&resource, None, Some(&mut shader_resource_view)).unwrap()};
+            unsafe {d3d11_cx.device.CreateShaderResourceView(resource, None, Some(&mut shader_resource_view)).unwrap()};
             let mut render_target_view = None;
-            unsafe {d3d11_cx.device.CreateRenderTargetView(&resource, None, Some(&mut render_target_view)).unwrap()};
+            unsafe {d3d11_cx.device.CreateRenderTargetView(resource, None, Some(&mut render_target_view)).unwrap()};
             
             self.os = CxOsTexture { texture, shader_resource_view, render_target_view, ..Default::default() };
         }
@@ -1226,8 +1285,7 @@ impl CxTexture {
             
             let mut texture = None;
             unsafe {d3d11_cx.device.CreateTexture2D(&texture_desc, None, Some(&mut texture)).unwrap()};
-            let resource: ID3D11Resource = texture.clone().unwrap().cast().unwrap();
-            //let shader_resource_view = unsafe {d3d11_cx.device.CreateShaderResourceView(&texture, None).unwrap()};
+            let resource = texture.as_ref().unwrap();
             
             let dsv_desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
                 Format: DXGI_FORMAT_D32_FLOAT,
@@ -1237,7 +1295,7 @@ impl CxTexture {
             };
             
             let mut depth_stencil_view = None;
-            unsafe {d3d11_cx.device.CreateDepthStencilView(&resource, Some(&dsv_desc), Some(&mut depth_stencil_view)).unwrap()};
+            unsafe {d3d11_cx.device.CreateDepthStencilView(resource, Some(&dsv_desc), Some(&mut depth_stencil_view)).unwrap()};
             
             self.os = CxOsTexture { texture, depth_stencil_view, ..Default::default() };
         }
@@ -1268,9 +1326,9 @@ impl CxTexture {
             
             let mut texture = None;
             unsafe {d3d11_device.CreateTexture2D(&texture_desc, None, Some(&mut texture)).unwrap()};
-            let resource: ID3D11Resource = texture.clone().unwrap().cast().unwrap();
+            let resource = texture.as_ref().unwrap();
             let mut shader_resource_view = None;
-            unsafe {d3d11_device.CreateShaderResourceView(&resource, None, Some(&mut shader_resource_view)).unwrap()};
+            unsafe {d3d11_device.CreateShaderResourceView(resource, None, Some(&mut shader_resource_view)).unwrap()};
 
             // get IDXGIResource interface on newly created texture object
             let dxgi_resource: IDXGIResource = resource.cast().unwrap();
@@ -1296,11 +1354,11 @@ impl CxTexture {
             let mut texture: Option<ID3D11Texture2D> = None;
             if let Ok(()) = unsafe { d3d11_cx.device.OpenSharedResource(handle,&mut texture) } {
     
-                let resource: ID3D11Resource = texture.clone().unwrap().cast().unwrap();
+                let resource = texture.as_ref().unwrap();
                 let mut shader_resource_view = None;
-                unsafe {d3d11_cx.device.CreateShaderResourceView(&resource, None, Some(&mut shader_resource_view)).unwrap()};
+                unsafe {d3d11_cx.device.CreateShaderResourceView(resource, None, Some(&mut shader_resource_view)).unwrap()};
                 let mut render_target_view = None;
-                unsafe {d3d11_cx.device.CreateRenderTargetView(&resource, None, Some(&mut render_target_view)).unwrap()};
+                unsafe {d3d11_cx.device.CreateRenderTargetView(resource, None, Some(&mut render_target_view)).unwrap()};
                 self.os.texture = texture;
                 self.os.render_target_view = render_target_view;
                 self.os.shader_resource_view = shader_resource_view;

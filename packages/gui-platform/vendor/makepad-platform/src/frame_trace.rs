@@ -49,6 +49,22 @@ struct Sample {
     draw_calls: usize,
     instances: usize,
     new_glyphs: usize,
+    instance_upload_bytes: usize,
+    instance_cpu_peak: usize,
+    instance_gpu_peak: usize,
+    idle_pool_peak: usize,
+    projected: usize,
+    staged_bytes: usize,
+    checked_lists: usize,
+    reused_lists: usize,
+    synthetic_hover: usize,
+    shaped_rows: usize,
+    reused_rows: usize,
+    layout_quanta: usize,
+    layout_cancelled: usize,
+    layout_wait_us: u64,
+    layout_cancelled_us: u64,
+    surface_wait: Cost,
     text_cache_peak: usize,
     texture_cpu_peak: usize,
     split_repairs: usize,
@@ -68,6 +84,7 @@ pub(crate) struct FrameTrace {
     // Accumulate on the render thread; do not take a mutex for each batch.
     draw_calls: Cell<usize>,
     instances: Cell<usize>,
+    upload_bytes: Cell<usize>,
     sample: Arc<Mutex<Sample>>,
     timers: HashMap<u64, (Owner, bool)>,
 }
@@ -96,6 +113,7 @@ impl FrameTrace {
         }
         Some(Box::new(Self {
             sample, timers: HashMap::new(), draw_calls: Cell::new(0), instances: Cell::new(0),
+            upload_bytes: Cell::new(0),
         }))
     }
 
@@ -135,6 +153,33 @@ impl FrameTrace {
         *self.sample.lock().unwrap().next_frame_requests.entry(owner).or_default() += 1;
     }
 
+    pub(crate) fn instance_upload(&self, bytes: usize) {
+        self.upload_bytes.set(self.upload_bytes.get() + bytes);
+    }
+
+    pub(crate) fn damage(&self, projected: usize, staged: usize, headers: usize, reused: usize) {
+        let mut sample = self.sample.lock().unwrap();
+        sample.projected += projected;
+        sample.staged_bytes += staged;
+        sample.checked_lists += headers;
+        sample.reused_lists += reused;
+    }
+
+    pub(crate) fn synthetic_hover(&self) {
+        self.sample.lock().unwrap().synthetic_hover += 1;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(crate) fn surface_sync_wait(&self, elapsed: Duration) {
+        self.sample.lock().unwrap().surface_wait.add(elapsed);
+    }
+
+    fn drain_submissions(&self, sample: &mut Sample) {
+        sample.draw_calls += self.draw_calls.take();
+        sample.instances += self.instances.take();
+        sample.instance_upload_bytes += self.upload_bytes.take();
+    }
+
     pub(crate) fn draw_call(&self, instances: usize) {
         self.draw_calls.set(self.draw_calls.get() + 1);
         self.instances.set(self.instances.get() + instances);
@@ -157,8 +202,7 @@ impl FrameTrace {
         sample.render_frames += usize::from(passes != 0);
         sample.render_time += elapsed;
         sample.max_render = sample.max_render.max(elapsed);
-        sample.draw_calls += self.draw_calls.take();
-        sample.instances += self.instances.take();
+        self.drain_submissions(&mut sample);
     }
 
     pub(crate) fn texture_upload(&self, width: usize, height: usize, bytes_per_pixel: usize) {
@@ -188,6 +232,23 @@ impl FrameTrace {
 
 impl Cx {
     #[doc(hidden)]
+    pub fn frame_trace_enabled(&self) -> bool { self.frame_trace.is_some() }
+
+    #[doc(hidden)]
+    pub fn frame_trace_layout(&self, read: impl FnOnce() -> (usize, usize, usize, usize, u64, u64)) {
+        if let Some(trace) = &self.frame_trace {
+            let (shaped, reused, quanta, cancelled, wait_us, cancelled_us) = read();
+            let mut sample = trace.sample.lock().unwrap();
+            sample.shaped_rows += shaped;
+            sample.reused_rows += reused;
+            sample.layout_quanta += quanta;
+            sample.layout_cancelled += cancelled;
+            sample.layout_wait_us += wait_us;
+            sample.layout_cancelled_us += cancelled_us;
+        }
+    }
+
+    #[doc(hidden)]
     pub fn frame_trace_text(&self, stats: impl FnOnce() -> (usize, usize)) {
         if let Some(trace) = &self.frame_trace {
             let (new_glyphs, cache_bytes) = stats();
@@ -209,13 +270,14 @@ impl Cx {
                     data.as_ref().map_or(0, Vec::capacity),
                 _ => 0,
             }).sum();
+            let (cpu, gpu, idle) = self.draw_lists.instance_memory();
             let mut sample = trace.sample.lock().unwrap();
             sample.texture_cpu_peak = sample.texture_cpu_peak.max(bytes);
+            sample.instance_cpu_peak = sample.instance_cpu_peak.max(cpu);
+            sample.instance_gpu_peak = sample.instance_gpu_peak.max(gpu);
+            sample.idle_pool_peak = sample.idle_pool_peak.max(idle);
             #[cfg(target_arch = "wasm32")]
-            {
-                sample.draw_calls += trace.draw_calls.take();
-                sample.instances += trace.instances.take();
-            }
+            trace.drain_submissions(&mut sample);
         }
     }
 
@@ -265,7 +327,16 @@ impl Sample {
         let draw_time = self.events.get("Draw").map_or(Duration::ZERO, |cost| cost.time);
         let all_event_time: Duration = self.events.values().map(|cost| cost.time).sum();
         eprintln!(
-            "PSESS_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} event_ms={:.3} draw_ms={:.3} render_ms={:.3} max_draw_ms={:.3} max_render_ms={:.3} draw_calls={} instances={} new_glyphs={} text_cache_peak_bytes={} texture_cpu_peak_bytes={} split_repairs={} repair_pixels_saved={} texture_uploads={} texture_upload_bytes={} surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]",
+            concat!(
+                "PSESS_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} ",
+                "event_ms={:.3} draw_ms={:.3} render_ms={:.3} max_draw_ms={:.3} max_render_ms={:.3} draw_calls={} instances={} new_glyphs={} ",
+                "text_cache_peak_bytes={} texture_cpu_peak_bytes={} split_repairs={} repair_pixels_saved={} texture_uploads={} texture_upload_bytes={} ",
+                "surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} ",
+                "instance_upload_bytes={} instance_cpu_peak_bytes={} instance_gpu_peak_bytes={} idle_pool_peak_bytes={} ",
+                "damage_projected={} damage_staged_bytes={} checked_lists={} reused_lists={} synthetic_hover={} ",
+                "editor_shaped_rows={} editor_reused_rows={} layout_quanta={} layout_cancelled={} layout_wait_us={} layout_cancelled_us={} ",
+                "surface_sync_waits={} surface_sync_wait_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]"
+            ),
             since_start.as_secs_f64(), interval.as_secs_f64(), event("Draw"), self.render_passes, self.render_frames,
             event("NextFrame"), event("Timer"), event("Signal"), event("Actions"), self.actions,
             ms(all_event_time - draw_time), ms(draw_time), ms(self.render_time),
@@ -275,6 +346,10 @@ impl Sample {
             self.surface_presents, self.surface_repair_pct_sum / self.surface_presents.max(1) as f64,
             self.surface_reuse_waits, self.surface_deferred, ms(self.surface_publish_time),
             self.core_queue_peak, ms(self.core_queue_oldest),
+            self.instance_upload_bytes, self.instance_cpu_peak, self.instance_gpu_peak, self.idle_pool_peak,
+            self.projected, self.staged_bytes, self.checked_lists, self.reused_lists, self.synthetic_hover,
+            self.shaped_rows, self.reused_rows, self.layout_quanta, self.layout_cancelled, self.layout_wait_us, self.layout_cancelled_us,
+            self.surface_wait.count, ms(self.surface_wait.time),
             series(self.events.iter().map(|(name, cost)| format!("{name}={cost}"))),
             series(self.timers.iter().map(|(owner, cost)| {
                 owner.map_or_else(|| format!("unknown={cost}"), |owner| format!("{owner}={cost}"))

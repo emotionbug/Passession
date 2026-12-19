@@ -8816,10 +8816,8 @@ mod modal_layer_tests {
         // Neither subsequent repaint should change sheet order or repaint the tool itself.
         for (dirty, draws_stream) in [(detail_id, true), (window_id, false), (stream_id, true)] {
             {
-                let event = DrawEvent {
-                    draw_lists: vec![dirty],
-                    ..Default::default()
-                };
+                let mut event = DrawEvent::default();
+                event.redraw_list(dirty);
                 let mut draw = CxDraw::new(&mut cx, &event);
                 draw.begin_pass(&pass, Some(1.0));
                 window.begin_always(&mut draw);
@@ -8913,10 +8911,8 @@ mod reading_hold_tests {
         let overlay = Overlay::new(cx);
         move |cx, panel, ui, size| {
             pass.set_size(cx, size);
-            let event = DrawEvent {
-                redraw_all: true,
-                ..DrawEvent::default()
-            };
+            let mut event = DrawEvent::default();
+            event.redraw_all = true;
             let mut draw = CxDraw::new(cx, &event);
             draw.begin_pass(&pass, Some(1.0));
             window.begin_always(&mut draw);

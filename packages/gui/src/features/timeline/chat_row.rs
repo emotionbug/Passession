@@ -1798,10 +1798,8 @@ mod cache_tests {
             row.end(&mut draw);
             draw.end_pass(&pass);
         }
-        let tick = DrawEvent {
-            draw_lists: vec![indicator.id()],
-            ..Default::default()
-        };
+        let mut tick = DrawEvent::default();
+        tick.redraw_list(indicator.id());
         assert!(tick.draw_list_will_redraw(&cx, row.id()));
         let body_dirty = tick.draw_list_will_redraw(&cx, body.id());
         let mut cache = settled();

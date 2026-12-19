@@ -100,6 +100,7 @@ impl AppMain for App {
             draw_2d.end_pass_sized_turtle();
             self.list.end(&mut draw_2d);
             draw_2d.end_pass(&self.pass);
+            drop(draw_2d);
             drop(draw);
 
             // CxDraw's destructor has handed the updated CPU atlas pages to

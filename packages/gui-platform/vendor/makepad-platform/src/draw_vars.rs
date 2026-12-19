@@ -403,40 +403,35 @@ impl DrawVars {
                     return;
                 }
                 let sh = &cx.draw_shaders[draw_shader.draw_shader_id];
-                let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                let draw_item = draw_list.draw_items.edit_item_mut(inst.draw_item_id);
-                let draw_call = draw_item.kind.draw_call_mut().unwrap();
                 let stride = sh.mapping.instances.total_slots;
-                let instances = draw_item.instances.as_mut().unwrap();
                 let inst_slice = self.as_slice();
                 let mut uniform_updated = false;
-                let mut instances_updated = false;
-                let mut node_iter = nodes.first_child(index);
-                while let Some(node_index) = node_iter {
-                    let id = nodes[node_index].id;
-                    for input in &sh.mapping.live_instances.inputs {
-                        if input.id == id {
-                            let src = &inst_slice[input.offset..input.offset + input.slots];
-                            instances_updated |= instances.update_field(
-                                inst.instance_offset + input.offset, stride, inst.instance_count, src,
-                            );
+                let changed = cx.draw_lists.update_inputs(inst, |instances, uniforms| {
+                    let mut instances_updated = false;
+                    let mut node_iter = nodes.first_child(index);
+                    while let Some(node_index) = node_iter {
+                        let id = nodes[node_index].id;
+                        for input in &sh.mapping.live_instances.inputs {
+                            if input.id == id {
+                                let src = &inst_slice[input.offset..input.offset + input.slots];
+                                instances_updated |= instances.update_field(
+                                    inst.instance_offset + input.offset, stride, inst.instance_count, src,
+                                );
+                            }
                         }
-                    }
-                    for input in &sh.mapping.user_uniforms.inputs {
-                        if input.id == id {
-                            let src = &self.user_uniforms[input.offset..input.offset + input.slots];
-                            uniform_updated |= update_slots(&mut draw_call.user_uniforms[input.offset..], src);
+                        for input in &sh.mapping.user_uniforms.inputs {
+                            if input.id == id {
+                                let src = &self.user_uniforms[input.offset..input.offset + input.slots];
+                                uniform_updated |= update_slots(&mut uniforms[input.offset..], src);
+                            }
                         }
+                        node_iter = nodes.next_child(node_index);
                     }
-                    node_iter = nodes.next_child(node_index);
-                }
-                if !instances_updated && !uniform_updated { return; }
-                if instances_updated { draw_call.mark_instances_changed(); }
-                cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
-                if uniform_updated {
-                    // IndexMut also schedules the material for reindexing.
-                    draw_list.draw_items[inst.draw_item_id].kind.draw_call_mut().unwrap().mark_uniforms_changed();
-                    self.area.redraw(cx);
+                    (instances_updated, uniform_updated)
+                });
+                if changed {
+                    cx.passes[cx.draw_lists[inst.draw_list_id].pass_id.unwrap()].paint_dirty = true;
+                    if uniform_updated { self.area.redraw(cx); }
                 }
             }
         }
@@ -461,11 +456,8 @@ impl DrawVars {
         if shader.draw_shader_generation != cx.draw_shaders.generation { return; }
         let Some(inst) = self.area.valid_instance(cx) else { return };
         let mapping = &cx.draw_shaders[shader.draw_shader_id].mapping;
-        let list = &mut cx.draw_lists[inst.draw_list_id];
-        let item = list.draw_items.edit_item_mut(inst.draw_item_id);
-        if update(mapping, item.instances.as_mut().unwrap(), inst) {
-            item.kind.draw_call_mut().unwrap().mark_instances_changed();
-            cx.passes[list.pass_id.unwrap()].paint_dirty = true;
+        if cx.draw_lists.update_inputs(inst, |data, _| (update(mapping, data, inst), false)) {
+            cx.passes[cx.draw_lists[inst.draw_list_id].pass_id.unwrap()].paint_dirty = true;
         }
     }
         

@@ -117,6 +117,14 @@ impl Widget for Root {
                 return
             }
             else{
+                // Non-window roots may do their own drawing. Only skip context
+                // setup if every component is a known, unaffected window.
+                if !e.redraw_all && self.components.values().all(|component| {
+                    component.borrow::<crate::window::Window>()
+                        .is_some_and(|window| !window.needs_draw(cx, e))
+                }) {
+                    return;
+                }
                 let mut cx_draw = CxDraw::new(cx, e);
                 let cx = &mut Cx2d::new(&mut cx_draw);
                 self.draw_all(cx, scope);

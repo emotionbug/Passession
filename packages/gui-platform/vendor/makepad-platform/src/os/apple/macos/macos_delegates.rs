@@ -627,8 +627,9 @@ pub fn define_cocoa_view_class() -> *const Class {
     
     
     extern "C" fn display_layer(this: &Object, _: Sel, _calayer: ObjcId) {
-        let cw = get_cocoa_window(this);
-        cw.send_change_event();
+        // AppKit may ask for display again after setFrameSize: already
+        // published the new contents. Keep that front for identical geometry.
+        get_cocoa_window(this).send_resize_event();
     }
 
     extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {

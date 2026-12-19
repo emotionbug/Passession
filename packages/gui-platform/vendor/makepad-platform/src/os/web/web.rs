@@ -357,6 +357,7 @@ impl Cx {
         if let Some(time) = is_animation_frame {
             if self.need_redrawing() {
                 self.call_draw_event();
+                self.flush_retired_web_draw_calls();
                 self.webgl_compile_shaders();
             }
             self.handle_repaint(time);
@@ -586,6 +587,7 @@ impl CxOsApi for Cx {
             FromWasmUploadInstanceBuffer::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
+            FromWasmReleaseDrawCall::to_js_code(),
             FromWasmUploadTextureImage2D::to_js_code(),
             FromWasmReleaseTexture::to_js_code(),
             FromWasmBeginRenderTexture::to_js_code(),
@@ -690,6 +692,7 @@ pub struct CxOs {
     pub (crate) vertex_buffers: usize,
     pub (crate) index_buffers: usize,
     pub (crate) vaos: usize,
+    pub(crate) free_draw_ids: Vec<(usize, usize)>,
     
     pub (crate) to_wasm_js: Vec<String>,
     pub (crate) from_wasm_js: Vec<String>,
@@ -707,6 +710,7 @@ impl Default for CxOs{
             vertex_buffers: 0,
             index_buffers: 0,
             vaos: 0,
+            free_draw_ids: Vec::new(),
                     
             to_wasm_js: Vec::new(),
             from_wasm_js: Vec::new(),

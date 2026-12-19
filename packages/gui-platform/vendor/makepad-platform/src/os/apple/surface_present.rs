@@ -124,6 +124,9 @@ pub(crate) struct SurfacePresenter {
     layer: RcObjcId,
     clear: Option<RepairClear>,
     ring: Option<Ring>,
+    // Empty storage returned by a completed command can survive a resize.
+    // The textures, completion and any outstanding guards stay with their ring.
+    guards: Vec<MetalRwLockGpuReadGuard>,
     history: DamageHistory,
     scene: DamageFrame,
     /// Retry surface ownership only at the display cadence, not on every paint/timer.
@@ -172,9 +175,9 @@ struct CompletionState {
 }
 
 impl SurfaceCompletion {
-    /// Don't block the UI thread for an offscreen target. A pending or failed
-    /// submission cannot serve as a source for a partial repair.
-    pub(super) fn take_texture_result(&self) -> Option<(bool, Vec<MetalRwLockGpuReadGuard>)> {
+    /// Poll without waiting for the GPU. Only return storage after releasing
+    /// all reads on the command's completion thread.
+    pub(super) fn take_result(&self) -> Option<(bool, Vec<MetalRwLockGpuReadGuard>)> {
         let mut state = self.0.lock().unwrap();
         Some((state.success.take()?, std::mem::take(&mut state.guards)))
     }
@@ -189,7 +192,7 @@ impl SurfaceCompletion {
 impl SurfacePresenter {
     pub(crate) fn new(layer: RcObjcId) -> Self {
         Self {
-            layer, clear: None, ring: None, history: DamageHistory::default(),
+            layer, clear: None, ring: None, guards: Vec::new(), history: DamageHistory::default(),
             scene: DamageFrame::default(), waiting_since: None, deferred: false,
             retry: None, partial_failure: false,
         }
@@ -208,6 +211,7 @@ impl SurfacePresenter {
     #[cfg(target_os = "ios")]
     pub(crate) fn purge(&mut self) {
         self.invalidate();
+        self.guards = Vec::new();
         transaction(|| unsafe {
             let () = msg_send![self.layer.as_id(), setContents: nil];
         });
@@ -351,7 +355,11 @@ impl SurfacePresenter {
         let mut repair = if full_repair || !self.partial_available() {
             full
         } else {
-            self.history.repair(age, logical).unwrap_or(full)
+            match self.history.repair(age, logical) {
+                Some(region) if region != logical => self.scene.replay_region(region),
+                Some(region) => region,
+                None => full,
+            }
         };
         if repair != full && self.clear.as_ref().is_none_or(|clear| clear.device != key.device) {
             self.clear = RepairClear::new(key.device, true);
@@ -381,7 +389,7 @@ impl SurfacePresenter {
             repair: partial.then(|| (&self.scene, repair, self.clear.as_ref().unwrap())),
             oracle,
             completion: Arc::clone(&ring.completion),
-            guards: std::mem::take(&mut ring.completion.0.lock().unwrap().guards),
+            guards: std::mem::take(&mut self.guards),
         }
     }
 
@@ -389,8 +397,10 @@ impl SurfacePresenter {
     /// is not a texture fence. Completion guarantees shared texture visibility.
     pub(crate) fn present(&mut self, view: ObjcId, trace: Option<&FrameTrace>) -> Result<bool, &'static str> {
         let Some(ring) = self.ring.as_mut() else { return Ok(false); };
-        let Some(success) = ring.completion.0.lock().unwrap().success.take() else { return Ok(false); };
-        let frame = ring.pending.take().unwrap();
+        let Some(frame) = ring.pending else { return Ok(false); };
+        let Some((success, guards)) = ring.completion.take_result() else { return Ok(false); };
+        self.guards = guards;
+        ring.pending = None;
         self.deferred = false;
         if !success { return Err("Metal window command buffer failed"); }
         if frame.oracle {

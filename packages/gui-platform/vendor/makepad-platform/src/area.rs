@@ -336,18 +336,17 @@ impl Area {
             Area::Instance(inst) => {
                 let Some((_, call, _)) = inst.resolve(cx) else { return };
                 let mapping = &cx.draw_shaders[call.draw_shader.draw_shader_id].mapping;
-                let cxview = &mut cx.draw_lists[inst.draw_list_id];
-                let item = cxview.draw_items.edit_item_mut(inst.draw_item_id);
-                let buf = item.instances.as_mut().unwrap();
-                if !update_rect_fields(buf, inst.instance_offset, 1, mapping, rect) { return; }
-                item.kind.draw_call_mut().unwrap().mark_instances_changed();
-                if let Some(pass_id) = cxview.pass_id {
+                if !cx.draw_lists.update_inputs(inst, |buf, _| {
+                    (update_rect_fields(buf, inst.instance_offset, 1, mapping, rect), false)
+                }) { return; }
+                if let Some(pass_id) = cx.draw_lists[inst.draw_list_id].pass_id {
                     cx.passes[pass_id].paint_dirty = true;
                 }
             },
             Area::Rect(ra) => {
-                if ra.resolve(cx).is_none() { return; }
-                cx.draw_lists[ra.draw_list_id].rect_areas[ra.rect_id].rect = *rect;
+                if ra.resolve(cx).is_some_and(|(_, area)| area.rect != *rect) {
+                    cx.draw_lists[ra.draw_list_id].rect_areas[ra.rect_id].rect = *rect;
+                }
             },
             _ => ()
         }
@@ -359,23 +358,22 @@ impl Area {
         let Area::Instance(inst) = self else { return false };
         let Some((_, call, _)) = inst.resolve(cx) else { return false };
         let mapping = &cx.draw_shaders[call.draw_shader.draw_shader_id].mapping;
-        let list = &mut cx.draw_lists[inst.draw_list_id];
-        let item = list.draw_items.edit_item_mut(inst.draw_item_id);
-        if let Some(input) = mapping.user_uniforms.inputs.iter().find(|input| input.id == id) {
-            assert!(input.ty == ty && input.slots == value.len());
-            let call = item.kind.draw_call_mut().unwrap();
-            if !update_slots(&mut call.user_uniforms[input.offset..], value) { return true; }
-            list.draw_items[inst.draw_item_id].kind.draw_call_mut().unwrap().mark_uniforms_changed();
-        } else {
-            let input = mapping.instances.inputs.iter().find(|input| input.id == id)
-                .expect("instance field not found");
-            assert!(input.ty == ty && input.slots == value.len());
-            if !item.instances.as_mut().unwrap().update_field(
-                inst.instance_offset + input.offset, mapping.instances.total_slots, inst.instance_count, value,
-            ) { return true; }
-            item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        let changed = cx.draw_lists.update_inputs(inst, |instances, uniforms| {
+            if let Some(input) = mapping.user_uniforms.inputs.iter().find(|input| input.id == id) {
+                assert!(input.ty == ty && input.slots == value.len());
+                (false, update_slots(&mut uniforms[input.offset..], value))
+            } else {
+                let input = mapping.instances.inputs.iter().find(|input| input.id == id)
+                    .expect("instance field not found");
+                assert!(input.ty == ty && input.slots == value.len());
+                (instances.update_field(
+                    inst.instance_offset + input.offset, mapping.instances.total_slots, inst.instance_count, value,
+                ), false)
+            }
+        });
+        if changed {
+            if let Some(pass) = cx.draw_lists[inst.draw_list_id].pass_id { cx.passes[pass].paint_dirty = true; }
         }
-        if let Some(pass) = list.pass_id { cx.passes[pass].paint_dirty = true; }
         true
     }
 

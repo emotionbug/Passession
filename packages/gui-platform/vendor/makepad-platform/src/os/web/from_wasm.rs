@@ -221,6 +221,12 @@ pub struct FromWasmAllocVao {
     pub inst_vb_id: usize,
 }
 
+#[derive(FromWasm)]
+pub struct FromWasmReleaseDrawCall {
+    pub vao_id: usize,
+    pub inst_vb_id: usize,
+}
+
 
 #[derive(FromWasm, Default)]
 pub struct WColor {

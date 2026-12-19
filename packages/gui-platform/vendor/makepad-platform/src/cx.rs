@@ -64,6 +64,7 @@ pub struct Cx {
     pub windows: CxWindowPool,
     pub passes: CxPassPool,
     pub draw_lists: CxDrawListPool,
+    pub(crate) view_transforms: Option<Box<crate::cx_api::ViewTransforms>>,
     pub draw_matrices: CxDrawMatrixPool,
     pub textures: CxTexturePool,
     pub (crate) geometries: CxGeometryPool,
@@ -72,6 +73,7 @@ pub struct Cx {
     pub draw_shaders: CxDrawShaders,
     
     pub new_draw_event: DrawEvent,
+    pub(crate) spare_draw_event: DrawEvent,
     /// Counts `redraw_all` calls. A cached draw list that was not drawn in that
     /// frame (hidden behind a page, a background tab) compares it to redraw
     /// when it is next drawn.
@@ -283,6 +285,7 @@ impl Cx {
             windows: Default::default(),
             passes: Default::default(),
             draw_lists: Default::default(),
+            view_transforms: None,
             draw_matrices: Default::default(),
             geometries: Default::default(),
             textures,
@@ -291,6 +294,7 @@ impl Cx {
             draw_shaders: Default::default(),
             
             new_draw_event: Default::default(),
+            spare_draw_event: Default::default(),
             redraw_all_generation: 0,
             new_actions: Default::default(),
             

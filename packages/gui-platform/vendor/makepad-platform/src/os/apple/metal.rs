@@ -21,6 +21,8 @@ use {
             cx_stdin::PresentableDraw,
         },
         draw_list::{DrawListId, InstanceChanges},
+        draw_vars::DRAW_CALL_TEXTURE_SLOTS,
+        geometry::GeometryId,
         cx::Cx,
         pass::{PassClearColor, PassClearDepth, PassId},
         studio::{AppToStudio, GPUSample, StudioScreenshotResponse},
@@ -32,6 +34,7 @@ use {
             TextureFormat,
         },
     },
+    std::mem::size_of,
     std::time::{Instant},
     std::sync::{
         Arc,
@@ -50,6 +53,17 @@ use crate::{
     damage::{force_full_redraw, DamageCursor, DamageRegion},
     os::apple::surface_present::{RepairClear, SurfaceCompletion, SurfacePresenter},
 };
+
+// Valid for one traversal of an encoder. A scissored clear overwrites
+// pipeline and vertex state, and an oracle replay starts a new encoder.
+#[derive(Default)]
+struct MetalBindings {
+    pipeline: Option<usize>,
+    shader: Option<usize>,
+    list: Option<DrawListId>,
+    geometry: Option<GeometryId>,
+    textures: [Option<ObjcId>; DRAW_CALL_TEXTURE_SLOTS],
+}
 
 struct MetalDraw<'a> {
     encoder: ObjcId,
@@ -72,21 +86,19 @@ impl Cx {
         pass_id: PassId,
         draw_list_id: DrawListId,
         draw: &mut MetalDraw<'_>,
+        bindings: &mut MetalBindings,
     ) {
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if draw.damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, &mut draw.zbias)) { return; }
         let draw_items_len = list.draw_items.len();
-        // Byte bindings belong to this encoder and list, not to the retained draw call.
-        let mut bound_shader = None;
         
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].kind.sub_list() {
-                self.render_view(pass_id, sub_list_id, draw);
-                bound_shader = None;
+                self.render_view(pass_id, sub_list_id, draw, bindings);
             }
             else {
-                let draw_list = &mut self.draw_lists[draw_list_id];
+                let draw_list = self.draw_lists.render_list_mut(draw_list_id);
                 let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
                     draw_call
@@ -98,10 +110,8 @@ impl Cx {
                 let culled = draw.damage.as_mut().is_some_and(DamageCursor::cull_next);
                 
                 let sh = &self.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                if sh.os_shader_id.is_none() { // shader didnt compile somehow
-                    continue;
-                }
-                let shp = &self.draw_shaders.os_shaders[sh.os_shader_id.unwrap()];
+                let Some(pipeline) = sh.os_shader_id else { continue };
+                let shp = &self.draw_shaders.os_shaders[pipeline];
                 
                 if sh.mapping.uses_time{
                     self.demo_time_repaint = true;
@@ -116,28 +126,36 @@ impl Cx {
                 
                 
                 let instance_data = draw_item.instances.as_mut().unwrap();
-                let instances = (instance_data.len() / sh.mapping.instances.total_slots) as u64;
-                if instances == 0 { continue; }
+                let stride = sh.mapping.instances.total_slots;
+                let total = instance_data.len() / stride;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let instances = draw.damage.as_ref().map_or(0..total, |cursor| cursor.instance_range(total));
+                #[cfg(target_os = "tvos")]
+                let instances = 0..total;
+                if instances.is_empty() { continue; }
                 let Some(geometry_id) = draw_call.geometry_id else { continue };
 
                 let os = &mut draw_item.os;
                 let initialized = os.instance_buffer.get().cpu_read().inner.is_some();
                 draw_call.upload_instances(instance_data, initialized, |data, changes| {
-                    self.os.bytes_written += os.update_instances(metal_cx, data, changes);
+                    let bytes = os.update_instances(metal_cx.device, data, changes);
+                    self.os.bytes_written += bytes;
+                    if let Some(trace) = &self.frame_trace {
+                        trace.instance_upload(bytes);
+                    }
                 });
 
                 if draw_call.uniforms_dirty {
                     draw_call.uniforms_dirty = false;
                 }
 
-                let render_pipeline_state = shp.render_pipeline_state.as_id();
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                let render_pipeline_state = if draw.color_only {
-                    shp.color_pipeline(metal_cx.device)
-                } else {
-                    render_pipeline_state
-                };
-                unsafe {let () = msg_send![encoder, setRenderPipelineState: render_pipeline_state];}
+                if bindings.pipeline != Some(pipeline) {
+                    let state = shp.render_pipeline_state.as_id();
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    let state = if draw.color_only { shp.color_pipeline(metal_cx.device) } else { state };
+                    let () = unsafe { msg_send![encoder, setRenderPipelineState: state] };
+                    bindings.pipeline = Some(pipeline);
+                }
                 
                 let geometry = &mut self.geometries[geometry_id];
                 
@@ -147,37 +165,54 @@ impl Cx {
                     geometry.os.vertex_buffer.next();
                     geometry.os.vertex_buffer.get_mut().cpu_write().update(metal_cx, &geometry.vertices);
                     geometry.dirty = false;
+                    bindings.geometry = None;
                 }
-                
-                if let Some(inner) = geometry.os.vertex_buffer.get().cpu_read().inner.as_ref() {
-                    unsafe {msg_send![
+
+                if bindings.geometry != Some(geometry_id) {
+                    let Some(inner) = geometry.os.vertex_buffer.get().cpu_read().inner.as_ref() else {
+                        crate::error!("Drawing error: vertex_buffer None");
+                        continue;
+                    };
+                    let () = unsafe { msg_send![
                         encoder,
                         setVertexBuffer: inner.buffer.as_id()
                         offset: 0
                         atIndex: 0
-                    ]}
+                    ] };
+                    // The command holds these reads until completion, including
+                    // every subsequent draw that reuses this geometry.
+                    gpu_read_guards.push(geometry.os.vertex_buffer.get().gpu_read());
+                    gpu_read_guards.push(geometry.os.index_buffer.get().gpu_read());
+                    bindings.geometry = Some(geometry_id);
                 }
-                else {crate::error!("Drawing error: vertex_buffer None")}
                 
                 if let Some(inner) = draw_item.os.instance_buffer.get().cpu_read().inner.as_ref() {
-                    unsafe {msg_send![
+                    // The generated vertex function indexes a packed device array
+                    // with instance_id. Keep the whole stream current, but rebase
+                    // that array for this scissor only.
+                    let offset = instances.start * stride * size_of::<f32>();
+                    let () = unsafe { msg_send![
                         encoder,
                         setVertexBuffer: inner.buffer.as_id()
-                        offset: 0
-                        atIndex: 1
-                    ]}
+                        offset: offset
+                        atIndex: 1usize
+                    ] };
                 }
                 else {crate::error!("Drawing error: instance_buffer None")}
                 
                 let shader_id = draw_call.draw_shader.draw_shader_id;
-                if bound_shader != Some(shader_id) {
+                let shader_changed = bindings.shader != Some(shader_id);
+                if shader_changed {
                     // Distinct mappings can share a pipeline, but not their live values.
-                    bound_shader = Some(shader_id);
+                    bindings.shader = Some(shader_id);
                     shp.bind_bytes(encoder, 2, &sh.mapping.live_uniforms_buf);
                     shp.bind_bytes(encoder, 3, &sh.mapping.const_table.table);
                     if let Some(id) = shp.pass_uniform_buffer_id {
                         shp.bind_bytes(encoder, id, self.passes[pass_id].pass_uniforms.as_slice());
                     }
+                }
+                if shader_changed || bindings.list != Some(draw_list_id) {
+                    bindings.list = Some(draw_list_id);
                     if let Some(id) = shp.draw_list_uniform_buffer_id {
                         shp.bind_bytes(encoder, id, draw_list.draw_list_uniforms.as_slice());
                     }
@@ -189,55 +224,33 @@ impl Cx {
                     let slots = shp.uniforms.user_slots(id, sh.mapping.user_uniforms.total_slots);
                     shp.bind_bytes(encoder, id, &draw_call.user_uniforms[..slots]);
                 }
-                // lets set our textures
                 for i in 0..sh.mapping.textures.len() {
-                    
-                    let texture_id = if let Some(texture) = &draw_call.texture_slots[i] {
-                        texture.texture_id()
-                    }else {
-                        let () = unsafe {msg_send![
-                            encoder,
-                            setFragmentTexture: nil
-                            atIndex: i as u64
-                        ]};
-                        let () = unsafe {msg_send![
-                            encoder,
-                            setVertexTexture: nil
-                            atIndex: i as u64
-                        ]};
-                        continue
+                    // Updating can replace the Metal object behind a stable TextureId.
+                    let texture = if let Some(texture) = &draw_call.texture_slots[i] {
+                        let cxtexture = &mut self.textures[texture.texture_id()];
+                        if cxtexture.format.is_shared() {
+                            #[cfg(target_os = "macos")]
+                            cxtexture.update_shared_texture(metal_cx.device);
+                        } else if cxtexture.format.is_vec() {
+                            cxtexture.update_vec_texture(metal_cx, self.frame_trace.as_deref());
+                        }
+                        cxtexture.os.texture.as_ref().map_or(nil, RcObjcId::as_id)
+                    } else {
+                        nil
                     };
-                    
-                    let cxtexture = &mut self.textures[texture_id];
-                    
-                    if cxtexture.format.is_shared() {
-                        #[cfg(target_os = "macos")]
-                        cxtexture.update_shared_texture(
-                            metal_cx.device,
-                        );
+                    // None is unknown, distinct from an explicitly unbound (nil) slot.
+                    if bindings.textures[i] != Some(texture) {
+                        unsafe {
+                            let () = msg_send![encoder, setFragmentTexture: texture atIndex: i as u64];
+                            let () = msg_send![encoder, setVertexTexture: texture atIndex: i as u64];
+                        }
+                        bindings.textures[i] = Some(texture);
                     }
-                    else if cxtexture.format.is_vec(){
-                        cxtexture.update_vec_texture(metal_cx, self.frame_trace.as_deref());
-                    }
-                    
-                    if let Some(texture) = cxtexture.os.texture.as_ref() {
-                        let () = unsafe {msg_send![
-                            encoder,
-                            setFragmentTexture: texture.as_id()
-                            atIndex: i as u64
-                        ]};
-                        let () = unsafe {msg_send![
-                            encoder,
-                            setVertexTexture: texture.as_id()
-                            atIndex: i as u64
-                        ]};
-                    }
-                    
                 }
                 if let Some(inner) = geometry.os.index_buffer.get().cpu_read().inner.as_ref() {
                     self.os.draw_calls_done += 1;
                     if let Some(trace) = &self.frame_trace {
-                        trace.draw_call(instances as usize);
+                        trace.draw_call(instances.len());
                     }
                     let () = unsafe {msg_send![
                         encoder,
@@ -246,14 +259,12 @@ impl Cx {
                         indexType: MTLIndexType::UInt32
                         indexBuffer: inner.buffer.as_id()
                         indexBufferOffset: 0
-                        instanceCount: instances
+                        instanceCount: instances.len() as u64
                     ]};
                 }
                 else {crate::error!("Drawing error: index_buffer None")}
                 
                 gpu_read_guards.push(draw_item.os.instance_buffer.get().gpu_read());
-                gpu_read_guards.push(geometry.os.vertex_buffer.get().gpu_read());
-                gpu_read_guards.push(geometry.os.index_buffer.get().gpu_read());
             }
         }
     }
@@ -310,7 +321,7 @@ impl Cx {
             let mut completion = pass.os.texture_completion.take();
             let mut guards = Vec::new();
             if let Some(previous) = &completion {
-                match previous.take_texture_result() {
+                match previous.take_result() {
                     Some((success, storage)) => {
                         if !success { pass.texture_history = None; }
                         guards = storage;
@@ -475,7 +486,7 @@ impl Cx {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             color_only: self.passes[pass_id].depth_texture.is_none(),
         };
-        self.render_view(pass_id, draw_list_id, &mut draw);
+        self.render_view(pass_id, draw_list_id, &mut draw, &mut MetalBindings::default());
         
         let () = unsafe {msg_send![encoder, endEncoding]};
         
@@ -614,11 +625,11 @@ impl Cx {
                 let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
                 draw.damage = Some(DamageCursor::new((frame, rect)));
                 draw.zbias = 0.0;
-                self.render_view(pass_id, root, &mut draw);
+                self.render_view(pass_id, root, &mut draw, &mut MetalBindings::default());
             }
         } else {
             let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
-            self.render_view(pass_id, root, &mut draw);
+            self.render_view(pass_id, root, &mut draw, &mut MetalBindings::default());
         }
         let () = unsafe { msg_send![encoder, endEncoding] };
         if let Some(oracle) = paint.oracle {
@@ -638,7 +649,7 @@ impl Cx {
             draw.encoder = encoder;
             draw.damage = None;
             draw.zbias = 0.0;
-            self.render_view(pass_id, root, &mut draw);
+            self.render_view(pass_id, root, &mut draw, &mut MetalBindings::default());
             let () = unsafe { msg_send![encoder, endEncoding] };
             if !oracle.encode_readback(command, paint.texture, size) { return Err("Metal oracle blit unavailable"); }
         }
@@ -665,7 +676,11 @@ impl Cx {
         if sync {
             // Metal waits for the GPU and its completion handlers. The caller
             // publishes in the enclosing native layout transaction.
+            let started = self.frame_trace.as_ref().map(|_| Instant::now());
             let () = unsafe { msg_send![command, waitUntilCompleted] };
+            if let (Some(trace), Some(started)) = (&self.frame_trace, started) {
+                trace.surface_sync_wait(started.elapsed());
+            }
         }
         Ok(())
     }
@@ -1026,6 +1041,42 @@ mod native_uniform_tests {
         uniforms.vertex |= 1 << 6;
         assert_eq!(uniforms.user_slots(6, 8), 12);
     }
+
+    #[test]
+    fn rotating_metal_instances_repair_both_spans_and_release_oversized_slots() {
+        let _pool = RcObjcId::from_owned(
+            NonNull::new(unsafe { msg_send![class!(NSAutoreleasePool), new] }).unwrap(),
+        );
+        let device = RcObjcId::from_owned(
+            NonNull::new(unsafe { MTLCreateSystemDefaultDevice() }).expect("Native Metal device required"),
+        );
+        let mut draw = CxOsDrawCall::default();
+        let mut submit = |data: &mut [f32], offset: usize| {
+            data[offset] += 1.0;
+            let mut edit = InstanceChanges::default();
+            edit.include(offset, offset + 1);
+            let sent = draw.update_instances(device.as_id(), data, edit);
+            let slot = draw.instance_buffer.get();
+            let inner = slot.cpu_read().inner.as_ref().unwrap();
+            assert!(inner.len >= std::mem::size_of_val(data));
+            let contents: *const f32 = unsafe { msg_send![inner.buffer.as_id(), contents] };
+            assert_eq!(unsafe { std::slice::from_raw_parts(contents, data.len()) }, data);
+            (sent, draw.instance_bytes())
+        };
+
+        let mut data = vec![0.0; 1 << 17];
+        let large = std::mem::size_of_val(data.as_slice());
+        for (i, offset) in [1, 2, 100_000].into_iter().enumerate() {
+            assert_eq!(submit(&mut data, offset), (large, (i + 1) * large));
+        }
+        // The first slot missed the distant edit as well as the change at 2.
+        assert_eq!(submit(&mut data, 2), (2 * size_of::<f32>(), 3 * large));
+        data.truncate(64);
+        let small = std::mem::size_of_val(data.as_slice());
+        for i in 1..=3 {
+            assert_eq!(submit(&mut data, i), (small, i * small + (3 - i) * large));
+        }
+    }
 }
 
 pub struct CxOsDrawShader {
@@ -1183,17 +1234,30 @@ pub struct CxOsDrawCall {
 }
 
 impl CxOsDrawCall {
-    fn update_instances(&mut self, cx: &MetalCx, data: &[f32], changes: InstanceChanges) -> usize {
+    pub(crate) fn instance_bytes(&self) -> usize {
+        self.instance_buffer.queue.iter().map(|slot| slot.cpu_read().capacity_bytes()).sum()
+    }
+
+    fn update_instances(&mut self, device: ObjcId, data: &[f32], changes: InstanceChanges) -> usize {
         self.instance_buffer.next();
         let changes = changes.for_slot(&mut self.pending, self.instance_buffer.index);
-        let buffer = self.instance_buffer.get_mut().cpu_write();
-        let allocated = buffer.inner.as_ref().map_or(0, |inner| inner.len / 4);
-        let (range, capacity) = changes.for_buffer(data.len(), allocated);
-        buffer.reserve(cx, capacity * 4);
-        let offset = range.start * 4;
-        let src = &data[range];
-        buffer.write(offset, src);
-        std::mem::size_of_val(src)
+        let slot = self.instance_buffer.get_mut();
+        let allocated = slot.cpu_read().capacity_bytes() / size_of::<f32>();
+        let (ranges, capacity) = changes.for_buffer(data.len(), allocated);
+        let mut ranges = ranges.peekable();
+        if ranges.peek().is_none() { return 0; }
+        let buffer = slot.cpu_write();
+        if capacity != allocated {
+            buffer.allocate(device, capacity * size_of::<f32>());
+        }
+        let mut bytes = 0;
+        for range in ranges {
+            let offset = range.start * size_of::<f32>();
+            let src = &data[range];
+            buffer.write(offset, src);
+            bytes += std::mem::size_of_val(src);
+        }
+        bytes
     }
 }
 
@@ -1231,29 +1295,33 @@ struct MetalBuffer {
 }
 
 impl MetalBuffer {
+    fn capacity_bytes(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| inner.len)
+    }
+
     fn update<T>(&mut self, metal_cx: &MetalCx, data: &[T]) where T: std::fmt::Debug {
         let len = data.len() * std::mem::size_of::<T>();
         if len == 0 {
             self.inner = None;
             return;
         }
-        self.reserve(metal_cx, len);
+        if self.capacity_bytes() < len {
+            self.allocate(metal_cx.device, len);
+        }
         self.write(0, data);
     }
 
-    fn reserve(&mut self, metal_cx: &MetalCx, len: usize) {
-        if self.inner.as_ref().map_or(0, | inner | inner.len) < len {
-            self.inner = Some(MetalBufferInner {
-                len,
-                buffer: RcObjcId::from_owned(NonNull::new(unsafe {
-                    msg_send![
-                        metal_cx.device,
-                        newBufferWithLength: len as u64
-                        options: nil
-                    ]
-                }).unwrap())
-            });
-        }
+    fn allocate(&mut self, device: ObjcId, len: usize) {
+        self.inner = Some(MetalBufferInner {
+            len,
+            buffer: RcObjcId::from_owned(NonNull::new(unsafe {
+                msg_send![
+                    device,
+                    newBufferWithLength: len as u64
+                    options: nil
+                ]
+            }).unwrap())
+        });
     }
 
     fn write<T>(&self, offset: usize, data: &[T]) {

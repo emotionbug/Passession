@@ -552,6 +552,11 @@ impl CxFingers {
         }
     }
     
+    pub(crate) fn unrestricted_hover(&self) -> bool {
+        self.first_mouse_button.is_none() && self.sweep_lock.is_none()
+            && self.shields.is_empty() && self.captures.is_empty()
+    }
+
     pub (crate) fn test_sweep_lock(&mut self, sweep_area: Area) -> bool {
         if let Some(lock) = self.sweep_lock {
             if lock != sweep_area {

@@ -181,7 +181,10 @@ impl EglWindowDamage {
         let age = if caps.age { surface.query(EGL_BUFFER_AGE) } else { None };
         frame.age = age.unwrap_or(0);
         let repair = self.history.repair(frame.age, frame.logical);
-        frame.repair = repair.unwrap_or(full);
+        frame.repair = match repair {
+            Some(region) if region != frame.logical => self.scene.replay_region(region),
+            _ => repair.unwrap_or(full),
+        };
         frame.partial = frame.repair != full;
         if verify && !frame.partial {
             frame.egl_fallback = if !caps.age {

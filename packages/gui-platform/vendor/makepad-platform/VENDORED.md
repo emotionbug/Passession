@@ -50,6 +50,12 @@ signatures. When a library is missing the wrapper returns the library's own
 callers follow their existing error paths. On API 24–28 the render thread uses
 a display-rate receive deadline instead of the Choreographer.
 
+The Android inbox coalesces wakes and outstanding vsyncs, not input. Each
+dispatch yields after 32 messages or 2 ms. Pending pause or surface loss
+inhibits painting even before dispatch reaches it. Surface destruction waits
+only for the in-flight window GL section. Motion events reuse JNI method IDs;
+keyboard geometry is published on change and refreshed after resume.
+
 PSESS's own audio output on Android uses `android.media.AudioTrack` through
 `psess-gui-platform` on every Android version, so app audio does not depend on
 AAudio being present. MIDI is unused by PSESS.
@@ -293,7 +299,9 @@ or command failure keeps the last contents (without stretching), logs once
 per failure streak, and retries a full repair on a later paint.
 
 During live resize, `setFrameSize:` brackets the native geometry change
-and synchronous render/publish in one AppKit transaction. A size change
+and synchronous render/publish in one AppKit transaction. Only the affected
+window waits; repeated notifications for unchanged geometry reuse its front.
+A size change
 creates a new ring and fully redraws the window. Slots allocate on demand, so
 a size displayed only once doesn't allocate the other two. `waitUntilCompleted`
 fences the GPU before setting contents; neither a second run-loop turn nor a
@@ -904,8 +912,9 @@ Batch lookup preserves paint order and compares actual bindings before reuse.
 Replay, instance-only animation and unchanged field writes do not invalidate
 the material index. Changing a binding or user uniform still does.
 
-Retained instance edits upload the changed range, independently of the last
-presented frame. A rotating Metal buffer must catch up on *every* write since
+Retained instance edits keep up to two disjoint upload ranges independently of
+the last presented frame. Nearby writes share a transfer. A rotating Metal
+buffer must catch up on *every* write since
 that slot was last used. Resizing a buffer or losing a graphics context requires
 a full upload even if the only new edit was an append.
 
@@ -919,10 +928,11 @@ require a full render. `PSESS_FULL_REDRAW=1` also disables native layer repair.
 
 ## Retained window damage
 
-Instance buffers distinguish exact appends from arbitrary writes. Damage can
-stage only the appended tail while the prefix still matches the last presented
-frame. Prefix edits, truncations and ambiguous writes require the conservative
-comparison. Windows leaves ordinary 2D window passes depthless so they can use
+Instance buffers retain initialized slots across rebuilds. Damage stages
+changed spans against the last presented inputs, not the last upload. Large
+batches cache bounds in blocks of 64 instances. Partial replays can exclude
+whole blocks at either end without changing submission order; ambiguous edits
+fall back to comparison. Windows leaves ordinary 2D window passes depthless so they can use
 partial presentation; explicit depth targets still bind a depth view.
 
 `damage.rs` compares the ordered render tree with the last successful present,
@@ -941,9 +951,16 @@ Unchanged retained lists can bypass comparison of individual draw calls,
 but only with matching transforms, paint order, resource revisions and depth
 bias. A skipped subtree must advance the bias for the following draws.
 
+The redraw, transform, stationary-pointer and damage caches consume independent
+cursors into a bounded draw-list mutation journal. A changed generation retires
+the old owner. Missing history requires validation, never an assumed cache hit.
+Damage indexes displayed order, which need not match codeflow ancestry. An
+unchanged shader-field write does not invalidate either ordering.
+
 The history retains up to two disjoint rectangles per presentation. A second
 scissor requires a saving of at least 128×128 pixels and a quarter of the
-bounding area. Repairs include intervening presentations, and each replay
+bounding area. Batches that would run twice also count against splitting.
+Repairs include intervening presentations, and each replay
 skips disjoint retained lists without changing subsequent depth bias. Adding
 glyphs to unused space in a live atlas page schedules texture upload without
 invalidating unrelated text. Replacing a page or overwriting pixels still
@@ -957,7 +974,9 @@ from the immediately preceding presentation. Age zero, an insufficient
 history, resize, expose/recreation, failed binding or presentation never
 use assumed backbuffer contents. Culling preserves depth-bias order.
 
-Draw-list pool slots retain backing buffers across allocations, but a new
+Idle draw-item and instance storage is budgeted across lists (4 MiB total,
+512 KiB per list). GL deletion waits for a current context; context loss
+forgets the old namespace. Draw-list slots reuse storage, but a new
 owner starts with no draw items, viewport, transform, or attachment. A stale
 viewport affects both painting and touch bounds; partial and full rendering
 of the same incorrect list can therefore agree pixel-for-pixel.

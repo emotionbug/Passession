@@ -29,25 +29,7 @@ pub trait DrawListExt{
 impl DrawListExt for DrawList{
     fn draw_list_id(&self) -> DrawListId {self.id()}
     fn set_view_transform(&self, cx: &mut Cx, mat: &Mat4) {
-                
-        fn set_view_transform_recur(draw_list_id: DrawListId, cx: &mut Cx, mat: &Mat4) {
-            let Some(list) = cx.draw_lists.checked_index(draw_list_id) else { return };
-            let draw_items_len = list.draw_items.len();
-            if list.draw_list_uniforms.view_transform.v != mat.v {
-                let pass = list.pass_id;
-                cx.draw_lists[draw_list_id].draw_list_uniforms.view_transform = *mat;
-                if let Some(pass) = pass {
-                    cx.repaint_pass(pass);
-                }
-            }
-            // A rebuilt child can still have a different transform.
-            for draw_item_id in 0..draw_items_len {
-                if let Some(sub_list_id) = cx.draw_lists[draw_list_id].draw_items[draw_item_id].sub_list() {
-                    set_view_transform_recur(sub_list_id, cx, mat);
-                }
-            }
-        }
-        set_view_transform_recur(self.id(), cx, mat);
+        cx.set_draw_list_transform(self.id(), mat);
     }
     
     fn begin_always(&mut self, cx: &mut CxDraw) {
@@ -410,6 +392,41 @@ fn retained_parent_transform_is_reapplied_to_rebuilt_children_without_repainting
     parent.set_view_transform(&mut cx, &moved);
     assert!(cx.passes[pass.pass_id()].paint_dirty);
     assert_eq!(child.get_view_transform(&cx).v, moved.v);
+}
+
+#[cfg(test)]
+#[test]
+fn retained_transform_tracks_rebuilt_edges_and_shared_render_children() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let parent = DrawList::new(&mut cx);
+    let sibling = DrawList::new(&mut cx);
+    let child = DrawList::new(&mut cx);
+    let leaf = DrawList::new(&mut cx);
+    let mut moved = Mat4::identity();
+    moved.v[13] = 42.0;
+    cx.draw_lists[parent.id()].append_sub_list(1, child.id());
+    parent.set_view_transform(&mut cx, &moved);
+    cx.draw_lists[child.id()].append_sub_list(2, leaf.id());
+    parent.set_view_transform(&mut cx, &moved);
+    assert_eq!(leaf.get_view_transform(&cx).v, moved.v);
+
+    cx.draw_lists[sibling.id()].append_sub_list(3, leaf.id());
+    sibling.set_view_transform(&mut cx, &Mat4::identity());
+    assert_eq!(leaf.get_view_transform(&cx).v, Mat4::identity().v);
+    parent.set_view_transform(&mut cx, &moved);
+    assert_eq!(leaf.get_view_transform(&cx).v, moved.v);
+    cx.draw_lists[child.id()].detach_sub_list(leaf.id());
+    parent.set_view_transform(&mut cx, &Mat4::identity());
+    assert_eq!(leaf.get_view_transform(&cx).v, moved.v);
+    assert_eq!(child.get_view_transform(&cx).v, Mat4::identity().v);
+
+    cx.draw_lists[parent.id()].append_sub_list(4, leaf.id());
+    parent.set_view_transform(&mut cx, &moved);
+    drop(leaf);
+    let replacement = DrawList::new(&mut cx);
+    parent.set_view_transform(&mut cx, &Mat4::identity());
+    parent.set_view_transform(&mut cx, &moved);
+    assert_eq!(replacement.get_view_transform(&cx).v, Mat4::identity().v);
 }
 
 #[derive(Debug)]

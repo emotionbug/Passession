@@ -186,7 +186,7 @@ impl Cx {
                         return EventFlow::Exit;
                     }
                     let tick = work & wake::DISPLAY != 0 && with_macos_app(|app| app.animation_active());
-                    cx_ref.paint_macos(&mut metal_windows, &mut metal_cx, tick);
+                    cx_ref.paint_macos(&mut metal_windows, &mut metal_cx, tick, None);
                 }
 
                 // Mutating AppKit during a responder callback can re-enter Cx.
@@ -208,7 +208,10 @@ impl Cx {
         MacosApp::event_loop();
     }
     
-    pub (crate) fn handle_repaint(&mut self, metal_windows: &mut [MetalWindow], metal_cx: &mut MetalCx, display_tick: bool) {
+    fn handle_repaint(
+        &mut self, metal_windows: &mut [MetalWindow], metal_cx: &mut MetalCx,
+        display_tick: bool, resize_window: Option<WindowId>,
+    ) {
         let started = self.frame_trace.as_ref().map(|_| Instant::now());
         let mut rendered = 0;
         let mut passes_todo = std::mem::take(&mut self.os.passes_todo);
@@ -224,7 +227,10 @@ impl Cx {
                         let key = metal_window.surface_key(metal_cx.device);
                         if key.size.iter().any(|&axis| axis <= 0) { continue; }
                         let visible = metal_window.visible();
-                        let sync = metal_window.cocoa_window.in_live_resize();
+                        // inLiveResize also covers animation, input and completion wakes
+                        // between size changes. Only the window whose geometry is being
+                        // committed by AppKit needs to publish before this paint returns.
+                        let sync = resize_window == Some(window_id);
                         let surface = &mut metal_window.surface;
                         let slot = match surface.acquire(key, display_tick, visible, self.frame_trace.as_deref()) {
                             Ok(Some(slot)) => {
@@ -253,14 +259,8 @@ impl Cx {
                         }
                     }
                 }
-                CxPassParent::Pass(_) => {
-                    //let dpi_factor = self.get_delegated_dpi_factor(parent_pass_id);
-                    self.passes[*pass_id].set_time(with_macos_app(|app| app.time_now() as f32));
-                    self.draw_pass(*pass_id, metal_cx, DrawPassMode::Texture);
-                    rendered += 1;
-                },
-                CxPassParent::None => {
-                    self.passes[*pass_id].set_time(with_macos_app(|app| app.time_now() as f32));
+                CxPassParent::Pass(_) | CxPassParent::None => {
+                    self.passes[*pass_id].set_time(time_now);
                     self.draw_pass(*pass_id, metal_cx, DrawPassMode::Texture);
                     rendered += 1;
                 }
@@ -349,7 +349,7 @@ impl Cx {
                 self.call_event_handler(&Event::AppLostFocus);
             }
             MacosEvent::WindowGeomChange(mut re) => { // do this here because mac
-                let mut resize = false;
+                let mut resize_window = None;
                 if let Some(window) = metal_windows.iter_mut().find( | w | w.window_id == re.window_id) {
                     self.windows[re.window_id].os_dpi_factor = Some(re.new_geom.dpi_factor);
                     if let Some(dpi_override) = self.windows[re.window_id].dpi_override {
@@ -371,7 +371,9 @@ impl Cx {
                     
                     // redraw just this windows root draw list
                     if size_changed {
-                        resize = window.cocoa_window.in_live_resize();
+                        if window.cocoa_window.in_live_resize() {
+                            resize_window = Some(re.window_id);
+                        }
                         if let Some(main_pass_id) = self.windows[re.window_id].main_pass_id {
                             self.redraw_pass_and_child_passes(main_pass_id);
                         }
@@ -379,8 +381,8 @@ impl Cx {
                 }
                 // ok lets not redraw all, just this window
                 self.call_event_handler(&Event::WindowGeomChange(re));
-                if resize {
-                    self.paint_macos(metal_windows, metal_cx, false);
+                if resize_window.is_some() {
+                    self.paint_macos(metal_windows, metal_cx, false, resize_window);
                 }
             }
             MacosEvent::WindowClosed(wc) => {
@@ -498,7 +500,10 @@ impl Cx {
         self.need_redrawing() || self.demo_time_repaint || self.any_passes_dirty()
     }
 
-    fn paint_macos(&mut self, windows: &mut [MetalWindow], metal_cx: &mut MetalCx, display_tick: bool) {
+    fn paint_macos(
+        &mut self, windows: &mut [MetalWindow], metal_cx: &mut MetalCx,
+        display_tick: bool, resize_window: Option<WindowId>,
+    ) {
         // Publish completed surfaces even if the next draw is still gated.
         self.present_surface_windows(windows);
         let paced = self.frame_pacer.hz() != 0;
@@ -524,7 +529,7 @@ impl Cx {
                 self.call_draw_event();
                 self.mtl_compile_shaders(metal_cx);
             }
-            self.handle_repaint(windows, metal_cx, display_tick);
+            self.handle_repaint(windows, metal_cx, display_tick, resize_window);
         }
         // Damage behind an in-flight frame waits for its completion, not for
         // a timer. Only animation, a redraw from Draw, or a retry needs ticks.

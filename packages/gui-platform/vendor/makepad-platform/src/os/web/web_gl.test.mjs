@@ -41,8 +41,11 @@ for (const webgl2 of [false, true]) {
         upload(12, 8, 12, 16);
         app.reset_webgl_resources();
         assert.notEqual(upload(12, 4, 6, 16), first);
-        upload(4, 0, 4, 16);
-        assert.deepEqual(writes, [[0, 6], [8, 1], [24, 2], [0, 12], [0, 12], [0, 4]]);
+        const restored = upload(4, 0, 4, 16);
+        upload(3, 2, 3, 16);
+        assert.equal(upload(2, 0, 2, 2), restored);
+        assert.equal(restored.values.length, 2);
+        assert.deepEqual(writes, [[0, 6], [8, 1], [24, 2], [0, 12], [0, 12], [0, 4], [8, 1], [0, 2]]);
     });
 
     test(`WebGL ${version}: strided atlas updates preserve neighboring texels and release reused slots`, () => {
@@ -235,16 +238,99 @@ for (const webgl2 of [false, true]) {
         assert.ok(deleted.has(lastDepth) && deleted.has(framebuffer));
     });
 
+    test(`WebGL ${version}: uploads and recycled draw IDs cannot corrupt retained bindings`, () => {
+        const app = new module.namespace.WasmWebGL();
+        const source = new Float32Array(16);
+        Object.assign(app, {webgl2, f32: source, memory: {buffer: source.buffer}});
+        const units = [], frames = [], deleted = [];
+        let unit, vao, bindings = 0, samplers = 0, programs = 0, arrays = 0;
+        app.gl = {
+            ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2, TEXTURE0: 10,
+            createBuffer() { return {}; }, deleteBuffer(buffer) { deleted.push(buffer); },
+            bindBuffer(target, buffer) {
+                if (target === this.ELEMENT_ARRAY_BUFFER && vao) vao.indices = buffer;
+            },
+            bufferData() {}, bufferSubData() {},
+            useProgram() { programs++; },
+            activeTexture(value) { unit = value - this.TEXTURE0; },
+            bindTexture(_, texture) { units[unit] = texture; bindings++; },
+            uniform1i() { samplers++; },
+            createTexture() { return {}; }, texParameteri() {}, texImage2D() {},
+            deleteTexture(texture) {
+                for (let i = 0; i < units.length; i++) if (units[i] === texture) units[i] = null;
+            },
+        };
+        app.OES_vertex_array_object = {
+            createVertexArrayOES() { return {}; },
+            bindVertexArrayOES(value) { vao = value; arrays++; },
+            deleteVertexArrayOES(value) { deleted.push(value); },
+        };
+        app.ANGLE_instanced_arrays = {
+            drawElementsInstancedANGLE(_, count, __, ___, instances) {
+                frames.push([vao, vao.indices, count, instances, ...units]);
+            }
+        };
+        const a = {}, b = {}, indices = {}, vertices = {}, stream = {};
+        app.textures = [a, b];
+        app.draw_shaders[0] = {
+            program: {}, uniforms: [], geom_attribs: [], inst_attribs: [],
+            texture_locs: [{loc: 0}, {loc: 1}], instance_slots: 2,
+        };
+        app.index_buffers[0] = {gl_buf: indices, length: 6};
+        app.array_buffers = [{gl_buf: vertices}, {gl_buf: stream, length: 4}];
+        const ids = {shader_id: 0, vao_id: 0, geom_ib_id: 0, geom_vb_id: 0, inst_vb_id: 1};
+        const draw = (textures = [0, 1]) => app.FromWasmDrawCall({...ids, textures});
+        app.FromWasmAllocVao(ids);
+        const first = vao;
+        draw();
+        draw();
+        assert.deepEqual([programs, arrays, samplers, bindings], [1, 1, 2, 2]);
+        assert.deepEqual(frames, Array(2).fill([first, indices, 6, 2, a, b]));
+
+        app.FromWasmAllocIndexBuffer({buffer_id: 1, data: {ptr: 0, len: 3}});
+        app.FromWasmUploadTextureImage2D({
+            texture_id: 2, allocate: true, width: 1, height: 1,
+            bytes_per_pixel: 4, row_stride: 4, data: {ptr: 0, len: 4},
+        });
+        draw();
+        assert.equal(frames.at(-1)[0], first);
+        assert.equal(frames.at(-1)[1], indices);
+        assert.equal(frames.at(-1)[5], b);
+        app.FromWasmReleaseTexture({texture_id: 1});
+        draw([0, undefined]);
+        assert.equal(frames.at(-1)[5], null);
+        app.textures[1] = {};
+        draw();
+        assert.equal(frames.at(-1)[5], app.textures[1]);
+
+        app.FromWasmAllocVao({...ids, geom_ib_id: 1});
+        const replacement = vao;
+        draw();
+        assert.notEqual(replacement, first);
+        assert.equal(frames.at(-1)[1], app.index_buffers[1].gl_buf);
+        app.FromWasmReleaseDrawCall(ids);
+        assert.deepEqual(deleted, [first, replacement, stream]);
+        app.FromWasmUploadInstanceBuffer({buffer_id: 1, data: {ptr: 0, len: 2}, start: 0, end: 2, capacity: 2});
+        app.FromWasmAllocVao(ids);
+        draw();
+        assert.notEqual(frames.at(-1)[0], replacement);
+        assert.notEqual(app.array_buffers[1].gl_buf, stream);
+        assert.equal(app.array_buffers[0].gl_buf, vertices);
+        assert.deepEqual(frames.at(-1).slice(1, 4), [indices, 6, 1]);
+    });
+
     test(`WebGL ${version}: only active uniform prefixes reach the linked program`, () => {
         const app = new module.namespace.WasmWebGL();
         const active = [{name: "user_table[0]", size: 2}, {name: "draw_call_table[0]", size: 1}];
-        const received = [];
+        const received = [], programs = [];
         app.webgl2 = webgl2;
         app.f32 = Float32Array.of(0, 42, 17, 99, 3, 4, 5, 6);
         app.memory = {buffer: app.f32.buffer};
         app.gl = {
             createShader() {}, shaderSource() {}, compileShader() {}, getShaderParameter() { return true; },
-            createProgram() {}, attachShader() {}, linkProgram() {}, useProgram() {},
+            createProgram() { return {}; }, attachShader() {}, linkProgram() {},
+            useProgram(program) { programs.push(program); },
+            bindFramebuffer() {}, viewport() {}, clearColor() {}, clearDepth() {}, clear() {},
             ACTIVE_UNIFORMS: 1, LINK_STATUS: 2,
             getProgramParameter(_, key) { return key === this.ACTIVE_UNIFORMS ? active.length : true; },
             getActiveUniform(_, i) { return active[i]; }, getUniformLocation(_, name) { return name; },
@@ -260,7 +346,61 @@ for (const webgl2 of [false, true]) {
         app.index_buffers = [{length: 3}];
         app.OES_vertex_array_object = {bindVertexArrayOES() {}};
         app.ANGLE_instanced_arrays = {drawElementsInstancedANGLE() {}};
-        app.FromWasmDrawCall({shader_id: 3, vao_id: 0, user_uniforms: {ptr: 4, len: 3}, draw_call_uniforms: {ptr: 16, len: 4}});
+        const draw = (shader_id = 3) => app.FromWasmDrawCall({
+            shader_id, vao_id: 0, user_uniforms: {ptr: 4, len: 3}, draw_call_uniforms: {ptr: 16, len: 4}
+        });
+        draw();
+        app.f32[3] = 8;
+        draw();
         assert.deepEqual(received, [["user_table[0]", 42, 17], ["draw_call_table[0]", 3]]);
+        app.f32[2] = 0;
+        draw();
+        app.f32[2] = -0;
+        draw();
+        assert.deepEqual(received.slice(2), [["user_table[0]", 42, 0], ["user_table[0]", 42, -0]]);
+        const words = new Uint32Array(app.memory.buffer);
+        words[1] = 0x7fc00001;
+        draw();
+        draw();
+        words[1] = 0x7fc00002;
+        draw();
+        assert.equal(received.length, 6);
+        app.f32 = Float32Array.of(0, 42, 17, 99, 3, 4, 5, 6);
+        app.memory.buffer = app.f32.buffer;
+        draw();
+        assert.deepEqual(received[6], ["user_table[0]", 42, 17]);
+        assert.equal(programs.length, 1);
+
+        app.FromWasmCompileWebGLShader({shader_id: 4, geometry_slots: 0, instance_slots: 1, textures: []});
+        draw(4);
+        draw(3);
+        assert.equal(received.length, 9);
+        assert.equal(programs.length, 3);
+        app.canvas = {width: 16, height: 16};
+        app.FromWasmBeginRenderCanvas({clear_color: {}});
+        draw();
+        assert.equal(programs.length, 4);
+        assert.equal(received.length, 11);
+
+        active.splice(0, 2, {name: "pass_table[0]", size: 49});
+        app.FromWasmCompileWebGLShader({shader_id: 5, geometry_slots: 0, instance_slots: 1, textures: []});
+        app.f32 = new Float32Array(49).fill(7);
+        app.memory.buffer = app.f32.buffer;
+        const eye = n => ({
+            viewport: {}, projection_matrix: Array(16).fill(n),
+            transform_matrix: Array(16).fill(n + 1), invtransform_matrix: Array(16).fill(n + 2)
+        });
+        app.xr = {layer: {}, left_eye: eye(1), right_eye: eye(4)};
+        const drawEyes = () => app.FromWasmDrawCall({shader_id: 5, vao_id: 0, pass_uniforms: {ptr: 0, len: 49}});
+        app.FromWasmBeginRenderCanvas({clear_color: {}});
+        drawEyes();
+        drawEyes();
+        assert.deepEqual(received.slice(11).map(r => [r[1], r[17], r[33], r[49]]),
+            [[1,2,3,7], [4,5,6,7], [1,2,3,7], [4,5,6,7]]);
+        assert.ok(app.f32.every(x => x === 7));
+        app.xr = undefined;
+        app.FromWasmBeginRenderCanvas({clear_color: {}});
+        drawEyes();
+        assert.deepEqual(received.at(-1), ["pass_table[0]", ...app.f32]);
     });
 }

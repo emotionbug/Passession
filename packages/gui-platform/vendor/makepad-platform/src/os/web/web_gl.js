@@ -21,9 +21,20 @@ export class WasmWebGL extends WasmWebBrowser {
         this.textures = [];
         this.depth_buffers = [];
         this.render_framebuffer = undefined;
+        this.uniform_words = undefined;
+        this.bound_textures = [];
+        this.pass_id = 0;
+        this.begin_webgl_pass();
     }
-    
-    
+
+    begin_webgl_pass() {
+        this.pass_id++;
+        this.bound_shader = undefined;
+        this.bound_vao = undefined;
+        this.active_unit = -1;
+        this.bound_textures.fill(undefined);
+    }
+
     // webGL API
     
     on_xr_animation_frame(time, frame) {
@@ -260,7 +271,13 @@ export class WasmWebGL extends WasmWebBrowser {
             const info = gl.getActiveUniform(program, i);
             const field = fields[info.name.replace(/\[0\]$/, "")];
             if (field) {
-                uniforms.push({field, size: info.size, loc: gl.getUniformLocation(program, info.name)});
+                // WASM pointers can change contents between calls. Compare
+                // active bits, including signed zero and NaN payloads.
+                const words = new Uint32Array(info.size);
+                uniforms.push({
+                    field, loc: gl.getUniformLocation(program, info.name),
+                    words, values: new Float32Array(words.buffer)
+                });
             }
         }
 
@@ -290,6 +307,9 @@ export class WasmWebGL extends WasmWebBrowser {
         let array = new Uint32Array(this.memory.buffer, args.data.ptr, args.data.len);
         buf.length = array.length;
         
+        // ELEMENT_ARRAY_BUFFER belongs to the current VAO. Upload on the
+        // default VAO so neither binding here edits a retained draw.
+        this.bind_vao(null);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf.gl_buf);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, array, gl.STATIC_DRAW);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
@@ -321,7 +341,7 @@ export class WasmWebGL extends WasmWebBrowser {
         }
 
         gl.bindBuffer(gl.ARRAY_BUFFER, buf.gl_buf);
-        if (buf.capacity < data.len) {
+        if (buf.capacity !== capacity) {
             gl.bufferData(gl.ARRAY_BUFFER, capacity * 4, gl.DYNAMIC_DRAW);
             buf.capacity = capacity;
             start = 0;
@@ -337,12 +357,28 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
 
+    bind_vao(vao) {
+        if (this.bound_vao === vao) return;
+        this.OES_vertex_array_object.bindVertexArrayOES(vao ? vao.gl_vao : null);
+        this.bound_vao = vao;
+    }
+
+    release_vao(id) {
+        const vao = this.vaos[id];
+        if (this.bound_vao === vao) this.bind_vao(null);
+        this.OES_vertex_array_object.deleteVertexArrayOES(vao.gl_vao);
+        this.vaos[id] = undefined;
+    }
+
+    FromWasmReleaseDrawCall({vao_id, inst_vb_id}) {
+        this.release_vao(vao_id);
+        this.gl.deleteBuffer(this.array_buffers[inst_vb_id].gl_buf);
+        this.array_buffers[inst_vb_id] = undefined;
+    }
+
     FromWasmAllocVao(args) {
         let gl = this.gl;
-        let old_vao = this.vaos[args.vao_id];
-        if (old_vao) {
-            this.OES_vertex_array_object.deleteVertexArrayOES(old_vao.gl_vao);
-        }
+        if (this.vaos[args.vao_id]) this.release_vao(args.vao_id);
         let gl_vao = this.OES_vertex_array_object.createVertexArrayOES();
         let vao = this.vaos[args.vao_id] = {
             gl_vao: gl_vao,
@@ -351,7 +387,7 @@ export class WasmWebGL extends WasmWebBrowser {
             inst_vb_id: args.inst_vb_id
         };
         
-        this.OES_vertex_array_object.bindVertexArrayOES(vao.gl_vao)
+        this.bind_vao(vao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.array_buffers[args.geom_vb_id].gl_buf);
         
         let shader = this.draw_shaders[args.shader_id];
@@ -379,84 +415,96 @@ export class WasmWebGL extends WasmWebBrowser {
         }
         
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.index_buffers[args.geom_ib_id].gl_buf);
-        this.OES_vertex_array_object.bindVertexArrayOES(null);
     }
-    
-    
+
     FromWasmDrawCall(args) {
-        var gl = this.gl;
-        
-        let shader = this.draw_shaders[args.shader_id];
-        
-        gl.useProgram(shader.program);
-        
-        let vao = this.vaos[args.vao_id];
-        
-        this.OES_vertex_array_object.bindVertexArrayOES(vao.gl_vao);
-        
-        let index_buffer = this.index_buffers[vao.geom_ib_id];
-        let instance_buffer = this.array_buffers[vao.inst_vb_id];
+        const gl = this.gl;
+        const shader = this.draw_shaders[args.shader_id];
+        if (this.bound_shader !== shader) {
+            gl.useProgram(shader.program);
+            this.bound_shader = shader;
+        }
+        const vao = this.vaos[args.vao_id];
+        this.bind_vao(vao);
+
+        const first = shader.last_pass !== this.pass_id;
         const xr = this.xr;
         const stereo = xr !== undefined && xr.in_xr_pass;
-        let pass_uniforms, pass_location;
+        let pass;
+        const memory = this.memory.buffer;
+        if (this.uniform_words?.buffer !== memory) this.uniform_words = new Uint32Array(memory);
+        const source = this.uniform_words;
         for (let i = 0; i < shader.uniforms.length; i++) {
             const uniform = shader.uniforms[i];
             const src = args[uniform.field];
-            const len = Math.min(uniform.size, src.len);
+            const words = uniform.words;
+            const len = Math.min(words.length, src.len);
             if (!len) continue;
+            const offset = src.ptr >>> 2;
+            const resized = uniform.values.length !== len;
+            if (resized) uniform.values = new Float32Array(words.buffer, 0, len);
+
+            let j = 0;
             if (stereo && uniform.field === "pass_uniforms") {
-                pass_uniforms = new Float32Array(this.memory.buffer, src.ptr, len);
-                pass_location = uniform.loc;
-            } else if (this.webgl2) {
-                gl.uniform1fv(uniform.loc, this.f32, src.ptr >>> 2, len);
-            } else {
-                gl.uniform1fv(uniform.loc, new Float32Array(this.memory.buffer, src.ptr, len));
+                // Per-eye matrices overwrite the program's scratch prefix,
+                // never the retained pass data in WASM memory.
+                pass = uniform;
+                j = 48;
+            } else if (!first && !resized) {
+                while (j < len && words[j] === source[offset + j]) j++;
+                if (j === len) continue;
             }
+            for (; j < len; j++) words[j] = source[offset + j];
+            if (uniform !== pass) gl.uniform1fv(uniform.loc, uniform.values);
         }
 
-        let indices = index_buffer.length;
-        let instances = instance_buffer.length / shader.instance_slots;
-        
-        let texture_slots = shader.texture_locs.length;
-        
-        for (let i = 0; i < texture_slots; i ++) {
-            let tex_loc = shader.texture_locs[i];
-            if (tex_loc.loc === null) continue;
-            gl.activeTexture(gl.TEXTURE0 + i);
-            gl.bindTexture(gl.TEXTURE_2D, this.textures[args.textures[i]] || null);
-            gl.uniform1i(tex_loc.loc, i);
+        for (let i = 0; i < shader.texture_locs.length; i++) {
+            const loc = shader.texture_locs[i].loc;
+            if (loc === null) continue;
+            if (first) gl.uniform1i(loc, i);
+            const texture = this.textures[args.textures[i]] ?? null;
+            if (this.bound_textures[i] === texture) continue;
+            if (this.active_unit !== i) {
+                gl.activeTexture(gl.TEXTURE0 + i);
+                this.active_unit = i;
+            }
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            this.bound_textures[i] = texture;
         }
-        
+        shader.last_pass = this.pass_id;
+
+        const indices = this.index_buffers[vao.geom_ib_id].length;
+        const instances = this.array_buffers[vao.inst_vb_id].length / shader.instance_slots;
         for (let i = 0; i < (stereo ? 2 : 1); i++) {
             if (stereo) {
                 const eye = i === 0 ? xr.left_eye : xr.right_eye;
                 const vp = eye.viewport;
                 gl.viewport(vp.x, vp.y, vp.width, vp.height);
-                if (pass_uniforms) {
-                    for (let j = 0; j < 16; j++) {
-                        pass_uniforms[j] = eye.projection_matrix[j];
-                        pass_uniforms[j + 16] = eye.transform_matrix[j];
-                        pass_uniforms[j + 32] = eye.invtransform_matrix[j];
+                if (pass) {
+                    const values = pass.values;
+                    for (let j = 0; j < 16 && j < values.length; j++) {
+                        values[j] = eye.projection_matrix[j];
+                        if (j + 16 < values.length) values[j + 16] = eye.transform_matrix[j];
+                        if (j + 32 < values.length) values[j + 32] = eye.invtransform_matrix[j];
                     }
-                    gl.uniform1fv(pass_location, pass_uniforms);
+                    gl.uniform1fv(pass.loc, values);
                 }
             }
             this.ANGLE_instanced_arrays.drawElementsInstancedANGLE(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0, instances);
         }
-
-        this.OES_vertex_array_object.bindVertexArrayOES(null);
     }
     
     
     bind_texture(texture_id, filter = this.gl.LINEAR) {
         const gl = this.gl;
-        let texture = this.textures[texture_id];
-        if (texture) {
+        const existing = this.textures[texture_id];
+        const texture = existing ?? (this.textures[texture_id] = gl.createTexture());
+        // Uploads and target allocation also change the current texture unit.
+        if (this.active_unit < 0 || this.bound_textures[this.active_unit] !== texture) {
             gl.bindTexture(gl.TEXTURE_2D, texture);
-            return texture;
+            if (this.active_unit >= 0) this.bound_textures[this.active_unit] = texture;
         }
-        texture = this.textures[texture_id] = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, texture);
+        if (existing) return texture;
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -515,6 +563,9 @@ export class WasmWebGL extends WasmWebBrowser {
         if (texture) {
             this.gl.deleteTexture(texture);
             this.textures[texture_id] = undefined;
+            for (let i = 0; i < this.bound_textures.length; i++) {
+                if (this.bound_textures[i] === texture) this.bound_textures[i] = undefined;
+            }
         }
         if (depth) {
             this.gl.deleteRenderbuffer(depth);
@@ -563,6 +614,7 @@ export class WasmWebGL extends WasmWebBrowser {
     }
 
     FromWasmBeginRenderTexture(args) {
+        this.begin_webgl_pass();
         if (this.xr !== undefined) this.xr.in_xr_pass = false;
 
         const gl = this.gl;
@@ -621,6 +673,7 @@ export class WasmWebGL extends WasmWebBrowser {
     }
 
     FromWasmBeginRenderCanvas(args) {
+        this.begin_webgl_pass();
         this.setRepairScissor(null);
         let gl = this.gl
         let xr = this.xr;

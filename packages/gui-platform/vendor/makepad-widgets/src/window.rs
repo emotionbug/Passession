@@ -210,6 +210,9 @@ pub enum WindowAction {
 }
 
 impl Window {
+    pub(crate) fn needs_draw(&self, cx: &Cx, event: &DrawEvent) -> bool {
+        self.main_draw_list.will_redraw_window(cx, event)
+    }
 
     pub fn begin(&mut self, cx: &mut Cx2d) -> Redrawing {
 
@@ -333,6 +336,9 @@ impl Widget for Window {
             return;
         }
         if let Event::Draw(e) = event {
+            if !self.needs_draw(cx, e) {
+                return;
+            }
             let mut cx_draw = CxDraw::new(cx, e);
             let cx = &mut Cx2d::new(&mut cx_draw);
             self.draw_all(cx, scope);

@@ -11,7 +11,6 @@ use {
         },
         event::{
             TimerEvent,
-            DrawEvent,
             TriggerEvent,
             Event,
             KeyFocusEvent,
@@ -421,13 +420,20 @@ impl Cx {
     }*/ 
     
     pub (crate) fn call_draw_event(&mut self) {
-        let mut draw_event = DrawEvent::default();
-        std::mem::swap(&mut draw_event, &mut self.new_draw_event);
+        // In-draw requests belong to the next frame; recycle both sets of buffers.
+        let event = Event::Draw(std::mem::replace(
+            &mut self.new_draw_event,
+            std::mem::take(&mut self.spare_draw_event),
+        ));
         self.in_draw_event = true;
         let started = std::time::Instant::now();
 
-        self.call_event_handler(&Event::Draw(draw_event));
+        self.call_event_handler(&event);
         self.in_draw_event = false;
+        if let Event::Draw(mut draw) = event {
+            draw.clear();
+            self.spare_draw_event = draw;
+        }
         self.finish_text_menu_layout();
         self.draw_lists.release_unused();
         self.release_idle_textures();

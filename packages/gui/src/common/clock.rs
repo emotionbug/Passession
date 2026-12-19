@@ -802,7 +802,7 @@ mod paint_tests {
         let due = clock.schedule.pop_due(returned).expect("overdue label");
         cx.new_draw_event = DrawEvent::default();
         clock.fire(&mut cx, due, returned, 0);
-        assert!(cx.new_draw_event.draw_lists.contains(&label.id()));
+        assert!(cx.new_draw_event.draw_lists().contains(&label.id()));
 
         // A due wake racing the hide must park too; a replaced label must not revive.
         show_scene(&mut cx, false);
