@@ -10,13 +10,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use makepad_widgets::*;
-use psess_gui_core::{CoreConfig, CoreEvent, GuiCore};
+use psess_gui_core::{CoreConfig, CoreEvent, EventStage, GuiCore};
 #[cfg(target_os = "android")]
 use psess_gui_platform::{TailnetPresence, TailnetPresenceState};
 use serde_json::Value;
 
 use crate::common::state_delta::StateDelta;
-use crate::common::{self, UiContext, i18n};
+use crate::common::{self, UiContext, i18n, wake};
 use crate::fonts::{self, FontRoles, SystemFontState};
 use crate::shell::{self, PsessShellWidgetRefExt, platform as shell_platform};
 use crate::theme;
@@ -136,6 +136,8 @@ pub struct App {
     startup_error: Option<String>,
     #[rust]
     layout_retirement_timer: Timer,
+    #[rust]
+    wake_roots: Vec<TimerOwner>,
     #[live]
     font_roles: FontRoles,
     #[rust]
@@ -172,7 +174,7 @@ impl App {
             psess_browser::set_wake(SignalToUI::set_ui_signal);
             self.browser_tick = cx.start_interval(BROWSER_TICK_SECONDS);
         }
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(SignalToUI::set_ui_signal);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| wake::CORE.raise());
         let core = match GuiCore::start(core_config(), wake) {
             Ok(core) => core,
             Err(error) => {
@@ -276,8 +278,7 @@ impl App {
         }
     }
 
-    fn drain_core(runtime: &mut Runtime) -> bool {
-        let remaining = runtime.core.stage_events(&mut runtime.ui.events);
+    fn apply_core(runtime: &mut Runtime) {
         let ui = &mut runtime.ui;
         let platform = &mut runtime.platform;
         let published = &mut runtime.published;
@@ -316,7 +317,6 @@ impl App {
                 _ => {}
             }
         }
-        remaining
     }
 
     fn open_window(&mut self, cx: &mut Cx, request: shell::WindowRequest) {
@@ -506,27 +506,52 @@ fn dispatch_window(
     widget: &WidgetRef,
     timer: Option<TimerOwner>,
     ui: &mut UiContext,
-    native_window: impl FnOnce() -> Option<WindowId>,
+    shell: impl FnOnce() -> shell::PsessShellRef,
 ) {
-    let group = widget.widget_uid().0;
-    if window_accepts_event(cx, event, group, timer, native_window) {
-        ui.timer_target = timer.map(|owner| owner.target);
-        cx.with_timer_owner(TimerOwner { group, target: 0 }, |cx| {
-            widget.handle_event(cx, event, &mut Scope::with_data(ui));
-        });
+    let accepts = if let Some(signal) = ui.panel_wake {
+        shell().accepts_wake(signal)
+    } else {
+        window_accepts_event(cx, event, widget.widget_uid().0, timer, || {
+            shell().os_window()
+        })
+    };
+    if accepts {
+        deliver_window(cx, event, widget, timer, ui);
     }
 }
 
-/// Runs complete chunks (including feature and widget dispatch) while budget
-/// remains. A chunk cannot be preempted, and the first always makes progress.
-fn dispatch_core_turn(budget: Duration, mut dispatch_chunk: impl FnMut() -> bool) -> bool {
+fn deliver_window(
+    cx: &mut Cx,
+    event: &Event,
+    widget: &WidgetRef,
+    timer: Option<TimerOwner>,
+    ui: &mut UiContext,
+) {
+    ui.timer_target = timer.map(|owner| owner.target);
+    let owner = TimerOwner {
+        group: widget.widget_uid().0,
+        target: 0,
+    };
+    cx.with_timer_owner(owner, |cx| {
+        widget.handle_event(cx, event, &mut Scope::with_data(ui));
+    });
+}
+
+/// Only the first chunk inherits the worker wake. A contended producer
+/// cannot make progress by running empty chunks on the GUI thread.
+fn dispatch_core_turn(
+    budget: Duration,
+    mut dispatch_chunk: impl FnMut(bool) -> EventStage,
+) -> bool {
     let started = Instant::now();
-    while dispatch_chunk() {
-        if started.elapsed() >= budget {
-            return true;
+    let mut first = true;
+    loop {
+        let stage = dispatch_chunk(first);
+        if !matches!(stage, EventStage::Ready { more: true, .. }) || started.elapsed() >= budget {
+            return stage.needs_wake();
         }
+        first = false;
     }
-    false
 }
 
 impl AppMain for App {
@@ -537,13 +562,9 @@ impl AppMain for App {
         self.browser_turn();
         cx.with_timer_owner(common::APP_TIMERS, |cx| {
             if matches!(event, Event::Signal) {
-                if dispatch_core_turn(CORE_BATCH_BUDGET, || self.dispatch_event(cx, event)) {
-                    // Re-arm the worker wake for another loop turn, including
-                    // when windows are hidden and there are no animation frames.
-                    SignalToUI::set_ui_signal();
-                }
+                self.dispatch_signal(cx, event);
             } else {
-                self.dispatch_event(cx, event);
+                self.dispatch_event(cx, event, None);
                 if let Event::Actions(actions) = event {
                     self.handle_text_menu_paste(cx, actions);
                 }
@@ -564,7 +585,7 @@ impl App {
             runtime.core.turn();
         }
         if common::background::run_queued(BROWSER_WORK_BUDGET) {
-            SignalToUI::set_ui_signal();
+            wake::BROWSER_JOBS.raise();
         }
     }
 }
@@ -590,13 +611,41 @@ impl App {
                     _ => None,
                 };
                 if let Some(paste) = cx.complete_text_menu_paste(token, text) {
-                    self.dispatch_event(cx, &paste);
+                    self.dispatch_event(cx, &paste, None);
                 }
             }
         }
     }
 
-    fn dispatch_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+    fn dispatch_signal(&mut self, cx: &mut Cx, event: &Event) {
+        let signal = UiSignal::current();
+        if signal.includes(wake::ROOTS) {
+            wake::take_roots(&mut self.wake_roots);
+        }
+        if !signal.includes(wake::CORE) || self.runtime.is_none() {
+            self.dispatch_event(cx, event, Some(signal));
+        } else if dispatch_core_turn(CORE_BATCH_BUDGET, |first| {
+            let runtime = self.runtime.as_mut().unwrap();
+            let stage = runtime.core.stage_events(&mut runtime.ui.events);
+            if let EventStage::Ready {
+                backlog, oldest, ..
+            } = stage
+            {
+                cx.frame_trace_core_queue(|| (backlog, oldest));
+            }
+            // Core and worker notifications can coalesce. Don't starve the
+            // workers when the producer owns the queue, or run them twice.
+            if !runtime.ui.events.is_empty() || (first && signal != wake::CORE) {
+                self.dispatch_event(cx, event, Some(if first { signal } else { wake::CORE }));
+            }
+            stage
+        }) {
+            wake::CORE.raise();
+        }
+        self.wake_roots.clear();
+    }
+
+    fn dispatch_event(&mut self, cx: &mut Cx, event: &Event, wakeup: Option<UiSignal>) {
         let timer = match event {
             Event::Timer(e) => cx.take_timer_owner(e.timer_id),
             _ => None,
@@ -627,7 +676,8 @@ impl App {
             self.layout_retirement_timer = Timer::default();
         }
         if (retirement_tick
-            || (matches!(event, Event::Signal) && self.layout_retirement_timer.is_empty()))
+            || (wakeup.is_some_and(|s| s.includes(UiSignal::RETIRED_LAYOUTS))
+                && self.layout_retirement_timer.is_empty()))
             && makepad_widgets::makepad_draw::text::collect_retired_layouts()
         {
             self.layout_retirement_timer = cx.start_timeout(LAYOUT_RETIREMENT_INTERVAL);
@@ -643,8 +693,55 @@ impl App {
                     self.ui.handle_event(cx, event, &mut Scope::empty())
                 });
             }
-            return false;
+            return;
         };
+        let woke = |channel| wakeup.is_some_and(|s| s.includes(channel));
+        let signal = woke(UiSignal::BROADCAST);
+        let batch = !runtime.ui.events.is_empty();
+        if !signal && let Some(channels) = wakeup {
+            if !batch {
+                // Textures, highlight and diagram workers already know their
+                // draw lists. Only secondary consumers need widget dispatch.
+                if woke(wake::TIMELINE_IMAGES) {
+                    crate::features::timeline::images::handle_event(cx, event, &[]);
+                }
+                if woke(wake::HIGHLIGHT) {
+                    crate::features::timeline::highlight::poll(cx);
+                }
+                if woke(wake::DIAGRAMS) {
+                    crate::features::timeline::mermaid::handle_event(cx, event);
+                }
+                if woke(UiSignal::FONTS) {
+                    self.system_fonts.poll(cx, &self.font_roles);
+                }
+            }
+            if woke(wake::DRAFT) && !woke(wake::COMPOSER) {
+                crate::features::composer::service::with(|svc| svc.poll_save());
+            }
+            if woke(wake::ROOTS) && !batch && !woke(wake::CHAT | wake::COMPOSER) {
+                for &owner in &self.wake_roots {
+                    let widget = std::iter::once(&self.ui)
+                        .chain(runtime.windows.iter().map(|(_, widget)| widget))
+                        .find(|widget| widget.widget_uid().0 == owner.group);
+                    if let Some(widget) = widget {
+                        deliver_window(cx, event, widget, Some(owner), &mut runtime.ui);
+                    }
+                }
+                runtime.ui.timer_target = None;
+            }
+            if !batch {
+                if !woke(
+                    wake::FILES
+                        | wake::COMPOSER
+                        | wake::TIMELINE_IMAGES
+                        | wake::CHAT
+                        | wake::EDITOR,
+                ) {
+                    return;
+                }
+                runtime.ui.panel_wake = Some(channels);
+            }
+        }
         if !matches!(event, Event::Timer(_))
             && let Some(platform) = runtime.platform.as_mut()
         {
@@ -670,11 +767,9 @@ impl App {
             runtime.system_dark = shell_platform::system_prefers_dark();
             runtime.theme_key.clear();
         }
-        let signal = matches!(event, Event::Signal);
-        let remaining = signal && {
-            cx.frame_trace_core_queue(|| runtime.core.event_backlog());
-            Self::drain_core(runtime)
-        };
+        if batch {
+            Self::apply_core(runtime);
+        }
         let appearance = refresh_appearance
             || matches!(event, Event::Startup)
             || runtime.ui.state_delta.sections.contains("preferences");
@@ -696,14 +791,13 @@ impl App {
         }
         // Paint with bundled fonts immediately; discovery signals apply system
         // faces and invalidate retained layouts through the normal late-font path.
-        if matches!(event, Event::Signal) {
+        if (signal || batch) && woke(UiSignal::FONTS) {
             self.system_fonts.poll(cx, &self.font_roles);
         }
-        let batch = !runtime.ui.events.is_empty();
         if batch {
             crate::features::composer::handle_core_events(cx, &mut runtime.ui);
         }
-        if matches!(event, Event::Signal) || browser_tick {
+        if woke(wake::COMPOSER) || browser_tick {
             crate::features::composer::poll_background(cx);
         }
         let platform_completion = matches!(event, Event::Actions(actions) if actions.iter().any(|action| {
@@ -723,7 +817,11 @@ impl App {
         {
             crate::features::timeline::handle_event(cx, event, &mut runtime.ui);
         }
-        if batch || signal || platform_completion || group == Some(common::FILE_TIMERS.group) {
+        if batch
+            || woke(wake::FILES)
+            || platform_completion
+            || group == Some(common::FILE_TIMERS.group)
+        {
             let timer_session = timer
                 .filter(|owner| owner.group == common::FILE_TIMERS.group)
                 .map(|owner| owner.target);
@@ -736,18 +834,19 @@ impl App {
         }
 
         // Main window first: the first dispatched shell consumes global effects.
+        if !runtime.ui.effects.is_empty() {
+            runtime.ui.panel_wake = None;
+        }
         dispatch_window(cx, event, &self.ui, timer, &mut runtime.ui, || {
-            self.ui
-                .widget(id!(main_window.shell))
-                .as_psess_shell()
-                .os_window()
+            self.ui.widget(id!(main_window.shell)).as_psess_shell()
         });
         for (_, window) in &runtime.windows {
             dispatch_window(cx, event, window, timer, &mut runtime.ui, || {
-                window.widget(id!(shell)).as_psess_shell().os_window()
+                window.widget(id!(shell)).as_psess_shell()
             });
         }
         runtime.ui.timer_target = None;
+        runtime.ui.panel_wake = None;
         if matches!(event, Event::Draw(_)) {
             common::clock::finish_draw(cx);
         }
@@ -789,7 +888,6 @@ impl App {
         }
         #[cfg(feature = "desktop-smoke")]
         self.smoke_event(cx, event);
-        remaining
     }
 }
 
@@ -800,13 +898,29 @@ mod dispatch_tests {
     #[test]
     fn perf_core_turn_drains_past_the_old_limit_and_yields_on_budget() {
         let mut remaining = 160_usize;
-        let mut dispatch_chunk = || {
+        let mut wakes = 0;
+        let mut dispatch_chunk = |first: bool| {
+            wakes += usize::from(first);
+            let backlog = remaining;
             remaining = remaining.saturating_sub(32);
-            remaining != 0
+            EventStage::Ready {
+                more: remaining != 0,
+                backlog,
+                oldest: Duration::ZERO,
+            }
         };
         assert!(dispatch_core_turn(Duration::ZERO, &mut dispatch_chunk));
         assert!(!dispatch_core_turn(Duration::MAX, &mut dispatch_chunk));
         assert_eq!(remaining, 0);
+        assert_eq!(wakes, 2, "one worker wake per turn, not per core chunk");
+    }
+
+    #[test]
+    fn busy_core_yields_without_spinning_even_with_an_unlimited_budget() {
+        assert!(dispatch_core_turn(Duration::MAX, |first| {
+            assert!(first, "must yield to the producer before retrying");
+            EventStage::Contended
+        }));
     }
 
     #[test]

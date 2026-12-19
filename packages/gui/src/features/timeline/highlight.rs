@@ -108,7 +108,7 @@ struct FenceWorker {
 
 impl FenceWorker {
     fn new() -> Self {
-        let receiver = ToUIReceiver::default();
+        let receiver = ToUIReceiver::with_signal(crate::common::wake::HIGHLIGHT);
         #[cfg(not(target_arch = "wasm32"))]
         let sender = {
             let done = receiver.sender();

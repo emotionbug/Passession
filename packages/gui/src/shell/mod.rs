@@ -36,6 +36,7 @@ use crate::common::overlay::{
 };
 use crate::common::paint::{HitMap, Painter};
 use crate::common::state_delta::StateDelta;
+use crate::common::wake;
 use crate::common::{
     LayoutSnapshot, MAIN_WINDOW_ID, PanelActivity, Route, UiCommand, UiContext, json as j,
     set_compact_layout, tr, with_widget_timer,
@@ -282,9 +283,48 @@ struct DispatchLayout {
     mounted: Vec<String>,
     hidden_files: Vec<String>,
     timer_roots: HashMap<u64, usize>,
+    // Indices into mounted. Rebuilt only when the tab/visibility revision changes.
+    worker_roots: WorkerRoots,
+}
+
+/// A root belongs to exactly one bucket, even when several channels wake
+/// together. Looking up a window with no subscribers never scans its tabs.
+#[derive(Default)]
+struct WorkerRoots(Vec<(UiSignal, Vec<usize>)>);
+
+impl WorkerRoots {
+    fn subscribe(&mut self, index: usize, kind: panels::RootKind, visible: bool) {
+        use panels::RootKind::*;
+        let mask = match kind {
+            Chat => wake::CHAT | wake::COMPOSER,
+            Creation | Workspace => wake::COMPOSER,
+            Files if visible => wake::FILES | wake::EDITOR,
+            Files => wake::EDITOR,
+            Git if visible => wake::FILES | wake::TIMELINE_IMAGES,
+            Git | Terminal | Logs => return,
+        };
+        if let Some((_, roots)) = self.0.iter_mut().find(|(m, _)| *m == mask) {
+            roots.push(index);
+        } else {
+            self.0.push((mask, vec![index]));
+        }
+    }
+
+    fn matching(&self, signal: UiSignal) -> impl Iterator<Item = usize> {
+        self.0
+            .iter()
+            .filter(move |(mask, _)| signal.includes(*mask))
+            .flat_map(|(_, roots)| roots.iter().copied())
+    }
 }
 
 impl DispatchLayout {
+    fn workers(&self, signal: UiSignal) -> impl Iterator<Item = &String> {
+        self.worker_roots
+            .matching(signal)
+            .map(|index| &self.mounted[index])
+    }
+
     fn timer_root(&self, target: u64) -> Option<&String> {
         self.timer_roots
             .get(&target)
@@ -813,6 +853,7 @@ impl PsessShell {
     ) {
         let Some(ui) = Self::ui(scope) else { return };
         let timer_target = ui.timer_target;
+        let worker = ui.panel_wake;
         if timer_target == Some(0) {
             return;
         }
@@ -855,11 +896,12 @@ impl PsessShell {
         {
             return;
         }
-        let mut commands = if matches!(event, Event::Signal) {
-            std::mem::take(&mut self.data.commands)
-        } else {
-            Vec::new()
-        };
+        let mut commands =
+            if worker.is_none() && timer_target.is_none() && matches!(event, Event::Signal) {
+                std::mem::take(&mut self.data.commands)
+            } else {
+                Vec::new()
+            };
         let mut unhandled: Vec<UiCommand> = Vec::new();
         let layout = self.dispatch_layout();
         if self.data.visibility_sync_pending {
@@ -885,7 +927,8 @@ impl PsessShell {
                     &self.data.window_id,
                     overlay_api::PAGE_OWNER,
                 ));
-        let all = (timer_target.is_none() && deliver_hidden).then_some(&layout.mounted);
+        let all = (timer_target.is_none() && worker.is_none() && deliver_hidden)
+            .then_some(&layout.mounted);
         let visible = (timer_target.is_none() && !deliver_hidden).then_some(&layout.visible);
         // File observation suspension is scheduled by set_visible(false) even
         // though the root just stopped painting. Only its own wake is relevant.
@@ -893,6 +936,7 @@ impl PsessShell {
         let keys = timer_target
             .and_then(|target| layout.timer_root(target))
             .into_iter()
+            .chain(worker.into_iter().flat_map(|signal| layout.workers(signal)))
             .chain(all.into_iter().flatten())
             .chain(visible.into_iter().flatten())
             .chain(hidden_files.into_iter().flatten());
@@ -945,7 +989,8 @@ impl PsessShell {
             }
         }
         // Pages and the command center (no tab key; owner "page").
-        if page_accepts_input
+        if worker.is_none()
+            && page_accepts_input
             && !(requires_visibility && self.data.command_center_open)
             && let Some((page, widget)) = &self.data.page_root
             && timer_target.is_none_or(|target| target == widget.widget_uid().0)
@@ -970,6 +1015,7 @@ impl PsessShell {
                 Event::KeyFocus(_) | Event::KeyFocusLost(_) | Event::Actions(_)
             ))
             && (!window_modal || command_center_input)
+            && worker.is_none_or(|s| s.includes(wake::FILES))
             && let Some(widget) = &self.data.command_center
             && timer_target.is_none_or(|target| target == widget.widget_uid().0)
         {
@@ -1132,6 +1178,11 @@ impl Widget for PsessShell {
         ui.window_id.clone_from(&self.data.window_id);
         ui.compact = self.data.compact;
         self.restore(ui);
+        if ui.panel_wake.is_some() {
+            self.dispatch_panels(cx, event, scope, false);
+            self.finish_dispatch(cx, event, scope, overlay_key);
+            return;
+        }
         if let Some(target) = ui.timer_target.filter(|target| *target != 0) {
             self.dispatch_panels(cx, event, scope, false);
             self.dispatch_header(cx, event, scope, Some(target));
@@ -1394,6 +1445,13 @@ impl PsessShellRef {
         }
     }
 
+    pub(crate) fn accepts_wake(&self, signal: UiSignal) -> bool {
+        self.borrow_mut().is_some_and(|mut shell| {
+            (shell.data.command_center_open && signal.includes(wake::FILES))
+                || shell.dispatch_layout().workers(signal).next().is_some()
+        })
+    }
+
     /// The OS window this shell draws into, once known.
     pub fn os_window(&self) -> Option<WindowId> {
         self.borrow().and_then(|shell| shell.data.os_window)
@@ -1492,11 +1550,14 @@ impl Data {
         let focused = chrome::focused_tab_for(self, explorer.as_deref());
         let mut mounted = Vec::with_capacity(self.panels.len());
         let mut timer_roots = HashMap::with_capacity(self.panels.len());
+        let mut worker_roots = WorkerRoots::default();
         let mut hidden_files = Vec::new();
         for (key, panel) in &self.panels {
+            let shown = visible.contains(key);
+            worker_roots.subscribe(mounted.len(), panel.kind, shown);
             timer_roots.insert(panel.widget.widget_uid().0, mounted.len());
             mounted.push(key.clone());
-            if panel.kind == panels::RootKind::Files && !visible.contains(key) {
+            if panel.kind == panels::RootKind::Files && !shown {
                 hidden_files.push(key.clone());
             }
         }
@@ -1517,6 +1578,7 @@ impl Data {
             mounted,
             hidden_files,
             timer_roots,
+            worker_roots,
         });
         self.dispatch_layout = Some(Rc::clone(&layout));
         self.visibility_sync_pending = true;
@@ -1556,6 +1618,36 @@ mod dispatch_tests {
         assert!(!window.dispatch_layout().visible.contains(&key));
         window.layout.select_tab(&key);
         assert!(window.dispatch_layout().visible.contains(&key));
+    }
+
+    #[test]
+    fn mixed_worker_wake_visits_each_subscriber_once_without_waking_unrelated_tabs() {
+        use panels::RootKind::*;
+        let tabs = [
+            (Chat, true, "chat"),
+            (Git, true, "diff"),
+            (Files, false, "background editor"),
+            (Files, true, "editor"),
+            (Git, false, "hidden git"),
+            (Terminal, true, "terminal"),
+        ];
+        let mut roots = WorkerRoots::default();
+        for (index, &(kind, visible, _)) in tabs.iter().enumerate() {
+            roots.subscribe(index, kind, visible);
+        }
+        let subscribers = |mask| {
+            roots
+                .matching(mask)
+                .map(|index| tabs[index].2)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            subscribers(wake::FILES | wake::TIMELINE_IMAGES),
+            ["diff", "editor"]
+        );
+        assert_eq!(subscribers(wake::EDITOR), ["background editor", "editor"]);
+        assert_eq!(subscribers(wake::CHAT | wake::COMPOSER), ["chat"]);
+        assert!(subscribers(wake::HIGHLIGHT | wake::DIAGRAMS).is_empty());
     }
 
     #[test]

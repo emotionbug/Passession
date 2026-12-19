@@ -222,7 +222,7 @@ impl Preview {
     }
 
     fn save(&mut self) {
-        let receiver = ToUIReceiver::default();
+        let receiver = ToUIReceiver::with_signal(crate::common::wake::COMPOSER);
         let job = BlobJob::Markup {
             image: self.image().clone(),
             marks: Arc::clone(&self.marks),

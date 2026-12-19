@@ -97,6 +97,14 @@ The core keeps only the latest undelivered `State`, at its arrival position.
 Each wake handles small FIFO chunks for about 4 ms, including delivery to
 features and windows. If events remain, the app signals the next loop turn
 even when no window is drawing. The budget does not preempt a chunk.
+A busy producer also defers the drain to another turn. Frame tracing samples
+the queue under the same nonblocking acquisition, never under a second lock.
+
+A native wake can carry several kinds of work. A core batch still reaches all
+of its consumers. Worker-only completions instead wake the affected draw
+lists, service, or subscribed panels. For example, a diagram can repaint
+without visiting unrelated tabs, and an editor search can finish in a hidden
+tab. Session retries notify their mounted readers, not every window.
 
 The queue retains up to 256 replayable updates or about 8 MiB of their data,
 whichever fills first. At the limit it replaces that host's queued replayable

@@ -4,7 +4,7 @@
 //! milliseconds at a time ([`run_queued`]), so input and painting keep going.
 //!
 //! A job delivers its result the way the native thread always did (a channel or
-//! `Cx::post_action`) and wakes the GUI with `SignalToUI::set_ui_signal`.
+//! `Cx::post_action`) and wakes only the consumers of that result.
 
 use std::io;
 
@@ -47,7 +47,7 @@ mod browser {
 
     pub(super) fn push(job: Job) {
         QUEUE.with(|queue| queue.borrow_mut().push_back(job));
-        makepad_widgets::SignalToUI::set_ui_signal();
+        crate::common::wake::BROWSER_JOBS.raise();
     }
 
     pub(super) fn run(budget: Duration) -> bool {

@@ -2031,7 +2031,7 @@ pub(super) mod tests {
 
     fn events(core: &Core) -> Vec<crate::CoreEvent> {
         let mut events = Vec::new();
-        while core.queue.stage(&mut events) {}
+        while core.queue.stage(&mut events).needs_wake() {}
         events
     }
 
@@ -2712,7 +2712,7 @@ pub(super) mod tests {
                 let request = test_request(&mut outbound).await;
                 send("second");
                 let mut events = Vec::new();
-                while queue.stage(&mut events) {}
+                while queue.stage(&mut events).needs_wake() {}
                 assert!(events.iter().any(|event| matches!(
                     event, crate::CoreEvent::Error { host_id: Some(id), error }
                     if id == "second" && error.code == "INVALID_REQUEST"
@@ -2723,7 +2723,7 @@ pub(super) mod tests {
                 }));
                 tokio::time::timeout(Duration::from_secs(1), async {
                     loop {
-                        while queue.stage(&mut events) {}
+                        while queue.stage(&mut events).needs_wake() {}
                         if events.iter().any(|event| matches!(
                             event, crate::CoreEvent::Response { host_id, request_id, result: Ok(body) }
                             if host_id == "first" && request_id == "same"

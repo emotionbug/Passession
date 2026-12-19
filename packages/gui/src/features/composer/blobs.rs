@@ -515,7 +515,7 @@ impl BlobStore {
             dir,
             #[cfg(not(target_arch = "wasm32"))]
             jobs: None,
-            results: ToUIReceiver::default(),
+            results: ToUIReceiver::with_signal(crate::common::wake::COMPOSER),
             textures: HashMap::new(),
             thumb_order: VecDeque::new(),
             preview_order: VecDeque::new(),

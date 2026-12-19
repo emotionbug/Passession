@@ -60,8 +60,8 @@ impl HtmlPreview {
         path: &str,
         content: String,
     ) -> HtmlPreview {
-        let ready = ToUIReceiver::default();
-        let errors = ToUIReceiver::default();
+        let ready = ToUIReceiver::with_signal(crate::common::wake::EDITOR);
+        let errors = ToUIReceiver::with_signal(crate::common::wake::EDITOR);
         let preview = HtmlPreview {
             content: Arc::new(Mutex::new(Arc::new(content))),
             closed: Arc::new(AtomicBool::new(false)),

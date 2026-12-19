@@ -301,7 +301,7 @@ struct Worker {
 
 impl Worker {
     fn new() -> Self {
-        let receiver = ToUIReceiver::default();
+        let receiver = ToUIReceiver::with_signal(crate::common::wake::DIAGRAMS);
         #[cfg(not(target_arch = "wasm32"))]
         let sender = {
             let done = receiver.sender();

@@ -24,6 +24,7 @@ type HiddenSubagents = HashMap<String, HashMap<String, HashSet<String>>>;
 
 struct SessionView {
     key: SessionKey,
+    owner: Option<makepad_widgets::TimerOwner>,
     window_id: String,
     visible: bool,
     /// The view shows rows older than the newest ones, or has something open
@@ -238,9 +239,16 @@ impl TimelineStore {
     fn on_timer(&mut self, cx: &mut Cx, effects: &mut Vec<UiEffect>, event: &Event, timer_id: u64) {
         if let Some(key) = self.timer_sessions.remove(&timer_id) {
             self.with_session(cx, effects, &key, |session, io| session.on_timer(io, event));
+            self.flush_projections();
             // Wake presenters after a store-owned tick without delivering the raw
             // timer to them. The retry may publish a new snapshot/loading status.
-            makepad_widgets::SignalToUI::set_ui_signal();
+            self.notify_views(&key);
+        }
+    }
+
+    fn notify_views(&self, key: &SessionKey) {
+        for view in self.views.values().filter(|view| &view.key == key) {
+            crate::common::wake::notify(view.owner);
         }
     }
 
@@ -272,6 +280,7 @@ impl TimelineStore {
             view,
             SessionView {
                 key: key.clone(),
+                owner: cx.timer_owner(),
                 window_id: ui.window_id.clone(),
                 visible,
                 holds_history,
@@ -330,7 +339,7 @@ impl TimelineStore {
             if session.version != version {
                 // The last reader can release its hold after layout, outside
                 // core dispatch. Other panes must also retire the old snapshot.
-                makepad_widgets::SignalToUI::set_ui_signal();
+                self.notify_views(key);
             }
         }
     }

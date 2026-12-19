@@ -167,7 +167,9 @@ impl SystemFontState {
     fn select(&mut self, request: FontRequest, refresh: bool, now: Instant) -> bool {
         if self.requested.as_ref() == Some(&request) {
             if !refresh
-                || self.last_probe.is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
+                || self
+                    .last_probe
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
             {
                 return false;
             }
@@ -187,7 +189,7 @@ impl SystemFontState {
         let spawned = crate::common::background::spawn("psess-system-fonts", move || {
             let resolved = prepare(request, appearance::system_fonts);
             if sender.send(resolved).is_ok() {
-                SignalToUI::set_ui_signal();
+                UiSignal::FONTS.raise();
             }
         });
         if let Err(error) = spawned {
@@ -303,7 +305,7 @@ impl SystemFontState {
         if let Err(error) = crate::common::background::spawn("psess-font-fallback", move || {
             let resolved = prepare_fallbacks(&request, &families, &missing);
             if sender.send(resolved).is_ok() {
-                SignalToUI::set_ui_signal();
+                UiSignal::FONTS.raise();
             }
         }) {
             self.fallback_pending = None;
@@ -664,7 +666,8 @@ mod tests {
         assert!(!state.select(english, false, now));
         let latest = FontRequest::from_css("Inter", "JetBrains Mono", "en-US");
         assert!(!state.select(latest.clone(), false, now));
-        tx.send(prepare(korean, |_| SystemFonts::default())).unwrap();
+        tx.send(prepare(korean, |_| SystemFonts::default()))
+            .unwrap();
         let old = state.pending.take().unwrap().try_recv().unwrap();
         assert_ne!(Some(old.request), state.requested);
         assert_eq!(state.requested.as_ref(), Some(&latest));
@@ -681,7 +684,8 @@ mod tests {
                 let mut fonts = SystemFonts::default();
                 fonts.ui.regular = Some(face(data));
                 fonts
-            }).ids()
+            })
+            .ids()
         };
         let original = resolve(PLEX);
         assert_eq!(original, resolve(PLEX));

@@ -123,7 +123,10 @@ struct Worker {
 }
 
 thread_local! {
-    static WORKER: RefCell<Worker> = RefCell::new(Worker { receiver: ToUIReceiver::default(), docs: HashMap::new() });
+    static WORKER: RefCell<Worker> = RefCell::new(Worker {
+        receiver: ToUIReceiver::with_signal(crate::common::wake::FILES),
+        docs: HashMap::new(),
+    });
 }
 
 fn spawn(

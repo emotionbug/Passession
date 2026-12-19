@@ -12,7 +12,7 @@ use crate::features::files::path::safe_local_name;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::features::files::transfer::remove_staging_later;
 use base64::Engine;
-use makepad_widgets::{Event, SignalToUI};
+use makepad_widgets::Event;
 use psess_gui_core::{CoreHandle, RequestId};
 use psess_gui_platform::{PlatformAction, PlatformError, PlatformRequestId, PlatformValue};
 use serde_json::Value;
@@ -24,9 +24,9 @@ use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{LazyLock, Mutex, mpsc::SyncSender};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime};
 
@@ -65,7 +65,9 @@ impl<'a> Original<'a> {
         let mime = image.get("mimeType").and_then(Value::as_str);
         match composer_bridge::OriginalContent::from_value(image)? {
             composer_bridge::OriginalContent::Blob(id) => Some(Self::Blob { id, name, mime }),
-            composer_bridge::OriginalContent::Inline(data) => Some(Self::Inline { data, name, mime }),
+            composer_bridge::OriginalContent::Inline(data) => {
+                Some(Self::Inline { data, name, mime })
+            }
         }
     }
 
@@ -421,14 +423,16 @@ pub(super) fn handle_event(event: &Event) {
         let Some(PlatformAction::Completed { request, result }) = action.downcast_ref() else {
             continue;
         };
-        let Some(pending) = PRESENTED.with_borrow_mut(|requests| requests.remove(request))
-        else {
+        let Some(pending) = PRESENTED.with_borrow_mut(|requests| requests.remove(request)) else {
             continue;
         };
         #[cfg(not(target_arch = "wasm32"))]
         let mut pending = pending;
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!((pending.mode, result), (Mode::Share, Ok(PlatformValue::None))) {
+        if matches!(
+            (pending.mode, result),
+            (Mode::Share, Ok(PlatformValue::None))
+        ) {
             // Both mobile bridges acknowledge the launch only: the receiver
             // may open the URL/URI later. The bounded transfer cache expires it.
             pending.staged.retain = true;
@@ -448,7 +452,9 @@ fn native_notice(mode: Mode, result: &Result<PlatformValue, PlatformError>) -> O
         #[cfg(not(target_arch = "wasm32"))]
         (Mode::Save, Ok(PlatformValue::Bool(true))) => Some(Notice::SavedFile),
         #[cfg(not(target_arch = "wasm32"))]
-        (Mode::Save, Ok(PlatformValue::Bool(false))) | (Mode::Share, Ok(PlatformValue::None)) => None,
+        (Mode::Save, Ok(PlatformValue::Bool(false))) | (Mode::Share, Ok(PlatformValue::None)) => {
+            None
+        }
         (_, Err(error)) if error.code == "cancelled" => None,
         (_, Err(error)) => Some(Notice::NativeFailed(mode, error.message.clone())),
         _ => Some(Notice::NativeFailed(
@@ -488,7 +494,7 @@ fn queue(job: impl FnOnce() + Send + 'static) -> bool {
 
 fn publish(sender: mpsc::Sender<Prepared>, prepared: Prepared) {
     if sender.send(prepared).is_ok() {
-        SignalToUI::set_ui_signal();
+        crate::common::wake::CHAT.raise();
     }
 }
 
@@ -531,7 +537,10 @@ fn decode_inline(value: &str) -> Result<(Vec<u8>, Option<&str>), Notice> {
     if base64 {
         let cleaned = if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
             Cow::Owned(
-                encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>(),
+                encoded
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect::<String>(),
             )
         } else {
             Cow::Borrowed(encoded)
@@ -547,7 +556,10 @@ fn decode_inline(value: &str) -> Result<(Vec<u8>, Option<&str>), Notice> {
         Ok((bytes, mime))
     } else {
         if encoded.split('%').skip(1).any(|fragment| {
-            fragment.as_bytes().get(..2).is_none_or(|hex| !hex.iter().all(u8::is_ascii_hexdigit))
+            fragment
+                .as_bytes()
+                .get(..2)
+                .is_none_or(|hex| !hex.iter().all(u8::is_ascii_hexdigit))
         }) {
             return Err(Notice::ReadFailed);
         }
@@ -595,7 +607,9 @@ fn prepare(bytes: impl Into<ImageBytes>, name: Option<&str>, hint: Option<&str>)
     return Ok(Staged { bytes, name, mime });
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let root = psess_gui_platform::paths::app_paths().temp_dir.join("psess-files/lightbox");
+        let root = psess_gui_platform::paths::app_paths()
+            .temp_dir
+            .join("psess-files/lightbox");
         stage_original(&root, &bytes, name, mime).map_err(|_| Notice::StageFailed)
     }
 }
@@ -651,7 +665,9 @@ fn stage_original(
         }
     }
     if count >= MAX_STAGED_FILES || size.saturating_add(bytes.len() as u64) > MAX_STAGED_BYTES {
-        return Err(std::io::Error::other("Temporary image export limit reached"));
+        return Err(std::io::Error::other(
+            "Temporary image export limit reached",
+        ));
     }
     let id = uuid::Uuid::new_v4();
     let directory = root.join(format!("transfer-{}", id.simple()));
@@ -698,9 +714,7 @@ mod tests {
 
     #[test]
     fn original_file_route_rejects_remapped_hosts_and_late_connection_generations() {
-        let host = |id, generation, status| {
-            json!({"serverId": id, "connectionGeneration": generation, "status": status})
-        };
+        let host = |id, generation, status| json!({"serverId": id, "connectionGeneration": generation, "status": status});
         let route = HostRoute::connected(&host("host-a", 1, "connected")).unwrap();
         assert!(route.matches(&host("host-a", 1, "connected")));
         assert!(!route.matches(&host("host-a", 2, "connected")));
@@ -725,9 +739,13 @@ mod tests {
             export_name(Some("actual.JPEG"), "image/jpeg").as_deref(),
             Some("actual.JPEG")
         );
-        assert_eq!(decode_inline("data:image/png,%89PNG%00").unwrap().0, b"\x89PNG\0");
+        assert_eq!(
+            decode_inline("data:image/png,%89PNG%00").unwrap().0,
+            b"\x89PNG\0"
+        );
         assert!(decode_inline("data:image/png,%X").is_err());
-        let root = std::env::temp_dir().join(format!("psess-lightbox-test-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("psess-lightbox-test-{}", uuid::Uuid::new_v4()));
         let mut staged = stage_original(&root, &png, name, detected).unwrap();
         staged.retain = true;
         assert_eq!(std::fs::read(&staged.path).unwrap(), png);
@@ -744,7 +762,10 @@ mod tests {
             native_notice(Mode::Save, &Ok(PlatformValue::Bool(true))),
             Some(Notice::SavedFile)
         );
-        assert_eq!(native_notice(Mode::Save, &Ok(PlatformValue::Bool(false))), None);
+        assert_eq!(
+            native_notice(Mode::Save, &Ok(PlatformValue::Bool(false))),
+            None
+        );
         assert_eq!(native_notice(Mode::Share, &Ok(PlatformValue::None)), None);
         assert_eq!(
             native_notice(Mode::Share, &Err(PlatformError::new("cancelled", ""))),

@@ -401,7 +401,10 @@ pub(super) fn ensure(core: &Rc<Core>) {
     // Repeated app switches within one normal poll interval need no
     // extra native status calls. Never reuse a failed check or dead route.
     if node.failures.get() == 0
-        && node.checked_at.get().is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
+        && node
+            .checked_at
+            .get()
+            .is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
         && node.proxy.borrow().as_ref().is_some_and(Proxy::is_valid)
     {
         return;
@@ -845,7 +848,7 @@ mod tests {
                 let mut responses = Vec::new();
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        while core.queue.stage(&mut responses) {}
+                        while core.queue.stage(&mut responses).needs_wake() {}
                         if responses
                             .iter()
                             .filter(|event| matches!(event, crate::CoreEvent::Response { .. }))
@@ -999,7 +1002,11 @@ mod tests {
                     ensure(&core);
                     settle(&core).await;
                 }
-                assert_eq!(fake.count("status"), 1, "quick refocus reuses the last healthy check");
+                assert_eq!(
+                    fake.count("status"),
+                    1,
+                    "quick refocus reuses the last healthy check"
+                );
                 assert_eq!(
                     (fake.count("start"), fake.count("disconnect")),
                     (1, 1),

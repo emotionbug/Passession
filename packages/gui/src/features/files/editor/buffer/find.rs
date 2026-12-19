@@ -91,7 +91,7 @@ impl FindCache {
     fn start(&mut self, text: &Arc<String>) -> bool {
         let scan = Scan {
             cancelled: Arc::default(),
-            reply: ToUIReceiver::default(),
+            reply: ToUIReceiver::with_signal(crate::common::wake::EDITOR),
         };
         let sender = scan.reply.sender();
         let cancelled = scan.cancelled.clone();

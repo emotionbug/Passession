@@ -16,8 +16,6 @@ use super::json::*;
 use super::state_keys;
 use crate::common::{UiContext, UiEffect};
 use makepad_widgets::Cx;
-#[cfg(not(target_arch = "wasm32"))]
-use makepad_widgets::SignalToUI;
 use psess_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState};
 use psess_gui_platform::ClipboardImage;
 use serde_json::{Value, json};
@@ -226,7 +224,7 @@ impl DraftSaveTimer {
                         match state.at {
                             Some(at) if at <= Instant::now() => {
                                 state.at = None;
-                                SignalToUI::set_ui_signal();
+                                crate::common::wake::DRAFT.raise();
                                 None
                             }
                             Some(at) => Some(at.saturating_duration_since(Instant::now())),
@@ -1196,10 +1194,14 @@ impl ComposerService {
         token
     }
 
-    pub fn poll_background(&mut self, cx: &mut Cx) {
+    pub(crate) fn poll_save(&mut self) {
         if self.save_timer.due.is_some_and(|due| due <= Instant::now()) {
             self.save_pending();
         }
+    }
+
+    pub fn poll_background(&mut self, cx: &mut Cx) {
+        self.poll_save();
         while let Some(result) = self.blobs.try_recv() {
             match result {
                 // Composer pills/overlays redraw through the revision; other consumers

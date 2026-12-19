@@ -362,9 +362,12 @@ pub(crate) async fn save_now(
     let (rows, replicas) = {
         let hosts = core.hosts.borrow();
         let store = core.store.borrow();
-        let rows = store
-            .writable
-            .then(|| hosts.iter().map(|host| host.record_json()).collect::<Vec<_>>());
+        let rows = store.writable.then(|| {
+            hosts
+                .iter()
+                .map(|host| host.record_json())
+                .collect::<Vec<_>>()
+        });
         // Only a host whose directory revision moved since its replica was written is
         // serialized again.
         let replicas = hosts
@@ -590,13 +593,17 @@ mod tests {
 
                 let loaded = storage::load(&paths);
                 assert_eq!(loaded.layouts[MAIN_WINDOW], layout);
-                let good = loaded.hosts.iter().find(|host| host.server_id == "good").unwrap();
+                let good = loaded
+                    .hosts
+                    .iter()
+                    .find(|host| host.server_id == "good")
+                    .unwrap();
                 assert_eq!(
                     good.replica.as_ref().unwrap().projects,
                     vec![json!({"projectId":"good"})],
                 );
                 let mut events = Vec::new();
-                while queue.stage(&mut events) {}
+                while queue.stage(&mut events).needs_wake() {}
                 assert!(events.iter().any(|event| matches!(
                     event, crate::CoreEvent::Error { host_id: Some(id), error }
                     if id == "bad" && error.code == "STORAGE_IO"

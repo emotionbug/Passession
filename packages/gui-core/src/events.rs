@@ -25,6 +25,24 @@ pub(crate) struct EventQueue {
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// A busy producer requires a later event-loop turn, not an empty dispatch or
+/// an immediate retry. Queue statistics describe the same snapshot as the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventStage {
+    Contended,
+    Ready {
+        more: bool,
+        backlog: usize,
+        oldest: Duration,
+    },
+}
+
+impl EventStage {
+    pub fn needs_wake(self) -> bool {
+        !matches!(self, Self::Ready { more: false, .. })
+    }
+}
+
 struct QueuedEvent {
     event: CoreEvent,
     queued_at: Option<Instant>,
@@ -178,7 +196,7 @@ impl EventQueue {
         }
     }
 
-    pub(crate) fn stage(&self, output: &mut Vec<CoreEvent>) -> bool {
+    pub(crate) fn stage(&self, output: &mut Vec<CoreEvent>) -> EventStage {
         // The GUI yields on time, not count. This staging chunk is the unit
         // between budget checks, with one acquisition and one UI dispatch.
         const CHUNK: usize = 32;
@@ -186,19 +204,30 @@ impl EventQueue {
             Ok(pending) => pending,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             // Compaction is producer work. Yield and re-arm on contention.
-            Err(TryLockError::WouldBlock) => return true,
+            Err(TryLockError::WouldBlock) => return EventStage::Contended,
         };
+        let (backlog, oldest) = pending.backlog();
         for _ in 0..CHUNK {
             let Some(queued) = pending.pop() else { break };
             output.push(queued.event);
         }
-        pending.first().is_some()
+        EventStage::Ready {
+            more: pending.first().is_some(),
+            backlog,
+            oldest,
+        }
     }
 
-    pub(crate) fn backlog(&self) -> (usize, Duration) {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pending.ordered.len() + usize::from(pending.state.is_some());
-        let age = pending
+    #[cfg(test)]
+    fn backlog(&self) -> (usize, Duration) {
+        self.pending.lock().unwrap().backlog()
+    }
+}
+
+impl PendingEvents {
+    fn backlog(&self) -> (usize, Duration) {
+        let count = self.ordered.len() + usize::from(self.state.is_some());
+        let age = self
             .first()
             .and_then(|first| first.queued_at)
             .map_or(Duration::ZERO, |queued_at| queued_at.elapsed());
@@ -291,6 +320,27 @@ mod tests {
     }
 
     #[test]
+    fn traced_stage_never_waits_on_producer_or_loses_the_contended_event() {
+        let mut queue = EventQueue::new(Arc::new(|| {}));
+        queue.trace_ages = true;
+        queue.push(state(1));
+        let mut batch = Vec::new();
+        let producer = queue.pending.lock().unwrap();
+        assert_eq!(queue.stage(&mut batch), EventStage::Contended);
+        assert!(batch.is_empty());
+        drop(producer);
+        assert!(matches!(
+            queue.stage(&mut batch),
+            EventStage::Ready {
+                more: false,
+                backlog: 1,
+                ..
+            }
+        ));
+        assert!(matches!(&batch[..], [CoreEvent::State { state }] if state["revision"] == 1));
+    }
+
+    #[test]
     fn stages_preserve_order_across_refills() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let observer = wakes.clone();
@@ -302,14 +352,14 @@ mod tests {
             queue.push(event(seq));
         }
         let mut batch = Vec::new();
-        assert!(queue.stage(&mut batch));
+        assert!(queue.stage(&mut batch).needs_wake());
         assert!(!batch.is_empty());
         assert_eq!(queue.backlog().0, 80 - batch.len());
         for seq in 80..100 {
             queue.push(event(seq));
         }
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
-        while queue.stage(&mut batch) {}
+        while queue.stage(&mut batch).needs_wake() {}
         assert_eq!(queue.backlog(), (0, Duration::ZERO));
         let sequences: Vec<_> = batch
             .iter()
@@ -340,7 +390,7 @@ mod tests {
         });
         assert_eq!(queue.backlog().0, 3);
         let mut batch = Vec::new();
-        assert!(!queue.stage(&mut batch));
+        assert!(!queue.stage(&mut batch).needs_wake());
         assert!(matches!(&batch[0], CoreEvent::Disconnected { host_id, .. } if host_id == "host"));
         assert!(matches!(&batch[1], CoreEvent::State { state } if state["revision"] == 4));
         assert!(matches!(&batch[2], CoreEvent::Connected { host_id, .. } if host_id == "host"));
@@ -405,7 +455,7 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(queue.backlog().0, 10);
         let mut batch = Vec::new();
-        assert!(!queue.stage(&mut batch));
+        assert!(!queue.stage(&mut batch).needs_wake());
         assert!(matches!(
             batch.as_slice(),
             [
@@ -428,7 +478,7 @@ mod tests {
         queue.push(live("busy", 9999, ""));
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
         batch.clear();
-        assert!(!queue.stage(&mut batch));
+        assert!(!queue.stage(&mut batch).needs_wake());
         assert!(matches!(&batch[0], CoreEvent::HostEvent { event, .. }
             if event["payload"]["seq"] == 9999));
     }
@@ -444,7 +494,7 @@ mod tests {
         assert_eq!((pending.live_count, pending.live_bytes), (0, 0));
         drop(pending);
         let mut batch = Vec::new();
-        assert!(!queue.stage(&mut batch));
+        assert!(!queue.stage(&mut batch).needs_wake());
         assert!(
             matches!(batch.as_slice(), [CoreEvent::HostResync { host_id }] if host_id == "busy")
         );

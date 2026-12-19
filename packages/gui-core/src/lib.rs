@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 pub use error::CoreError;
+pub use events::EventStage;
 pub use host_config::{HostConfigInfo, inspect_host_config};
 pub use protocol::{response_error, response_type_for};
 #[cfg(not(target_arch = "wasm32"))]
@@ -682,15 +683,9 @@ impl GuiCore {
     }
 
     /// Stages one FIFO chunk without holding the queue lock during dispatch.
-    /// Returns whether the GUI should schedule another turn (queued work
-    /// or producer contention). A later push to an empty queue wakes it independently.
-    pub fn stage_events(&mut self, output: &mut Vec<CoreEvent>) -> bool {
+    /// A later push to an empty queue wakes it independently.
+    pub fn stage_events(&mut self, output: &mut Vec<CoreEvent>) -> EventStage {
         self.queue.stage(output)
-    }
-
-    /// Pending event count and age of the oldest event (`PSESS_FRAME_TRACE=1`).
-    pub fn event_backlog(&self) -> (usize, Duration) {
-        self.queue.backlog()
     }
 }
 

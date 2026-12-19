@@ -17,6 +17,7 @@ pub mod paint;
 pub mod provider_icon;
 pub mod state_delta;
 pub mod transition;
+pub(crate) mod wake;
 pub(crate) mod web_links;
 pub mod widgets;
 
@@ -159,6 +160,7 @@ pub struct UiContext {
     pub server_infos: Rc<HashMap<String, Value>>,
     pub(crate) terminal_terminations: crate::shell::commands::TerminalTerminations,
     pub(crate) timer_target: Option<u64>,
+    pub(crate) panel_wake: Option<UiSignal>,
 }
 
 impl UiContext {
@@ -181,6 +183,7 @@ impl UiContext {
             server_infos: Rc::new(HashMap::new()),
             terminal_terminations: Default::default(),
             timer_target: None,
+            panel_wake: None,
         }
     }
 
