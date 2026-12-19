@@ -1,4 +1,5 @@
 use std::collections::{HashMap};
+use std::fmt::Write;
 use std::hash::Hash;
 use std::str::Chars;
 use makepad_live_id::LiveId;
@@ -282,19 +283,19 @@ impl DeJsonState {
     }
     
     pub fn i64_range(&mut self, min: i64, max: i64) -> Result<i64, DeJsonErr> {
-        if let DeJsonTok::I64(value) = self.tok {
-            if value< min {
-                return Err(self.err_range(&format!("{}<{}", value, min)))
-            }
-            return Ok(value)
+        let value = match self.tok {
+            DeJsonTok::I64(value) => value,
+            DeJsonTok::U64(value) => i64::try_from(value)
+                .map_err(|_| self.err_range(&format!("{}>{}", value, max)))?,
+            _ => return Err(self.err_token("signed integer")),
+        };
+        if value < min {
+            return Err(self.err_range(&format!("{}<{}", value, min)))
         }
-        if let DeJsonTok::U64(value) = self.tok {
-            if value as i64 > max {
-                return Err(self.err_range(&format!("{}>{}", value, max)))
-            }
-            return Ok(value as i64)
+        if value > max {
+            return Err(self.err_range(&format!("{}>{}", value, max)))
         }
-        Err(self.err_token("signed integer"))
+        Ok(value)
     }
     
     pub fn as_f64(&mut self) -> Result<f64, DeJsonErr> {
@@ -375,52 +376,18 @@ impl DeJsonState {
                 Ok(())
             }
             '-' | '0'..='9' => {
-                self.numbuf.clear();
-                let is_neg = if self.cur == '-' {
-                    self.numbuf.push(self.cur);
-                    self.next(i);
-                    true
-                }
-                else {
-                    false
-                };
-                while self.cur >= '0' && self.cur <= '9' {
-                    self.numbuf.push(self.cur);
-                    self.next(i);
-                }
-                if self.cur == '.' {
-                    self.numbuf.push(self.cur);
-                    self.next(i);
-                    while self.cur >= '0' && self.cur <= '9' {
-                        self.numbuf.push(self.cur);
-                        self.next(i);
-                    }
-                    if let Ok(num) = self.numbuf.parse() {
-                        self.tok = DeJsonTok::F64(num);
-                        Ok(())
-                    }
-                    else {
-                        Err(self.err_parse("number"))
-                    }
-                }
-                else {
-                    if is_neg {
-                        if let Ok(num) = self.numbuf.parse() {
-                            self.tok = DeJsonTok::I64(num);
-                            return Ok(())
-                        }
-                        else {
-                            return Err(self.err_parse("number"));
-                        }
-                    }
-                    if let Ok(num) = self.numbuf.parse() {
-                        self.tok = DeJsonTok::U64(num);
-                        Ok(())
-                    }
-                    else {
-                        Err(self.err_parse("number"))
-                    }
-                }
+                let is_neg = self.cur == '-';
+                let is_float = crate::scan_number(self.cur, i, &mut self.numbuf);
+                self.col += self.numbuf.len() - 1;
+                self.next(i);
+                self.tok = if is_float {
+                    self.numbuf.parse().ok().map(DeJsonTok::F64)
+                } else if is_neg {
+                    self.numbuf.parse().ok().map(DeJsonTok::I64)
+                } else {
+                    self.numbuf.parse().ok().map(DeJsonTok::U64)
+                }.ok_or_else(|| self.err_parse("number"))?;
+                Ok(())
             },
             'a'..='z' | 'A'..='Z' | '_' => {
                 self.identbuf.clear();
@@ -499,17 +466,17 @@ impl DeJsonState {
 }
 
 macro_rules!impl_ser_de_json_unsigned {
-    ( $ ty: ident, $ max: expr) => {
+    ( $ ty: ident) => {
         impl SerJson for $ ty {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
         impl DeJson for $ ty {
             fn de_json(s: &mut DeJsonState, i: &mut Chars) -> Result< $ ty,
             DeJsonErr> {
-                let val = s.u64_range( $ max as u64) ?;
+                let val = s.u64_range($ty::MAX as u64)?;
                 s.next_tok(i) ?;
                 return Ok(val as $ ty);
             }
@@ -518,18 +485,17 @@ macro_rules!impl_ser_de_json_unsigned {
 }
 
 macro_rules!impl_ser_de_json_signed {
-    ( $ ty: ident, $ min: expr, $ max: expr) => {
+    ( $ ty: ident) => {
         impl SerJson for $ ty {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
         impl DeJson for $ ty {
             fn de_json(s: &mut DeJsonState, i: &mut Chars) -> Result< $ ty,
             DeJsonErr> {
-                //s.is_prefix(p, i) ?;
-                let val = s.i64_range( $ min as i64, $ max as i64) ?;
+                let val = s.i64_range($ty::MIN as i64, $ty::MAX as i64)?;
                 s.next_tok(i) ?;
                 return Ok(val as $ ty);
             }
@@ -541,7 +507,7 @@ macro_rules!impl_ser_de_json_float {
     ( $ ty: ident) => {
         impl SerJson for $ ty {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
@@ -557,15 +523,15 @@ macro_rules!impl_ser_de_json_float {
     }
 }
 
-impl_ser_de_json_unsigned!(usize, u64::MAX);
-impl_ser_de_json_unsigned!(u64, u64::MAX);
-impl_ser_de_json_unsigned!(u32, u32::MAX);
-impl_ser_de_json_unsigned!(u16, u16::MAX);
-impl_ser_de_json_unsigned!(u8, u8::MAX);
-impl_ser_de_json_signed!(i64, i64::MIN, i64::MAX);
-impl_ser_de_json_signed!(i32, i64::MIN, i64::MAX);
-impl_ser_de_json_signed!(i16, i64::MIN, i64::MAX);
-impl_ser_de_json_signed!(i8, i64::MIN, i8::MAX);
+impl_ser_de_json_unsigned!(usize);
+impl_ser_de_json_unsigned!(u64);
+impl_ser_de_json_unsigned!(u32);
+impl_ser_de_json_unsigned!(u16);
+impl_ser_de_json_unsigned!(u8);
+impl_ser_de_json_signed!(i64);
+impl_ser_de_json_signed!(i32);
+impl_ser_de_json_signed!(i16);
+impl_ser_de_json_signed!(i8);
 impl_ser_de_json_float!(f64);
 impl_ser_de_json_float!(f32);
 

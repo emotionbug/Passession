@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::Hash;
 use std::str::Chars;
 use makepad_live_id::LiveId;
@@ -120,7 +121,7 @@ impl DeRonState {
                 self.col = 0;
             }
             else {
-                self.col = 0;
+                self.col += 1;
             }
         }
         else {
@@ -303,19 +304,19 @@ impl DeRonState {
     }
     
     pub fn i64_range(&mut self, min: i64, max: i64) -> Result<i64, DeRonErr> {
-        if let DeRonTok::I64(value) = self.tok {
-            if value< min {
-                return Err(self.err_range(&format!("{}<{}", value, min)))
-            }
-            return Ok(value)
+        let value = match self.tok {
+            DeRonTok::I64(value) => value,
+            DeRonTok::U64(value) => i64::try_from(value)
+                .map_err(|_| self.err_range(&format!("{}>{}", value, max)))?,
+            _ => return Err(self.err_token("signed integer")),
+        };
+        if value < min {
+            return Err(self.err_range(&format!("{}<{}", value, min)))
         }
-        if let DeRonTok::U64(value) = self.tok {
-            if value as i64 > max {
-                return Err(self.err_range(&format!("{}>{}", value, max)))
-            }
-            return Ok(value as i64)
+        if value > max {
+            return Err(self.err_range(&format!("{}>{}", value, max)))
         }
-        Err(self.err_token("signed integer"))
+        Ok(value)
     }
     
     pub fn as_f64(&mut self) -> Result<f64, DeRonErr> {
@@ -427,52 +428,18 @@ impl DeRonState {
                     }
                 },
                 '-' | '0'..='9' => {
-                    self.numbuf.clear();
-                    let is_neg = if self.cur == '-' {
-                        self.numbuf.push(self.cur);
-                        self.next(i);
-                        true
-                    }
-                    else {
-                        false
-                    };
-                    while self.cur >= '0' && self.cur <= '9' {
-                        self.numbuf.push(self.cur);
-                        self.next(i);
-                    }
-                    if self.cur == '.' {
-                        self.numbuf.push(self.cur);
-                        self.next(i);
-                        while self.cur >= '0' && self.cur <= '9' {
-                            self.numbuf.push(self.cur);
-                            self.next(i);
-                        }
-                        if let Ok(num) = self.numbuf.parse() {
-                            self.tok = DeRonTok::F64(num);
-                            return Ok(())
-                        }
-                        else {
-                            return Err(self.err_parse("number"));
-                        }
-                    }
-                    else {
-                        if is_neg {
-                            if let Ok(num) = self.numbuf.parse() {
-                                self.tok = DeRonTok::I64(num);
-                                return Ok(())
-                            }
-                            else {
-                                return Err(self.err_parse("number"));
-                            }
-                        }
-                        if let Ok(num) = self.numbuf.parse() {
-                            self.tok = DeRonTok::U64(num);
-                            return Ok(())
-                        }
-                        else {
-                            return Err(self.err_parse("number"));
-                        }
-                    }
+                    let is_neg = self.cur == '-';
+                    let is_float = crate::scan_number(self.cur, i, &mut self.numbuf);
+                    self.col += self.numbuf.len() - 1;
+                    self.next(i);
+                    self.tok = if is_float {
+                        self.numbuf.parse().ok().map(DeRonTok::F64)
+                    } else if is_neg {
+                        self.numbuf.parse().ok().map(DeRonTok::I64)
+                    } else {
+                        self.numbuf.parse().ok().map(DeRonTok::U64)
+                    }.ok_or_else(|| self.err_parse("number"))?;
+                    return Ok(())
                 },
                 'a'..='z' | 'A'..='Z' | '_' => {
                     self.identbuf.clear();
@@ -549,18 +516,17 @@ impl DeRonState {
 }
 
 macro_rules!impl_ser_de_ron_unsigned {
-    ( $ ty: ident, $ max: expr) => {
+    ( $ ty: ident) => {
         impl SerRon for $ ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
         impl DeRon for $ ty {
             fn de_ron(s: &mut DeRonState, i: &mut Chars) -> Result< $ ty,
             DeRonErr> {
-                //s.is_prefix(p, i) ?;
-                let val = s.u64_range( $ max as u64) ?;
+                let val = s.u64_range($ty::MAX as u64)?;
                 s.next_tok(i) ?;
                 return Ok(val as $ ty);
             }
@@ -569,18 +535,17 @@ macro_rules!impl_ser_de_ron_unsigned {
 }
 
 macro_rules!impl_ser_de_ron_signed {
-    ( $ ty: ident, $ min: expr, $ max: expr) => {
+    ( $ ty: ident) => {
         impl SerRon for $ ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
         impl DeRon for $ ty {
             fn de_ron(s: &mut DeRonState, i: &mut Chars) -> Result< $ ty,
             DeRonErr> {
-                //s.is_prefix(p, i) ?;
-                let val = s.i64_range( $ min as i64, $ max as i64) ?;
+                let val = s.i64_range($ty::MIN as i64, $ty::MAX as i64)?;
                 s.next_tok(i) ?;
                 return Ok(val as $ ty);
             }
@@ -592,7 +557,7 @@ macro_rules!impl_ser_de_ron_float {
     ( $ ty: ident) => {
         impl SerRon for $ ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                write!(s.out, "{self}").unwrap();
             }
         }
         
@@ -608,15 +573,15 @@ macro_rules!impl_ser_de_ron_float {
     }
 }
 
-impl_ser_de_ron_unsigned!(usize, usize::MAX);
-impl_ser_de_ron_unsigned!(u64, u64::MAX);
-impl_ser_de_ron_unsigned!(u32, u32::MAX);
-impl_ser_de_ron_unsigned!(u16, u16::MAX);
-impl_ser_de_ron_unsigned!(u8, u8::MAX);
-impl_ser_de_ron_signed!(i64, i64::MIN, i64::MAX);
-impl_ser_de_ron_signed!(i32, i64::MIN, i64::MAX);
-impl_ser_de_ron_signed!(i16, i64::MIN, i64::MAX);
-impl_ser_de_ron_signed!(i8, i64::MIN, i8::MAX);
+impl_ser_de_ron_unsigned!(usize);
+impl_ser_de_ron_unsigned!(u64);
+impl_ser_de_ron_unsigned!(u32);
+impl_ser_de_ron_unsigned!(u16);
+impl_ser_de_ron_unsigned!(u8);
+impl_ser_de_ron_signed!(i64);
+impl_ser_de_ron_signed!(i32);
+impl_ser_de_ron_signed!(i16);
+impl_ser_de_ron_signed!(i8);
 impl_ser_de_ron_float!(f64);
 impl_ser_de_ron_float!(f32);
 
@@ -889,7 +854,7 @@ impl SerRon for LiveId {
                 s.out.push_str(v);
             }
             else{
-                s.out.push_str(&self.0.to_string());
+                write!(s.out, "{}", self.0).unwrap();
             }
         });
     }
