@@ -9,7 +9,6 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
-use psess_protocol::crypto::SecurityMode;
 use std::sync::{Arc, atomic::AtomicU64};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{sync::atomic::Ordering, time::Duration};
@@ -131,7 +130,6 @@ pub struct Connection {
     pub incoming: mpsc::Receiver<Result<HostFrame>>,
     pub cancel: CancellationToken,
     pub task: tokio::task::JoinHandle<()>,
-    pub security: Option<SecurityMode>,
     /// Queued (non-urgent) frames written to the socket so far. Past the socket's buffer it
     /// moves only while the peer keeps accepting data.
     pub written: Arc<AtomicU64>,
@@ -140,25 +138,28 @@ pub struct Connection {
 impl Connection {
     pub async fn connect(
         target: &Target,
-        minimum: SecurityMode,
         global: Arc<Semaphore>,
         parent: CancellationToken,
     ) -> Result<Self> {
-        Self::connect_with_proxy(target, minimum, global, parent, None).await
+        Self::connect_with_proxy(target, global, parent, None).await
     }
 
     /// An explicit embedded-node route. There is no direct or environment-proxy fallback.
     pub async fn connect_with_proxy(
         target: &Target,
-        minimum: SecurityMode,
         global: Arc<Semaphore>,
         parent: CancellationToken,
         proxy: Option<psess_tailnet::Proxy>,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            minimum != SecurityMode::Protected || target.security.is_some(),
-            "Protected connections require a pinned server public key"
-        );
+        let mut crypto = if let Some(key) = &target.server_public_key {
+            anyhow::ensure!(
+                matches!(target.endpoint, Endpoint::Socket { ipc: None, .. }),
+                "Pinned endpoint encryption requires a direct WebSocket connection"
+            );
+            Some(SecureChannel::initiator(psess_protocol::crypto::import_public_key(key)?)?)
+        } else {
+            None
+        };
         let cancel = parent.child_token();
         let mut child = None;
         let result = tokio::select! { biased;
@@ -189,16 +190,6 @@ impl Connection {
             };
             }
         };
-        let mut crypto = target
-            .security
-            .as_ref()
-            .map(|(key, floor)| {
-                SecureChannel::initiator(
-                    psess_protocol::crypto::import_public_key(key)?,
-                    minimum.max(*floor),
-                )
-            })
-            .transpose()?;
         if let Some(channel) = crypto.as_mut() {
             let handshake = async {
                 let mut retry = tokio::time::interval(Duration::from_secs(1));
@@ -214,7 +205,7 @@ impl Connection {
                                     if let Some(frame) = update.outbound {
                                         socket.send(to_message(frame)).await?;
                                     }
-                                    if update.opened.is_some() {
+                                    if update.opened {
                                         break;
                                     }
                                 },
@@ -223,7 +214,7 @@ impl Connection {
                                     if let Some(frame) = update.outbound {
                                         socket.send(to_message(frame)).await?;
                                     }
-                                    if update.opened.is_some() {
+                                    if update.opened {
                                         break;
                                     }
                                 },
@@ -246,7 +237,6 @@ impl Connection {
                 return Err(error);
             }
         }
-        let security = crypto.as_ref().and_then(SecureChannel::security_mode);
         let (tx, mut rx) = mpsc::channel::<Queued>(256);
         let (urgent, mut urgent_rx) = mpsc::channel::<Queued>(8);
         let (incoming_tx, incoming) = mpsc::channel(1);
@@ -434,7 +424,6 @@ impl Connection {
             incoming,
             cancel,
             task,
-            security,
             written,
         })
     }
@@ -466,7 +455,7 @@ async fn open(
     proxy: Option<&psess_tailnet::Proxy>,
 ) -> Result<Socket> {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(if target.security.is_some() {
+        .max_message_size(Some(if target.server_public_key.is_some() {
             32 * 1024 * 1024
         } else {
             100 * 1024 * 1024
@@ -575,7 +564,7 @@ fn websocket_request(
     url: &str,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
     let mut request = url.into_client_request()?;
-    if target.security.is_none()
+    if target.server_public_key.is_none()
         && let Some(password) = &target.password
         && password.bytes().all(|b| (0x21..=0x7e).contains(&b))
     {
@@ -621,14 +610,9 @@ mod tests {
         });
         let target = Target::parse(&format!("ws://{address}/ws")).unwrap();
         let global = Arc::new(Semaphore::new(1 << 30));
-        let mut connection = Connection::connect(
-            &target,
-            SecurityMode::Legacy,
-            global,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let mut connection = Connection::connect(&target, global, CancellationToken::new())
+            .await
+            .unwrap();
         // 200 frames take the daemon two seconds to read.
         for _ in 0..200 {
             let chunk = bytes::Bytes::from(vec![7u8; 128 * 1024]);

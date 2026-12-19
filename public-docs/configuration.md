@@ -138,6 +138,8 @@ Set a daemon password before enabling [remote connections](/docs/connectivity). 
 
 On the daemon computer, open **Settings → local host → Daemon server → Direct connections from other devices**. With no local host connected, open **Settings → Local daemon** instead. Leave **Allow connections from other devices** off to listen only on this computer. Turning it on selects all IPv4 interfaces on the existing port; if no password is set, the app asks for one first. **Password** sets or changes the password on its own. A running daemon keeps its previous settings until it restarts: the page shows **Restart to apply** until then. Turning the setting off again keeps the password. On another device, choose **Add host → Direct connection** and enter the address shown under **Address to connect to**, or the daemon computer’s VPN address and port, with the password. Use a trusted network or TLS; the password does not encrypt the connection.
 
+On another device, open **Settings → host → Daemon server** while connected directly as an authenticated owner. You can change the listening IP address and port or replace the password without viewing the old one. Use WSS, SSH or a trusted VPN. Choose an address assigned to the daemon computer, not the phone. A restart applies saved changes and can disconnect the app; update the saved connection address and password before reconnecting. Launch overrides must be changed on the daemon computer. Without an authenticated connection, set the initial password there first.
+
 On a headless host, set the password from an interactive terminal:
 
 ```bash

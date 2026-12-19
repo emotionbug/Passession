@@ -6,7 +6,7 @@ use {
     crate::{
         event::DragItem,
         windows::{
-            core::{implement_decl, Ref, Result},
+            core::{implement, Ref, Result},
             Win32::{
                 System::{
                     Ole::{
@@ -59,12 +59,12 @@ struct Drag {
     effect: DROPEFFECT,
 }
 
+#[implement(IDropTarget)]
 pub struct DropTarget {
     // Opaque window handle for SendMessageW, never dereferenced by the COM callback.
     hwnd: usize,
     drag: Mutex<Option<Drag>>,
 }
-implement_decl! { impl DropTarget as pub DropTarget_Impl: [IDropTarget] }
 
 /// The files of a drag (`CF_HDROP`); empty when it carries none.
 fn drag_items_from_data_object(data_object: &IDataObject) -> Vec<DragItem> {

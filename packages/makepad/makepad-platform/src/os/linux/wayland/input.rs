@@ -1,6 +1,9 @@
-use super::data::{self, Data};
+use super::{
+    data::{self, Data},
+    keyboard::{Event as KeyInput, Ime},
+    pointer::Event as Pointer,
+};
 use crate::{
-    cursor::MouseCursor,
     cx::Cx,
     event::*,
     ime_composer::CompositionUpdate,
@@ -9,12 +12,6 @@ use crate::{
     window::WindowId,
 };
 use std::{cell::RefCell, rc::Rc};
-use winit::{
-    event::{ElementState, Ime, MouseButton as Button, MouseScrollDelta, TouchPhase, WindowEvent},
-    keyboard::{KeyCode as Key, PhysicalKey},
-    window::CursorIcon,
-};
-
 #[derive(Default)]
 pub(super) struct Input {
     modifiers: KeyModifiers,
@@ -23,7 +20,7 @@ pub(super) struct Input {
     ime_key: Option<KeyCode>,
 }
 
-// Winit sends an empty Preedit immediately before Commit. Applying both
+// A compositor can clear preedit immediately before commit. Applying both
 // literally deletes and reinserts the syllable, splitting undo and notifying
 // the draft twice. Defer just the clear, never the visible preedit.
 #[derive(Default)]
@@ -57,7 +54,6 @@ impl Mark {
                 self.pending_clear = self.composing;
                 None
             }
-            Ime::Enabled => None,
         }
     }
 
@@ -95,134 +91,113 @@ impl Input {
         }
     }
 
-    pub fn handle(
-        &mut self,
-        cx: &mut Cx,
-        id: WindowId,
-        event: WindowEvent,
-        time: f64,
-        data: &Data,
-    ) {
-        let modifiers = self.modifiers;
-        let dpi = cx.windows[id].window_geom.dpi_factor;
-        let abs = self.pointer;
+    pub fn keyboard(&mut self, cx: &mut Cx, id: WindowId, event: KeyInput, time: f64, data: &Data) {
         match event {
-            WindowEvent::Ime(ime) => {
-                if cx.linux_ime_window() == Some(id) {
+            KeyInput::Focus(focused) => {
+                cx.set_window_keyboard_focus(id, focused);
+                if focused {
+                    cx.call_event_handler(&Event::AppGotFocus);
+                } else {
+                    *self = Self::default();
+                    cx.call_event_handler(&Event::AppLostFocus);
+                }
+            }
+            KeyInput::Ime(generation, ime) => {
+                if generation == cx.os.focus_generation && cx.linux_ime_window() == Some(id) {
                     if let Some(update) = self.mark.update(ime) {
                         cx.linux_compose(id, update);
                     }
                 }
             }
-            WindowEvent::ModifiersChanged(state) => {
-                let state = state.state();
-                self.modifiers = KeyModifiers {
-                    shift: state.shift_key(),
-                    control: state.control_key(),
-                    alt: state.alt_key(),
-                    logo: state.super_key(),
-                };
-            }
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-                let key = KeyEvent {
-                    key_code: key_code(event.physical_key),
-                    is_repeat: event.repeat,
-                    modifiers,
-                    time,
-                };
+            KeyInput::Modifiers(modifiers) => self.modifiers = modifiers,
+            KeyInput::Key { code, pressed, repeat, text } => {
+                let modifiers = self.modifiers;
+                let key = KeyEvent { key_code: code, is_repeat: repeat, modifiers, time };
                 let owned = self.mark.owns_key(&key);
                 self.flush(cx, id);
-                if self.ime_key == Some(key.key_code) {
-                    if event.repeat {
+                if self.ime_key == Some(code) {
+                    if repeat {
                         return;
                     }
                     self.ime_key = None;
-                    if event.state == ElementState::Released {
+                    if !pressed {
                         return;
                     }
                 }
-                if event.state == ElementState::Released {
+                if !pressed {
                     cx.linux_input(InputEvent::KeyUp(id, key));
                     return;
                 }
                 if owned {
-                    self.ime_key = Some(key.key_code);
+                    self.ime_key = Some(code);
                     return;
                 }
                 if modifiers.control || modifiers.logo {
                     clipboard_shortcut(cx, id, &key, data);
                 }
                 cx.linux_input(InputEvent::KeyDown(id, key));
-                if !modifiers.control && !modifiers.logo && !modifiers.alt {
-                    if let Some(text) =
-                        event.text.filter(|s| s.starts_with(|c: char| !c.is_control()))
-                    {
-                        cx.linux_input(InputEvent::TextInput(
-                            id,
-                            TextInputEvent {
-                                input: text.into(),
-                                replace_last: false,
-                                was_paste: false,
-                            },
-                        ));
-                    }
+                if let Some(input) = text.filter(|s| s.starts_with(|c: char| !c.is_control())) {
+                    cx.linux_input(InputEvent::TextInput(
+                        id,
+                        TextInputEvent { input, replace_last: false, was_paste: false },
+                    ));
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = dvec2(position.x, position.y) / dpi;
+        }
+    }
+
+    pub fn pointer(
+        &mut self,
+        cx: &mut Cx,
+        id: WindowId,
+        event: Pointer,
+        time: f64,
+        modifiers: KeyModifiers,
+    ) {
+        let abs = self.pointer;
+        match event {
+            Pointer::Motion(pos) => {
+                self.pointer = pos;
                 cx.linux_input(InputEvent::MouseMove(MouseMoveEvent {
                     window_id: id,
-                    abs: self.pointer,
+                    abs: pos,
                     modifiers,
                     time,
                     handled: Default::default(),
                 }));
             }
-            WindowEvent::CursorLeft { .. } => {
-                cx.call_event_handler(&Event::MouseLeave(MouseLeaveEvent {
-                    window_id: id,
-                    abs,
-                    modifiers,
-                    time,
-                    handled: Default::default(),
-                }));
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
+            Pointer::Leave => cx.call_event_handler(&Event::MouseLeave(MouseLeaveEvent {
+                window_id: id,
+                abs,
+                modifiers,
+                time,
+                handled: Default::default(),
+            })),
+            Pointer::Button { pressed, button, pos, .. } => {
                 self.flush(cx, id);
-                let button = match button {
-                    Button::Left => MouseButton::PRIMARY,
-                    Button::Right => MouseButton::SECONDARY,
-                    Button::Middle => MouseButton::MIDDLE,
-                    Button::Back => MouseButton::BACK,
-                    Button::Forward => MouseButton::FORWARD,
-                    Button::Other(_) => return,
-                };
-                cx.linux_input(match state {
-                    ElementState::Pressed => InputEvent::MouseDown(MouseDownEvent {
+                self.pointer = pos;
+                cx.linux_input(if pressed {
+                    InputEvent::MouseDown(MouseDownEvent {
                         window_id: id,
-                        abs,
+                        abs: pos,
                         button,
                         modifiers,
                         time,
                         handled: Default::default(),
-                    }),
-                    ElementState::Released => InputEvent::MouseUp(MouseUpEvent {
+                    })
+                } else {
+                    InputEvent::MouseUp(MouseUpEvent {
                         window_id: id,
-                        abs,
+                        abs: pos,
                         button,
                         modifiers,
                         time,
-                    }),
+                    })
                 });
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (mut scroll, is_mouse) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (dvec2(-x as f64, -y as f64) * 40., true),
-                    MouseScrollDelta::PixelDelta(pos) => (dvec2(-pos.x, -pos.y) / dpi, false),
-                };
-                if modifiers.shift && scroll.x == 0. {
-                    scroll = dvec2(scroll.y, 0.);
-                }
+            Pointer::Scroll { delta, is_mouse } => {
+                let scroll =
+                    if modifiers.shift && delta.x == 0. { dvec2(delta.y, 0.) } else { delta };
                 cx.linux_input(InputEvent::Scroll(ScrollEvent {
                     window_id: id,
                     abs,
@@ -234,18 +209,13 @@ impl Input {
                     handled_y: Default::default(),
                 }));
             }
-            WindowEvent::Touch(touch) => {
-                let state = match touch.phase {
-                    TouchPhase::Started => TouchState::Start,
-                    TouchPhase::Moved => TouchState::Move,
-                    TouchPhase::Ended | TouchPhase::Cancelled => TouchState::Stop,
-                };
+            Pointer::Touch { state, uid, pos, cancelled, .. } => {
                 let touches = vec![TouchPoint {
                     state,
                     time,
-                    uid: touch.id,
-                    abs: dvec2(touch.location.x, touch.location.y) / dpi,
-                    force: touch.force.map_or(1., |f| f.normalized()),
+                    uid,
+                    abs: pos,
+                    force: 1.,
                     rotation_angle: 0.,
                     radius: DVec2::default(),
                     handled: Default::default(),
@@ -257,14 +227,13 @@ impl Input {
                     time,
                     modifiers,
                     touches,
-                    cancelled: touch.phase == TouchPhase::Cancelled,
+                    cancelled,
                 });
                 cx.call_event_handler(&event);
                 if let Event::TouchUpdate(update) = event {
                     cx.fingers.process_touch_update_end(&update.touches);
                 }
             }
-            _ => {}
         }
     }
 }
@@ -297,52 +266,6 @@ fn clipboard_shortcut(cx: &mut Cx, id: WindowId, key: &KeyEvent, data: &Data) {
         _ => {}
     }
 }
-
-fn key_code(physical: PhysicalKey) -> KeyCode {
-    let PhysicalKey::Code(code) = physical else { return KeyCode::Unknown };
-    macro_rules! map_keys {
-        ($($same:ident),*; $($from:ident => $to:ident),* $(,)?) => {
-            match code {
-                $(Key::$same => KeyCode::$same,)*
-                $(Key::$from => KeyCode::$to,)*
-                _ => KeyCode::Unknown,
-            }
-        };
-    }
-    map_keys! {
-        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
-        KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
-        Escape, Tab, Backspace, Space, Minus, Semicolon, Quote, Backslash, Comma, Period, Slash,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, PrintScreen, ScrollLock, Pause,
-        Insert, Delete, Home, End, PageUp, PageDown, ArrowLeft, ArrowRight, ArrowUp, ArrowDown,
-        Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8,
-        Numpad9, NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal, NumpadEnter;
-        Digit0 => Key0, Digit1 => Key1, Digit2 => Key2, Digit3 => Key3, Digit4 => Key4,
-        Digit5 => Key5, Digit6 => Key6, Digit7 => Key7, Digit8 => Key8, Digit9 => Key9,
-        Backquote => Backtick, Equal => Equals, BracketLeft => LBracket, BracketRight => RBracket,
-        Enter => ReturnKey, ShiftLeft => Shift, ShiftRight => Shift, ControlLeft => Control,
-        ControlRight => Control, AltLeft => Alt, AltRight => Alt, SuperLeft => Logo, SuperRight => Logo,
-        CapsLock => Capslock, NumLock => Numlock, NumpadEqual => NumpadEquals, BrowserBack => Back,
-    }
-}
-
-pub(super) fn cursor_icon(cursor: MouseCursor) -> CursorIcon {
-    macro_rules! cursors {
-        ($($name:ident),*) => {
-            match cursor {
-                MouseCursor::Arrow | MouseCursor::Hidden => CursorIcon::Default,
-                MouseCursor::Hand => CursorIcon::Pointer,
-                $(MouseCursor::$name => CursorIcon::$name,)*
-            }
-        };
-    }
-    cursors! {
-        Default, Crosshair, Move, Text, Wait, Help, NotAllowed, Grab, Grabbing,
-        NResize, NeResize, EResize, SeResize, SResize, SwResize, WResize, NwResize,
-        NsResize, NeswResize, EwResize, NwseResize, ColResize, RowResize
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

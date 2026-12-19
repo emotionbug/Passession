@@ -277,7 +277,7 @@ pub(super) async fn handle(
 fn can_refresh_manual(context: &RequestContext) -> bool {
     context.is_live()
         && !context.is_routed()
-        && (context.is_authenticated_owner() || context.allows_provider_setup())
+        && (context.is_authenticated_owner() || context.allows_interactive_owner_management())
         && context.principal()["kind"] == "owner"
         && context.allows("daemon.manage")
 }

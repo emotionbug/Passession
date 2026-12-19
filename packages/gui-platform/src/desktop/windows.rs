@@ -21,7 +21,6 @@ use std::{
     time::Duration,
 };
 use windows::{
-    Foundation::Collections::IIterable,
     Storage::{IStorageItem, StorageFile},
     Win32::{
         Foundation::{
@@ -69,8 +68,9 @@ use windows::{
             },
         },
     },
-    core::{AgileReference, HSTRING, Interface, PCWSTR, PWSTR, implement_decl, w},
+    core::{AgileReference, HSTRING, Interface, PCWSTR, PWSTR, implement, w},
 };
+use windows_collections::{IIterable, IIterable_Impl, IIterator};
 
 const AUMID: &str = crate::paths::DESKTOP_APP_ID;
 const ACTIVATION_CLASS: PCWSTR = w!("PsessSessionsActivation");
@@ -328,11 +328,8 @@ const ACTIVATOR_GUID: windows::core::GUID =
 /// flutter_local_notifications_windows `NotificationActivationCallback`: a
 /// toast click (or one of its actions) calls `Activate` with the toast's
 /// `launch` payload, whether or not this process was running at the time.
+#[implement(INotificationActivationCallback)]
 struct ToastActivation;
-
-implement_decl! {
-    impl ToastActivation as ToastActivation_Impl: [INotificationActivationCallback]
-}
 
 impl INotificationActivationCallback_Impl for ToastActivation_Impl {
     fn Activate(
@@ -352,11 +349,8 @@ impl INotificationActivationCallback_Impl for ToastActivation_Impl {
     }
 }
 
+#[implement(IClassFactory)]
 struct ToastActivationFactory;
-
-implement_decl! {
-    impl ToastActivationFactory as ToastActivationFactory_Impl: [IClassFactory]
-}
 
 impl IClassFactory_Impl for ToastActivationFactory_Impl {
     fn CreateInstance(
@@ -882,12 +876,22 @@ pub(crate) fn launch_command_script(
     Ok(())
 }
 
+// The consumer can enumerate in a different apartment from both the worker and
+// the share handler. Resolve the file in the apartment that requests the iterator.
+#[implement(IIterable<IStorageItem>)]
+struct ShareItems(AgileReference<IStorageItem>);
+
+impl IIterable_Impl<IStorageItem> for ShareItems_Impl {
+    fn First(&self) -> windows::core::Result<IIterator<IStorageItem>> {
+        IIterable::<IStorageItem>::from(vec![Some(self.0.resolve()?)]).First()
+    }
+}
+
 fn storage_items_for_share(
     path: &Path,
 ) -> windows::core::Result<AgileReference<IIterable<IStorageItem>>> {
-    // Both the share handler and the consumer of its iterable can run in other apartments.
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
-    let items = IIterable::<IStorageItem>::from_marshaled(vec![Some(file.cast()?)])?;
+    let items: IIterable<IStorageItem> = ShareItems(AgileReference::new(&file.cast()?)?).into();
     AgileReference::new(&items)
 }
 

@@ -89,7 +89,7 @@ impl SetupBroker {
                 .await;
         };
         let mut setup_id = decode_id(&message["setupId"]);
-        let result = if context.request().is_none() || !context.allows_provider_setup() {
+        let result = if context.request().is_none() || !context.allows_interactive_owner_management() {
             Err(DENIED)
         } else {
             match decode(message) {
@@ -119,7 +119,7 @@ impl SetupBroker {
         };
         let mut payload = json!({"requestId":request_id,"setupId":setup_id,"step":null});
         match result {
-            Ok(step) if context.allows_provider_setup() => {
+            Ok(step) if context.allows_interactive_owner_management() => {
                 if let Some(step) = step {
                     let v2 = has_capability(context.capabilities(), UI_V2_CAPABILITY);
                     payload["step"] = step.wire(v2);
@@ -177,7 +177,10 @@ impl SetupBroker {
         enabled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> RequestResult<Uuid> {
         let mut sessions = self.inner.sessions.lock().unwrap();
-        if self.inner.shutdown.is_cancelled() || !enabled() || !context.allows_provider_setup() {
+        if self.inner.shutdown.is_cancelled()
+            || !enabled()
+            || !context.allows_interactive_owner_management()
+        {
             return Err(GONE);
         }
         if sessions.values().any(|session| {
@@ -220,7 +223,7 @@ impl SetupBroker {
         provider: &str,
         id: Uuid,
     ) -> RequestResult<Arc<Session>> {
-        if !context.allows_provider_setup() {
+        if !context.allows_interactive_owner_management() {
             return Err(DENIED);
         }
         self.inner
@@ -257,7 +260,7 @@ impl Session {
         !self.cancel.is_cancelled()
             && now < self.expires
             && now.duration_since(state.touched) < IDLE
-            && self.source.allows_provider_setup()
+            && self.source.allows_interactive_owner_management()
             && (self.enabled)()
     }
 

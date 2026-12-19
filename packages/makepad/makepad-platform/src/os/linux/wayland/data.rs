@@ -1,4 +1,4 @@
-//! wl_data_device on winit's connection. All protocol objects and event
+//! wl_data_device shares the window queue. All protocol objects and event
 //! dispatch stay on the window thread. Desktop workers can request clipboard
 //! service, but never borrow the display or keep it alive past shutdown.
 
@@ -6,12 +6,12 @@ mod drag;
 mod pipes;
 mod seat;
 
+use super::{shell::Shell, Signal};
 use crate::{event::DragItem, thread::SignalToUI, window::WindowId};
 use drag::Drag;
 use pipes::{Pump, MAX_BYTES, TIMEOUT};
-use seat::Seat;
+pub(super) use seat::Seat;
 use std::{
-    ffi::c_void,
     sync::{
         mpsc::{self, Receiver, Sender, SyncSender},
         Arc, Mutex,
@@ -20,19 +20,18 @@ use std::{
     time::Instant,
 };
 use wayland_client::{
-    backend::{Backend, ObjectId, WaylandError},
+    backend::{ObjectId, WaylandError},
     protocol::{
         wl_callback, wl_data_device_manager::WlDataDeviceManager, wl_data_offer, wl_data_source,
         wl_registry, wl_surface::WlSurface,
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
-pub enum Transfer {
-    Drag { surface: usize, x: f64, y: f64, items: Arc<Vec<DragItem>> },
-    Leave { surface: usize },
-    Drop { surface: usize, x: f64, y: f64, items: Arc<Vec<DragItem>> },
+pub(super) enum Transfer {
+    Drag { surface: WlSurface, x: f64, y: f64, items: Arc<Vec<DragItem>> },
+    Leave { surface: WlSurface },
+    Drop { surface: WlSurface, x: f64, y: f64, items: Arc<Vec<DragItem>> },
     Paste { window: WindowId, focus: u64, text: String },
 }
 
@@ -157,67 +156,50 @@ enum Completion {
     Files { offer: ObjectId, items: Vec<DragItem> },
 }
 
-struct State {
+pub(super) struct State {
     pump: Pump,
     manager: Option<WlDataDeviceManager>,
-    activation: Option<XdgActivationV1>,
-    seats: Vec<Seat>,
+    pub(super) shell: Shell,
+    pub(super) signals: Vec<Signal>,
+    pub(super) seats: Vec<Seat>,
     dropped: Vec<Drag>,
     events: Vec<Transfer>,
     done: Sender<Completion>,
 }
 
-pub struct Data {
-    state: State,
-    queue: EventQueue<State>,
-    conn: Connection,
+pub(super) struct Data {
+    pub state: State,
+    pub queue: EventQueue<State>,
+    pub conn: Connection,
     requests: Receiver<(Instant, Request)>,
     completed: Receiver<Completion>,
 }
 
 impl Data {
-    /// # Safety
-    /// `display` must be winit's live wl_display. Create, use and drop this
-    /// value on the window thread, before winit releases the display.
-    pub unsafe fn new(display: *mut c_void) -> Result<Self, String> {
+    pub fn new(conn: Connection) -> Result<Self, String> {
         let mut endpoint = CLIPBOARD.lock().unwrap();
         if endpoint.is_some() {
             return Err("Wayland clipboard already initialized".into());
         }
-        let backend = unsafe { Backend::from_foreign_display(display.cast()) };
-        let conn = Connection::from_backend(backend);
-        let queue = conn.new_event_queue();
+        let mut queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
-        flush(&conn)?;
-        let pump = Pump::new(conn.clone()).map_err(|e| e.to_string())?;
+        let pump = Pump::new().map_err(|e| e.to_string())?;
         let (tx, requests) = mpsc::sync_channel(16);
         let (done, completed) = mpsc::channel();
-        let state = State {
+        let mut state = State {
             pump,
             manager: None,
-            activation: None,
+            shell: Shell::default(),
+            signals: Vec::new(),
             seats: Vec::new(),
             dropped: Vec::new(),
             events: Vec::new(),
             done,
         };
+        queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+        state.shell.require_globals()?;
         *endpoint = Some(Endpoint { ui: thread::current().id(), tx });
         Ok(Self { state, queue, conn, requests, completed })
-    }
-
-    /// # Safety
-    /// `surface` is a live wl_surface on this display, held by the caller
-    /// throughout this call. Never queue a bare surface pointer for later.
-    pub unsafe fn activate(&self, surface: usize, token: String) -> Result<(), String> {
-        let activation = self.state.activation.as_ref().ok_or("xdg_activation_v1 unavailable")?;
-        if token.is_empty() || token.contains('\0') {
-            return Err("Invalid Wayland activation token".into());
-        }
-        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface as *mut _) }
-            .map_err(|e| e.to_string())?;
-        let target = WlSurface::from_id(&self.conn, id).map_err(|e| e.to_string())?;
-        activation.activate(token, &target);
-        flush(&self.conn)
     }
 
     pub fn paste(&self, window: WindowId, focus: u64) -> Result<(), String> {
@@ -235,11 +217,6 @@ impl Data {
     }
 
     pub fn drain(&mut self) -> impl Iterator<Item = Transfer> + '_ {
-        match self.queue.dispatch_pending(&mut self.state) {
-            Ok(0) => {}
-            Ok(_) => self.state.pump.wake(),
-            Err(e) => eprintln!("Wayland data dispatch: {e}"),
-        }
         for (deadline, request) in self.requests.try_iter() {
             if deadline <= Instant::now() {
                 continue;
@@ -281,7 +258,7 @@ impl Data {
 fn flush(conn: &Connection) -> Result<(), String> {
     match conn.flush() {
         Ok(()) => Ok(()),
-        // winit also flushes this display before blocking.
+        // The event loop polls for writability before going to sleep.
         Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
         Err(e) => Err(e.to_string()),
     }
@@ -292,11 +269,7 @@ impl Drop for Data {
         CLIPBOARD.lock().unwrap().take();
         self.state.seats.clear();
         self.state.dropped.clear();
-        if let Some(activation) = self.state.activation.take() {
-            activation.destroy();
-        }
         let _ = flush(&self.conn);
-        // The pump joins before the last Connection and its private queue drop.
     }
 }
 
@@ -426,7 +399,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, Mutex<Formats>> for State {
 }
 
 wayland_client::delegate_noop!(State: WlDataDeviceManager);
-wayland_client::delegate_noop!(State: XdgActivationV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
@@ -439,7 +411,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     ) {
         match event {
             wl_registry::Event::Global { name, interface, version } => match interface.as_str() {
-                "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                 "wl_data_device_manager" => {
                     let manager =
                         registry.bind::<WlDataDeviceManager, _, _>(name, version.min(3), qh, ());
@@ -449,16 +420,27 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.manager = Some(manager);
                 }
                 "wl_seat" if version >= 3 => {
-                    let mut seat = Seat::new(registry, name, version.min(5), qh);
+                    let mut seat = Seat::new(registry, name, version.min(9), qh);
                     if let Some(manager) = &state.manager {
                         seat.bind(manager, qh);
                     }
                     state.seats.push(seat);
                 }
-                _ => {}
+                _ => {
+                    state.shell.bind(registry, name, &interface, version, qh);
+                    if matches!(
+                        interface.as_str(),
+                        "zwp_text_input_manager_v3" | "wp_cursor_shape_manager_v1"
+                    ) {
+                        for seat in &mut state.seats {
+                            seat.update(&state.shell, qh, &mut state.signals);
+                        }
+                    }
+                }
             },
             wl_registry::Event::GlobalRemove { name } => {
-                state.seats.retain(|seat| seat.name != name);
+                state.remove_seat(name, qh);
+                state.shell.remove(name);
             }
             _ => {}
         }

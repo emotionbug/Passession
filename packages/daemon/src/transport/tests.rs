@@ -173,7 +173,7 @@ async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_
 }
 
 #[tokio::test]
-async fn provider_setup_requires_direct_interactive_owner_hello() {
+async fn management_requires_direct_interactive_owner_hello() {
     let transport = TransportService::new(Weak::new());
     let credential = "a".repeat(43);
     *transport.local_credential.write().unwrap() = Some(credential.clone());
@@ -192,7 +192,7 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
         let (_, provenance) = transport.admit(&hello, channel).await.unwrap();
         let (context, _) =
             RequestContext::attach_admitted(source_config("not-direct", true), provenance);
-        assert!(!context.allows_provider_setup());
+        assert!(!context.allows_interactive_owner_management());
     }
     for (key, value) in [
         ("clientType", json!("mcp")),
@@ -207,7 +207,7 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
             .unwrap();
         let (context, _) =
             RequestContext::attach_admitted(source_config("not-interactive", true), provenance);
-        assert!(!context.allows_provider_setup());
+        assert!(!context.allows_interactive_owner_management());
     }
 
     let hash = bcrypt::hash("configured", 4).unwrap();
@@ -221,7 +221,7 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
     assert_eq!(provenance, SourceProvenance::InteractivePasswordOwner);
     let (context, _) =
         RequestContext::attach_admitted(source_config("interactive", true), provenance);
-    assert!(context.allows_provider_setup());
+    assert!(context.allows_interactive_owner_management());
     assert!(!context.is_authenticated_owner()); // no change to local-only peer authority
     context
         .source
@@ -229,7 +229,61 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
         .write()
         .unwrap()
         .remove("daemon.manage");
-    assert!(!context.allows_provider_setup());
+    assert!(!context.allows_interactive_owner_management());
+}
+
+#[tokio::test]
+async fn direct_access_capability_and_requests_require_the_same_physical_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let app = AppState::new(
+        root.path().join("daemon"),
+        root.path().into(),
+        root.path().join("psess"),
+    );
+    for (provenance, routed, manage, allowed) in [
+        (SourceProvenance::Ordinary, false, true, false),
+        (SourceProvenance::AuthenticatedOwner, false, true, false),
+        (SourceProvenance::HostChannel, false, true, false),
+        (SourceProvenance::InteractiveLocalOwner, true, true, false),
+        (SourceProvenance::InteractivePasswordOwner, false, false, false),
+        (SourceProvenance::InteractiveLocalOwner, false, true, true),
+        (SourceProvenance::InteractivePasswordOwner, false, true, true),
+    ] {
+        let mut config = source_config("owner", true);
+        config.routed = routed;
+        if !manage {
+            config.permissions.write().unwrap().remove("daemon.manage");
+        }
+        let (source, mut output) = RequestContext::attach_admitted(config, provenance);
+        let info = app.transport.server_info(&source).await.unwrap();
+        let payload = &info["payload"];
+        assert_eq!(payload["features"]["daemonDirectAccess"], true);
+        assert_eq!(payload["capabilities"]["daemon_direct_access"] == true, allowed);
+        assert_eq!(payload["capabilities"]["provider_setup"] == true, allowed);
+
+        for operation in ["get", "set"] {
+            let kind = format!("daemon.direct_access.{operation}.request");
+            let reply = format!("daemon.direct_access.{operation}.response");
+            let inbound = json!({"type":kind});
+            let outbound = json!({"type":reply});
+            assert_eq!(permissions::allows_inbound(&inbound, |p| source.allows(p)), manage);
+            assert_eq!(permissions::allows_outbound(&outbound, |p| source.allows(p)), manage);
+            if allowed {
+                continue;
+            }
+            let request = source.for_request(json!({
+                "type":kind, "requestId":"denied", "change":{"mode":"local"}
+            }));
+            app.dispatch(&request, request.request().unwrap())
+                .await
+                .unwrap();
+            let frame = json_frame(&output.try_recv().unwrap());
+            assert_eq!(frame["message"]["type"], "rpc_error");
+            assert_eq!(frame["message"]["payload"]["requestId"], "denied");
+            assert_eq!(frame["message"]["payload"]["code"], "DIRECT_ACCESS_FORBIDDEN");
+        }
+    }
+    assert!(!app.home.join("config.json").exists());
 }
 
 #[test]

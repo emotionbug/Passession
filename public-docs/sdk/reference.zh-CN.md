@@ -30,9 +30,9 @@ async fn connect_remote() -> Result<DaemonClient> {
 | SSH | `ssh://user@host:22?daemonPort=6767` |
 | 已注册主机 | 通过本地管理 daemon 解析的 `hst_…` 或 `srv_…` |
 
-对于支持加密记录的直连端点，将 `ConnectOptions.server_public_key` 设为通过独立渠道验证的服务器公钥，重连时保留该固定值。设置公钥后，`minimum_security: psess_client::crypto::SecurityMode::Protected` 要求使用受保护的记录。它不会启用 TLS，也不能替代公钥固定或密码。`wss://` 验证 TLS 端点。不要通过不可信明文连接发送凭据。
+使用原生客户端直连支持 Noise 的 WebSocket 端点时，将 `ConnectOptions.server_public_key` 设为通过独立渠道验证的服务器公钥。SDK 仅在 Noise 握手成功后发送凭据。`ReconnectingClient` 每次重试都使用同一公钥，绝不会回退到未固定公钥的连接。浏览器、已注册主机、SSH 和 IPC 不支持公钥固定。固定公钥不会启用 TLS，也不能替代密码认证。`wss://` 验证 TLS 端点。不要通过不可信明文连接发送凭据。
 
-`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`、`SecurityMode::Legacy`。可选 `password` 覆盖 URL 认证，否则可从 `PSESS_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、连接 URL 或密钥。
+`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`，不固定公钥。可选 `password` 覆盖 URL 认证，否则可从 `PSESS_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、连接 URL 或密钥。
 
 SSH 使用本机 `ssh` 可执行文件、非交互批量认证及指向远端回环的 `-W` 转发。事先配置密钥/agent 和可信主机密钥，不会启动远端 daemon。`password` 是 daemon 认证，不是 SSH 登录密码。SSH 配置和主机验证由 SSH 客户端负责。
 

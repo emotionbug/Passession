@@ -218,8 +218,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.overview.serverRemote",
-        "Limits, restart, diagnostics",
-        "제한, 재시작, 진단",
+        "Direct connections, password, limits, restart, diagnostics",
+        "직접 연결, 비밀번호, 제한, 재시작, 진단",
     ),
     (
         "settingsNative.overview.connections",
@@ -242,24 +242,9 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "연결한 데몬 {{count}}개",
     ),
     (
-        "settingsNative.server.direct",
-        "Direct connections from other devices",
-        "다른 기기에서 직접 연결",
-    ),
-    (
-        "settingsNative.server.directElsewhere",
-        "Address and password",
-        "주소와 비밀번호",
-    ),
-    (
-        "settingsNative.server.directElsewhereHint",
-        "Set on the computer that runs this daemon: open Passession there and go to Settings → Daemon server. In a terminal, use psess daemon set-password and psess daemon config set daemon.listen.",
-        "이 데몬이 실행되는 컴퓨터에서 설정합니다. 그 컴퓨터의 Passession에서 설정 → 데몬 서버를 여세요. 터미널에서는 psess daemon set-password와 psess daemon config set daemon.listen을 사용합니다.",
-    ),
-    (
         "settingsNative.server.needsConnection",
-        "Connect to this host to change the rest of its server settings.",
-        "이 호스트에 연결되면 나머지 서버 설정을 바꿀 수 있습니다.",
+        "Connect to the host to manage its online settings.",
+        "온라인 설정을 변경하려면 이 호스트에 연결하세요.",
     ),
     (
         "settingsNative.server.advanced",

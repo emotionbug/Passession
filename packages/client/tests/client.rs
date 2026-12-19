@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use psess_client::{
     ClientError, ConnectOptions, CursorPages, DaemonClient, DaemonTarget, ReconnectingClient,
     RequestOptions, SubscriptionEvent,
-    crypto::{Frame, KeyPair, SecureChannel, SecurityMode},
+    crypto::{Frame, KeyPair, SecureChannel},
 };
 use psess_protocol::binary_frames::{
     FileBeginMetadata, FileEncoding, FileTransferFrame, decode_file_transfer_frame,
@@ -15,7 +15,10 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
 };
-use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async, accept_hdr_async,
+    tungstenite::{Message, handshake::server::Request},
+};
 use tokio_util::sync::CancellationToken;
 
 type Socket = WebSocketStream<TcpStream>;
@@ -395,22 +398,17 @@ async fn pagination_and_owned_updates_retain_bootstrap_races() -> Result<()> {
 async fn encrypted_greeting(
     listener: &TcpListener,
     key: Arc<KeyPair>,
-    mode: SecurityMode,
     features: Value,
 ) -> Result<Socket> {
     let (tcp, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
     let mut socket = accept_async(tcp).await?;
-    let mut offer = receive(&mut socket).await?;
+    let offer = receive(&mut socket).await?;
     assert_eq!(offer["type"], "e2ee_hello");
-    if mode == SecurityMode::Legacy {
-        // A pre-Noise endpoint only sees the compatible legacy portion of the offer.
-        offer.as_object_mut().unwrap().remove("protected");
-    }
     let text = |frame| match frame {
         Frame::Text(text) => Message::Text(text.into()),
         Frame::Binary(_) => panic!("expected a text handshake frame"),
     };
-    let mut channel = SecureChannel::responder(key, mode);
+    let mut channel = SecureChannel::responder(key);
     let ready = channel.receive(Frame::Text(offer.to_string()))?;
     socket.send(text(ready.outbound.unwrap())).await?;
     channel.acknowledge_ready();
@@ -433,36 +431,31 @@ async fn encrypted_greeting(
 }
 
 #[tokio::test]
-async fn reconnect_pins_protected_direct_endpoint_before_sending_credentials() -> Result<()> {
+async fn reconnect_requires_noise_before_sending_credentials_on_every_attempt() -> Result<()> {
     let (listener, mut options, _home) = fixture().await?;
     let key = Arc::new(KeyPair::generate()?);
     options.server_public_key = Some(key.export_public_key());
     let cancel = CancellationToken::new();
-    let (mut client, mut old) = tokio::try_join!(
+    let (mut client, mut first) = tokio::try_join!(
         ReconnectingClient::connect(options, cancel.clone()),
-        encrypted_greeting(&listener, key.clone(), SecurityMode::Legacy, json!({}))
+        encrypted_greeting(&listener, key.clone(), json!({}))
     )?;
-    old.close(None).await?;
-    let mut protected = encrypted_greeting(
-        &listener,
-        key,
-        SecurityMode::Protected,
-        json!({"ownedSubscriptions":true}),
-    )
-    .await?;
+    first.close(None).await?;
+    reject_legacy_handshake(&listener).await?;
+    let mut second = encrypted_greeting(&listener, key, json!({"ownedSubscriptions":true})).await?;
     let active = tokio::time::timeout(DEADLINE, client.connection(&cancel)).await??;
     assert_eq!(active.server_info()["features"]["ownedSubscriptions"], true);
-    protected.close(None).await?;
-    reject_legacy_handshake(&listener).await?;
+    second.close(None).await?;
     client.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn protected_direct_endpoint_rejects_legacy_before_first_greeting() -> Result<()> {
+async fn pinned_endpoint_rejects_legacy_before_sending_a_password() -> Result<()> {
     let (listener, mut options, _home) = fixture().await?;
     options.server_public_key = Some(KeyPair::generate()?.export_public_key());
-    options.minimum_security = SecurityMode::Protected;
+    options.local_credential = None;
+    options.password = Some("isolated-test-password".into());
     let (client, peer) = tokio::join!(
         DaemonClient::connect(options, CancellationToken::new()),
         reject_legacy_handshake(&listener)
@@ -474,8 +467,14 @@ async fn protected_direct_endpoint_rejects_legacy_before_first_greeting() -> Res
 
 async fn reject_legacy_handshake(listener: &TcpListener) -> Result<()> {
     let (tcp, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
-    let mut downgraded = accept_async(tcp).await?;
-    assert_eq!(receive(&mut downgraded).await?["type"], "e2ee_hello");
+    let mut downgraded = accept_hdr_async(tcp, |request: &Request, response| {
+        assert!(!request.headers().contains_key("authorization"));
+        Ok(response)
+    })
+    .await?;
+    let offer = receive(&mut downgraded).await?;
+    assert_eq!(offer["type"], "e2ee_hello");
+    assert!(offer.get("auth").is_none());
     downgraded
         .send(Message::Text(r#"{"type":"e2ee_ready"}"#.into()))
         .await?;
@@ -490,24 +489,18 @@ async fn reject_legacy_handshake(listener: &TcpListener) -> Result<()> {
 }
 
 #[tokio::test]
-async fn direct_endpoint_rejects_legacy_when_daemon_advertises_protection() -> Result<()> {
-    let (listener, mut options, _home) = fixture().await?;
-    let key = Arc::new(KeyPair::generate()?);
-    options.server_public_key = Some(key.export_public_key());
-    let (client, peer) = tokio::join!(
-        DaemonClient::connect(options, CancellationToken::new()),
-        encrypted_greeting(
-            &listener,
-            key,
-            SecurityMode::Legacy,
-            json!({"relayProtectedSecurity":true}),
-        )
-    );
-    let _peer = peer?;
-    let Err(error) = client else {
-        panic!("legacy session admitted despite downgrade");
-    };
-    assert_eq!(code(&error), "SECURITY_DOWNGRADE");
+async fn pinned_endpoint_rejects_registered_hosts_and_ipc() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for host in ["hst_test", "srv_test", "unix://unused.sock"] {
+        let mut options = ConnectOptions::new(DaemonTarget::Endpoint { host: host.into() });
+        options.home = Some(home.path().into());
+        options.client_id = Some("cid_sdk_test".into());
+        options.server_public_key = Some(KeyPair::generate()?.export_public_key());
+        let Err(error) = DaemonClient::connect(options, CancellationToken::new()).await else {
+            panic!("accepted a pin for {host}");
+        };
+        assert!(error.to_string().contains("requires a direct WebSocket connection"));
+    }
     Ok(())
 }
 

@@ -26,6 +26,7 @@ pub fn features(hoplite: bool) -> Value {
         "forgeCheckDetails",
         "forgeSearch",
         "daemonConfigReload",
+        "daemonDirectAccess",
         "durableDaemonUpdates",
         "daemonUpdateCheck",
         "remoteDesktopAppUpdates",

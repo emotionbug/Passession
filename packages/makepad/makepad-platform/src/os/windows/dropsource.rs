@@ -3,7 +3,7 @@
 #![allow(non_camel_case_types)]
 use crate::{
     windows::{
-        core::{implement_decl, BOOL, HRESULT},
+        core::{implement, BOOL, HRESULT},
         Win32::{
             System::{
                 Ole::{
@@ -25,8 +25,8 @@ use crate::{
     },
 };
 
+#[implement(IDropSource)]
 pub struct DropSource { }
-implement_decl! { impl DropSource as pub DropSource_Impl: [IDropSource] }
 
 // IDropSource implementation for DropSource, which validates a drop on left mouse button up
 

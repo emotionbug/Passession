@@ -26,7 +26,6 @@ use bytes::Bytes;
 use psess_client::transport::encode_frame;
 use psess_client::{
     DaemonClient, IncomingFrame,
-    crypto::SecurityMode,
     transport::{
         HostFrame,
         connector::{Connection, Sender as RawSender},
@@ -278,8 +277,8 @@ impl Hello {
         hello.insert("clientType".into(), Value::String(CLIENT_TYPE.into()));
         hello.insert("capabilities".into(), Value::Object(capabilities));
         hello.remove("auth");
-        if let Some(auth) = &self.auth {
-            hello.insert("auth".into(), auth.clone());
+        if let Some(auth) = self.auth.take() {
+            hello.insert("auth".into(), auth);
         }
         Value::Object(hello).to_string()
     }
@@ -492,27 +491,11 @@ pub(crate) async fn open_direct(
         let auth = host_config::authentication(config, &resolved).await;
         let target = resolved.target;
         #[cfg(not(target_arch = "wasm32"))]
-        let target = {
-            let mut target = target;
-            // Native direct connections also send the password as a bearer header.
-            target.password = auth
-                .as_ref()
-                .filter(|auth| auth["kind"] == "password")
-                .and(resolved.password);
-            target
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let connection = Connection::connect_with_proxy(
-            &target,
-            SecurityMode::Legacy,
-            global,
-            cancel.clone(),
-            proxy,
-        )
-        .await
-        .map_err(|error| CoreError::from_anyhow(&error))?;
+        let connection = Connection::connect_with_proxy(&target, global, cancel.clone(), proxy)
+            .await
+            .map_err(|error| CoreError::from_anyhow(&error))?;
         #[cfg(target_arch = "wasm32")]
-        let connection = Connection::connect(&target, SecurityMode::Legacy, global, cancel.clone())
+        let connection = Connection::connect(&target, global, cancel.clone())
             .await
             .map_err(|error| CoreError::from_anyhow(&error))?;
         let raw = Raw::Direct {

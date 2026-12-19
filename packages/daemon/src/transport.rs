@@ -744,7 +744,17 @@ impl TransportService {
                             let kind = match message_type(&message) { Ok(kind) => kind, Err(_) => { context.protocol_failure(&message,"invalid_message","Message type is required").await?; continue; } };
                             if permissions::inbound(kind).is_none() { context.protocol_failure(&message,"unknown_schema","Unknown session message").await?; continue; }
                             if let Err(error) = validate_control_message(&message) { context.protocol_failure(&message,"invalid_message",&error.to_string()).await?; continue; }
-                            if !permissions::dispatches_inbound(&message, |p| context.allows(p)) { context.protocol_failure(&message,if kind.starts_with("hosts.") {"permission_denied"} else {"access_denied"},&format!("Session is not authorized for {kind}")).await?; continue; }
+                            if !permissions::dispatches_inbound(&message, |p| context.allows(p)) {
+                                let code = if kind.starts_with("hosts.") {
+                                    "permission_denied"
+                                } else if kind.starts_with("daemon.direct_access.") {
+                                    "DIRECT_ACCESS_FORBIDDEN"
+                                } else {
+                                    "access_denied"
+                                };
+                                context.protocol_failure(&message, code, &format!("Session is not authorized for {kind}")).await?;
+                                continue;
+                            }
                             if requests.len() >= 128 { context.protocol_failure(&message,"handler_error","Too many active requests").await?; continue; }
                             let starts_upload = kind == "file.upload.request";
                             let input = input_order.reserve(kind, &message);
@@ -1102,8 +1112,9 @@ impl TransportService {
         let hoplite = app.providers.definition("hoplite").is_some();
         let maintenance = app.agents.update_admission.operation()?;
         let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"os":std::env::consts::OS,"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(hoplite),"capabilities":{}}});
-        if context.allows_provider_setup() {
+        if context.allows_interactive_owner_management() {
             message["payload"]["capabilities"]["provider_setup"] = json!(true);
+            message["payload"]["capabilities"]["daemon_direct_access"] = json!(true);
         }
         if let Some(endpoint) = self.local_http_endpoint() {
             message["payload"]["webUiUrl"] = json!(endpoint);

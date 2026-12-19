@@ -16,13 +16,10 @@ pub mod transport;
 pub mod windows_security;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transport::target::Endpoint;
-use crate::{
-    crypto::SecurityMode,
-    transport::{
-        HostFrame,
-        connector::{Connection, Sender},
-        target::Target,
-    },
+use crate::transport::{
+    HostFrame,
+    connector::{Connection, Sender},
+    target::Target,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 pub use files::*;
@@ -222,10 +219,10 @@ pub struct ConnectOptions {
     pub password: Option<String>,
     /// Explicit credential for an authenticated in-process or local connection.
     pub local_credential: Option<String>,
-    /// Pins an encrypted direct WebSocket endpoint to this daemon public key.
+    /// Requires a Noise handshake with this daemon public key before sending credentials.
+    /// Supported only on native direct WebSocket endpoints, including reconnects.
     pub server_public_key: Option<String>,
     pub client_id: Option<String>,
-    pub minimum_security: SecurityMode,
     pub client_type: String,
 }
 impl ConnectOptions {
@@ -238,7 +235,6 @@ impl ConnectOptions {
             local_credential: None,
             server_public_key: None,
             client_id: None,
-            minimum_security: SecurityMode::Legacy,
             client_type: "cli".into(),
         }
     }
@@ -364,31 +360,19 @@ fn deliver_binary(state: &Shared, bytes: bytes::Bytes) {
 }
 impl DaemonClient {
     pub async fn connect(options: ConnectOptions, cancel: CancellationToken) -> Result<Self> {
-        Self::connect_with_pin(options, cancel, &mut None).await
-    }
-    async fn connect_with_pin(
-        options: ConnectOptions,
-        cancel: CancellationToken,
-        protected_key: &mut Option<String>,
-    ) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         if let DaemonTarget::Endpoint { host } = &options.target
             && is_registration(host)
         {
             ensure!(
-                options.server_public_key.is_none()
-                    && options.minimum_security == SecurityMode::Legacy,
-                "Pinned endpoint encryption requires a direct connection"
+                options.server_public_key.is_none(),
+                "Pinned endpoint encryption requires a direct WebSocket connection"
             );
             return Self::connect_registration(options, cancel).await;
         }
-        Self::connect_direct(options, cancel, protected_key).await
+        Self::connect_direct(options, cancel).await
     }
-    async fn connect_direct(
-        options: ConnectOptions,
-        cancel: CancellationToken,
-        protected_key: &mut Option<String>,
-    ) -> Result<Self> {
+    async fn connect_direct(options: ConnectOptions, cancel: CancellationToken) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let home = options.home.clone().unwrap_or(options.target.home()?);
         #[cfg(target_arch = "wasm32")]
@@ -415,9 +399,7 @@ impl DaemonClient {
             }
         };
         let mut target = Target::parse(&host)?;
-        if let Some(key) = options.server_public_key {
-            target.security = Some((key, options.minimum_security));
-        }
+        target.server_public_key = options.server_public_key;
         if let Some(password) = options.password {
             target.password = Some(password);
         }
@@ -455,25 +437,14 @@ impl DaemonClient {
                 .into());
             }
         };
-        let minimum = match &target.security {
-            Some((key, _)) if protected_key.as_ref() == Some(key) => SecurityMode::Protected,
-            _ => options.minimum_security,
-        };
         let connect = Connection::connect(
             &target,
-            minimum,
             Arc::new(Semaphore::new(256 * 1024 * 1024)),
             cancel.clone(),
         );
         let connection = tokio::select! {_=cancel.cancelled()=>bail!("Daemon connection cancelled"),result=tokio::time::timeout(options.timeout,connect)=>result.map_err(|_|ClientError::new("DAEMON_UNREACHABLE","Daemon connection timed out"))??};
-        // Pin the authenticated daemon key before the application greeting: a loss
-        // during admission must not permit a legacy handshake on the next attempt.
-        if connection.security == Some(SecurityMode::Protected) {
-            *protected_key = target.security.map(|(key, _)| key);
-        }
         Self::from_parts(
             ClientSender::Direct(connection.sender),
-            connection.security,
             connection.incoming,
             connection.cancel,
             connection.task,
@@ -496,7 +467,6 @@ impl DaemonClient {
     ) -> Result<Self> {
         Self::from_parts(
             ClientSender::Routed(outgoing, cancel.clone()),
-            None,
             incoming,
             cancel,
             task,
@@ -507,7 +477,6 @@ impl DaemonClient {
     }
     async fn from_parts<F: Into<IncomingFrame> + Send + 'static>(
         sender: ClientSender,
-        security: Option<SecurityMode>,
         mut incoming: tokio::sync::mpsc::Receiver<Result<F>>,
         cancel: CancellationToken,
         transport: tokio::task::JoinHandle<()>,
@@ -549,16 +518,6 @@ impl DaemonClient {
                     };
                     if message["type"]=="status" && message["payload"]["status"]=="server_info" {
                         ensure!(message["payload"]["protocolVersion"].as_u64().is_none_or(|v|v==1),"Incompatible protocol version");
-                        // Older peers signal protected-channel support under this wire name.
-                        if ready.is_some()
-                            && security == Some(SecurityMode::Legacy)
-                            && message["payload"]["features"]["relayProtectedSecurity"] == true
-                        {
-                            return Err(ClientError::new(
-                                "SECURITY_DOWNGRADE",
-                                "Endpoint protection downgrade detected",
-                            ).into());
-                        }
                         *state.info.write().unwrap()=message["payload"].clone();if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                     }
                     dispatch(&state,message);
@@ -623,11 +582,9 @@ impl DaemonClient {
                 local_credential: None,
                 server_public_key: None,
                 client_id: None,
-                minimum_security: SecurityMode::Legacy,
                 client_type: options.client_type.clone(),
             },
             cancel.clone(),
-            &mut None,
         )
         .await?;
         let result=async {
@@ -684,7 +641,6 @@ impl DaemonClient {
         };
         let client = Self::from_parts(
             ClientSender::Routed(outgoing, route_cancel.clone()),
-            None,
             incoming,
             route_cancel,
             task,

@@ -260,7 +260,7 @@ fn all_known_low_order_curve25519_inputs_are_rejected() {
     ];
     for value in low_order {
         assert!(matches!(
-            derive_shared_key(&[3; 32], &key(&value)),
+            SecureChannel::initiator(key(&value)),
             Err(CryptoError::InvalidPublicKey)
         ));
         let mut server = NoiseHandshake::responder(identity(), NOISE_PROLOGUE);
@@ -271,86 +271,6 @@ fn all_known_low_order_curve25519_inputs_are_rejected() {
             CryptoError::InvalidPublicKey
         );
     }
-}
-
-fn nacl_plaintext() -> Vec<u8> {
-    bytes(concat!(
-        "be075fc53c81f2d5cf141316ebeb0c7b5228c52a4c62cbd44b66849b64244ffce5ecbaaf33bd751a",
-        "1ac728d45e6c61296cdc3c01233561f41db66cce314adb310e3be8250c46f06dceea3a7fa1348057",
-        "e2f6556ad6b1318a024a838f21af1fde048977eb48f59ffd4924ca1c60902e52f0a089bc76897040",
-        "e082f937763848645e0705",
-    ))
-}
-
-#[test]
-fn legacy_secretbox_matches_published_nacl_vector_with_prefix_tag() {
-    // NaCl tests/secretbox.{c,out}, also consumed by RustCrypto crypto_secretbox.
-    let cipher = LegacyCipher::new(SharedKey::from_bytes(key(
-        "1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389",
-    )));
-    let nonce: [u8; 24] = bytes("69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37")
-        .try_into()
-        .unwrap();
-    let wire = cipher.encrypt_with_nonce(&nacl_plaintext(), nonce).unwrap();
-    assert_eq!(&wire[..24], &nonce);
-    assert_eq!(
-        hex::encode(&wire[24..]),
-        concat!(
-            "f3ffc7703f9400e52a7dfb4b3d3305d98e993b9f48681273c29650ba32fc76ce48332ea7164d96a4",
-            "476fb8c531a1186ac0dfc17c98dce87b4da7f011ec48c97271d2c20f9b928fe2270d6fb863d51738",
-            "b48eeee314a7cc8ab932164548e526ae90224368517acfeabd6bb3732bc0e9da99832b61ca01b6de",
-            "56244a9e88d5f9b37973f622a43d14a6599b1f654cb45a74e355a5",
-        )
-    );
-    assert_eq!(cipher.decrypt(wire.clone()).unwrap(), nacl_plaintext());
-    let mut invalid = wire;
-    invalid[24] ^= 1;
-    assert_eq!(
-        cipher.decrypt(invalid).unwrap_err(),
-        CryptoError::Authentication
-    );
-}
-
-#[test]
-fn legacy_curve25519_hsalsa_key_agreement_matches_sodium_box_vector() {
-    // PHP Sodium Compat fixture, also published in RustCrypto crypto_box tests.
-    let alice = KeyPair::from_secret(key(
-        "68f208412d8dd5db9d0c6d18512e86f0ec75665ab841372d57b042b27ef89d4c",
-    ));
-    let bob = KeyPair::from_secret(key(
-        "b581fb5ae182a16f603f39270d4e3b95bc008310b727a11dd4e784a0044d461b",
-    ));
-    assert_eq!(
-        hex::encode(alice.public_key()),
-        "ac3a70ba35df3c3fae427a7c72021d68f2c1e044040b75f17313c0c8b5d4241d"
-    );
-    assert_eq!(
-        hex::encode(bob.public_key()),
-        "e8980c86e032f1eb2975052e8d65bddd15c3b59641174ec9678a53789d92c754"
-    );
-    let sender = LegacyCipher::from_keypair(&alice, &bob.public_key()).unwrap();
-    let receiver = LegacyCipher::from_keypair(&bob, &alice.public_key()).unwrap();
-    let nonce = bytes("69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37")
-        .try_into()
-        .unwrap();
-    let wire = sender.encrypt_with_nonce(&nacl_plaintext(), nonce).unwrap();
-    assert_eq!(
-        &wire[24..],
-        &[
-            0xc0, 0x3f, 0x27, 0xd1, 0x88, 0xef, 0x65, 0x0c, 0xd1, 0x29, 0x36, 0x91, 0x31, 0x37,
-            0xbb, 0x17, 0xed, 0x4c, 0x98, 0xc2, 0x64, 0x89, 0x39, 0xe2, 0xe1, 0xd2, 0xe8, 0x55,
-            0x47, 0x0a, 0x7b, 0x8c, 0x63, 0x2c, 0xab, 0xfd, 0x5a, 0xb3, 0xb3, 0xc2, 0xd3, 0x13,
-            0xdc, 0x8c, 0x9e, 0xcf, 0x5d, 0xa1, 0x73, 0xe1, 0xf9, 0xc3, 0x18, 0xcd, 0xef, 0x1d,
-            0xce, 0xd6, 0xd2, 0x51, 0x9e, 0x69, 0x50, 0x85, 0xe6, 0xb5, 0xc4, 0x01, 0xa2, 0xbd,
-            0x53, 0x31, 0x44, 0x29, 0x86, 0xc7, 0x07, 0x6d, 0x41, 0x26, 0x25, 0x49, 0x7c, 0x4c,
-            0xb2, 0xfd, 0x94, 0xc6, 0xf1, 0x03, 0x96, 0x10, 0x33, 0xb2, 0xc9, 0x30, 0xd7, 0xe8,
-            0x2e, 0x03, 0x41, 0xf2, 0x9d, 0x38, 0x79, 0xbd, 0x6a, 0xb9, 0xd8, 0x81, 0xea, 0x3a,
-            0x1f, 0x36, 0x5d, 0x63, 0x4e, 0x65, 0x3c, 0x6e, 0x17, 0x1a, 0xac, 0x7f, 0xc1, 0xe7,
-            0x69, 0x34, 0xd2, 0x3b, 0xe6, 0xf0, 0x4a, 0x54, 0x01, 0x08, 0x08, 0xdb, 0xf0, 0xf9,
-            0xbd, 0x30, 0xf6, 0x3b, 0x68, 0xd0, 0x26,
-        ]
-    );
-    assert_eq!(receiver.decrypt(wire).unwrap(), nacl_plaintext());
 }
 
 #[test]
@@ -501,7 +421,7 @@ fn open_pair(options: InitiatorOptions) -> (SecureChannel, SecureChannel, String
     let static_key = identity();
     let mut client =
         SecureChannel::initiator_with_options(static_key.public_key(), options).unwrap();
-    let mut server = SecureChannel::responder(static_key, SecurityMode::Legacy);
+    let mut server = SecureChannel::responder(static_key);
     let hello = client.hello().unwrap().to_owned();
     let update = server.receive(Frame::Text(hello.clone())).unwrap();
     let ready = update.outbound.unwrap();
@@ -552,7 +472,6 @@ fn protected_frame_kind_is_authenticated_even_without_binary_negotiation() {
     for binary in [false, true] {
         let (mut client, mut server, _, _) = open_pair(InitiatorOptions {
             binary_ciphertext: binary,
-            ..Default::default()
         });
         for plaintext in [
             Frame::Text("unicode 안녕".into()),
@@ -609,11 +528,10 @@ fn malformed_protected_envelopes_never_fall_back_to_legacy() {
         json!({"v":2,"message":"AAAA"}),
     ] {
         let static_key = identity();
-        let mut client =
-            SecureChannel::initiator(static_key.public_key(), SecurityMode::Legacy).unwrap();
+        let mut client = SecureChannel::initiator(static_key.public_key()).unwrap();
         let mut hello: Value = serde_json::from_str(client.hello().unwrap()).unwrap();
         hello["protected"] = protected.clone();
-        let mut server = SecureChannel::responder(static_key, SecurityMode::Legacy);
+        let mut server = SecureChannel::responder(static_key);
         assert!(server.receive(Frame::Text(hello.to_string())).is_err());
         assert!(server.is_closed());
         let error = client
@@ -632,29 +550,21 @@ fn malformed_protected_envelopes_never_fall_back_to_legacy() {
 }
 
 #[test]
-fn protected_floor_is_dynamic_and_refuses_legacy_on_both_roles() {
+fn both_roles_reject_unprotected_handshakes() {
     let static_key = identity();
-    let mut client = SecureChannel::initiator_with_options(
-        static_key.public_key(),
-        InitiatorOptions {
-            offer_protected: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut server = SecureChannel::responder(static_key, SecurityMode::Legacy);
-    server.set_minimum_mode(SecurityMode::Protected);
-    let error = server
-        .receive(Frame::Text(client.hello().unwrap().into()))
-        .unwrap_err();
+    let mut client = SecureChannel::initiator(static_key.public_key()).unwrap();
+    let hello = json!({"type":"e2ee_hello","key":static_key.export_public_key()});
+    let mut server = SecureChannel::responder(static_key);
+    let error = server.receive(Frame::Text(hello.to_string())).unwrap_err();
     assert_eq!(error.close_code, 1008);
     assert_eq!(error.reason, "protected endpoint security required");
-    client.set_minimum_mode(SecurityMode::Protected);
+    assert!(server.is_closed());
     let error = client
         .receive(Frame::Text("{\"type\":\"e2ee_ready\"}".into()))
         .unwrap_err();
     assert_eq!(error.close_code, 4002);
     assert_eq!(error.kind, CryptoError::ProtectedRequired);
+    assert!(client.is_closed());
 }
 
 #[test]
@@ -668,7 +578,7 @@ fn authenticated_parameters_ignore_outer_capabilities_and_reject_reserved_bits()
         );
         let message = noise.write_message(&payload).unwrap();
         let hello = json!({"type":"e2ee_hello","key":"legacy key is not used in protected mode","protected":{"v":1,"message":STANDARD.encode(message)}});
-        let mut server = SecureChannel::responder(static_key, SecurityMode::Legacy);
+        let mut server = SecureChannel::responder(static_key);
         assert!(matches!(
             server
                 .receive(Frame::Text(hello.to_string()))
@@ -678,9 +588,8 @@ fn authenticated_parameters_ignore_outer_capabilities_and_reject_reserved_bits()
         ));
     }
     let static_key = identity();
-    let mut client =
-        SecureChannel::initiator(static_key.public_key(), SecurityMode::Protected).unwrap();
-    let mut server = SecureChannel::responder(static_key, SecurityMode::Protected);
+    let mut client = SecureChannel::initiator(static_key.public_key()).unwrap();
+    let mut server = SecureChannel::responder(static_key);
     let ready = server
         .receive(Frame::Text(client.hello().unwrap().into()))
         .unwrap()
@@ -688,95 +597,16 @@ fn authenticated_parameters_ignore_outer_capabilities_and_reject_reserved_bits()
         .unwrap();
     let mut value: Value = serde_json::from_slice(ready.as_bytes()).unwrap();
     value["capabilities"] = json!({"binaryCiphertext":false});
-    assert_eq!(
+    assert!(
         client
             .receive(Frame::Text(value.to_string()))
             .unwrap()
-            .opened,
-        Some(SecurityMode::Protected)
+            .opened
     );
     assert!(matches!(
         client.encode(Frame::Binary(vec![1])).unwrap(),
         Frame::Binary(_)
     ));
-}
-
-#[test]
-fn legacy_retry_keeps_the_original_key_and_negotiation() {
-    let (mut client, mut server, hello, ready) = open_pair(InitiatorOptions {
-        offer_protected: false,
-        ..Default::default()
-    });
-    assert_eq!(client.security_mode(), Some(SecurityMode::Legacy));
-    let mut retry: Value = serde_json::from_str(&hello).unwrap();
-    retry["capabilities"] = json!({"binaryCiphertext":false});
-    assert_eq!(
-        server
-            .receive(Frame::Text(retry.to_string()))
-            .unwrap()
-            .outbound,
-        Some(ready)
-    );
-    let message = Frame::Binary(b"still binary".to_vec());
-    let wire = client.encode(message.clone()).unwrap();
-    assert_eq!(server.receive(wire).unwrap().message, Some(message));
-    retry["key"] = json!(KeyPair::from_secret([99; 32]).export_public_key());
-    let error = server.receive(Frame::Text(retry.to_string())).unwrap_err();
-    assert_eq!(error.close_code, 1008);
-    assert_eq!(error.kind, CryptoError::KeyMismatch);
-}
-
-#[test]
-fn legacy_unnegotiated_mode_retains_base64_binary_opcode_compatibility() {
-    let (mut client, mut server, _, _) = open_pair(InitiatorOptions {
-        offer_protected: false,
-        binary_ciphertext: false,
-        ..Default::default()
-    });
-    let text = client.encode(Frame::Text("old adapter".into())).unwrap();
-    assert_eq!(
-        server
-            .receive(Frame::Binary(text.into_bytes()))
-            .unwrap()
-            .message,
-        Some(Frame::Text("old adapter".into()))
-    );
-    let binary = client.encode(Frame::Binary(vec![0xff])).unwrap();
-    assert_eq!(
-        server.receive(binary).unwrap().message,
-        Some(Frame::Binary(vec![0xff]))
-    );
-}
-
-#[test]
-fn modern_client_can_negotiate_with_a_legacy_only_responder() {
-    let static_key = identity();
-    let mut client =
-        SecureChannel::initiator(static_key.public_key(), SecurityMode::Legacy).unwrap();
-    let hello: Value = serde_json::from_str(client.hello().unwrap()).unwrap();
-    let legacy_server = LegacyCipher::from_keypair(
-        &static_key,
-        &import_public_key(hello["key"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
-    let ready = Frame::Text(
-        "{\"type\":\"e2ee_ready\",\"capabilities\":{\"binaryCiphertext\":true}}".into(),
-    );
-    assert_eq!(
-        client.receive(ready).unwrap().opened,
-        Some(SecurityMode::Legacy)
-    );
-    let outbound = client.encode(Frame::Text("legacy interop".into())).unwrap();
-    let wire = STANDARD.decode(outbound.as_bytes()).unwrap();
-    assert_eq!(legacy_server.decrypt(wire).unwrap(), b"legacy interop");
-    let reply = legacy_server.encrypt(b"legacy response").unwrap();
-    assert_eq!(
-        client
-            .receive(Frame::Text(STANDARD.encode(reply)))
-            .unwrap()
-            .message,
-        Some(Frame::Text("legacy response".into()))
-    );
 }
 
 #[test]
@@ -796,7 +626,6 @@ fn client_rejects_authenticated_unoffered_binary_parameter() {
         static_key.public_key(),
         InitiatorOptions {
             binary_ciphertext: false,
-            ..Default::default()
         },
     )
     .unwrap();
@@ -830,7 +659,7 @@ fn protected_invalid_utf8_is_rejected_after_authentication() {
         NOISE_PROLOGUE,
         Some(KeyPair::from_secret([18; 32])),
     );
-    let mut server = SecureChannel::responder(static_key, SecurityMode::Protected);
+    let mut server = SecureChannel::responder(static_key);
     let message = client.write_message(&[1, 1]).unwrap();
     let hello = json!({"type":"e2ee_hello","key":"unused compatibility key","protected":{"v":1,"message":STANDARD.encode(message)}});
     let ready = server
@@ -860,11 +689,8 @@ fn recorded_hello_cannot_replay_records_into_fresh_responder() {
         .encode(Frame::Binary(b"old session".to_vec()))
         .unwrap();
     assert!(server.receive(record.clone()).unwrap().message.is_some());
-    let mut fresh = SecureChannel::responder(identity(), SecurityMode::Protected);
-    assert_eq!(
-        fresh.receive(Frame::Text(hello)).unwrap().opened,
-        Some(SecurityMode::Protected)
-    );
+    let mut fresh = SecureChannel::responder(identity());
+    assert!(fresh.receive(Frame::Text(hello)).unwrap().opened);
     assert_eq!(
         fresh.receive(record).unwrap_err().kind,
         CryptoError::Authentication
@@ -900,8 +726,7 @@ fn oversized_received_wire_is_rejected_before_decryption_and_closes() {
 
 #[test]
 fn premature_send_is_not_a_silent_queue_or_handshake_restart() {
-    let mut client =
-        SecureChannel::initiator(identity().public_key(), SecurityMode::Protected).unwrap();
+    let mut client = SecureChannel::initiator(identity().public_key()).unwrap();
     let hello = client.hello().unwrap().to_owned();
     assert_eq!(
         client

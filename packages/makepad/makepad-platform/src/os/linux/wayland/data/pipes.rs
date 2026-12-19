@@ -1,7 +1,6 @@
 //! One poller for source and destination pipes. In particular, a paste from
 //! our own selection has to make progress on *both* ends at the same time.
 
-use crate::thread::SignalToUI;
 use rustix::{
     buffer::spare_capacity,
     event::{poll, PollFd, PollFlags, Timespec},
@@ -23,7 +22,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use wayland_client::{backend::WaylandError, protocol::wl_data_offer::WlDataOffer, Connection};
+use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -92,18 +91,18 @@ pub(super) struct Pump {
 }
 
 impl Pump {
-    pub(super) fn new(conn: Connection) -> std::io::Result<Self> {
+    pub(super) fn new() -> std::io::Result<Self> {
         let (wake, receiver) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         receiver.set_nonblocking(true)?;
         let (jobs, incoming) = mpsc::sync_channel(MAX_PIPES);
         let thread = thread::Builder::new()
             .name("wayland-data".into())
-            .spawn(move || run(conn, receiver, incoming))?;
+            .spawn(move || run(receiver, incoming))?;
         Ok(Self { jobs, wake, thread: Some(thread) })
     }
 
-    pub(super) fn wake(&self) {
+    fn wake(&self) {
         // EAGAIN means a wake is already pending.
         let _ = io::retry_on_intr(|| io::write(&self.wake, &[1]));
     }
@@ -156,23 +155,13 @@ impl Drop for Pump {
     }
 }
 
-fn run(conn: Connection, wake: UnixStream, incoming: Receiver<Pipe>) {
+fn run(wake: UnixStream, incoming: Receiver<Pipe>) {
     let mut pipes: SmallVec<[Pipe; MAX_PIPES]> = SmallVec::new();
     loop {
-        // libwayland coordinates readers via prepare_read. Never dispatch
-        // here: winit owns its queue, and only the UI may touch wl_surfaces.
-        // Once our queue has pending events, wait for Data::drain's ack
-        // instead of spinning on prepare_read or stealing winit's wake.
-        let guard = conn.prepare_read();
         let mut fds: SmallVec<[PollFd<'_>; 16]> = SmallVec::new();
         fds.push(PollFd::new(&wake, PollFlags::IN));
         for pipe in &pipes {
             fds.push(PollFd::new(&pipe.fd, pipe.flags()));
-        }
-        if guard.is_some() {
-            fds.push(PollFd::new(&conn, PollFlags::IN));
-        } else {
-            SignalToUI::set_ui_signal();
         }
         let timeout = pipes
             .iter()
@@ -183,19 +172,6 @@ fn run(conn: Connection, wake: UnixStream, incoming: Receiver<Pipe>) {
             Err(Errno::INTR) => continue,
             Err(_) => break,
             Ok(_) => {}
-        }
-        if let Some(guard) = guard {
-            let display = fds.last().unwrap().revents();
-            if display.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
-                break;
-            }
-            if display.contains(PollFlags::IN) {
-                match guard.read_without_dispatch() {
-                    Ok(()) => {}
-                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
-                }
-            }
         }
         let notified = !fds[0].revents().is_empty();
         let mut ready = [false; MAX_PIPES];

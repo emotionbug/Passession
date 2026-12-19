@@ -9,12 +9,12 @@
 //! and reason and stop delivery. Opening this channel is NOT owner authentication.
 //!
 //! ```no_run
-//! use psess_protocol::crypto::{Frame, SecureChannel, SecurityMode};
+//! use psess_protocol::crypto::{Frame, SecureChannel};
 //! # fn example(remote_public: [u8; 32], incoming: Frame) -> Result<(), Box<dyn std::error::Error>> {
-//! let mut channel = SecureChannel::initiator(remote_public, SecurityMode::Protected)?;
+//! let mut channel = SecureChannel::initiator(remote_public)?;
 //! let hello_to_send = channel.hello().unwrap(); // Send this same text on retries.
 //! let update = channel.receive(incoming)?;
-//! if update.opened.is_some() {
+//! if update.opened {
 //!     let encrypted = channel.encode(Frame::Text("application hello goes here".into()))?;
 //!     // Send encrypted, retaining its WebSocket opcode.
 //! }
@@ -28,10 +28,7 @@ pub mod noise;
 pub mod records;
 
 pub use channel::{ChannelError, ChannelUpdate, InitiatorOptions, SecureChannel};
-pub use keys::{
-    KeyPair, LegacyCipher, SharedKey, derive_shared_key, export_public_key, import_public_key,
-    import_secret_key,
-};
+pub use keys::{KeyPair, export_public_key, import_public_key, import_secret_key};
 pub use records::{
     MAX_CHUNK_DATA_BYTES, decode_protected_record, encode_protected_record,
     protected_record_byte_length,
@@ -42,13 +39,6 @@ pub const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const NOISE_PROLOGUE: &[u8] = b"paseo-relay-e2ee/1";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SecurityMode {
-    #[default]
-    Legacy,
-    Protected,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameKind {
@@ -57,8 +47,7 @@ pub enum FrameKind {
 }
 
 /// Also used for ciphertext: the variant always represents the WebSocket opcode,
-/// never a guess from bytes. The old unnegotiated legacy mode is the sole exception
-/// on plaintext delivery, as its historical wire format did not carry a kind.
+/// never a guess from bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     Text(String),
@@ -120,7 +109,7 @@ pub enum CryptoError {
     Authentication,
     #[error("nonce exhausted")]
     NonceExhausted,
-    #[error("message exceeds relay wire limit")]
+    #[error("message exceeds encrypted wire limit")]
     WireLimit,
     #[error("invalid message length")]
     InvalidLength,
@@ -138,8 +127,6 @@ pub enum CryptoError {
     ProtectedRequired,
     #[error("E2EE re-handshake transcript mismatch")]
     TranscriptMismatch,
-    #[error("E2EE re-handshake key mismatch")]
-    KeyMismatch,
     #[error("Received plaintext frame on encrypted channel")]
     Plaintext,
 }

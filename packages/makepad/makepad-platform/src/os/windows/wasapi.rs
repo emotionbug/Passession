@@ -7,7 +7,7 @@ use {
         audio::*,
         thread::SignalToUI,
         windows::{
-            core::{implement_decl, PCWSTR},
+            core::{implement, PCWSTR},
             Win32::Foundation::{
                 WAIT_OBJECT_0,
                 HANDLE,
@@ -523,10 +523,10 @@ impl WasapiInput {
     }
 }
 
+#[implement(IMMNotificationClient)]
 struct WasapiChangeListener {
     change_signal:SignalToUI
 }
-implement_decl! { impl WasapiChangeListener as WasapiChangeListener_Impl: [IMMNotificationClient] }
 
 impl IMMNotificationClient_Impl for WasapiChangeListener_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> crate::windows::core::Result<()> {

@@ -37,7 +37,7 @@ async fn connect_remote() -> Result<DaemonClient> {
 
 `PSESS_HOST` accepts `host:port`, `tcp://`, `ws://`, `wss://`, local socket or pipe targets, SSH targets and registered host IDs. `DaemonTarget::select(None, None, false)` selects from the environment or local discovery. Use WSS, SSH or an encrypted VPN for remote credentials. SSH requires a configured local SSH client and trusted host keys; it never starts the remote daemon.
 
-For a direct endpoint supporting encrypted records, supply its independently verified key pin in `ConnectOptions.server_public_key`. Reuse that pin on reconnect. Password authentication and TLS are distinct from record encryption.
+For a native direct WebSocket endpoint that supports Noise, set `ConnectOptions.server_public_key` to its independently verified public key. The SDK requires a successful Noise handshake before sending credentials, including on every `ReconnectingClient` retry. It never falls back to an unpinned connection. Pinning does not enable TLS or replace password authentication.
 
 `psess-client` does not enable the general JSON Schema engine. A direct `psess-protocol` dependency enables `schema-validation` by default. Set `default-features = false` on that dependency to omit the `wire` module and configuration validator; add `features = ["schema-validation"]` if you need those APIs. Binary terminal snapshot validation stays available either way.
 

@@ -1,6 +1,196 @@
 use super::{storage, transactions};
 use serde_json::json;
 
+fn direct_access_source() -> crate::transport::SourceConfig {
+    crate::transport::SourceConfig {
+        id: "app".into(),
+        session_id: "session".into(),
+        client_id: "client".into(),
+        capabilities: json!({"owned_subscriptions":true}),
+        principal: json!({"id":"owner", "kind":"owner"}),
+        permissions: std::sync::Arc::new(std::sync::RwLock::new(["daemon.manage".to_owned()].into())),
+        routed: false,
+        app_version: None,
+        cancel: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+async fn direct_access_rpc(
+    service: &super::ConfigService,
+    change: Option<serde_json::Value>,
+) -> serde_json::Value {
+    use crate::transport::{OutboundFrame, RequestContext};
+    let (source, mut output) = RequestContext::attach_test_interactive_owner(direct_access_source());
+    let message = match change {
+        Some(change) => json!({"type":"daemon.direct_access.set.request","requestId":"rpc","change":change}),
+        None => json!({"type":"daemon.direct_access.get.request","requestId":"rpc"}),
+    };
+    let request = source.for_request(message);
+    let message = request.request().unwrap();
+    assert!(service.handle(&request, message).await.unwrap());
+    let frame = output.try_recv().unwrap();
+    let OutboundFrame::Text(text) = &frame.frame else {
+        panic!("Expected a direct access response");
+    };
+    let mut envelope: serde_json::Value = serde_json::from_str(text).unwrap();
+    let reply = envelope["message"].take();
+    assert_eq!(reply["payload"]["requestId"], "rpc");
+    if reply["type"] == "rpc_error" {
+        assert_eq!(reply["payload"]["requestType"], message["type"]);
+    } else {
+        let kind = message["type"].as_str().unwrap();
+        assert_eq!(reply["type"], kind.replace(".request", ".response"));
+    }
+    reply
+}
+
+#[tokio::test]
+async fn direct_access_rpc_persists_custom_listener_without_exposing_or_applying_secrets() {
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("daemon");
+    let app = crate::state::AppState::new(
+        home.clone(),
+        root.path().into(),
+        root.path().join("psess"),
+    );
+    let mut service = super::ConfigService::new(Arc::downgrade(&app));
+    service.environment.clear();
+    let original = json!({"version":1,"daemon":{"listen":"127.0.0.1:7711","appendSystemPrompt":"unrelated"}});
+    storage::save(&home, &original).unwrap();
+    service.initialize().await.unwrap();
+    let initial = json!({
+        "listen":"127.0.0.1:7711","network":false,"passwordSet":false,
+        "listenOverridden":false,"passwordOverridden":false,"restartRequired":false
+    });
+    assert_eq!(
+        direct_access_rpc(&service, None).await["payload"]["config"],
+        initial
+    );
+    let loopback = json!({"mode":"custom","listen":"[::1]:8888"});
+    let changed = direct_access_rpc(&service, Some(loopback)).await;
+    assert_eq!(changed["payload"]["config"]["restartRequired"], true);
+    assert_eq!(changed["payload"]["config"]["network"], false);
+    let restore = json!({"mode":"custom","listen":"127.0.0.1:7711"});
+    assert_eq!(
+        direct_access_rpc(&service, Some(restore.clone())).await["payload"]["config"],
+        initial
+    );
+
+    for (change, code) in [
+        (json!({"mode":"custom","listen":"[2001:db8::2]:8123"}), "DIRECT_ACCESS_PASSWORD_REQUIRED"),
+        (json!({"mode":"custom","listen":"bad.example:9999","password":"private"}), "DIRECT_ACCESS_INVALID_LISTEN"),
+        (json!({"mode":"unchanged","password":" \t"}), "DIRECT_ACCESS_INVALID_PASSWORD"),
+        (json!({"mode":"local","password":null}), "DIRECT_ACCESS_INPUT"),
+        (json!({"mode":"private","password":"private"}), "DIRECT_ACCESS_INPUT"),
+    ] {
+        let reply = direct_access_rpc(&service, Some(change)).await;
+        assert_eq!(reply["payload"]["code"], code);
+        assert!(!reply.to_string().contains("private"));
+    }
+    assert_eq!(storage::read(&home, false, false).unwrap(), original);
+
+    let change = json!({"mode":"custom","listen":"[2001:db8::2]:8123","password":" private "});
+    let reply = direct_access_rpc(&service, Some(change)).await;
+    let expected = json!({
+        "listen":"[2001:db8::2]:8123","network":true,"passwordSet":true,
+        "listenOverridden":false,"passwordOverridden":false,"restartRequired":true
+    });
+    assert_eq!(reply["payload"], json!({"requestId":"rpc","config":expected}));
+    assert_eq!(direct_access_rpc(&service, None).await["payload"], reply["payload"]);
+    let saved = storage::read(&home, false, false).unwrap();
+    assert_eq!(saved["daemon"]["listen"], expected["listen"]);
+    assert_eq!(saved["daemon"]["appendSystemPrompt"], "unrelated");
+    let hash = saved["daemon"]["auth"]["password"].as_str().unwrap();
+    assert!(bcrypt::verify(" private ", hash).unwrap());
+
+    // Reverting the address still leaves the password waiting for a restart.
+    let reply = direct_access_rpc(&service, Some(restore)).await;
+    assert_eq!(reply["payload"]["config"]["restartRequired"], true);
+    assert_eq!(service.snapshot()["listen"], initial["listen"]);
+    assert!(service.snapshot().get("auth").is_none());
+    assert!(service.mutable_snapshot().get("auth").is_none());
+    let mut next = super::ConfigService::new(Arc::downgrade(&app));
+    next.environment.clear();
+    next.initialize().await.unwrap();
+    let reply = direct_access_rpc(&next, None).await;
+    assert_eq!(reply["payload"]["config"]["restartRequired"], false);
+    assert_eq!(reply["payload"]["config"]["passwordSet"], true);
+    assert!(!reply.to_string().contains(hash));
+}
+
+#[tokio::test]
+async fn direct_access_rpc_honors_launch_overrides_instead_of_disk_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("daemon");
+    let app = crate::state::AppState::new(
+        home.clone(),
+        root.path().into(),
+        root.path().join("psess"),
+    );
+    let mut service = super::ConfigService::new(std::sync::Arc::downgrade(&app));
+    service.environment = [
+        ("PSESS_LISTEN".into(), "127.0.0.1:9999".into()),
+        ("PSESS_PASSWORD".into(), "env-private".into()),
+    ]
+    .into();
+    service
+        .initialize_with_overrides(&json!({"listen":"127.0.0.1:8888"}))
+        .await
+        .unwrap();
+    let stored = json!({"daemon":{"listen":"127.0.0.1:7777"}});
+    storage::save(&home, &stored).unwrap();
+    let get = direct_access_rpc(&service, None).await;
+    assert_eq!(get["payload"]["config"], json!({
+        "listen":"127.0.0.1:8888","network":false,"passwordSet":true,
+        "listenOverridden":true,"passwordOverridden":true,"restartRequired":false
+    }));
+    for (change, code) in [
+        (json!({"mode":"custom","listen":"127.0.0.1:1234"}), "DIRECT_ACCESS_LISTEN_OVERRIDDEN"),
+        (json!({"mode":"unchanged","password":"private"}), "DIRECT_ACCESS_PASSWORD_OVERRIDDEN"),
+    ] {
+        let reply = direct_access_rpc(&service, Some(change)).await;
+        assert_eq!(reply["payload"]["code"], code);
+        assert!(!reply.to_string().contains("private"));
+    }
+    assert_eq!(storage::read(&home, false, false).unwrap(), stored);
+}
+
+#[tokio::test]
+async fn direct_access_rpc_rechecks_authority_after_waiting_for_the_config_writer() {
+    use crate::transport::{OutboundFrame, RequestContext};
+    use futures_util::FutureExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("daemon");
+    let app = crate::state::AppState::new(
+        home.clone(),
+        root.path().into(),
+        root.path().join("psess"),
+    );
+    let mut service = super::ConfigService::new(std::sync::Arc::downgrade(&app));
+    service.environment.clear();
+    service.initialize().await.unwrap();
+    let writer = service.writer.lock().await;
+    let (source, mut output) = RequestContext::attach_test_interactive_owner(direct_access_source());
+    let request = source.for_request(json!({
+        "type":"daemon.direct_access.set.request","requestId":"waiting",
+        "change":{"mode":"custom","listen":"127.0.0.1:1234"}
+    }));
+    let task = service.handle(&request, request.request().unwrap());
+    tokio::pin!(task);
+    assert!(task.as_mut().now_or_never().is_none());
+    source.source.permissions.write().unwrap().clear();
+    drop(writer);
+    assert!(task.await.unwrap());
+    let frame = output.try_recv().unwrap();
+    let OutboundFrame::Text(text) = &frame.frame else {
+        panic!("Expected a direct access response");
+    };
+    assert!(text.contains("DIRECT_ACCESS_FORBIDDEN"));
+    let saved = storage::read(&home, false, false).unwrap();
+    assert_eq!(saved["daemon"]["listen"], service.snapshot()["listen"]);
+}
+
 #[test]
 fn web_ui_defaults_off_and_resolves_persisted_and_environment_settings() {
     use super::{resolve, schema};

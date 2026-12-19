@@ -34,8 +34,7 @@ pub enum SheetKind {
     PluginLogs(plugins::LogsSheet),
     ConfigReload(daemon::ConfigReloadSheet),
     Peer(peers::PeerSheet),
-    #[cfg(not(target_arch = "wasm32"))]
-    DaemonPassword(system::PasswordSheet),
+    DaemonAccess(system::direct_access::AccessSheet),
 }
 
 pub struct Sheet {
@@ -95,6 +94,7 @@ pub struct Settings {
     pub host_busy: HashMap<String, bool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub local_daemon: system::LocalDaemonState,
+    pub remote_access: Option<system::direct_access::Remote>,
     pub notifications: system::NotificationsState,
     pub diagnostics: system::DiagnosticsState,
     pub about: about::AboutState,
@@ -123,6 +123,25 @@ impl Settings {
     ) {
         let id = env.ctx.core.request(host, message(kind, fields), response);
         self.pending.insert(id, Box::new(then));
+    }
+
+    /// Bind sensitive operations to the connection that authorized the editor.
+    /// Deliver the raw payload; the caller only reads its declared, safe fields.
+    pub fn request_on_connection(
+        &mut self,
+        env: &mut Env,
+        host: &super::host::HostView,
+        request: Value,
+        response: &str,
+        then: impl FnOnce(&mut Settings, &mut Env, Result<Value, ReqError>) + 'static,
+    ) {
+        let id = env.ctx.core.request_on_connection(
+            &host.server_id,
+            host.connection_generation,
+            request,
+            response,
+        );
+        self.pending.insert(format!("raw:{id}"), Box::new(then));
     }
 
     /// Local process-wide tailnet operation; never sent to a daemon.

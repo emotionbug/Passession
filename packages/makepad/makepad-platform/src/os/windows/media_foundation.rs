@@ -7,7 +7,7 @@ use {
         os::windows::win32_app::TRUE,
         windows::{
             core::{
-                implement_decl,
+                implement,
                 AgileReference,
                 ComObject,
                 IUnknown,
@@ -280,10 +280,10 @@ struct SourceReaderConfig {
     source_reader: AgileReference<IMFSourceReader>,
 }
 
+#[implement(IMFSourceReaderCallback)]
 struct SourceReaderCallback {
     config: Mutex<Weak<SourceReaderConfig>>,
 }
-implement_decl! { impl SourceReaderCallback as SourceReaderCallback_Impl: [IMFSourceReaderCallback] }
 
 impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     fn OnReadSample(
@@ -337,10 +337,10 @@ impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     }
 }
 
+#[implement(IMMNotificationClient)]
 struct MediaFoundationChangeListener {
     change_signal: SignalToUI
 }
-implement_decl! { impl MediaFoundationChangeListener as MediaFoundationChangeListener_Impl: [IMMNotificationClient] }
 
 impl IMMNotificationClient_Impl for MediaFoundationChangeListener_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> crate::windows::core::Result<()> {

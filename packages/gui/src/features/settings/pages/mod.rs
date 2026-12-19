@@ -91,6 +91,7 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, v: &View, section: &str) {
 
 /// Starts the loads the visible section needs (once per connection).
 pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
+    system::direct_access::sync(s, env, v);
     let section = s.section.as_deref().unwrap_or_default();
     if let Some(host_section) = section.strip_prefix("host/") {
         let Some(host) = v.active_host(s) else {
@@ -101,7 +102,7 @@ pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
             "server" => {
                 daemon::ensure_daemon(s, env, host);
                 #[cfg(not(target_arch = "wasm32"))]
-                if host.local && super::platform::DESKTOP {
+                if host.local && super::platform::desktop_available() {
                     system::ensure_local_daemon(s, env);
                 }
             }
@@ -149,6 +150,7 @@ pub fn on_host_event(s: &mut Settings, env: &mut Env, host_id: &str, event: &Val
 
 /// Connection status changed: flows bound to the previous connection reload.
 pub fn on_status_change(s: &mut Settings, host_id: &str) {
+    system::direct_access::reset(s, host_id);
     daemon::reset(s, host_id);
     usage::on_status_change(s, host_id);
     plugins::reset(s, host_id);
@@ -174,8 +176,7 @@ pub fn sheet_head(s: &Settings, v: &View, sheet: &Sheet) -> SheetHead {
         SheetKind::ConfigReload(p) => daemon::config_reload_head(sheet.id, p),
         SheetKind::PluginLogs(p) => plugins::logs_head(sheet.id, p),
         SheetKind::Peer(p) => peers::head(sheet.id, p),
-        #[cfg(not(target_arch = "wasm32"))]
-        SheetKind::DaemonPassword(p) => system::password_head(sheet.id, p),
+        SheetKind::DaemonAccess(p) => system::direct_access::head(sheet.id, p),
     }
 }
 
@@ -195,8 +196,7 @@ pub fn sheet_body(ui: &mut Ui, s: &Settings, v: &View, sheet: &Sheet) {
         SheetKind::ConfigReload(p) => daemon::config_reload_body(ui, p),
         SheetKind::PluginLogs(p) => plugins::logs_body(ui, p),
         SheetKind::Peer(p) => peers::body(ui, sheet.id, p),
-        #[cfg(not(target_arch = "wasm32"))]
-        SheetKind::DaemonPassword(p) => system::password_body(ui, sheet.id, p),
+        SheetKind::DaemonAccess(p) => system::direct_access::body(ui, sheet.id, p),
     }
 }
 
@@ -210,8 +210,7 @@ pub fn sheet_busy(sheet: &Sheet) -> bool {
         SheetKind::AddModel(p) => p.saving,
         SheetKind::Profile(p) => p.form.submitting,
         SheetKind::Peer(p) => p.saving(),
-        #[cfg(not(target_arch = "wasm32"))]
-        SheetKind::DaemonPassword(p) => p.saving(),
+        SheetKind::DaemonAccess(p) => p.saving,
         _ => false,
     }
 }

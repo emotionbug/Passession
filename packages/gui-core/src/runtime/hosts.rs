@@ -432,7 +432,8 @@ pub(crate) fn start_attempt(core: &Rc<Core>, host: &Rc<Host>) {
         }
         link.socket_cancel.cancel();
         link.socket_cancel = core.cancel.child_token();
-        link.generation += 1;
+        // A removed and re-added server must not reuse the previous connection's generation.
+        link.generation = core.next_key();
         link.status = Status::Connecting;
         link.generation
     };
@@ -731,7 +732,7 @@ pub(crate) fn lost(core: &Rc<Core>, host: &Rc<Host>, generation: u64, error: Cor
         link.socket_cancel.cancel();
         link.cancel_verification();
         link.rtt = None;
-        link.generation += 1;
+        link.generation = core.next_key();
         link.status = if link.enabled {
             Status::Error
         } else {
@@ -811,7 +812,7 @@ pub(crate) fn close_link(core: &Rc<Core>, host: &Rc<Host>) {
             timer.abort();
         }
         let was_active = link.conn.is_some() || link.status == Status::Connecting;
-        link.generation += 1;
+        link.generation = core.next_key();
         link.status = Status::Disconnected;
         link.rtt = None;
         (
@@ -1966,7 +1967,7 @@ pub(super) mod tests {
             assert!(link.conn.is_none());
             link.socket_cancel = core.cancel.child_token();
             link.status = Status::Connecting;
-            link.generation += 1;
+            link.generation = core.next_key();
             link.generation
         };
         admit(core, host, opened, generation);
@@ -2269,6 +2270,7 @@ pub(super) mod tests {
                             "messageId":id,"message":"prompt"}),
                         "send_agent_message_response".into(),
                         None,
+                        None,
                     );
                 };
                 send("submitted");
@@ -2390,6 +2392,40 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn direct_access_does_not_send_a_queued_password_to_a_replacement_connection() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened);
+                peer.hydrate(false).await;
+                let old = host.generation();
+                close_link(&core, &host);
+                let (opened, mut next) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened);
+                next.hydrate(false).await;
+                requests::gui_request(
+                    &core,
+                    host.server_id(),
+                    "change".into(),
+                    json!({"type":"daemon.direct_access.set.request",
+                        "change":{"mode":"unchanged","password":"test-only"}}),
+                    "daemon.direct_access.set.response".into(),
+                    Some(Duration::from_secs(1)),
+                    Some(old),
+                );
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Err(error), .. }
+                    if request_id == "change" && error.code == "DAEMON_NOT_CONNECTED"
+                        && !error.outcome_unknown
+                )));
+                assert!(next.outbound.is_empty());
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn mobile_cancellation_before_dispatch_and_explicit_disconnect_survive_network_wakes() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -2403,6 +2439,7 @@ pub(super) mod tests {
                     "mutation".into(),
                     json!({"type":"send_agent_message_request","agentId":"agent","message":"text"}),
                     "send_agent_message_response".into(),
+                    None,
                     None,
                 );
                 let (ran, invoked) = oneshot::channel();
@@ -2442,6 +2479,7 @@ pub(super) mod tests {
                     "blocked".into(),
                     json!({"type":"send_agent_message_request","agentId":"agent","message":"late"}),
                     "send_agent_message_response".into(),
+                    None,
                     None,
                 );
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2649,6 +2687,7 @@ pub(super) mod tests {
                         json!({"type":"project.list.request"}),
                         "project.list.response".into(),
                         Some(Duration::from_secs(1)),
+                        None,
                     );
                 };
                 send("first");

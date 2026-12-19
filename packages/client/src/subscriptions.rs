@@ -255,15 +255,7 @@ pub struct ReconnectingClient {
 impl ReconnectingClient {
     pub async fn connect(options: ConnectOptions, cancel: CancellationToken) -> Result<Self> {
         let cancel = cancel.child_token();
-        let mut protected_key = None;
-        let first = Arc::new(
-            DaemonClient::connect_with_pin(
-                options.clone(),
-                cancel.child_token(),
-                &mut protected_key,
-            )
-            .await?,
-        );
+        let first = Arc::new(DaemonClient::connect(options.clone(), cancel.child_token()).await?);
         let (sender, current) = watch::channel(Some(first.clone()));
         let lifetime = cancel.clone();
         let task = tokio::spawn(async move {
@@ -276,12 +268,7 @@ impl ReconnectingClient {
                 let mut delay = Duration::from_millis(100);
                 loop {
                     tokio::select! {_=lifetime.cancelled()=>return,_=tokio::time::sleep(delay)=>{}}
-                    let attempt = DaemonClient::connect_with_pin(
-                        options.clone(),
-                        lifetime.child_token(),
-                        &mut protected_key,
-                    );
-                    match attempt.await {
+                    match DaemonClient::connect(options.clone(), lifetime.child_token()).await {
                         Ok(client) => {
                             active = Arc::new(client);
                             sender.send_replace(Some(active.clone()));

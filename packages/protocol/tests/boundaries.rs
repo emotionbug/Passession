@@ -136,6 +136,28 @@ fn peer_file_requests_preserve_attachment_uploads_and_reject_ambiguous_destinati
 }
 
 #[test]
+fn direct_access_requires_an_explicit_custom_address_and_never_returns_a_password() {
+    let mut set = json!({"type":"daemon.direct_access.set.request","requestId":"s",
+        "change":{"mode":"custom","listen":"[::1]:6767"}});
+    validate_session(&set, Direction::Inbound).unwrap();
+    set["change"]["mode"] = json!("network");
+    assert!(validate_session(&set, Direction::Inbound).is_err());
+    set["change"] = json!({"mode":"custom"});
+    assert!(validate_session(&set, Direction::Inbound).is_err());
+    set["change"] = json!({"mode":"unchanged","password":null});
+    assert!(validate_session(&set, Direction::Inbound).is_err());
+    for action in ["get", "set"] {
+        let mut reply = json!({"type":format!("daemon.direct_access.{action}.response"),
+            "payload":{"requestId":"r","config":{"listen":"[::1]:6767","network":false,
+                "passwordSet":true,"listenOverridden":false,"passwordOverridden":false,
+                "restartRequired":true}}});
+        validate_session(&reply, Direction::Outbound).unwrap();
+        reply["payload"]["config"]["password"] = json!("not-for-display");
+        assert!(validate_session(&reply, Direction::Outbound).is_err());
+    }
+}
+
+#[test]
 fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shapes() {
     let mut reply = json!({"type":"provider_setup_response","payload":{
         "requestId":"poll","setupId":"0f8b6c5e-2a71-4c5b-9a43-7f2a1d0c9e11","step":null

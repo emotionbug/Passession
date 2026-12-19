@@ -57,7 +57,8 @@ libc = "0.2"
 keyring-core = "1.0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libloading = "0.9"
+# Share the loader used by Wayland and xkbcommon via dlib (<0.9).
+libloading = "0.8.9"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 # DH-encrypted sessions. Keep the store on Tokio and call it off async workers.
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
@@ -93,11 +94,10 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
-# WebView2's COM interfaces use the 0.62 projection, including HWND and RECT.
-windows-webview = { package = "windows", version = "0.62", features = [
-  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
-] }
-windows = { version = "0.101", default-features = false, features = [
+windows-collections = "0.3.2"
+# COM implementation macros expand absolute windows_core paths.
+windows-core = "0.62.2"
+windows = { version = "0.62.2", default-features = false, features = [
   "std",
   "Data_Xml_Dom",
   "Foundation_Collections",

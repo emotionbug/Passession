@@ -679,6 +679,7 @@ pub(crate) fn gui_request(
     mut message: Value,
     response_type: String,
     timeout: Option<Duration>,
+    expected_generation: Option<u64>,
 ) {
     let in_use = core.requests.borrow().contains_key(&request_id)
         || core.observations.borrow().contains_key(&request_id);
@@ -725,6 +726,10 @@ pub(crate) fn gui_request(
     } else {
         response_type
     };
+    if expected_generation.is_some() && expected_generation != host.conn_generation() {
+        core.respond(&host_id, &request_id, Err(not_connected()));
+        return;
+    }
     message["requestId"] = Value::String(request_id.clone());
     let generation = host.generation();
     let token = CancellationToken::new();

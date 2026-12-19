@@ -462,7 +462,7 @@ impl WindowSurface {
                 self.swap_interval = Some(if gl.egl_platform == egl_sys::EGL_PLATFORM_X11_EXT {
                     egl_sys::set_window_swap_interval(&gl.libegl, gl.egl_display)
                 } else {
-                    // Winit paces via wl_surface.frame. Blocking on a second
+                    // Wayland paces via wl_surface.frame. Blocking on a second
                     // clock here can stall all windows behind an occluded one.
                     (gl.libegl.eglSwapInterval.unwrap())(gl.egl_display, 0) != 0
                 });

@@ -1,21 +1,15 @@
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     sync::LazyLock,
 };
 
-// Linux eventfd flags (O_NONBLOCK and O_CLOEXEC). No Xlib calls are made by posters.
-const EFD_NONBLOCK: i32 = 0x800;
-const EFD_CLOEXEC: i32 = 0x80000;
-
-extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-}
+use rustix::event::{eventfd, EventfdFlags};
 
 pub(crate) struct UiWake(File);
 
-// The Xlib app itself is process-global. Retain the fd for the same lifetime so
+// Both Linux event loops use the same process-global descriptor so
 // a worker posting during shutdown can never write to a closed/reused descriptor.
 static UI_WAKE: LazyLock<UiWake> = LazyLock::new(UiWake::new);
 
@@ -24,16 +18,20 @@ pub(crate) fn ui_wake() -> &'static UiWake {
 }
 
 pub(crate) fn wake_ui() {
-    if !super::super::wayland::wake() {
-        ui_wake().notify();
+    ui_wake().notify();
+}
+
+impl AsFd for UiWake {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
     }
 }
 
 impl UiWake {
     fn new() -> Self {
-        let fd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
-        assert!(fd >= 0, "creating X11 UI wake eventfd: {}", io::Error::last_os_error());
-        Self(unsafe { File::from_raw_fd(fd) })
+        let fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
+            .expect("creating Linux UI wake eventfd");
+        Self(fd.into())
     }
 
     pub(crate) fn fd(&self) -> RawFd {
@@ -47,7 +45,7 @@ impl UiWake {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 // A saturated counter is already readable; no wake can be lost.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                result => panic!("posting X11 UI wake: {result:?}"),
+                result => panic!("posting Linux UI wake: {result:?}"),
             }
         }
     }
@@ -61,7 +59,7 @@ impl UiWake {
                 Ok(8) => return true,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
-                result => panic!("draining X11 UI wake: {result:?}"),
+                result => panic!("draining Linux UI wake: {result:?}"),
             }
         }
     }

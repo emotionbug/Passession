@@ -364,7 +364,16 @@ async fn handle(core: &Rc<Core>, command: Command) {
             message,
             response_type,
             timeout,
-        } => requests::gui_request(core, host_id, request_id, message, response_type, timeout),
+            generation,
+        } => requests::gui_request(
+            core,
+            host_id,
+            request_id,
+            message,
+            response_type,
+            timeout,
+            generation,
+        ),
         Command::Observe {
             host_id,
             request_id,

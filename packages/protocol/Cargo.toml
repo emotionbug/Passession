@@ -14,7 +14,6 @@ schema-validation = ["dep:jsonschema"]
 base64 = "0.23"
 # Keys/nonces come from crypto::keys; encryption uses detached in-place APIs.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
-crypto_secretbox = { version = "0.1", default-features = false, features = ["salsa20"] }
 curve25519-dalek = "5"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }

@@ -272,6 +272,7 @@ pub(crate) enum Command {
     },
     Request {
         host_id: String,
+        generation: Option<u64>,
         request_id: RequestId,
         message: Value,
         response_type: String,
@@ -421,9 +422,39 @@ impl CoreHandle {
         response_type: &str,
         timeout: Option<Duration>,
     ) -> RequestId {
+        self.queue_request(host_id, None, message, response_type, timeout)
+    }
+
+    /// Only send on the already admitted connection that supplied the displayed settings.
+    /// Never wait for a replacement connection to accept a sensitive change.
+    pub fn request_on_connection(
+        &self,
+        host_id: &str,
+        generation: u64,
+        message: Value,
+        response_type: &str,
+    ) -> RequestId {
+        self.queue_request(
+            host_id,
+            Some(generation),
+            message,
+            response_type,
+            Some(DEFAULT_REQUEST_TIMEOUT),
+        )
+    }
+
+    fn queue_request(
+        &self,
+        host_id: &str,
+        generation: Option<u64>,
+        message: Value,
+        response_type: &str,
+        timeout: Option<Duration>,
+    ) -> RequestId {
         let request_id = requested_id(&message);
         self.send(Command::Request {
             host_id: host_id.to_owned(),
+            generation,
             request_id: request_id.clone(),
             message,
             response_type: response_type.to_owned(),

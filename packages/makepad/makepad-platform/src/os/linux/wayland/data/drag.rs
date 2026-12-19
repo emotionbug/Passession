@@ -3,13 +3,16 @@ use crate::{event::DragItem, os::linux::x11::xdnd::file_paths_from_uri_list, thr
 use std::sync::{mpsc::Sender, Arc, Mutex};
 use wayland_client::{
     backend::ObjectId,
-    protocol::{wl_data_device, wl_data_device_manager::DndAction, wl_data_offer::WlDataOffer},
+    protocol::{
+        wl_data_device, wl_data_device_manager::DndAction, wl_data_offer::WlDataOffer,
+        wl_surface::WlSurface,
+    },
     Connection, Dispatch, Proxy, QueueHandle,
 };
 
 pub(super) struct Drag {
     offer: WlDataOffer,
-    surface: ObjectId,
+    surface: WlSurface,
     x: f64,
     y: f64,
     // None while reading; an empty list after a failed pre-drop request.
@@ -46,28 +49,33 @@ impl Drag {
 
     fn motion(&self, events: &mut Vec<Transfer>) {
         let Some(items) = &self.items else { return };
-        let surface = self.surface.as_ptr() as usize;
-        if surface != 0 && !items.is_empty() {
-            events.push(Transfer::Drag { surface, x: self.x, y: self.y, items: items.clone() });
+        let surface = &self.surface;
+        if surface.is_alive() && !items.is_empty() {
+            events.push(Transfer::Drag {
+                surface: surface.clone(),
+                x: self.x,
+                y: self.y,
+                items: items.clone(),
+            });
         }
     }
 
     fn leave(&self, events: &mut Vec<Transfer>) {
-        let surface = self.surface.as_ptr() as usize;
-        if surface != 0 {
-            events.push(Transfer::Leave { surface });
+        let surface = &self.surface;
+        if surface.is_alive() {
+            events.push(Transfer::Leave { surface: surface.clone() });
         }
     }
 
     fn finish(&self, items: Arc<Vec<DragItem>>, events: &mut Vec<Transfer>) {
-        let surface = self.surface.as_ptr() as usize;
-        if surface == 0 || items.is_empty() {
+        let surface = &self.surface;
+        if !surface.is_alive() || items.is_empty() {
             return self.leave(events);
         }
         if self.offer.version() >= 3 {
             self.offer.finish();
         }
-        events.push(Transfer::Drop { surface, x: self.x, y: self.y, items });
+        events.push(Transfer::Drop { surface: surface.clone(), x: self.x, y: self.y, items });
     }
 }
 
@@ -131,7 +139,7 @@ impl Dispatch<wl_data_device::WlDataDevice, u32> for State {
                 }
             }
             Event::Enter { serial, surface, x, y, id: Some(offer) } => {
-                if !formats(&offer).files || surface.id().as_ptr().is_null() {
+                if !formats(&offer).files || !surface.is_alive() {
                     offer.accept(serial, None);
                     offer.destroy();
                     return;
@@ -140,7 +148,7 @@ impl Dispatch<wl_data_device::WlDataDevice, u32> for State {
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
                 }
                 offer.accept(serial, Some(URIS.into()));
-                let drag = Drag { offer, surface: surface.id(), x, y, items: None };
+                let drag = Drag { offer, surface, x, y, items: None };
                 drag.receive(&state.pump, state.done.clone());
                 seat.drag = Some(drag);
             }

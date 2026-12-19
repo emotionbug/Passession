@@ -6,7 +6,14 @@ use crate::{
     ime_composer::{CompositionUpdate, ImeComposer},
     window::WindowId,
 };
-use winit::window::ImePurpose;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ImePurpose {
+    #[default]
+    Normal,
+    Password,
+    Terminal,
+}
 
 #[derive(Default)]
 pub(super) struct LinuxIme {

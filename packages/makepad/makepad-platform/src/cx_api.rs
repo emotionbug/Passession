@@ -408,9 +408,9 @@ impl Cx {
         self.android_update_text_input(_area, _editor, _text, _start, _end, _password, _numeric, false, _single_line);
         #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
         self.linux_update_text_input(_area, _editor, _text, _start, _end, if _password {
-            winit::window::ImePurpose::Password
+            crate::os::linux::ime::ImePurpose::Password
         } else {
-            winit::window::ImePurpose::Normal
+            crate::os::linux::ime::ImePurpose::Normal
         });
         #[cfg(target_os = "windows")]
         self.windows_update_text_input(_area, _editor, _text, _start, _end);
@@ -427,7 +427,7 @@ impl Cx {
         #[cfg(target_os = "android")]
         self.android_update_text_input(_area, _editor, _text, _start, _end, false, false, true, false);
         #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
-        self.linux_update_text_input(_area, _editor, _text, _start, _end, winit::window::ImePurpose::Terminal);
+        self.linux_update_text_input(_area, _editor, _text, _start, _end, crate::os::linux::ime::ImePurpose::Terminal);
         #[cfg(target_os = "windows")]
         self.windows_update_text_input(_area, _editor, _text, _start, _end);
         #[cfg(target_os = "macos")]

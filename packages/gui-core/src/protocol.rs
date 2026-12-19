@@ -184,6 +184,19 @@ pub(crate) fn validate_response(
         "fetch_recent_provider_sessions_response" => {
             require("entries", body["entries"].is_array())?;
         }
+        "daemon.direct_access.get.response" | "daemon.direct_access.set.response" => {
+            let config = &body["config"];
+            require(
+                "config",
+                config["listen"].is_string()
+                    && config.get("network").is_some_and(|v| v.is_boolean() || v.is_null())
+                    && config["passwordSet"].is_boolean()
+                    && config["listenOverridden"].is_boolean()
+                    && config["passwordOverridden"].is_boolean()
+                    && config["restartRequired"].is_boolean()
+                    && config.get("lanAddress").is_none_or(Value::is_string),
+            )?;
+        }
         "project.list.response" => require("projects", body["projects"].is_array())?,
         "fetch_agent_response" => require(
             "agent",

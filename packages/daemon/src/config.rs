@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{RwLock, Weak},
+    sync::{Arc, RwLock, Weak},
 };
 use tokio::sync::Mutex;
 use transactions::{get, set};
@@ -33,7 +33,7 @@ pub struct ConfigService {
     app: Weak<AppState>,
     environment: BTreeMap<String, String>,
     current: RwLock<Option<Snapshot>>,
-    writer: Mutex<()>,
+    writer: Arc<Mutex<()>>,
     /// Stored settings the startup read left out. Logging starts from the configuration, so
     /// they are reported once it is running.
     startup_ignored: std::sync::Mutex<Vec<String>>,
@@ -45,7 +45,7 @@ impl ConfigService {
             app,
             environment: std::env::vars().collect(),
             current: RwLock::new(None),
-            writer: Mutex::new(()),
+            writer: Arc::new(Mutex::new(())),
             startup_ignored: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -155,6 +155,8 @@ impl ConfigService {
             "get_daemon_config_request"
                 | "set_daemon_config_request"
                 | "daemon.config.reload.request"
+                | "daemon.direct_access.get.request"
+                | "daemon.direct_access.set.request"
         ) {
             return Ok(false);
         }
@@ -163,6 +165,20 @@ impl ConfigService {
             .and_then(Value::as_str)
             .context("requestId is required")?;
         let result = match kind {
+            "daemon.direct_access.get.request" | "daemon.direct_access.set.request" => {
+                let (response, change) = if kind == "daemon.direct_access.set.request" {
+                    ("daemon.direct_access.set.response", Some(&message["change"]))
+                } else {
+                    ("daemon.direct_access.get.response", None)
+                };
+                match self.direct_access(context, change).await {
+                    Ok(config) => Ok(json!({"type":response,"payload":{"requestId":request_id,"config":config}})),
+                    Err(error) => {
+                        context.protocol_failure(message, &error.code, &error.message).await?;
+                        return Ok(true);
+                    }
+                }
+            }
             "get_daemon_config_request" => Ok(json!({"type":"get_daemon_config_response","payload":{"requestId":request_id,"config":self.mutable_snapshot()}})),
             "set_daemon_config_request" => self.patch(message.get("config").context("config is required")?.clone()).await
                 .map(|config| json!({"type":"set_daemon_config_response","payload":{"requestId":request_id,"config":config}})),

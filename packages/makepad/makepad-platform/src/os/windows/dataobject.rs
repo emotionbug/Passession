@@ -4,7 +4,7 @@
 use {
     crate::{
         windows::{
-            core::{implement_decl, BOOL, HRESULT, Ref, Result},
+            core::{implement, BOOL, HRESULT, Ref, Result},
             Win32::{
                 UI::Shell::SHCreateStdEnumFmtEtc,
                 System::{
@@ -38,8 +38,8 @@ use {
     },
 };
 
+#[implement(IDataObject)]
 pub struct DragItemWindows(pub DragItem);
-implement_decl! { impl DragItemWindows as pub DragItemWindows_Impl: [IDataObject] }
 
 impl IDataObject_Impl for DragItemWindows_Impl {
 

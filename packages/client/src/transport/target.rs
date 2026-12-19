@@ -2,7 +2,7 @@ use super::HostError;
 use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::ensure;
-use psess_protocol::{crypto::SecurityMode, routing::parse_direct_websocket_url};
+use psess_protocol::routing::parse_direct_websocket_url;
 use url::Url;
 
 #[derive(Clone)]
@@ -21,7 +21,7 @@ pub enum Endpoint {
 pub struct Target {
     pub endpoint: Endpoint,
     pub password: Option<String>,
-    pub security: Option<(String, SecurityMode)>,
+    pub server_public_key: Option<String>,
     pub description: String,
 }
 impl Target {
@@ -78,7 +78,7 @@ impl Target {
                     ipc: Some(path.into()),
                 },
                 password: None,
-                security: None,
+                server_public_key: None,
                 description: format!("{}://{path}", if pipe { "pipe" } else { "unix" }),
             });
         }
@@ -131,7 +131,7 @@ impl Target {
                     daemon_port,
                 },
                 password: query(&url, "password").filter(|s| !s.is_empty()),
-                security: None,
+                server_public_key: None,
                 description: format!(
                     "ssh://{hostname}{} (daemon port {daemon_port})",
                     url.port().map(|p| format!(":{p}")).unwrap_or_default()
@@ -162,7 +162,7 @@ impl Target {
                 ipc: None,
             },
             password,
-            security: None,
+            server_public_key: None,
             description: format!("tcp://{endpoint}"),
         })
     }
@@ -190,7 +190,7 @@ impl Target {
                 ipc: None,
             },
             password,
-            security: None,
+            server_public_key: None,
         })
     }
 }
@@ -322,7 +322,7 @@ mod tests {
             Endpoint::Socket { url, ipc: None }
                 if url == "wss://host/daemon?role=viewer&mode=preview"
         ));
-        assert!(target.security.is_none());
+        assert!(target.server_public_key.is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

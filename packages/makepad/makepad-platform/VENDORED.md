@@ -115,10 +115,10 @@ unlock is not a Rust error to unwrap.
 
 ## Linux display and input methods
 
-`os/linux/wayland` uses Winit's Wayland-only backend for xdg-shell windows,
-scaling, input, frame callbacks and text-input-v3. It shares the desktop EGL
-renderer, damage tracking, timers and input routing with X11. Clipboard
-transfers and URI drops use a separate Wayland queue on the same display;
+`os/linux/wayland` owns xdg-shell windows, scaling, seat input, frame
+callbacks and text-input-v3 directly. It shares the desktop EGL renderer,
+damage tracking, timers and input routing with X11. Clipboard transfers
+and URI drops use the same Wayland connection and seat serials as input;
 pipe reads and writes never block the UI. A delayed paste belongs to the
 requesting window and focus generation. `PSESS_LINUX_BACKEND=x11` bypasses
 native Wayland. The Studio stdin transport continues to use X11.
@@ -700,7 +700,7 @@ Application timers still supply the select deadline, and animation/next-frame
 work keeps polling until its paints finish. Timer callbacks now paint their work
 before sleeping again. `ui_wake` tests cover coalescing/rearming, cross-thread
 signals/actions waking select without X input, and timer delivery without signals.
-Native Wayland coalesces worker posts through its Winit event proxy. Both
+Native Wayland coalesces worker posts through the same eventfd. Both
 Linux window backends skip missed interval ticks after a stall or suspend,
 keeping one-shot deadlines and the phase of repeating timers. WebSocket EOF
 ends the reader even if the server closed before sending the upgrade response.

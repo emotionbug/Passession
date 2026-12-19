@@ -8,7 +8,6 @@ use bytes::Bytes;
 use psess_client::transport::{
     HostError, HostFrame, connector, decode_frame, encode_frame, target,
 };
-use psess_protocol::crypto::SecurityMode;
 pub use routes::HostClient;
 use serde_json::{Value, json};
 use std::{
@@ -632,7 +631,7 @@ impl HostsService {
         let mut connection = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             result = connector::Connection::connect(
-                target, SecurityMode::Legacy, self.inner.budget.clone(), cancel.clone()
+                target, self.inner.budget.clone(), cancel.clone()
             ) => result?,
         };
         let result=async{

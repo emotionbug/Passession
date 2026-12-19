@@ -409,28 +409,14 @@ fn draw_shortcuts(ui: &mut Ui, s: &Settings, host: &HostView) {
 
 // ------------------------------------------------------------ daemon server
 
-/// The daemon as a server: whether it runs, who may connect to it and how, its limits and
-/// its reports. What only the daemon's own computer can change is drawn only there.
+/// The desktop can also manage its own daemon while it is stopped.
 pub fn draw_server_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
     draw_connection_error(ui, host);
-    #[cfg(not(target_arch = "wasm32"))]
-    let on_this_computer = DESKTOP && host.local && platform::desktop_available();
-    #[cfg(target_arch = "wasm32")]
-    let on_this_computer = false;
-    #[cfg(not(target_arch = "wasm32"))]
-    if on_this_computer {
-        super::system::draw_local_daemon_card(ui, s, Some(host));
-        super::system::draw_direct_access(ui, s, Some(host));
-    }
-    if !on_this_computer {
-        ui.section_title(&t("settingsNative.server.direct"), None, None);
-        ui.card_begin();
-        ui.row(
-            row(t("settingsNative.server.directElsewhere"))
-                .hint(t("settingsNative.server.directElsewhereHint")),
-        );
-        ui.card_end();
-        ui.gap(24.0);
+    if host.local && platform::desktop_available() {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::system::draw_local_daemon(ui, s, Some(host));
+    } else if host.connected() {
+        super::system::direct_access::draw_remote(ui, s, host);
     }
     if !host.connected() {
         ui.empty_card(&t("settingsNative.server.needsConnection"), None, false);
@@ -809,8 +795,14 @@ pub(super) fn restart_button(s: &Settings, host: &HostView, key: String) -> Ctl 
     let restarting = s.restarting.get(&host.server_id).copied().unwrap_or(false);
     let id = host.server_id.clone();
     let label = host.label.clone();
-    let act = (!restarting && host.connected()).then(|| {
+    let (access_busy, pending) = super::system::direct_access::restart_state(s, host);
+    let act = (!restarting && !access_busy && host.connected()).then(|| {
         handler(move |s, _| {
+            let mut message = rt("confirmMessage");
+            if pending {
+                message.push_str("\n\n");
+                message.push_str(&t("desktop.daemon.directAccess.reconnect"));
+            }
             let id = id.clone();
             let go = handler(move |s, env| restart(s, env, id.clone()));
             s.confirm(
@@ -818,7 +810,7 @@ pub(super) fn restart_button(s: &Settings, host: &HostView, key: String) -> Ctl 
                     "settings.host.daemon.restart.confirmTitle",
                     &[("name", &label)],
                 ),
-                rt("confirmMessage"),
+                message,
                 rt("confirm"),
                 true,
                 go,

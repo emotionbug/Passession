@@ -2,7 +2,6 @@ use super::{Connection, HostError, HostFrame, Queued, Sender};
 use crate::transport::target::{Endpoint, Target};
 use anyhow::{Result, anyhow, bail};
 use psess_browser::{Socket, SocketEvent};
-use psess_protocol::crypto::SecurityMode;
 use std::{
     sync::{
         Arc,
@@ -18,7 +17,6 @@ const BUFFER_LIMIT: usize = 128 * 1024 * 1024;
 impl Connection {
     pub async fn connect(
         target: &Target,
-        minimum: SecurityMode,
         global: Arc<Semaphore>,
         parent: CancellationToken,
     ) -> Result<Self> {
@@ -29,7 +27,7 @@ impl Connection {
             )
             .into());
         };
-        if target.security.is_some() || minimum != SecurityMode::Legacy {
+        if target.server_public_key.is_some() {
             return Err(HostError::new(
                 "BROWSER_UNSUPPORTED",
                 "Pinned endpoint encryption is not available in the browser",
@@ -151,7 +149,6 @@ impl Connection {
             incoming,
             cancel,
             task,
-            security: None,
             written,
         })
     }

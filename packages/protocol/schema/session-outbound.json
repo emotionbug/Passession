@@ -12391,7 +12391,13 @@
           "then": {
             "properties": {
               "features": {
-                "properties": { "providerUpdates": { "const": true } }
+                "properties": {
+                  "providerUpdates": { "const": true },
+                  "daemonDirectAccess": { "type": "boolean" }
+                }
+              },
+              "capabilities": {
+                "properties": { "daemon_direct_access": { "type": "boolean" } }
               },
               "os": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" }
             }
@@ -50654,6 +50660,62 @@
         "type",
         "payload"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "daemon.direct_access.get.response" },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "requestId": { "type": "string" },
+            "config": {
+              "type": "object",
+              "properties": {
+                "listen": { "type": "string" },
+                "network": { "type": ["boolean", "null"] },
+                "passwordSet": { "type": "boolean" },
+                "listenOverridden": { "type": "boolean" },
+                "passwordOverridden": { "type": "boolean" },
+                "restartRequired": { "type": "boolean" },
+                "lanAddress": { "type": "string" }
+              },
+              "required": ["listen", "network", "passwordSet", "listenOverridden", "passwordOverridden", "restartRequired"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["requestId", "config"]
+        }
+      },
+      "required": ["type", "payload"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "daemon.direct_access.set.response" },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "requestId": { "type": "string" },
+            "config": {
+              "type": "object",
+              "properties": {
+                "listen": { "type": "string" },
+                "network": { "type": ["boolean", "null"] },
+                "passwordSet": { "type": "boolean" },
+                "listenOverridden": { "type": "boolean" },
+                "passwordOverridden": { "type": "boolean" },
+                "restartRequired": { "type": "boolean" },
+                "lanAddress": { "type": "string" }
+              },
+              "required": ["listen", "network", "passwordSet", "listenOverridden", "passwordOverridden", "restartRequired"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["requestId", "config"]
+        }
+      },
+      "required": ["type", "payload"]
     },
     {
       "type": "object",

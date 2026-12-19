@@ -287,6 +287,46 @@ fn direct_access_saves_both_fields_and_preserves_the_password_and_tcp_port() {
 }
 
 #[test]
+fn direct_access_custom_accepts_only_ip_endpoints_and_protects_non_loopback_addresses() {
+    let fixture = Fixture::new(false);
+    let path = fixture.home.join("config.json");
+    let original = fs::read(&path).unwrap();
+    for listen in [
+        "daemon.example:7676",
+        "127.0.0.1:0",
+        "[::1]:65536",
+        "::1:7676",
+        "[fe80::1%3]:7676",
+        "unix:///tmp/example.sock",
+    ] {
+        let input = serde_json::to_vec(&json!({"mode":"custom","listen":listen})).unwrap();
+        direct_access_error(
+            direct_access(&fixture, &fixture.home, Some(&input), &[]),
+            "DIRECT_ACCESS_INVALID_LISTEN",
+        );
+    }
+    direct_access_error(
+        direct_access(
+            &fixture,
+            &fixture.home,
+            Some(br#"{"mode":"custom","listen":"192.0.2.1:7676"}"#),
+            &[],
+        ),
+        "DIRECT_ACCESS_PASSWORD_REQUIRED",
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let result = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"custom","listen":"[::ffff:127.0.0.1]:7676"}"#),
+        &[],
+    ));
+    assert_eq!(result["network"], false);
+    assert_eq!(result["passwordSet"], false);
+    assert_eq!(read_json(&path)["daemon"]["listen"], "[::ffff:127.0.0.1]:7676");
+}
+
+#[test]
 fn direct_access_errors_leave_non_tcp_and_invalid_config_intact() {
     let fixture = Fixture::new(false);
     let path = fixture.home.join("config.json");
@@ -302,6 +342,10 @@ fn direct_access_errors_leave_non_tcp_and_invalid_config_intact() {
         ),
         (
             br#"{"mode":"local"}"#.as_slice(),
+            "DIRECT_ACCESS_UNSUPPORTED_LISTEN",
+        ),
+        (
+            br#"{"mode":"custom","listen":"127.0.0.1:9999"}"#.as_slice(),
             "DIRECT_ACCESS_UNSUPPORTED_LISTEN",
         ),
         (

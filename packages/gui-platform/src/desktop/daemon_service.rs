@@ -254,12 +254,15 @@ enum DirectAccessMode {
     Unchanged,
     Local,
     Network,
+    Custom,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DirectAccessPatch<'a> {
     mode: DirectAccessMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<&'a str>,
 }
@@ -287,7 +290,7 @@ pub(super) async fn direct_access(
 
 fn direct_access_input(value: &Value) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
     let patch = DirectAccessPatch::deserialize(value).map_err(|_| {
-        PlatformError::invalid("Expected a direct access mode and an optional password string.")
+        PlatformError::invalid("Expected a direct access mode with optional listen address and password.")
     })?;
     let mut input = Zeroizing::new(Vec::new());
     serde_json::to_writer(&mut *input, &patch)
@@ -418,6 +421,7 @@ fn direct_access_failure(stderr: &[u8]) -> PlatformError {
             "The daemon's password is set outside these settings."
         }
         "DIRECT_ACCESS_UNSUPPORTED_LISTEN" => "The daemon's listen address does not use TCP.",
+        "DIRECT_ACCESS_INVALID_LISTEN" => "Enter an IP address and port.",
         "DIRECT_ACCESS_INVALID_PASSWORD" => "Enter a valid daemon password.",
         _ => {
             return PlatformError::new(

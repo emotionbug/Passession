@@ -1,65 +1,59 @@
-//! Native Wayland shell. Winit owns xdg-shell, seats, fractional scaling,
-//! decorations and text-input-v3. Makepad keeps its existing EGL renderer.
+//! One UI thread owns the display, xdg surfaces, seat input and clipboard.
+//! EGL shares this connection. Workers only post to the Linux wake eventfd.
 pub mod data;
+mod decoration;
 mod input;
+mod keyboard;
+mod pointer;
+mod shell;
 mod window;
-
 use super::{
+    ime::ImePurpose,
     select_timer::SelectTimers,
-    x11::{opengl_x11::OpenglCx, xlib_event::XlibEvent as InputEvent},
+    x11::{
+        opengl_x11::OpenglCx,
+        ui_wake::{ui_wake, wake_ui},
+        xlib_event::XlibEvent as InputEvent,
+    },
 };
 use crate::{
     cursor::MouseCursor, cx::Cx, cx_api::CxOsOp, event::*, makepad_math::dvec2, window::WindowId,
 };
-use data::{Data, Transfer};
+use data::{Data, State, Transfer};
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    io::Errno,
+};
 use std::{
     cell::{Cell, RefCell},
     env,
     rc::Rc,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use window::View;
-use winit::{
-    application::ApplicationHandler,
-    dpi::LogicalSize,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::{run_on_demand::EventLoopExtRunOnDemand, wayland::EventLoopBuilderExtWayland},
-    raw_window_handle::{HasDisplayHandle, RawDisplayHandle},
-    window::{ActivationToken, Fullscreen, UserAttentionType, WindowId as NativeId},
+use wayland_client::{
+    backend::WaylandError, protocol::wl_surface::WlSurface, Connection, QueueHandle,
 };
+use window::View;
 
 const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
 
-enum Message {
-    Wake,
-    Activate(Option<String>),
+enum Signal {
+    Window(WlSurface, shell::Event),
+    Keyboard(WlSurface, keyboard::Event),
+    Pointer(WlSurface, u32, pointer::Event),
 }
 
-// A process can create a Winit event loop only once. Coalesce worker posts,
-// just like the eventfd used by X11. No worker ever touches a window.
-static PROXY: OnceLock<EventLoopProxy<Message>> = OnceLock::new();
-static POSTED: AtomicBool = AtomicBool::new(false);
-
+// Activation is a request for foreground, not a count. Keep only the
+// latest intent and its single-use token while the UI thread is busy.
+static ACTIVATE: Mutex<Option<Option<String>>> = Mutex::new(None);
 pub fn active() -> bool {
-    PROXY.get().is_some()
+    data::active()
 }
-
-pub(super) fn wake() -> bool {
-    let Some(proxy) = PROXY.get() else { return false };
-    if !POSTED.swap(true, Ordering::AcqRel) {
-        let _ = proxy.send_event(Message::Wake);
-    }
-    true
-}
-
 pub fn activate(token: Option<String>) {
-    if let Some(proxy) = PROXY.get() {
-        let _ = proxy.send_event(Message::Activate(token));
+    if active() {
+        *ACTIVATE.lock().unwrap() = Some(token);
+        wake_ui();
     }
 }
 
@@ -99,7 +93,7 @@ pub(super) fn run(cx: &Rc<RefCell<Cx>>) -> bool {
     if backend == Backend::X11 {
         return false;
     }
-    let (mut event_loop, gl, data) = match connect() {
+    let (data, gl) = match connect() {
         Ok(connected) => connected,
         Err(error) if backend == Backend::PreferWayland => {
             crate::warning!("Wayland unavailable ({error}); falling back to X11");
@@ -107,7 +101,6 @@ pub(super) fn run(cx: &Rc<RefCell<Cx>>) -> bool {
         }
         Err(error) => panic!("Cannot start native Wayland client: {error}"),
     };
-    let _ = PROXY.set(event_loop.create_proxy());
     cx.borrow_mut().os.opengl_cx = Some(gl);
     let mut app = App {
         cx,
@@ -115,43 +108,72 @@ pub(super) fn run(cx: &Rc<RefCell<Cx>>) -> bool {
         hidden: Vec::new(),
         timers: SelectTimers::new(),
         due: Vec::new(),
+        qh: data.queue.handle(),
         data,
-        token: env::var("XDG_ACTIVATION_TOKEN").ok().map(ActivationToken::from_raw),
+        token: env::var("XDG_ACTIVATION_TOKEN").ok(),
         idle_frame: None,
         frame_targets: FrameTargets::default(),
+        cursor: MouseCursor::Default,
+        ime: None,
+        caret: None,
+        exiting: false,
     };
-    // Borrow the event loop so its wl_display outlives the data queue, EGL
-    // display and every native surface, including on compositor disconnect.
-    let result = event_loop.run_app_on_demand(&mut app);
+    if let Err(error) = app.run() {
+        crate::error!("Wayland event loop: {error}");
+    }
     let mut cx = cx.borrow_mut();
+    cx.call_event_handler(&Event::Shutdown);
     for view in app.views.drain(..) {
         view.release(&mut cx);
     }
-    drop(app);
+    // EGL borrows wl_display. Terminate before dropping the connection.
     cx.os.opengl_cx.take().unwrap().terminate();
-    if let Err(error) = result {
-        crate::error!("Wayland event loop: {error}");
-    }
     true
 }
 
-fn connect() -> Result<(EventLoop<Message>, OpenglCx, Data), String> {
+fn connect() -> Result<(Data, OpenglCx), String> {
     if !wayland_egl::is_available() {
         return Err("libwayland-egl unavailable".into());
     }
-    let event_loop = EventLoop::<Message>::with_user_event()
-        .with_wayland()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let display = event_loop.display_handle().map_err(|e| e.to_string())?;
-    let RawDisplayHandle::Wayland(handle) = display.as_raw() else {
-        unreachable!("Wayland-only event loop")
-    };
-    // Both users borrow Winit's wl_display; no extra compositor connection.
-    let display = handle.display.as_ptr();
-    let data = unsafe { Data::new(display) }?;
+    if xkbcommon_dl::xkbcommon_option().is_none() {
+        return Err("libxkbcommon unavailable".into());
+    }
+    let data = Data::new(Connection::connect_to_env().map_err(|e| e.to_string())?)?;
+    let display = data.conn.backend().display_ptr();
     let gl = unsafe { OpenglCx::from_egl_platform_display(EGL_PLATFORM_WAYLAND_KHR, display) }?;
-    Ok((event_loop, gl, data))
+    Ok((data, gl))
+}
+
+// Follow prepare_read -> flush -> poll -> read/cancel. Never hold the guard
+// while drawing: EGL can itself dispatch the connection during a swap.
+fn wait(conn: &Connection, deadline: Option<Instant>) -> Result<(), String> {
+    let Some(guard) = conn.prepare_read() else {
+        return Ok(());
+    };
+    let flags = match conn.flush() {
+        Ok(()) => PollFlags::IN,
+        Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            PollFlags::IN | PollFlags::OUT
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut fds = [PollFd::new(conn, flags), PollFd::new(ui_wake(), PollFlags::IN)];
+    let timeout = deadline
+        .map(|due| Timespec::try_from(due.saturating_duration_since(Instant::now())).unwrap());
+    match poll(&mut fds, timeout.as_ref()) {
+        Err(Errno::INTR) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let events = fds[0].revents();
+    if events.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+        match guard.read() {
+            Ok(_) => {}
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 struct App<'a> {
@@ -161,9 +183,14 @@ struct App<'a> {
     timers: SelectTimers,
     due: Vec<u64>,
     data: Data,
-    token: Option<ActivationToken>,
+    qh: QueueHandle<State>,
+    token: Option<String>,
     idle_frame: Option<Instant>,
     frame_targets: FrameTargets,
+    cursor: MouseCursor,
+    ime: Option<(WindowId, ImePurpose, u64)>,
+    caret: Option<(i32, i32, i32, i32)>,
+    exiting: bool,
 }
 
 #[derive(Default)]
@@ -177,13 +204,17 @@ impl FrameTargets {
         self.windows.clear();
         let draw = &cx.new_draw_event;
         self.all = draw.redraw_all || cx.demo_time_repaint;
-        if self.all { return; }
+        if self.all {
+            return;
+        }
 
         // Resolve each requested root once, including nested texture passes.
         // A list not yet attached to a live window can be claimed during Draw;
         // in that case retain the full redraw wakeup.
         for &root in draw.draw_lists().iter().chain(draw.draw_lists_and_children()) {
-            let Some(window) = cx.draw_lists.checked_index(root)
+            let Some(window) = cx
+                .draw_lists
+                .checked_index(root)
                 .and_then(|list| list.pass_id)
                 .and_then(|pass| cx.get_pass_window_id(pass))
                 .filter(|&id| cx.windows.is_valid(id))
@@ -203,7 +234,9 @@ impl FrameTargets {
     }
 
     fn include(&mut self, id: WindowId) {
-        if !self.windows.contains(&id) { self.windows.push(id); }
+        if !self.windows.contains(&id) {
+            self.windows.push(id);
+        }
     }
 
     fn wants(&self, id: WindowId) -> bool {
@@ -211,88 +244,66 @@ impl FrameTargets {
     }
 }
 
-impl ApplicationHandler<Message> for App<'_> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let mut cx = self.cx.borrow_mut();
-        cx.call_event_handler(&Event::Startup);
-        cx.redraw_all();
-        cx.linux_input(InputEvent::Wake);
-        self.platform_ops(&mut cx, event_loop);
-    }
-
-    fn user_event(&mut self, _: &ActiveEventLoop, message: Message) {
-        match message {
-            Message::Wake => {
-                POSTED.store(false, Ordering::Release);
-                self.cx.borrow_mut().linux_input(InputEvent::Wake);
-            }
-            Message::Activate(token) => {
-                if let Some(&id) = self.hidden.first() {
-                    self.token = token.map(ActivationToken::from_raw);
-                    self.cx.borrow_mut().push_unique_platform_op(CxOsOp::Deminiaturize(id));
-                } else if let Some(view) = self.views.first() {
-                    if let Some(token) = token {
-                        // The view is alive for this synchronous request.
-                        if let Err(error) = unsafe { self.data.activate(view.surface, token) } {
-                            crate::warning!("Wayland activation: {error}");
-                        }
-                    } else {
-                        view.native.request_user_attention(Some(UserAttentionType::Informational));
-                    }
-                }
-            }
-        }
-    }
-
-    fn window_event(&mut self, _: &ActiveEventLoop, native: NativeId, event: WindowEvent) {
-        let Some(view) = self.views.iter_mut().find(|v| v.native.id() == native) else {
-            return; // final events from a withdrawn surface
-        };
-        let mut cx = self.cx.borrow_mut();
-        let id = view.id;
-        if matches!(&event, WindowEvent::Focused(true) | WindowEvent::Occluded(false)
-            | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. })
+impl App<'_> {
+    fn run(&mut self) -> Result<(), String> {
         {
-            view.egl.retry.resume(&mut cx, id);
+            let mut cx = self.cx.borrow_mut();
+            cx.call_event_handler(&Event::Startup);
+            cx.redraw_all();
+            cx.linux_input(InputEvent::Wake);
+            self.platform_ops(&mut cx);
         }
-        match event {
-            WindowEvent::CloseRequested => {
-                let accept_close = Rc::new(Cell::new(true));
-                cx.call_event_handler(&Event::WindowCloseRequested(WindowCloseRequestedEvent {
-                    window_id: id,
-                    accept_close: accept_close.clone(),
-                }));
-                if accept_close.get() {
-                    cx.push_unique_platform_op(CxOsOp::CloseWindow(id));
-                }
+        while !self.exiting {
+            self.dispatch()?;
+            let repeat = self.events();
+            if self.exiting {
+                break;
             }
-            WindowEvent::Focused(focused) => {
-                cx.set_window_keyboard_focus(id, focused);
-                if focused {
-                    view.request_frame();
-                    cx.call_event_handler(&Event::AppGotFocus);
-                } else {
-                    view.input = input::Input::default();
-                    cx.call_event_handler(&Event::AppLostFocus);
-                }
+            let frame = self.schedule_frame();
+            if self.exiting {
+                break;
             }
-            WindowEvent::Resized(size) => view.resize(&mut cx, size),
-            WindowEvent::ScaleFactorChanged { .. } => {
-                view.resize(&mut cx, view.native.inner_size())
+            // EGL may have read and queued messages since the initial
+            // dispatch. Don't sleep on an empty fd with queued callbacks.
+            if self.dispatch()? != 0 {
+                continue;
             }
-            WindowEvent::RedrawRequested => view.frame.granted(),
-            // Input from the previous focus can still be queued in this
-            // dispatch batch. Install the new target only at about_to_wait.
-            WindowEvent::Ime(_) if !view.accepts_ime(&cx) => {}
-            _ => view.input.handle(&mut cx, id, event, self.timers.time_now(), &self.data),
+            let deadline = [repeat, frame, self.timers.next_deadline()].into_iter().flatten().min();
+            wait(&self.data.conn, deadline)?;
         }
+        Ok(())
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if event_loop.exiting() {
-            return;
-        }
+    fn dispatch(&mut self) -> Result<usize, String> {
+        self.data.queue.dispatch_pending(&mut self.data.state).map_err(|e| e.to_string())
+    }
+
+    fn events(&mut self) -> Option<Instant> {
         let mut cx = self.cx.borrow_mut();
+        if ui_wake().drain() {
+            cx.linux_input(InputEvent::Wake);
+            let activation = ACTIVATE.lock().unwrap().take();
+            if let Some(token) = activation {
+                if let Some(&id) = self.hidden.first() {
+                    self.token = token;
+                    cx.push_unique_platform_op(CxOsOp::Deminiaturize(id));
+                } else if let Some(view) = self.views.first() {
+                    self.data.state.shell.activate(&view.surface, token, &self.qh);
+                }
+            }
+        }
+        let state = &mut self.data.state;
+        let now = Instant::now();
+        let repeat = state
+            .seats
+            .iter_mut()
+            .filter_map(|seat| seat.keyboard.repeat(now, &mut state.signals))
+            .min();
+        let mut signals = std::mem::take(&mut state.signals);
+        for signal in signals.drain(..) {
+            self.signal(&mut cx, signal);
+        }
+        self.data.state.signals = signals;
         for view in &mut self.views {
             view.input.flush(&mut cx, view.id);
         }
@@ -304,68 +315,83 @@ impl ApplicationHandler<Message> for App<'_> {
         for &timer_id in &self.due {
             cx.linux_input(InputEvent::Timer(TimerEvent { timer_id, time: Some(now) }));
         }
-        self.platform_ops(&mut cx, event_loop);
-        let frame = self.schedule_frame(&mut cx, event_loop);
-        let deadline = match (self.timers.next_deadline(), frame) {
-            (Some(timer), Some(frame)) => Some(timer.min(frame)),
-            (timer, frame) => timer.or(frame),
-        };
-        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        self.platform_ops(&mut cx);
+        repeat
     }
 
-    fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.cx.borrow_mut().call_event_handler(&Event::Shutdown);
-    }
-}
-
-impl App<'_> {
-    fn schedule_frame(&mut self, cx: &mut Cx, event_loop: &ActiveEventLoop) -> Option<Instant> {
-        while !event_loop.exiting() && !self.views.is_empty() {
-            let start = Instant::now();
-            let redraw = cx.need_redrawing();
-            let animation_floor = self.idle_frame.filter(|_| !redraw && !cx.any_passes_dirty());
-            let Some(due) = cx.linux_frame_deadline(start, animation_floor) else {
-                // An unsolicited notification for an idle surface must not
-                // consume the next frame slot for an unrelated surface.
-                for view in self.views.iter_mut().filter(|v| v.frame.ready) {
-                    view.frame.ready = false;
-                }
-                return None;
-            };
-            if due > start {
-                // Keep any RedrawRequested already delivered. A timer or
-                // input wake before the deadline must not request it again.
-                return Some(due);
-            }
-            if self.views.iter().any(|v| v.frame.ready) {
-                cx.frame_pacer.record(start);
-                self.draw(cx, start);
-                self.platform_ops(cx, event_loop);
-                // Draw consumed all ready views. Schedule only work left
-                // over, using the post-swap clock and possibly a new cap.
-                continue;
-            }
-            let single = self.views.len() == 1;
-            if !single { self.frame_targets.collect(cx); }
-            let mut scheduled = false;
-            for view in self.views.iter_mut().filter(|v| !v.egl.retry.parked()) {
-                if single || self.frame_targets.wants(view.id) {
-                    view.request_frame();
-                    scheduled = true;
+    fn signal(&mut self, cx: &mut Cx, signal: Signal) {
+        match signal {
+            Signal::Window(surface, event) => {
+                let Some(view) = self.views.iter_mut().find(|v| v.surface == surface) else {
+                    return;
+                };
+                if matches!(event, shell::Event::Close) {
+                    request_close(cx, view.id);
+                } else {
+                    view.event(event, &self.data.state.shell);
                 }
             }
-            if !scheduled {
-                let clock = self.views.iter_mut().filter(|v| !v.egl.retry.parked())
-                    .min_by_key(|v| Some(v.id) != cx.keyboard_window)?;
-                clock.request_frame();
+            Signal::Keyboard(surface, event) => {
+                let Some(view) = self.views.iter_mut().find(|v| v.surface == surface) else {
+                    return;
+                };
+                if matches!(event, keyboard::Event::Focus(true) | keyboard::Event::Key { .. }) {
+                    view.egl.retry.resume(cx, view.id);
+                }
+                view.input.keyboard(cx, view.id, event, self.timers.time_now(), &self.data);
             }
-            // A retry can reuse this surface's uncommitted frame slot without
-            // receiving another RedrawRequested from the compositor.
-            if !self.views.iter().any(|v| v.frame.ready) {
-                break;
+            Signal::Pointer(surface, name, event) => {
+                let seat = self.data.state.seats.iter().find(|seat| seat.name == name);
+                if let Some(view) = self.views.iter_mut().find(|v| v.surface == surface) {
+                    if matches!(
+                        event,
+                        pointer::Event::Button { .. }
+                            | pointer::Event::Scroll { .. }
+                            | pointer::Event::Touch { .. }
+                    ) {
+                        view.egl.retry.resume(cx, view.id);
+                    }
+                    let modifiers = seat.map(|s| s.keyboard.modifiers()).unwrap_or_default();
+                    view.input.pointer(cx, view.id, event, self.timers.time_now(), modifiers);
+                } else if let Some(seat) = seat {
+                    for view in &mut self.views {
+                        if view.chrome_input(&surface, &seat.inner, &event) {
+                            request_close(cx, view.id);
+                            break;
+                        }
+                    }
+                }
             }
         }
-        None
+    }
+
+    fn next_frame(&mut self, cx: &Cx) -> Option<Instant> {
+        let floor = self.idle_frame.filter(|_| !cx.need_redrawing() && !cx.any_passes_dirty());
+        let due = cx.linux_frame_deadline(Instant::now(), floor)?;
+        if self.views.len() > 1 {
+            self.frame_targets.collect(cx);
+            if !self.frame_targets.windows.is_empty() || self.frame_targets.all {
+                return self
+                    .views
+                    .iter()
+                    .any(|v| v.ready() && self.frame_targets.wants(v.id))
+                    .then_some(due);
+            }
+        }
+        self.views.iter().any(View::ready).then_some(due)
+    }
+
+    fn schedule_frame(&mut self) -> Option<Instant> {
+        let mut cx = self.cx.borrow_mut();
+        let due = self.next_frame(&cx)?;
+        let start = Instant::now();
+        if due > start {
+            return Some(due);
+        }
+        cx.frame_pacer.record(start);
+        self.draw(&mut cx, start);
+        self.platform_ops(&mut cx);
+        self.next_frame(&cx)
     }
 
     fn draw(&mut self, cx: &mut Cx, start: Instant) {
@@ -377,8 +403,8 @@ impl App<'_> {
             if let Some(view) = self.views.iter_mut().find(|view| view.id == id) {
                 if view.egl.retry.parked() {
                     cx.passes.clear_dirty(pass);
-                } else if view.frame.ready {
-                    return view.draw(cx, pass);
+                } else if view.ready() {
+                    return view.draw(cx, pass, &self.qh);
                 }
             } else {
                 // A hidden logical window has no buffer. Reopening redraws it.
@@ -387,7 +413,6 @@ impl App<'_> {
             Ok(false)
         });
         for view in &mut self.views {
-            view.frame.ready = false;
             if let Err(error) = result {
                 view.egl.context_failed(error);
             }
@@ -400,21 +425,25 @@ impl App<'_> {
     fn withdraw(&mut self, cx: &mut Cx, id: WindowId) {
         if let Some(index) = self.views.iter().position(|v| v.id == id) {
             cx.set_window_keyboard_focus(id, false);
-            self.views.remove(index).release(cx);
+            let view = self.views.remove(index);
+            for seat in &mut self.data.state.seats {
+                if seat.keyboard.forget(&view.surface) {
+                    seat.focused = false;
+                }
+                seat.pointer.forget(&view.surface);
+            }
+            view.release(cx);
         }
     }
 
-    fn platform_ops(&mut self, cx: &mut Cx, event_loop: &ActiveEventLoop) {
+    fn platform_ops(&mut self, cx: &mut Cx) {
         let (target, reset) = cx.linux_ime_target();
-        let theme = cx.os.dark_appearance.map(window::theme);
-        for view in &mut self.views {
-            view.set_ime(
-                (target == Some(view.id)).then_some((cx.os.ime.purpose, cx.os.focus_generation)),
-                reset,
-            );
-            if view.theme != theme {
-                view.native.set_theme(theme);
-                view.theme = theme;
+        let ime = target.map(|id| (id, cx.os.ime.purpose, cx.os.focus_generation));
+        if reset || ime != self.ime {
+            self.ime = ime;
+            self.caret = None;
+            for view in &mut self.views {
+                view.input.clear_mark();
             }
         }
         // Makepad queues newest first. A caret update from the previous editor
@@ -423,7 +452,13 @@ impl App<'_> {
         while let Some(op) = cx.platform_ops.pop() {
             match op {
                 CxOsOp::CreateWindow(id) => {
-                    self.views.push(View::create(cx, event_loop, id, self.token.take()));
+                    self.views.push(View::create(
+                        cx,
+                        &self.data.state.shell,
+                        &self.qh,
+                        id,
+                        self.token.take(),
+                    ));
                 }
                 CxOsOp::CloseWindow(id) => {
                     self.withdraw(cx, id);
@@ -432,12 +467,12 @@ impl App<'_> {
                         window_id: id,
                     }));
                     if self.views.is_empty() && self.hidden.is_empty() {
-                        event_loop.exit();
+                        self.exiting = true;
                         return;
                     }
                 }
                 CxOsOp::Quit => {
-                    event_loop.exit();
+                    self.exiting = true;
                     return;
                 }
                 CxOsOp::HideWindow(id) => {
@@ -451,9 +486,15 @@ impl App<'_> {
                 CxOsOp::Deminiaturize(id) => {
                     if let Some(index) = self.hidden.iter().position(|&other| other == id) {
                         self.hidden.remove(index);
-                        self.views.push(View::create(cx, event_loop, id, self.token.take()));
+                        self.views.push(View::create(
+                            cx,
+                            &self.data.state.shell,
+                            &self.qh,
+                            id,
+                            self.token.take(),
+                        ));
                     } else if let Some(view) = self.views.iter().find(|v| v.id == id) {
-                        view.native.request_user_attention(Some(UserAttentionType::Informational));
+                        self.data.state.shell.activate(&view.surface, None, &self.qh);
                     }
                 }
                 CxOsOp::MinimizeWindow(id)
@@ -464,33 +505,18 @@ impl App<'_> {
                 | CxOsOp::ResizeWindow(id, _) => {
                     let Some(view) = self.views.iter_mut().find(|v| v.id == id) else { continue };
                     match op {
-                        CxOsOp::MinimizeWindow(_) => view.native.set_minimized(true),
-                        CxOsOp::MaximizeWindow(_) => view.native.set_maximized(true),
-                        CxOsOp::RestoreWindow(_) => view.native.set_maximized(false),
-                        CxOsOp::FullscreenWindow(_) => {
-                            view.native.set_fullscreen(Some(Fullscreen::Borderless(None)))
-                        }
-                        CxOsOp::NormalizeWindow(_) => view.native.set_fullscreen(None),
-                        CxOsOp::ResizeWindow(_, size) => {
-                            // Winit returns the applied size instead of scheduling a
-                            // Resized event when the client controls its own bounds.
-                            if let Some(applied) =
-                                view.native.request_inner_size(LogicalSize::new(size.x, size.y))
-                            {
-                                view.resize(cx, applied);
-                            }
-                        }
+                        CxOsOp::MinimizeWindow(_) => view.top.set_minimized(),
+                        CxOsOp::MaximizeWindow(_) => view.top.set_maximized(),
+                        CxOsOp::RestoreWindow(_) => view.top.unset_maximized(),
+                        CxOsOp::FullscreenWindow(_) => view.top.set_fullscreen(None),
+                        CxOsOp::NormalizeWindow(_) => view.top.unset_fullscreen(),
+                        CxOsOp::ResizeWindow(_, size) => view.resize(size),
                         _ => unreachable!(),
                     }
                 }
                 // Toplevel placement is exclusively compositor policy.
                 CxOsOp::RepositionWindow(..) => {}
-                CxOsOp::SetCursor(cursor) => {
-                    for view in &self.views {
-                        view.native.set_cursor_visible(cursor != MouseCursor::Hidden);
-                        view.native.set_cursor(input::cursor_icon(cursor));
-                    }
-                }
+                CxOsOp::SetCursor(cursor) => self.cursor = cursor,
                 CxOsOp::CopyToClipboard(text) => {
                     if let Err(error) = data::copy_text(text) {
                         crate::warning!("Wayland copy: {error}");
@@ -502,16 +528,61 @@ impl App<'_> {
                 CxOsOp::StopTimer(id) => self.timers.stop_timer(id),
                 CxOsOp::ShowTextIME(area, pos) => {
                     if !positioned && area.is_valid(cx) && cx.area_window_id(area) == target {
-                        if let Some(view) = self.views.iter_mut().find(|v| Some(v.id) == target) {
-                            view.set_caret(area.clipped_rect(cx).pos + pos, cx.ime_caret_height);
-                            positioned = true;
-                        }
+                        let pos = area.clipped_rect(cx).pos + pos;
+                        self.caret = Some((
+                            pos.x.round() as i32,
+                            pos.y.round() as i32,
+                            1,
+                            cx.ime_caret_height.max(1.).round() as i32,
+                        ));
+                        positioned = true;
                     }
                 }
-                CxOsOp::HideTextIME => positioned = true,
+                CxOsOp::HideTextIME => {
+                    if !positioned {
+                        self.caret = None;
+                    }
+                    positioned = true;
+                }
                 other => crate::warning!("Unsupported Wayland window operation: {other:?}"),
             }
         }
+
+        let state = &mut self.data.state;
+        for view in &mut self.views {
+            view.sync(cx, &state.shell, &self.qh);
+        }
+        let target = ime.and_then(|(id, purpose, generation)| {
+            self.views.iter().find(|v| v.id == id).map(|v| (&v.surface, purpose, generation))
+        });
+        for seat in &mut state.seats {
+            seat.keyboard.set_ime(target, reset, self.caret);
+            if let Some((cursor, scale)) = seat
+                .pointer
+                .focus()
+                .and_then(|surface| self.views.iter().find_map(|v| v.cursor(surface, self.cursor)))
+            {
+                seat.pointer.cursor(
+                    cursor,
+                    scale,
+                    &self.data.conn,
+                    state.shell.compositor.as_ref().unwrap(),
+                    state.shell.shm.as_ref().unwrap(),
+                    &self.qh,
+                );
+            }
+        }
+    }
+}
+
+fn request_close(cx: &mut Cx, id: WindowId) {
+    let accept_close = Rc::new(Cell::new(true));
+    cx.call_event_handler(&Event::WindowCloseRequested(WindowCloseRequestedEvent {
+        window_id: id,
+        accept_close: accept_close.clone(),
+    }));
+    if accept_close.get() {
+        cx.push_unique_platform_op(CxOsOp::CloseWindow(id));
     }
 }
 

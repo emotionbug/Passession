@@ -296,7 +296,7 @@ impl RequestContext {
             SourceProvenance::AuthenticatedOwner | SourceProvenance::InteractiveLocalOwner
         )
     }
-    pub(crate) fn allows_provider_setup(&self) -> bool {
+    pub(crate) fn allows_interactive_owner_management(&self) -> bool {
         matches!(
             self.source.provenance,
             SourceProvenance::InteractiveLocalOwner | SourceProvenance::InteractivePasswordOwner

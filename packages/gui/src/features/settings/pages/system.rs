@@ -15,10 +15,7 @@ use crate::features::settings::state::Settings;
 use crate::features::settings::ui::draw::Icon;
 use crate::features::settings::ui::kit::{Ctl, Ui, Variant, button, row, switch};
 
-#[cfg(not(target_arch = "wasm32"))]
-mod direct_access;
-#[cfg(not(target_arch = "wasm32"))]
-pub use direct_access::{PasswordSheet, password_body, password_head};
+pub mod direct_access;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -108,7 +105,7 @@ pub(crate) fn refresh_local_daemon(s: &mut Settings, env: &mut Env) {
             Ok(daemon) => state.daemon = daemon,
             Err(error) => state.error = Some(error.text()),
         }
-        direct_access::load(s, env);
+        direct_access::load_local(s, env);
     });
 }
 
@@ -164,13 +161,7 @@ fn start_local_daemon(s: &mut Settings, env: &mut Env) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
     draw_local_daemon_card(ui, s, local);
-    draw_direct_access(ui, s, local);
-}
-
-/// Whether other devices may connect to the local daemon directly, and its password.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn draw_direct_access(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
-    direct_access::draw(ui, s, local);
+    direct_access::draw_local(ui, s, local);
 }
 
 /// Whether the local daemon runs, who starts it and where its log is.
@@ -796,7 +787,10 @@ mod tests {
             &mut env,
             "desktop_daemon_direct_access_get",
             json!({}),
-            json!({"listen": "127.0.0.1:6767", "network": false, "passwordSet": false}),
+            json!({
+                "listen": "127.0.0.1:6767", "network": false, "passwordSet": false,
+                "listenOverridden": false, "passwordOverridden": false
+            }),
         );
 
         let disabled = json!({"daemon": {"startDaemonIfNotRunning": false}});

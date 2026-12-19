@@ -64,6 +64,15 @@ fn invalid() -> CoreError {
     )
 }
 
+/// Authenticate the interactive app in hello, never as a bearer-only SDK connection.
+/// Take the URL password even if the saved password supersedes it.
+fn take_password(config: &Value, target: &mut Target) -> Option<String> {
+    text(config, "password")
+        .map(str::to_owned)
+        .or(target.password.take())
+        .filter(|password| !password.is_empty())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
     if !matches!(config.get("networkMode"), None | Some(Value::Null))
@@ -85,11 +94,7 @@ pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
         ));
     }
     let ssh = matches!(target.endpoint, Endpoint::Ssh { .. });
-    let password = match config.get("password") {
-        Some(Value::String(password)) => Some(password.clone()),
-        _ => target.password.take(),
-    }
-    .filter(|password| !password.is_empty());
+    let password = take_password(config, &mut target);
     Ok(ResolvedHost {
         target,
         expected_server_id: text(config, "expectedServerId").map(str::to_owned),
@@ -143,10 +148,7 @@ pub(crate) fn resolve(config: &Value) -> Result<ResolvedHost, CoreError> {
     if url != browser_endpoint()? {
         return Err(unsupported());
     }
-    let password = text(config, "password")
-        .map(str::to_owned)
-        .or_else(|| target.password.take())
-        .filter(|password| !password.is_empty());
+    let password = take_password(config, &mut target);
     Ok(ResolvedHost {
         target,
         expected_server_id: text(config, "expectedServerId").map(str::to_owned),
@@ -346,8 +348,10 @@ mod tests {
         let resolved =
             resolve(&json!({"endpoint":"tcp://host:1?password=url","password":"mine"})).unwrap();
         assert_eq!(resolved.password.as_deref(), Some("mine"));
+        assert!(resolved.target.password.is_none());
         let resolved = resolve(&json!({"endpoint":"tcp://host:1?password=url"})).unwrap();
         assert_eq!(resolved.password.as_deref(), Some("url"));
+        assert!(resolved.target.password.is_none());
     }
 
     #[test]
