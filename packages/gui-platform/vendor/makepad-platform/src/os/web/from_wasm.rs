@@ -198,6 +198,15 @@ pub struct FromWasmAllocArrayBuffer {
 }
 
 #[derive(FromWasm)]
+pub struct FromWasmUploadInstanceBuffer {
+    pub buffer_id: usize,
+    pub data: WasmPtrF32,
+    pub start: usize,
+    pub end: usize,
+    pub capacity: usize,
+}
+
+#[derive(FromWasm)]
 pub struct FromWasmAllocIndexBuffer {
     pub buffer_id: usize,
     pub data: WasmPtrU32,
@@ -263,11 +272,20 @@ pub struct WDepthTarget {
 }
 
 #[derive(FromWasm)]
+pub struct WScissor {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+#[derive(FromWasm)]
 pub struct FromWasmBeginRenderTexture {
     pub width: usize,
     pub height: usize,
     pub color_target: Option<WColorTarget>,
-    pub depth_target: Option<WDepthTarget>
+    pub depth_target: Option<WDepthTarget>,
+    pub scissor: Option<WScissor>,
 }
 
 #[derive(FromWasm)]

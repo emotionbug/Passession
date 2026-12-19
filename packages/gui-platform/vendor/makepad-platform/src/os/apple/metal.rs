@@ -20,7 +20,7 @@ use {
             },
             cx_stdin::PresentableDraw,
         },
-        draw_list::DrawListId,
+        draw_list::{DrawListId, InstanceChanges},
         cx::Cx,
         pass::{PassClearColor, PassClearDepth, PassId},
         studio::{AppToStudio, GPUSample, StudioScreenshotResponse},
@@ -47,12 +47,9 @@ use crate::{
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::{
-    damage::{force_full_redraw, DamageFrame, DamageRect, DamageRegion},
-    os::apple::surface_present::{SurfaceCompletion, SurfacePresenter},
+    damage::{force_full_redraw, DamageCursor, DamageRegion},
+    os::apple::surface_present::{RepairClear, SurfaceCompletion, SurfacePresenter},
 };
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-type DamageCursor<'a> = Option<(&'a DamageFrame, DamageRect, usize)>;
 
 struct MetalDraw<'a> {
     encoder: ObjcId,
@@ -61,7 +58,9 @@ struct MetalDraw<'a> {
     zbias_step: f32,
     gpu_read_guards: &'a mut Vec<MetalRwLockGpuReadGuard>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    damage: DamageCursor<'a>,
+    damage: Option<DamageCursor<'a>>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    color_only: bool,
 }
 
 
@@ -76,9 +75,7 @@ impl Cx {
     ) {
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let Some((frame, rect, ordinal)) = &mut draw.damage {
-            if frame.skip_list(draw_list_id, *rect, ordinal, &mut draw.zbias) { return; }
-        }
+        if draw.damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, &mut draw.zbias)) { return; }
         let draw_items_len = list.draw_items.len();
         // Byte bindings belong to this encoder and list, not to the retained draw call.
         let mut bound_shader = None;
@@ -97,13 +94,8 @@ impl Cx {
                     continue;
                 };
 
-                // Match DamageFrame's paint ordinal, including uncompiled shaders.
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
-                let culled = if let Some((frame, repair, ordinal)) = &mut draw.damage {
-                    let culled = frame.should_cull(*ordinal, *repair);
-                    *ordinal += 1;
-                    culled
-                } else { false };
+                let culled = draw.damage.as_mut().is_some_and(DamageCursor::cull_next);
                 
                 let sh = &self.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 if sh.os_shader_id.is_none() { // shader didnt compile somehow
@@ -123,31 +115,29 @@ impl Cx {
                 let encoder = *encoder;
                 
                 
-                if draw_call.instance_dirty {
-                    draw_call.instance_dirty = false;
-                    // update the instance buffer data
-                    self.os.bytes_written += draw_item.instances.as_ref().unwrap().len() * 4;
-                    draw_item.os.instance_buffer.next();
-                    draw_item.os.instance_buffer.get_mut().cpu_write().update(metal_cx, &draw_item.instances.as_ref().unwrap());
-                }
-                
+                let instance_data = draw_item.instances.as_mut().unwrap();
+                let instances = (instance_data.len() / sh.mapping.instances.total_slots) as u64;
+                if instances == 0 { continue; }
+                let Some(geometry_id) = draw_call.geometry_id else { continue };
+
+                let os = &mut draw_item.os;
+                let initialized = os.instance_buffer.get().cpu_read().inner.is_some();
+                draw_call.upload_instances(instance_data, initialized, |data, changes| {
+                    self.os.bytes_written += os.update_instances(metal_cx, data, changes);
+                });
+
                 if draw_call.uniforms_dirty {
                     draw_call.uniforms_dirty = false;
                 }
-                
-                // lets verify our instance_offset is not disaligned
-                let instances = (draw_item.instances.as_ref().unwrap().len() / sh.mapping.instances.total_slots) as u64;
-                
-                if instances == 0 {
-                    continue;
-                }
+
                 let render_pipeline_state = shp.render_pipeline_state.as_id();
-                unsafe {let () = msg_send![encoder, setRenderPipelineState: render_pipeline_state];}
-                
-                let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {geometry_id}
-                else {
-                    continue;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let render_pipeline_state = if draw.color_only {
+                    shp.color_pipeline(metal_cx.device)
+                } else {
+                    render_pipeline_state
                 };
+                unsafe {let () = msg_send![encoder, setRenderPipelineState: render_pipeline_state];}
                 
                 let geometry = &mut self.geometries[geometry_id];
                 
@@ -306,11 +296,43 @@ impl Cx {
         self.passes[pass_id].paint_dirty = false;
 
         if pass_rect.size.x <0.5 || pass_rect.size.y < 0.5 {
+            let () = unsafe { msg_send![pool, release] };
             return
         }
         
         self.passes[pass_id].set_dpi_factor(dpi_factor);
-        
+
+        let pass_width = dpi_factor * pass_rect.size.x;
+        let pass_height = dpi_factor * pass_rect.size.y;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (plan, completion, mut gpu_read_guards) = {
+            let pass = &mut self.passes[pass_id];
+            let mut completion = pass.os.texture_completion.take();
+            let mut guards = Vec::new();
+            if let Some(previous) = &completion {
+                match previous.take_texture_result() {
+                    Some((success, storage)) => {
+                        if !success { pass.texture_history = None; }
+                        guards = storage;
+                    }
+                    None => {
+                        pass.texture_history = None;
+                        completion = None;
+                    }
+                }
+            }
+            let supported = matches!(mode, DrawPassMode::Texture)
+                && pass_width.fract() == 0.0 && pass_height.fract() == 0.0;
+            let plan = self.begin_texture_repair(pass_id, [pass_width as i32, pass_height as i32], supported);
+            (plan, completion, guards)
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let repair = plan.partial().and_then(|(frame, rect)| {
+            let clear = metal_cx.texture_clear.get_or_init(|| RepairClear::new(metal_cx.device, false)).as_ref()?;
+            let PassClearColor::ClearWith(color) = self.passes[pass_id].color_textures[0].clear_color else { return None };
+            Some((frame, rect, clear, color))
+        });
+
         match mode {
             #[cfg(target_os = "tvos")]
             DrawPassMode::MTKView(_) => {
@@ -368,6 +390,10 @@ impl Cx {
                             unsafe {let () = msg_send![color_attachment, setLoadAction: MTLLoadAction::Load];}
                         }
                     },
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    PassClearColor::ClearWith(_) if repair.is_some() => {
+                        let () = unsafe { msg_send![color_attachment, setLoadAction: MTLLoadAction::Load] };
+                    }
                     PassClearColor::ClearWith(color) => {
                         unsafe {
                             let () = msg_send![color_attachment, setLoadAction: MTLLoadAction::Clear];
@@ -424,21 +450,30 @@ impl Cx {
         let command_buffer: ObjcId = unsafe {msg_send![metal_cx.command_queue, commandBuffer]};
         let encoder: ObjcId = unsafe {msg_send![command_buffer, renderCommandEncoderWithDescriptor: render_pass_descriptor]};
         
-        if let Some(depth_state) = &self.passes[pass_id].os.mtl_depth_state {
-            let () = unsafe {msg_send![encoder, setDepthStencilState: depth_state.as_id()]};
+        if encoder == nil {
+            let () = unsafe { msg_send![pool, release] };
+            self.passes[pass_id].paint_dirty = true;
+            return;
         }
-        
-        let pass_width = dpi_factor * pass_rect.size.x;
-        let pass_height = dpi_factor * pass_rect.size.y;
-        
+        if self.passes[pass_id].depth_texture.is_some() {
+            if let Some(depth_state) = &self.passes[pass_id].os.mtl_depth_state {
+                let () = unsafe {msg_send![encoder, setDepthStencilState: depth_state.as_id()]};
+            }
+        }
         set_metal_viewport(encoder, pass_width, pass_height);
-        
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some((_, rect, clear, color)) = repair {
+            clear.encode(encoder, rect, pass_height as i32, color, 1.0);
+        }
+        #[cfg(target_os = "tvos")]
         let mut gpu_read_guards = Vec::new();
         let mut draw = MetalDraw {
             encoder, metal_cx, zbias: 0.0, zbias_step: self.passes[pass_id].zbias_step,
             gpu_read_guards: &mut gpu_read_guards,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            damage: None,
+            damage: repair.map(|(frame, rect, _, _)| DamageCursor::new((frame, rect))),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            color_only: self.passes[pass_id].depth_texture.is_none(),
         };
         self.render_view(pass_id, draw_list_id, &mut draw);
         
@@ -455,7 +490,19 @@ impl Cx {
                 self.commit_command_buffer(screenshot, None, command_buffer, gpu_read_guards);
             }
             DrawPassMode::Texture => {
+                #[cfg(target_os = "tvos")]
                 self.commit_command_buffer(None, None, command_buffer, gpu_read_guards);
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    plan.finish(self, pass_id);
+                    let pass = &mut self.passes[pass_id];
+                    let callback = pass.texture_history.as_ref().map(|_| {
+                        let completion = completion.unwrap_or_default();
+                        pass.os.texture_completion = Some(completion.clone());
+                        (completion, false)
+                    });
+                    self.commit_metal_command(None, None, command_buffer, gpu_read_guards, callback);
+                }
                 #[cfg(target_os = "ios")]
                 metal_cx.track_surface_queue(command_buffer);
             }
@@ -559,12 +606,13 @@ impl Cx {
             encoder, metal_cx, zbias: 0.0, zbias_step: self.passes[pass_id].zbias_step,
             gpu_read_guards: &mut paint.guards,
             damage: None,
+            color_only: false,
         };
         if let Some((frame, repair, clear)) = paint.repair {
             for &rect in repair.rects() {
                 clear.encode(encoder, rect, size[1], color, depth);
                 let () = unsafe { msg_send![encoder, setDepthStencilState: depth_state] };
-                draw.damage = Some((frame, rect, 0));
+                draw.damage = Some(DamageCursor::new((frame, rect)));
                 draw.zbias = 0.0;
                 self.render_view(pass_id, root, &mut draw);
             }
@@ -852,6 +900,8 @@ pub enum DrawPassMode {
 pub struct MetalCx {
     pub device: ObjcId,
     command_queue: ObjcId,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    texture_clear: std::cell::OnceCell<Option<RepairClear>>,
     #[cfg(target_os = "ios")]
     last_surface_command: std::cell::RefCell<Option<RcObjcId>>,
 }
@@ -863,7 +913,9 @@ pub struct CxOsDrawList {
 
 #[derive(Default, Clone)]
 pub struct CxOsPass {
-    mtl_depth_state: Option<RcObjcId>
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    texture_completion: Option<Arc<SurfaceCompletion>>,
+    mtl_depth_state: Option<RcObjcId>,
 }
 
 pub enum PackType {
@@ -901,6 +953,8 @@ impl MetalCx {
         });
         MetalCx {
             command_queue: unsafe {msg_send![device, newCommandQueue]},
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            texture_clear: Default::default(),
             device,
             #[cfg(target_os = "ios")]
             last_surface_command: Default::default(),
@@ -975,7 +1029,10 @@ mod native_uniform_tests {
 }
 
 pub struct CxOsDrawShader {
-    _library: RcObjcId,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    descriptor: RcObjcId,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    color_pipeline: std::cell::OnceCell<RcObjcId>,
     render_pipeline_state: RcObjcId,
     draw_call_uniform_buffer_id: Option<u64>,
     pass_uniform_buffer_id: Option<u64>,
@@ -986,6 +1043,18 @@ pub struct CxOsDrawShader {
 }
 
 impl CxOsDrawShader {
+    // The pipeline's attachment formats must match the encoder. Compile the
+    // depthless variant only for shaders that actually draw into color layers.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn color_pipeline(&self, device: ObjcId) -> ObjcId {
+        self.color_pipeline.get_or_init(|| unsafe {
+            let () = msg_send![self.descriptor.as_id(), setDepthAttachmentPixelFormat: 0u64];
+            let state: ObjcId = msg_send![device, newRenderPipelineStateWithDescriptor: self.descriptor.as_id()
+                error: std::ptr::null_mut::<ObjcId>()];
+            RcObjcId::from_owned(NonNull::new(state).expect("Metal color-only pipeline"))
+        }).as_id()
+    }
+
     fn bind_bytes(&self, encoder: ObjcId, index: u64, data: &[f32]) {
         if data.is_empty() { return; }
         let bytes = data.as_ptr() as *const std::ffi::c_void;
@@ -1067,7 +1136,7 @@ impl CxOsDrawShader {
             let mut error: ObjcId = nil;
             msg_send![
                 metal_cx.device,
-                newRenderPipelineStateWithDescriptor: descriptor
+                newRenderPipelineStateWithDescriptor: descriptor.as_id()
                 options: reflection_options
                 reflection: &mut reflection
                 error: &mut error
@@ -1092,7 +1161,10 @@ impl CxOsDrawShader {
         }
         
         return Some(Self {
-            _library: library,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            descriptor,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            color_pipeline: Default::default(),
             render_pipeline_state,
             uniforms: MetalUniforms::reflect(reflection, user_uniform_buffer_id),
             draw_call_uniform_buffer_id,
@@ -1106,8 +1178,23 @@ impl CxOsDrawShader {
 
 #[derive(Default)]
 pub struct CxOsDrawCall {
-    //pub uni_dr: MetalBuffer,
     instance_buffer: MetalBufferQueue,
+    pending: [InstanceChanges; METAL_BUFFER_COUNT],
+}
+
+impl CxOsDrawCall {
+    fn update_instances(&mut self, cx: &MetalCx, data: &[f32], changes: InstanceChanges) -> usize {
+        self.instance_buffer.next();
+        let changes = changes.for_slot(&mut self.pending, self.instance_buffer.index);
+        let buffer = self.instance_buffer.get_mut().cpu_write();
+        let allocated = buffer.inner.as_ref().map_or(0, |inner| inner.len / 4);
+        let (range, capacity) = changes.for_buffer(data.len(), allocated);
+        buffer.reserve(cx, capacity * 4);
+        let offset = range.start * 4;
+        let src = &data[range];
+        buffer.write(offset, src);
+        std::mem::size_of_val(src)
+    }
 }
 
 #[derive(Default)]
@@ -1116,9 +1203,11 @@ pub struct CxOsGeometry {
     index_buffer: MetalBufferQueue,
 }
 
+const METAL_BUFFER_COUNT: usize = 3;
+
 #[derive(Default)]
 struct MetalBufferQueue {
-    queue: [MetalRwLock<MetalBuffer>; 3],
+    queue: [MetalRwLock<MetalBuffer>; METAL_BUFFER_COUNT],
     index: usize,
 }
 
@@ -1148,6 +1237,11 @@ impl MetalBuffer {
             self.inner = None;
             return;
         }
+        self.reserve(metal_cx, len);
+        self.write(0, data);
+    }
+
+    fn reserve(&mut self, metal_cx: &MetalCx, len: usize) {
         if self.inner.as_ref().map_or(0, | inner | inner.len) < len {
             self.inner = Some(MetalBufferInner {
                 len,
@@ -1160,21 +1254,15 @@ impl MetalBuffer {
                 }).unwrap())
             });
         }
+    }
+
+    fn write<T>(&self, offset: usize, data: &[T]) {
         let inner = self.inner.as_ref().unwrap();
+        let len = std::mem::size_of_val(data);
+        debug_assert!(offset + len <= inner.len);
         unsafe {
             let contents: *mut u8 = msg_send![inner.buffer.as_id(), contents];
-            
-            //println!("Buffer write {} buf {} data {:?}", command_buffer as *const _ as u64, inner.buffer.as_id() as *const _ as u64, data);
-            
-            std::ptr::copy(data.as_ptr() as *const u8, contents, len);
-            /*
-            let _: () = msg_send![
-                inner.buffer.as_id(),
-                didModifyRange: NSRange {
-                    location: 0,
-                    length: len as u64
-                }
-            ];*/
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), contents.add(offset), len);
         }
     }
 }

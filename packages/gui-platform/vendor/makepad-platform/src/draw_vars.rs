@@ -20,7 +20,8 @@ use {
         cx::Cx,
         texture::{Texture},
         geometry::GeometryId,
-        area::{Area, update_rect_fields, update_slots},
+        area::{Area, InstanceArea, update_rect_fields, update_slots},
+        draw_list::InstanceBuffer,
         geometry::{GeometryFields},
         live_traits::*,
         draw_shader::*
@@ -403,10 +404,10 @@ impl DrawVars {
                 }
                 let sh = &cx.draw_shaders[draw_shader.draw_shader_id];
                 let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                let draw_item = &mut draw_list.draw_items.buffer[inst.draw_item_id];
+                let draw_item = draw_list.draw_items.edit_item_mut(inst.draw_item_id);
                 let draw_call = draw_item.kind.draw_call_mut().unwrap();
                 let stride = sh.mapping.instances.total_slots;
-                let instances = &mut draw_item.instances.as_mut().unwrap()[inst.instance_offset..];
+                let instances = draw_item.instances.as_mut().unwrap();
                 let inst_slice = self.as_slice();
                 let mut uniform_updated = false;
                 let mut instances_updated = false;
@@ -416,9 +417,9 @@ impl DrawVars {
                     for input in &sh.mapping.live_instances.inputs {
                         if input.id == id {
                             let src = &inst_slice[input.offset..input.offset + input.slots];
-                            for j in 0..inst.instance_count {
-                                instances_updated |= update_slots(&mut instances[input.offset + j * stride..], src);
-                            }
+                            instances_updated |= instances.update_field(
+                                inst.instance_offset + input.offset, stride, inst.instance_count, src,
+                            );
                         }
                     }
                     for input in &sh.mapping.user_uniforms.inputs {
@@ -442,32 +443,27 @@ impl DrawVars {
     }
     
     pub fn update_rect(&mut self, cx: &mut Cx, rect: Rect) {
-        self.update_instances(cx, |mapping, data| update_rect_fields(data, mapping, &rect));
+        self.update_instances(cx, |mapping, data, inst| {
+            update_rect_fields(data, inst.instance_offset, inst.instance_count, mapping, &rect)
+        });
     }
 
     pub fn update_instance_area_value(&mut self, cx: &mut Cx, id: &[LiveId]) {
-        let Some(shader) = self.draw_shader else { return };
-        if shader.draw_shader_generation != cx.draw_shaders.generation { return; }
-        let mapping = &cx.draw_shaders[shader.draw_shader_id].mapping;
-        let Some(field) = mapping.instances.inputs.iter().find(|field| field.id == id[0]) else { return };
-        let offset = field.offset;
-        let src = &self.as_slice()[offset..offset + field.slots];
-        self.update_instances(cx, |_, data| update_slots(&mut data[offset..], src));
+        self.update_instances(cx, |mapping, data, inst| {
+            let Some(field) = mapping.instances.inputs.iter().find(|field| field.id == id[0]) else { return false };
+            let src = &self.as_slice()[field.offset..field.offset + field.slots];
+            data.update_field(inst.instance_offset + field.offset, mapping.instances.total_slots, inst.instance_count, src)
+        });
     }
 
-    fn update_instances(&self, cx: &mut Cx, mut update: impl FnMut(&CxDrawShaderMapping, &mut [f32]) -> bool) {
+    fn update_instances(&self, cx: &mut Cx, update: impl FnOnce(&CxDrawShaderMapping, &mut InstanceBuffer, &InstanceArea) -> bool) {
         let Some(shader) = self.draw_shader else { return };
         if shader.draw_shader_generation != cx.draw_shaders.generation { return; }
         let Some(inst) = self.area.valid_instance(cx) else { return };
         let mapping = &cx.draw_shaders[shader.draw_shader_id].mapping;
         let list = &mut cx.draw_lists[inst.draw_list_id];
-        let item = &mut list.draw_items.buffer[inst.draw_item_id];
-        let instances = &mut item.instances.as_mut().unwrap()[inst.instance_offset..];
-        let mut changed = false;
-        for row in instances.chunks_exact_mut(mapping.instances.total_slots).take(inst.instance_count) {
-            changed |= update(mapping, row);
-        }
-        if changed {
+        let item = list.draw_items.edit_item_mut(inst.draw_item_id);
+        if update(mapping, item.instances.as_mut().unwrap(), inst) {
             item.kind.draw_call_mut().unwrap().mark_instances_changed();
             cx.passes[list.pass_id.unwrap()].paint_dirty = true;
         }

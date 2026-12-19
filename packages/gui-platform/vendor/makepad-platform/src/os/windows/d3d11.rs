@@ -6,10 +6,10 @@ use crate::{
         windows::win32_window::Win32Window,
     },
     texture::Texture,
-    draw_list::DrawListId,
+    draw_list::{DrawListId, InstanceChanges},
     event::WindowGeom,
     cx::Cx,
-    damage::{DamageFrame, DamageRect, DamageRegion},
+    damage::{DamageCursor, DamageFrame, DamageRect, DamageRegion},
     draw_shader::CxDrawShaderMapping,
     pass::{PassClearColor, PassClearDepth, PassId},
     window::WindowId,
@@ -158,12 +158,10 @@ impl Cx {
         zbias: &mut f32,
         zbias_step: f32,
         d3d11_cx: &D3d11Cx,
-        damage: &mut Option<(&DamageFrame, DamageRect, usize)>,
+        damage: &mut Option<DamageCursor<'_>>,
     ) {
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
-        if let Some((frame, rect, ordinal)) = damage {
-            if frame.skip_list(draw_list_id, *rect, ordinal, zbias) { return; }
-        }
+        if damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, zbias)) { return; }
         let draw_items_len = list.draw_items.len();
         let mut first_draw = true;
         
@@ -186,11 +184,7 @@ impl Cx {
                 } else {
                     continue;
                 };
-                let cull = damage.as_mut().is_some_and(|(frame, rect, ordinal)| {
-                    let cull = frame.should_cull(*ordinal, *rect);
-                    *ordinal += 1;
-                    cull
-                });
+                let cull = damage.as_mut().is_some_and(DamageCursor::cull_next);
                 let sh = &self.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 if sh.os_shader_id.is_none() { // shader didnt compile somehow
                     continue;
@@ -217,11 +211,10 @@ impl Cx {
                     }
                 }
 
-                if draw_call.instance_dirty {
-                    draw_call.instance_dirty = false;
-                    // update the instance buffer data
-                    draw_item.os.inst_vbuf.update_with_f32_vertex_data(d3d11_cx, draw_item.instances.as_ref().unwrap());
-                }
+                let buffer = &mut draw_item.os.inst_vbuf;
+                draw_call.upload_instances(draw_item.instances.as_mut().unwrap(), buffer.buffer.is_some(), |data, changes| {
+                    buffer.update_instances(d3d11_cx, data, changes);
+                });
                 
                 let bias_changed = draw_call.draw_call_uniforms.draw_zbias != bias;
                 draw_call.draw_call_uniforms.set_zbias(bias);
@@ -357,9 +350,7 @@ impl Cx {
         // set up the color texture array
         let mut color_textures = smallvec::SmallVec::<[Option<ID3D11RenderTargetView>; 1]>::new();
         
-        if let Some(render_target) = first_target {
-            color_textures.push(Some(render_target.clone()));
-            let color = self.passes[pass_id].clear_color;
+        let clear = |render_target: &ID3D11RenderTargetView, color: Vec4| {
             let color = [color.x, color.y, color.z, color.w];
             unsafe {
                 if let Some((context, rect)) = scissor {
@@ -369,6 +360,10 @@ impl Cx {
                     d3d11_cx.context.ClearRenderTargetView(render_target, &color);
                 }
             }
+        };
+        if let Some(render_target) = first_target {
+            color_textures.push(Some(render_target.clone()));
+            clear(render_target, self.passes[pass_id].clear_color);
         }
         else {
             for color_texture in self.passes[pass_id].color_textures.iter() {
@@ -381,15 +376,9 @@ impl Cx {
                 color_textures.push(render_target.clone());
                 // possibly clear it
                 match color_texture.clear_color {
-                    PassClearColor::InitWith(color) => {
-                        if is_initial {
-                            let color = [color.x, color.y, color.z, color.w];
-                            unsafe {d3d11_cx.context.ClearRenderTargetView(render_target.as_ref().unwrap(), &color)}
-                        }
-                    },
-                    PassClearColor::ClearWith(color) => {
-                        let color = [color.x, color.y, color.z, color.w];
-                        unsafe {d3d11_cx.context.ClearRenderTargetView(render_target.as_ref().unwrap(), &color)}
+                    PassClearColor::InitWith(_) if !is_initial => {}
+                    PassClearColor::InitWith(color) | PassClearColor::ClearWith(color) => {
+                        clear(render_target.as_ref().unwrap(), color);
                     }
                 }
             }
@@ -467,12 +456,9 @@ impl Cx {
             if let Some(trace) = &self.frame_trace { trace.repair(logical); }
             let mut rects = [RECT::default(); 2];
             for (out, &rect) in rects.iter_mut().zip(logical.rects()) {
-                *out = RECT {
-                    left: rect.x0, top: size[1] - rect.y1,
-                    right: rect.x1, bottom: size[1] - rect.y0,
-                };
+                *out = repair_rect(rect, size[1]);
                 self.setup_pass_render_targets(pass_id, target, d3d11_cx, view, Some((&damage.context, *out)));
-                let mut replay = Some((&damage.frame, rect, 0));
+                let mut replay = Some(DamageCursor::new((&damage.frame, rect)));
                 self.render_view(pass_id, root, &mut 0.0, step, d3d11_cx, &mut replay);
             }
             // DXGI retains the previous presentation outside the declared rectangles.
@@ -510,13 +496,20 @@ impl Cx {
         let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
         let view = self.prepare_pass_view(pass_id);
         
+        let pixels = view.0.size * view.1;
+        let size = [pixels.x as i32, pixels.y as i32];
+        let supported = texture_id.is_none() && d3d11_cx.clear_context.is_some()
+            && pixels.x.fract() == 0.0 && pixels.y.fract() == 0.0;
+        let plan = self.begin_texture_repair(pass_id, size, supported);
+        let repair = plan.partial();
         if let Some(texture_id) = texture_id{
             let render_target_view = self.textures[texture_id].os.render_target_view.clone();
             self.textures[texture_id].mark_content_changed();
             self.setup_pass_render_targets(pass_id, render_target_view.as_ref(), d3d11_cx, view, None);
         }
         else{
-            self.setup_pass_render_targets(pass_id, None, d3d11_cx, view, None);
+            let scissor = repair.map(|(_, rect)| (d3d11_cx.clear_context.as_ref().unwrap(), repair_rect(rect, size[1])));
+            self.setup_pass_render_targets(pass_id, None, d3d11_cx, view, scissor);
         }
             
         let mut zbias = 0.0;
@@ -526,9 +519,10 @@ impl Cx {
             draw_list_id,
             &mut zbias,
             zbias_step,
-            &d3d11_cx,
-            &mut None,
+            d3d11_cx,
+            &mut repair.map(DamageCursor::new),
         );
+        plan.finish(self, pass_id);
         // Unlike a flip-model swap chain, an offscreen pass has no Present
         // to release the output merger's render target references.
         unsafe { d3d11_cx.context.OMSetRenderTargets(None, None); }
@@ -589,6 +583,13 @@ fn texture_pixel_to_dx11_pixel(pix:&TexturePixel)->DXGI_FORMAT{
     }   
 }
 
+fn repair_rect(rect: DamageRect, height: i32) -> RECT {
+    RECT {
+        left: rect.x0, top: height - rect.y1,
+        right: rect.x1, bottom: height - rect.y0,
+    }
+}
+
 struct DxgiDamage {
     frame: DamageFrame,
     context: ID3D11DeviceContext1,
@@ -596,17 +597,20 @@ struct DxgiDamage {
 
 impl DxgiDamage {
     fn new(cx: &D3d11Cx) -> Option<Self> {
+        Some(Self { frame: DamageFrame::default(), context: cx.clear_context.clone()? })
+    }
+
+    fn clear_context(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Option<ID3D11DeviceContext1> {
         if crate::damage::force_full_redraw() { return None; }
         let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
         unsafe {
-            cx.device.CheckFeatureSupport(
+            device.CheckFeatureSupport(
                 D3D11_FEATURE_D3D11_OPTIONS,
                 (&mut options as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS).cast(),
                 std::mem::size_of_val(&options) as u32,
             ).ok()?;
         }
-        options.ClearView.as_bool().then(|| cx.context.cast().ok()).flatten()
-            .map(|context| Self { frame: DamageFrame::default(), context })
+        options.ClearView.as_bool().then(|| context.cast().ok()).flatten()
     }
 }
 
@@ -816,6 +820,7 @@ mod swap_chain_tests {
 pub struct D3d11Cx {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    clear_context: Option<ID3D11DeviceContext1>,
     pub query: ID3D11Query,
     pub factory: IDXGIFactory2,
 }
@@ -877,7 +882,8 @@ impl D3d11Cx {
                 Query: D3D11_QUERY_EVENT,
                 MiscFlags: 0,
             }, Some(&mut query))?;
-            Ok(Self { device, context, factory, query: query.ok_or(crate::windows::Win32::Foundation::E_FAIL)? })
+            let clear_context = DxgiDamage::clear_context(&device, &context);
+            Ok(Self { device, context, clear_context, factory, query: query.ok_or(crate::windows::Win32::Foundation::E_FAIL)? })
         }
     }
 
@@ -966,6 +972,35 @@ pub struct D3d11Buffer {
 }
 
 impl D3d11Buffer {
+    fn update_instances(&mut self, cx: &D3d11Cx, data: &[f32], changes: InstanceChanges) {
+        // WRITE_DISCARD loses untouched bytes, and a retained edit may overlap
+        // an in-flight draw. Let the immediate context order DEFAULT writes.
+        let allocated = if self.buffer.is_some() { self.last_size } else { 0 };
+        let (range, capacity) = changes.for_buffer(data.len(), allocated);
+        let bytes = |slots: usize| u32::try_from(slots * 4).expect("D3D11 instance buffer too large");
+        if allocated != capacity {
+            let desc = D3D11_BUFFER_DESC {
+                Usage: D3D11_USAGE_DEFAULT,
+                ByteWidth: bytes(capacity),
+                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            unsafe { cx.device.CreateBuffer(&desc, None, Some(&mut buffer)).unwrap(); }
+            self.buffer = buffer;
+            self.last_size = capacity;
+        }
+        let region = D3D11_BOX {
+            left: bytes(range.start), right: bytes(range.end),
+            top: 0, bottom: 1, front: 0, back: 1,
+        };
+        unsafe {
+            cx.context.UpdateSubresource(
+                self.buffer.as_ref().unwrap(), 0, Some(&region), data[range].as_ptr().cast(), 0, 0,
+            );
+        }
+    }
+
     fn create_buffer_or_update(&mut self, d3d11_cx: &D3d11Cx, buffer_desc: &D3D11_BUFFER_DESC, sub_data: &D3D11_SUBRESOURCE_DATA, len_slots: usize, data: *const std::ffi::c_void) {
         if self.last_size == len_slots {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

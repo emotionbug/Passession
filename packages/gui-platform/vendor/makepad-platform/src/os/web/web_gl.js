@@ -3,20 +3,24 @@ import {WasmWebBrowser} from "./web.js";
 export class WasmWebGL extends WasmWebBrowser {
     constructor(wasm, dispatch, canvas) {
         super (wasm, dispatch, canvas);
-        this.depth_buffers = [];
+        this.reset_webgl_resources();
         if (wasm === undefined) {
             return
         }
+        this.xr = undefined;
+        this.init_webgl_context();
+        this.load_deps();
+    }
+
+    reset_webgl_resources() {
+        this.repairScissor = false;
         this.draw_shaders = [];
         this.array_buffers = [];
         this.index_buffers = [];
         this.vaos = [];
         this.textures = [];
-        this.xr = undefined;
-        this.init_webgl_context();
-        
-        this.load_deps();
-        
+        this.depth_buffers = [];
+        this.render_framebuffer = undefined;
     }
     
     
@@ -70,6 +74,7 @@ export class WasmWebGL extends WasmWebBrowser {
         let xr = this.xr;
         
         xr.session.requestAnimationFrame(this.xr.on_animation_frame);
+        if (this.webgl_lost) return;
         xr.pose = frame.getViewerPose(ref_space);
             
         let left_view = xr.pose.views[0];
@@ -308,6 +313,30 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
     
+    FromWasmUploadInstanceBuffer({buffer_id, data, start, end, capacity}) {
+        const gl = this.gl;
+        let buf = this.array_buffers[buffer_id];
+        if (!buf) {
+            buf = this.array_buffers[buffer_id] = {gl_buf: gl.createBuffer(), capacity: 0};
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf.gl_buf);
+        if (buf.capacity < data.len) {
+            gl.bufferData(gl.ARRAY_BUFFER, capacity * 4, gl.DYNAMIC_DRAW);
+            buf.capacity = capacity;
+            start = 0;
+            end = data.len;
+        }
+        if (this.webgl2) {
+            gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, this.f32, (data.ptr >>> 2) + start, end - start);
+        } else {
+            const src = new Float32Array(this.memory.buffer, data.ptr + start * 4, end - start);
+            gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, src);
+        }
+        buf.length = data.len;
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    }
+
     FromWasmAllocVao(args) {
         let gl = this.gl;
         let old_vao = this.vaos[args.vao_id];
@@ -522,6 +551,17 @@ export class WasmWebGL extends WasmWebBrowser {
         return texture;
     }
 
+    setRepairScissor(rect) {
+        const gl = this.gl;
+        if (rect) {
+            gl.scissor(rect.x, rect.y, rect.width, rect.height);
+            if (!this.repairScissor) gl.enable(gl.SCISSOR_TEST);
+        } else if (this.repairScissor) {
+            gl.disable(gl.SCISSOR_TEST);
+        }
+        this.repairScissor = !!rect;
+    }
+
     FromWasmBeginRenderTexture(args) {
         if (this.xr !== undefined) this.xr.in_xr_pass = false;
 
@@ -576,10 +616,12 @@ export class WasmWebGL extends WasmWebBrowser {
         }
         const height = (color ?? depth).height;
         gl.viewport(0, Math.max(height - args.height, 0), args.width, args.height);
+        this.setRepairScissor(args.scissor);
         if (clear) gl.clear(clear);
     }
 
     FromWasmBeginRenderCanvas(args) {
+        this.setRepairScissor(null);
         let gl = this.gl
         let xr = this.xr;
         
@@ -607,6 +649,26 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.enable(gl.BLEND);
     }
     
+    init_webgl_extensions() {
+        const gl = this.gl;
+        if (this.webgl2) {
+            this.OES_vertex_array_object = {
+                createVertexArrayOES: gl.createVertexArray.bind(gl),
+                bindVertexArrayOES: gl.bindVertexArray.bind(gl),
+                deleteVertexArrayOES: gl.deleteVertexArray.bind(gl)
+            };
+            this.ANGLE_instanced_arrays = {
+                vertexAttribDivisorANGLE: gl.vertexAttribDivisor.bind(gl),
+                drawElementsInstancedANGLE: gl.drawElementsInstanced.bind(gl)
+            };
+        } else {
+            this.OES_standard_derivatives = gl.getExtension('OES_standard_derivatives');
+            this.OES_vertex_array_object = gl.getExtension('OES_vertex_array_object');
+            this.OES_element_index_uint = gl.getExtension("OES_element_index_uint");
+            this.ANGLE_instanced_arrays = gl.getExtension('ANGLE_instanced_arrays');
+        }
+    }
+
     init_webgl_context() {
         let mqString = '(resolution: ' + window.devicePixelRatio + 'dppx)'
         let mq = matchMedia(mqString);
@@ -647,22 +709,19 @@ export class WasmWebGL extends WasmWebBrowser {
             return
         }
         
-        if (webgl2) {
-            this.OES_vertex_array_object = {
-                createVertexArrayOES: gl.createVertexArray.bind(gl),
-                bindVertexArrayOES: gl.bindVertexArray.bind(gl),
-                deleteVertexArrayOES: gl.deleteVertexArray.bind(gl)
-            };
-            this.ANGLE_instanced_arrays = {
-                vertexAttribDivisorANGLE: gl.vertexAttribDivisor.bind(gl),
-                drawElementsInstancedANGLE: gl.drawElementsInstanced.bind(gl)
-            };
-        } else {
-            this.OES_standard_derivatives = gl.getExtension('OES_standard_derivatives')
-            this.OES_vertex_array_object = gl.getExtension('OES_vertex_array_object')
-            this.OES_element_index_uint = gl.getExtension("OES_element_index_uint")
-            this.ANGLE_instanced_arrays = gl.getExtension('ANGLE_instanced_arrays')
-        }
+        this.init_webgl_extensions();
+        canvas.addEventListener("webglcontextlost", event => {
+            event.preventDefault();
+            this.webgl_lost = true;
+        });
+        canvas.addEventListener("webglcontextrestored", () => {
+            this.reset_webgl_resources();
+            this.init_webgl_extensions();
+            this.webgl_lost = false;
+            this.to_wasm.ToWasmWebGlRestored();
+            this.to_wasm.ToWasmRedrawAll();
+            this.do_wasm_pump();
+        });
         
         // check uniform count
         var max_vertex_uniforms = gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS);

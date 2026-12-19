@@ -10,7 +10,7 @@ use crate::{
     texture::{Texture, TextureId},
     SmallVec,
 };
-use std::cell::Cell;
+use std::{cell::Cell, collections::HashSet};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn log_oracle(args: std::fmt::Arguments<'_>) {
@@ -334,6 +334,46 @@ mod batch_tests {
 
     const SIZE: [i32; 2] = [1024; 2];
 
+    #[test]
+    fn offscreen_repairs_require_an_unmodified_committed_attachment() {
+        use crate::{pass::PassClearColor, texture::{TextureFormat, TextureSize}};
+        let mut s = Scene::new();
+        let id = s.pass.pass_id();
+        s.cx.passes[id].main_draw_list_id = Some(s.root.id());
+        let target = s.cx.textures.alloc(TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true });
+        let tid = target.texture_id();
+        s.pass.set_color_texture(&mut s.cx, &target, PassClearColor::ClearWith(Vec4::default()));
+        s.append(s.root.id(), &[20.0]);
+        let paint = |s: &mut Scene| {
+            let plan = s.cx.begin_texture_repair(id, SIZE, true);
+            let rect = plan.partial().map(|(_, r)| r);
+            let texture = &mut s.cx.textures[tid];
+            texture.alloc_render(SIZE[0] as usize, SIZE[1] as usize);
+            texture.take_initial();
+            texture.mark_content_changed();
+            plan.finish(&mut s.cx, id);
+            rect
+        };
+        assert_eq!(paint(&mut s), None);
+        s.stream(500.0);
+        let patch = paint(&mut s).unwrap();
+        assert!(patch.intersects(strip(510)) && !patch.intersects(strip(25)));
+        s.stream(300.0);
+        s.cx.textures[tid].mark_content_changed();
+        assert_eq!(paint(&mut s), None);
+        s.stream(100.0);
+        s.cx.textures[tid].alloc = None;
+        assert_eq!(paint(&mut s), None);
+        s.stream(700.0);
+        assert!(s.cx.begin_texture_repair(id, SIZE, true).partial().is_some());
+        // Abandoned candidate: no submit, so no usable baseline.
+        assert_eq!(paint(&mut s), None);
+        s.stream(800.0);
+        s.pass.set_color_texture(&mut s.cx, &target, PassClearColor::InitWith(Vec4::default()));
+        assert_eq!(paint(&mut s), None);
+        assert!(s.cx.passes[id].texture_history.is_none());
+    }
+
     fn strip(x: i32) -> DamageRect {
         DamageRect { x0: x, x1: x + 1, y0: 0, y1: SIZE[1] }
     }
@@ -401,6 +441,24 @@ mod batch_tests {
 
         fn collect(&mut self) -> DamageRegion {
             self.frame.collect(&self.cx, self.pass.pass_id(), self.root.id(), SIZE, [0; 5])
+        }
+
+        fn compare_walk(&mut self) -> DamageRegion {
+            // Same presentation baseline, but force the reference through every
+            // draw call. Compare replay state as well as the logical repair.
+            let mut reference = self.frame.clone();
+            reference.subtrees.clear();
+            let expected = reference.collect(&self.cx, self.pass.pass_id(), self.root.id(), SIZE, [0; 5]);
+            let damage = self.collect();
+            assert_eq!(damage, expected);
+            assert_eq!(self.frame.pending_len, reference.visited_calls);
+            for ordinal in 0..reference.visited_calls {
+                let item = &self.frame.items[ordinal];
+                let other = &reference.items[ordinal];
+                assert_eq!(item.bounds, other.bounds, "ordinal {ordinal}");
+                assert!(item.state == other.state, "paint or depth mismatch at {ordinal}");
+            }
+            damage
         }
     }
 
@@ -657,6 +715,169 @@ mod batch_tests {
     }
 
     #[test]
+    fn retained_collection_skips_nested_batches_across_unrelated_resource_writes() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let branch = DrawList::new(&mut scene.cx);
+        let leaf = DrawList::new(&mut scene.cx);
+        scene.cx.draw_lists[root].append_sub_list(1, branch.id());
+        scene.cx.draw_lists[branch.id()].append_sub_list(1, leaf.id());
+        let atlas = scene.cx.textures.alloc(Default::default());
+        for _ in 0..64 {
+            let item = scene.append(leaf.id(), &[10.0, 950.0]);
+            item.kind.draw_call_mut().unwrap().texture_slots[0] = Some(atlas.clone());
+        }
+        scene.append(root, &[500.0]);
+        scene.collect();
+        scene.frame.commit();
+
+        let unrelated = scene.cx.textures.alloc(Default::default());
+        scene.cx.textures[unrelated.texture_id()].mark_content_changed();
+        let submitted = scene.cx.draw_lists[leaf.id()].draw_items.render_item_mut(0);
+        submitted.kind.draw_call_mut().unwrap().draw_call_uniforms.draw_zbias = 0.125;
+        let call = scene.cx.draw_lists[root].draw_items[1].kind.draw_call_mut().unwrap();
+        call.user_uniforms[0] = 1.0;
+        call.mark_uniforms_changed();
+        let damage = scene.compare_walk();
+        assert_eq!(scene.frame.visited_calls, 1);
+        assert!(damage.intersects(strip(510)) && !damage.intersects(strip(20)));
+        let mut ordinal = 0;
+        let mut bias = 0.0;
+        assert!(scene.frame.skip_list(leaf.id(), damage.bounds(), &mut ordinal, &mut bias));
+        assert_eq!(ordinal, 64);
+        assert_eq!(bias.to_bits(), scene.frame.items[ordinal].state.batch.zbias);
+        scene.frame.commit();
+
+        // Even an unchanged scene keeps the untracked-repaint fallback.
+        assert_eq!(scene.compare_walk(), DamageRegion::full(SIZE));
+        assert_eq!(scene.frame.visited_calls, 0);
+        scene.frame.commit();
+        scene.cx.textures[atlas.texture_id()].mark_content_changed();
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(510)));
+    }
+
+    #[test]
+    fn retained_collection_tracks_nested_views_reordering_and_released_children() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let branch = DrawList::new(&mut scene.cx);
+        let a = DrawList::new(&mut scene.cx);
+        let b = DrawList::new(&mut scene.cx);
+        scene.cx.draw_lists[root].append_sub_list(1, branch.id());
+        scene.cx.draw_lists[branch.id()].append_sub_list(1, a.id());
+        scene.cx.draw_lists[branch.id()].append_sub_list(1, b.id());
+        scene.append(a.id(), &[10.0]);
+        scene.append(b.id(), &[950.0]);
+        scene.collect();
+        scene.frame.commit();
+
+        scene.cx.draw_lists[a.id()].draw_list_uniforms.view_shift.x = 300.0;
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(320)));
+        assert!(!damage.intersects(strip(960)));
+        assert_eq!(scene.frame.visited_calls, 1);
+        scene.frame.commit();
+
+        scene.cx.draw_lists[branch.id()].detach_sub_list(a.id());
+        scene.cx.draw_lists[branch.id()].append_sub_list(2, a.id());
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(320)) && damage.intersects(strip(960)));
+        scene.frame.commit();
+
+        drop(a);
+        scene.cx.draw_lists.release_unused();
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(320)) && !damage.intersects(strip(960)));
+        assert_eq!(scene.frame.pending_len, 1);
+        scene.frame.commit();
+
+        // Reusing the pool slot must not bring the detached generation back.
+        let replacement = DrawList::new(&mut scene.cx);
+        scene.append(replacement.id(), &[10.0]);
+        let item = scene.cx.draw_lists[b.id()].draw_items.edit_item_mut(0);
+        item.instances.as_mut().unwrap()[8] = 0.5;
+        item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(960)) && !damage.intersects(strip(20)));
+    }
+
+    #[test]
+    fn retained_collection_rolls_back_a_dropped_tree_and_commits_only_the_staged_paint() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let child = DrawList::new(&mut scene.cx);
+        scene.cx.draw_lists[root].append_sub_list(1, child.id());
+        scene.append(child.id(), &[10.0]);
+        scene.collect();
+        scene.frame.commit();
+
+        scene.cx.draw_lists[child.id()].draw_list_uniforms.view_transform.v[12] = 200.0;
+        scene.append(root, &[950.0]);
+        assert!(scene.compare_walk().intersects(strip(220)));
+        scene.cx.draw_lists[root].clear_draw_items(2);
+        scene.cx.draw_lists[root].append_sub_list(2, child.id());
+        scene.cx.draw_lists[child.id()].draw_list_uniforms.view_transform.v[12] = 500.0;
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(520)));
+        assert!(!damage.intersects(strip(220)) && !damage.intersects(strip(960)));
+
+        let item = &mut scene.cx.draw_lists[child.id()].draw_items[0];
+        item.instances.as_mut().unwrap()[0] = 450.0;
+        item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        scene.frame.commit();
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(520)) && damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(20)));
+    }
+
+    #[test]
+    fn retained_collection_rechecks_shader_depth_and_dynamic_pixels() {
+        let mut scene = Scene::new();
+        let root = scene.root.id();
+        let first = DrawList::new(&mut scene.cx);
+        let later = DrawList::new(&mut scene.cx);
+        scene.cx.draw_lists[root].append_sub_list(1, first.id());
+        scene.cx.draw_lists[root].append_sub_list(1, later.id());
+        let mapping = scene.cx.draw_shaders[0].mapping.clone();
+        scene.cx.draw_shaders.shaders.push(CxDrawShader {
+            class_prop: LiveId(0), type_name: LiveId(0), os_shader_id: None, mapping,
+        });
+        let item = scene.append(first.id(), &[10.0]);
+        item.kind.draw_call_mut().unwrap().draw_shader.draw_shader_id = 1;
+        scene.append(later.id(), &[950.0]);
+        scene.collect();
+        scene.frame.commit();
+
+        scene.cx.draw_shaders[1].os_shader_id = Some(1);
+        let damage = scene.compare_walk();
+        assert!(damage.intersects(strip(20)) && damage.intersects(strip(960)));
+        assert!(!damage.intersects(strip(500)));
+        scene.frame.commit();
+
+        let check_dynamic = |scene: &mut Scene| {
+            assert_eq!(scene.compare_walk(), DamageRegion::full(SIZE));
+            scene.frame.commit();
+            let item = &mut scene.cx.draw_lists[later.id()].draw_items[0];
+            item.instances.as_mut().unwrap()[8] += 1.0;
+            item.kind.draw_call_mut().unwrap().mark_instances_changed();
+            assert_eq!(scene.compare_walk(), DamageRegion::full(SIZE));
+            assert!(!scene.frame.should_cull(0, strip(500)));
+            scene.frame.commit();
+        };
+        scene.cx.draw_shaders[1].mapping.uses_time = true;
+        check_dynamic(&mut scene);
+        scene.cx.draw_shaders[1].mapping.uses_time = false;
+        let external = scene.cx.textures.alloc(crate::texture::TextureFormat::DepthD32 {
+            size: crate::texture::TextureSize::Auto, initial: false,
+        });
+        let item = &mut scene.cx.draw_lists[first.id()].draw_items[0];
+        item.kind.draw_call_mut().unwrap().texture_slots[0] = Some(external);
+        check_dynamic(&mut scene);
+    }
+
+    #[test]
     fn sparse_list_skip_restores_depth_and_unknown_draws_veto_it() {
         let mut scene = Scene::new();
         let root = scene.root.id();
@@ -753,6 +974,7 @@ struct Batch {
     geometry: Option<GeometryId>,
     shader: DrawShader,
     compiled: Option<usize>,
+    uses_time: bool,
     zbias: u32,
     view: View,
 }
@@ -846,12 +1068,66 @@ struct Item {
     bounds: Option<DamageRegion>,
 }
 
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum Resource {
+    Geometry(GeometryId),
+    Texture(TextureId),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ShaderUse {
+    id: usize,
+    compiled: Option<usize>,
+    uses_time: bool,
+}
+
+// Preorder ranges in two separate spaces: list headers (including empty lists)
+// and paint ordinals (including uncompiled calls). Check the actual render
+// tree, not codeflow parents: overlay composition can separate the two.
 #[derive(Clone)]
 struct Subtree {
     list: DrawListId,
-    bounds: DamageRegion,
+    revision: u64,
+    view: View,
+    start: usize,
     end: usize,
+    next_list: usize,
+    zbias: u32,
     next_zbias: f32,
+    bounds: DamageRegion,
+    dynamic: bool,
+    shaders: SmallVec<[ShaderUse; 2]>,
+    resources: HashSet<Resource>,
+}
+
+impl Subtree {
+    fn unchanged(&self, cx: &Cx, since: Option<u64>) -> bool {
+        let Some(list) = cx.draw_lists.checked_index(self.list) else { return false };
+        if self.dynamic || self.revision != list.draw_items.paint_revision()
+            || self.view != View::from(&list.draw_list_uniforms)
+        {
+            return false;
+        }
+        // Compilation can complete without advancing the live shader generation.
+        for used in &self.shaders {
+            let shader = &cx.draw_shaders[used.id];
+            if shader.os_shader_id != used.compiled || shader.mapping.uses_time != used.uses_time {
+                return false;
+            }
+        }
+        // Only inspect unique dependencies after a resource write. An unrelated
+        // texture update need not touch a single batch in this list.
+        if let Some(since) = since {
+            for resource in &self.resources {
+                let revision = match *resource {
+                    Resource::Geometry(id) => cx.geometries[id].visual_revision,
+                    Resource::Texture(id) => cx.textures[id].visual_revision,
+                };
+                if revision > since { return false; }
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -870,6 +1146,8 @@ struct CollectedDamage {
     region: DamageRegion,
     reason: Option<FullDamageReason>,
     input_updates: usize,
+    lists: usize,
+    verified_to: usize,
 }
 
 impl CollectedDamage {
@@ -889,13 +1167,42 @@ impl CollectedDamage {
     }
 }
 
+/// Every backend must consume the same paint ordinals, even for a draw
+/// whose shader was not compiled. Skipping a list advances its bias as well.
+pub(crate) struct DamageCursor<'a> {
+    frame: &'a DamageFrame,
+    rect: DamageRect,
+    ordinal: usize,
+}
+
+impl<'a> DamageCursor<'a> {
+    pub fn new((frame, rect): (&'a DamageFrame, DamageRect)) -> Self {
+        Self { frame, rect, ordinal: 0 }
+    }
+
+    pub fn skip_list(&mut self, id: DrawListId, zbias: &mut f32) -> bool {
+        self.frame.skip_list(id, self.rect, &mut self.ordinal, zbias)
+    }
+
+    pub fn cull_next(&mut self) -> bool {
+        let cull = self.frame.should_cull(self.ordinal, self.rect);
+        self.ordinal += 1;
+        cull
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct DamageFrame {
     previous_state: Option<PaintState>,
     pending_state: Option<PaintState>,
-    previous: Vec<Item>,
-    pending: Vec<Item>,
+    // A skipped range stays in place, including its committed input snapshots.
+    // The undo log owns only overwritten ordinals until presentation succeeds.
+    items: Vec<Item>,
+    pending_len: usize,
+    undo: Vec<(usize, Item)>,
     subtrees: Vec<Subtree>,
+    #[cfg(test)]
+    visited_calls: usize,
     previous_resources: u64,
     pending_resources: u64,
     inputs: Vec<Inputs>,
@@ -909,7 +1216,7 @@ impl DamageFrame {
     }
 
     pub fn commit(&mut self) {
-        self.inputs.resize_with(self.pending.len(), Inputs::default);
+        self.inputs.resize_with(self.pending_len, Inputs::default);
         // Keep scratch for small recurring edits, not a second copy of the
         // previous scene or a large one-off replacement.
         let mut scratch = 64 * 1024 / std::mem::size_of::<f32>();
@@ -923,7 +1230,8 @@ impl DamageFrame {
                 *values = Vec::new();
             }
         }
-        std::mem::swap(&mut self.previous, &mut self.pending);
+        self.items.truncate(self.pending_len);
+        self.undo.clear();
         self.previous_state = self.pending_state.take();
         self.previous_resources = self.pending_resources;
     }
@@ -931,7 +1239,7 @@ impl DamageFrame {
     /// A retained list may contain many batches outside the scissor. Restore
     /// the exact accumulated f32 bias, including non-compiled shader slots.
     pub fn skip_list(&self, list: DrawListId, repair: DamageRect, ordinal: &mut usize, zbias: &mut f32) -> bool {
-        let Some(index) = self.pending.get(*ordinal).and_then(|item| item.subtree) else { return false };
+        let Some(index) = self.items[..self.pending_len].get(*ordinal).and_then(|item| item.subtree) else { return false };
         let subtree = &self.subtrees[index.get() - 1];
         if subtree.list != list || subtree.bounds.intersects(repair) { return false; }
         *ordinal = subtree.end;
@@ -940,14 +1248,16 @@ impl DamageFrame {
     }
 
     pub fn should_cull(&self, index: usize, repair: DamageRect) -> bool {
-        self.pending.get(index).and_then(|item| item.bounds).is_some_and(|bounds| !bounds.intersects(repair))
+        index < self.pending_len && self.items[index].bounds.is_some_and(|bounds| !bounds.intersects(repair))
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn log_pixel(&self, cx: &Cx, frame: u64, (x, y): (i32, i32), repair: DamageRect) {
         let pixel = DamageRect { x0: x, y0: y, x1: x + 1, y1: y + 1 };
-        for (index, item) in self.pending.iter().enumerate() {
-            let old = self.previous.get(index);
+        let mut undo = self.undo.iter().peekable();
+        for (index, item) in self.items[..self.pending_len].iter().enumerate() {
+            let old = undo.next_if(|(ordinal, _)| *ordinal == index)
+                .map(|(_, old)| old).or_else(|| (index < self.inputs.len()).then_some(item));
             if item.bounds.is_none_or(|bounds| bounds.intersects(pixel))
                 || old.is_some_and(|old| old.bounds.is_none_or(|bounds| bounds.intersects(pixel)))
             {
@@ -985,6 +1295,8 @@ impl DamageFrame {
         let has_baseline = self.previous_state.as_ref() == Some(&state);
         let mut damage = CollectedDamage {
             input_updates: 0,
+            lists: 0,
+            verified_to: 0,
             region: if has_baseline { DamageRegion::default() } else { DamageRegion::single(full) },
             reason: (EXPLAIN && !has_baseline).then_some(if self.previous_state.is_some() {
                 FullDamageReason::PaintStateChanged
@@ -992,17 +1304,27 @@ impl DamageFrame {
                 FullDamageReason::NoBaseline
             }),
         };
-        self.pending.clear();
-        self.subtrees.clear();
+        if self.pending_state.is_some() {
+            // An unpresented candidate is not a baseline. Restore touched items
+            // and rebuild the optional list index against the committed scene.
+            for (ordinal, old) in self.undo.drain(..) {
+                self.items[ordinal] = old;
+            }
+            self.items.truncate(self.inputs.len());
+        }
+        self.pending_len = 0;
+        #[cfg(test)]
+        { self.visited_calls = 0; }
         self.pending_resources = RESOURCE_REVISION.with(Cell::get);
         if !draw_pass.dont_clear {
             self.collect_list::<EXPLAIN>(cx, pass, root, full, has_baseline, &mut damage, &mut 0.0);
         }
+        self.subtrees.truncate(damage.lists);
         self.updates.truncate(damage.input_updates);
         if has_baseline && damage.region != DamageRegion::single(full) {
             // Order is significant even if only depth bias changed. Comparison at the
             // paint ordinal conservatively damages the entire changed part of the sequence.
-            for old in self.previous.iter().skip(self.pending.len()) {
+            for old in &self.items[self.pending_len..] {
                 damage.add::<EXPLAIN>(old.bounds, full);
             }
         }
@@ -1022,9 +1344,55 @@ impl DamageFrame {
 
     fn collect_list<const EXPLAIN: bool>(&mut self, cx: &Cx, pass_id: PassId, id: DrawListId, full: DamageRect, has_baseline: bool, damage: &mut CollectedDamage, zbias: &mut f32) -> DamageRegion {
         let Some(list) = cx.draw_lists.checked_index(id) else { return DamageRegion::default() };
-        let start = self.pending.len();
-        let mut coverage = DamageRegion::default();
+        let start = self.pending_len;
+        let index = damage.lists;
+        // A replaced candidate's index is scratch only, not presentation proof.
+        if has_baseline && self.pending_state.is_none() {
+            if let Some(tree) = self.subtrees.get(index).filter(|tree| {
+                tree.list == id && tree.start == start && tree.zbias == zbias.to_bits()
+            }) {
+                let since = (self.previous_resources != self.pending_resources).then_some(self.previous_resources);
+                // If a descendant invalidates this range, earlier siblings are
+                // already proven. Never rescan the prefix at every nesting level.
+                damage.verified_to = damage.verified_to.max(index);
+                while damage.verified_to < tree.next_list
+                    && self.subtrees[damage.verified_to].unchanged(cx, since)
+                {
+                    damage.verified_to += 1;
+                }
+                if damage.verified_to >= tree.next_list {
+                    // The first draw can also start a rebuilt ancestor's range.
+                    // Keep only replay indices owned by this retained subtree.
+                    if start < tree.end && self.items[start].subtree.is_some_and(|slot| slot.get() <= index) {
+                        self.items[start].subtree = None;
+                    }
+                    damage.lists = tree.next_list;
+                    self.pending_len = tree.end;
+                    *zbias = tree.next_zbias;
+                    return tree.bounds;
+                }
+            }
+        }
+
         let view = View::from(&list.draw_list_uniforms);
+        let revision = list.draw_items.paint_revision();
+        let mut coverage = DamageRegion::default();
+        let mut tree = Subtree {
+            list: id, revision, view, start, end: start, next_list: index + 1,
+            zbias: zbias.to_bits(), next_zbias: *zbias, bounds: coverage, dynamic: false,
+            shaders: SmallVec::new(), resources: HashSet::new(),
+        };
+        if index == self.subtrees.len() {
+            self.subtrees.push(tree);
+        } else {
+            let old = &mut self.subtrees[index];
+            std::mem::swap(&mut tree.shaders, &mut old.shaders);
+            std::mem::swap(&mut tree.resources, &mut old.resources);
+            tree.shaders.clear();
+            tree.resources.clear();
+            *old = tree;
+        }
+        damage.lists += 1;
         let pass = &cx.passes[pass_id];
         let mut unknown_in_list = false;
         let mut list_changed = false;
@@ -1033,16 +1401,27 @@ impl DamageFrame {
             let item = &list.draw_items[slot];
             if let Some(child) = item.sub_list() {
                 let child = self.collect_list::<EXPLAIN>(cx, pass_id, child, full, has_baseline, damage, zbias);
-                if damage.region != whole { coverage.include(child); }
+                coverage.include(child);
                 continue;
             }
             let Some(call) = item.draw_call() else { continue; };
-            let ordinal = self.pending.len();
-            let old = has_baseline.then(|| self.previous.get(ordinal)).flatten();
+            #[cfg(test)]
+            { self.visited_calls += 1; }
+            let ordinal = self.pending_len;
+            let old = has_baseline.then(|| self.items.get(ordinal)).flatten();
             let shader = &cx.draw_shaders[call.draw_shader.draw_shader_id];
             let mapping = &shader.mapping;
             let textures = &call.texture_slots[..mapping.textures.len()];
             let bindings = textures.iter().map(|t| t.as_ref().map(Texture::texture_id));
+            let tree = &mut self.subtrees[index];
+            let used = ShaderUse {
+                id: call.draw_shader.draw_shader_id, compiled: shader.os_shader_id, uses_time: mapping.uses_time,
+            };
+            if !tree.shaders.contains(&used) { tree.shaders.push(used); }
+            if let Some(id) = call.geometry_id { tree.resources.insert(Resource::Geometry(id)); }
+            for texture in textures.iter().flatten() {
+                tree.resources.insert(Resource::Texture(texture.texture_id()));
+            }
             let same_bindings = old.is_some() && bindings.clone().eq(self.inputs[ordinal].textures.iter().copied());
             let retained = old.filter(|old| {
                 self.previous_resources == self.pending_resources
@@ -1057,7 +1436,7 @@ impl DamageFrame {
             });
             let batch = Batch {
                 list: id, slot, resources, geometry: call.geometry_id, shader: call.draw_shader,
-                compiled: shader.os_shader_id, zbias: zbias.to_bits(), view,
+                compiled: shader.os_shader_id, uses_time: mapping.uses_time, zbias: zbias.to_bits(), view,
             };
             let state = ItemState {
                 batch, redraw_id: item.redraw_id, revision: call.visual_revision, lineage, instance_len: instances.len(),
@@ -1067,6 +1446,7 @@ impl DamageFrame {
             }
             let dynamic = state.drawable() && (resources.external || mapping.uses_time);
             if dynamic {
+                tree.dynamic = true;
                 let reason = if resources.external { FullDamageReason::ExternalTexture } else { FullDamageReason::TimeUniform };
                 damage.full::<EXPLAIN>(full, reason);
             }
@@ -1145,18 +1525,31 @@ impl DamageFrame {
                 bounds
             };
             unknown_in_list |= bounds.is_none();
-            if damage.region != whole { coverage.include(bounds.unwrap_or(whole)); }
-            self.pending.push(Item { state, bounds, subtree: None });
+            coverage.include(bounds.unwrap_or(whole));
+            if changed {
+                let next = Item { state, bounds, subtree: None };
+                if let Some(slot) = self.items.get_mut(ordinal) {
+                    self.undo.push((ordinal, std::mem::replace(slot, next)));
+                } else {
+                    self.items.push(next);
+                }
+            } else {
+                self.items[ordinal].subtree = None;
+            }
+            self.pending_len += 1;
         }
         if unknown_in_list && list_changed {
             damage.full::<EXPLAIN>(full, FullDamageReason::UnknownBounds);
         }
-        // Multiple nested lists can start at the same ordinal. Keep the
-        // innermost range; it has the tightest bounds. Unknown bounds veto it.
-        let end = self.pending.len();
-        if damage.region != whole && end - start > 1 && coverage != whole && self.pending[start].subtree.is_none() {
-            self.subtrees.push(Subtree { list: id, bounds: coverage, end, next_zbias: *zbias });
-            self.pending[start].subtree = std::num::NonZeroUsize::new(self.subtrees.len());
+        let tree = &mut self.subtrees[index];
+        tree.end = self.pending_len;
+        tree.next_list = damage.lists;
+        tree.next_zbias = *zbias;
+        tree.bounds = coverage;
+        // Nested lists can begin at the same ordinal. Index the innermost
+        // cullable one for O(1) lookup by the renderer.
+        if tree.end - start > 1 && coverage != whole && self.items[start].subtree.is_none() {
+            self.items[start].subtree = std::num::NonZeroUsize::new(index + 1);
         }
         coverage
     }

@@ -143,6 +143,9 @@ pub struct ToWasmPaintDirty {
 }
 
 #[derive(ToWasm)]
+pub struct ToWasmWebGlRestored {}
+
+#[derive(ToWasm)]
 pub struct ToWasmRedrawAll {}
 
 

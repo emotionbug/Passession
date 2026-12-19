@@ -3,12 +3,12 @@ use {
     gl_sys::LibGl,
     crate::{
         cx::{Cx, OsType}, 
-        draw_list::DrawListId,
+        draw_list::{DrawListId, InstanceChanges},
         draw_shader::{CxDrawShaderMapping, DrawShaderTextureInput},
         draw_vars::DRAW_CALL_TEXTURE_SLOTS,
         event::{Event, TextureHandleReadyEvent}, 
         makepad_live_id::*, 
-        damage::{DamageFrame, DamageRect},
+        damage::{DamageCursor, DamageFrame, DamageRect},
         makepad_math::{DVec2, Vec4}, 
         makepad_shader_compiler::{generate_glsl, ShaderTy},
         pass::{PassClearColor, PassClearDepth, PassId}, 
@@ -127,6 +127,7 @@ impl Cx {
     }
 
     
+    #[cfg(any(linux_direct, target_env = "ohos", target_os = "android"))]
     pub (crate) fn render_view(
         &mut self,
         pass_id: PassId,
@@ -145,14 +146,10 @@ impl Cx {
         draw_list_id: DrawListId,
         zbias: &mut f32,
         zbias_step: f32,
-        damage: &mut Option<(&DamageFrame, DamageRect, usize)>,
+        damage: &mut Option<DamageCursor<'_>>,
         state: &mut GlDrawState,
     ) {
-        if let Some((frame, rect, ordinal)) = damage {
-            if frame.skip_list(draw_list_id, *rect, ordinal, zbias) {
-                return;
-            }
-        }
+        if damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, zbias)) { return; }
         let Some(draw_list) = self.draw_lists.checked_index(draw_list_id) else { return };
         let draw_items_len = draw_list.draw_items.len();
         let mut to_dispatch = Vec::new();
@@ -180,11 +177,7 @@ impl Cx {
                     continue;
                 };
                 
-                let cull = damage.as_mut().is_some_and(|(frame, rect, ordinal)| {
-                    let cull = frame.should_cull(*ordinal, *rect);
-                    *ordinal += 1;
-                    cull
-                });
+                let cull = damage.as_mut().is_some_and(DamageCursor::cull_next);
                 let sh = &self.draw_shaders.shaders[draw_call.draw_shader.draw_shader_id];
                 if sh.os_shader_id.is_none() { // shader didnt compile somehow
                     continue;
@@ -201,7 +194,7 @@ impl Cx {
                 
                 draw_call.draw_call_uniforms.set_zbias(*zbias);
                 *zbias += zbias_step;
-                let instance_data = draw_item.instances.as_ref().unwrap();
+                let instance_data = draw_item.instances.as_mut().unwrap();
                 let instances = (instance_data.len() / sh.mapping.instances.total_slots) as u64;
                 if instances == 0 {
                     continue;
@@ -223,10 +216,10 @@ impl Cx {
                 }
                 let shgl = shp.gl_shader[shader_variant].as_ref().unwrap();
                 
-                if draw_call.instance_dirty || draw_item.os.inst_vb.gl_buffer.is_none(){
-                    draw_call.instance_dirty = false;
-                    draw_item.os.inst_vb.update_array_buffer(gl, instance_data);
-                }
+                let os = &mut draw_item.os;
+                draw_call.upload_instances(instance_data, os.inst_vb.gl_buffer.is_some(), |data, changes| {
+                    os.update_instances(gl, data, changes);
+                });
                                 
                 let geometry = &mut self.geometries[geometry_id];
                 if geometry.dirty || geometry.os.vb.gl_buffer.is_none() || geometry.os.ib.gl_buffer.is_none() {
@@ -478,27 +471,44 @@ impl Cx {
         (color, depth): (Vec4, f32),
         repair: Option<(&DamageFrame, DamageRect)>,
     ) {
+        let gl = self.os.gl();
+        unsafe {
+            (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
+            (gl.glViewport)(0, 0, size[0], size[1]);
+        }
+        let flags = if self.passes[pass_id].dont_clear { 0 } else {
+            gl_sys::COLOR_BUFFER_BIT | gl_sys::DEPTH_BUFFER_BIT
+        };
+        self.render_gl_region(pass_id, color, depth, flags, repair);
+    }
+
+    fn render_gl_region(
+        &mut self,
+        pass_id: PassId,
+        color: Vec4,
+        depth: f32,
+        flags: u32,
+        repair: Option<(&DamageFrame, DamageRect)>,
+    ) {
         let pass = &self.passes[pass_id];
         let root = pass.main_draw_list_id.unwrap();
         let zbias_step = pass.zbias_step;
         let gl = self.os.gl();
         unsafe {
-            (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
-            (gl.glViewport)(0, 0, size[0], size[1]);
             if let Some((_, rect)) = repair {
                 let [x, y, w, h] = rect.egl();
                 (gl.glScissor)(x, y, w, h);
                 (gl.glEnable)(gl_sys::SCISSOR_TEST);
             }
-            if !pass.dont_clear {
-                (gl.glClearDepthf)(depth);
+            if flags != 0 {
+                if flags & gl_sys::DEPTH_BUFFER_BIT != 0 { (gl.glClearDepthf)(depth); }
                 (gl.glClearColor)(color.x, color.y, color.z, color.w);
-                (gl.glClear)(gl_sys::COLOR_BUFFER_BIT | gl_sys::DEPTH_BUFFER_BIT);
+                (gl.glClear)(flags);
             }
         }
         Self::set_default_depth_and_blend_mode(gl);
         let mut state = GlDrawState::default();
-        self.render_view_inner(pass_id, root, &mut 0.0, zbias_step, &mut repair.map(|(frame, rect)| (frame, rect, 0)), &mut state);
+        self.render_view_inner(pass_id, root, &mut 0.0, zbias_step, &mut repair.map(DamageCursor::new), &mut state);
         state.finish(self.os.gl());
         if repair.is_some() {
             unsafe { (self.os.gl().glDisable)(gl_sys::SCISSOR_TEST); }
@@ -510,8 +520,6 @@ impl Cx {
         pass_id: PassId,
         override_pass_texture: Option<&Texture>,
     ) {
-        let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
-        
         let (pass_size, dpi_factor) = if let Some(pz) = self.setup_render_pass(pass_id) {
             pz
         }
@@ -519,6 +527,8 @@ impl Cx {
             return
         };
         
+        let size = dpi_factor * pass_size;
+        let plan = self.begin_texture_repair(pass_id, [size.x as i32, size.y as i32], override_pass_texture.is_none());
         let mut clear_color = Vec4::default();
         let mut clear_depth = 1.0;
         let mut clear_flags = 0;
@@ -546,7 +556,6 @@ impl Cx {
         let color_textures = color_textures_from_fb_texture
             .as_ref().map_or(&self.passes[pass_id].color_textures[..], |xs| &xs[..]);
 
-        let size = dpi_factor * pass_size;
         let color_count = color_textures.len();
         for (index, color_texture) in color_textures.iter().enumerate() {
             let texture = &mut self.textures[color_texture.texture.texture_id()];
@@ -607,26 +616,8 @@ impl Cx {
            //assert_eq!((gl.glGetError)(), 0, "glViewport({x}, {y}, {width}, {height}) failed");
         }
 
-        if clear_flags != 0 {
-            unsafe {
-                if clear_flags & gl_sys::DEPTH_BUFFER_BIT != 0 {
-                    (gl.glClearDepthf)(clear_depth);
-                }
-                (gl.glClearColor)(clear_color.x, clear_color.y, clear_color.z, clear_color.w);
-                (gl.glClear)(clear_flags);
-            }
-        }
-        Self::set_default_depth_and_blend_mode(self.os.gl());
-        
-        let mut zbias = 0.0;
-        let zbias_step = self.passes[pass_id].zbias_step;
-        
-        self.render_view(
-            pass_id,
-            draw_list_id,
-            &mut zbias,
-            zbias_step,
-        );
+        self.render_gl_region(pass_id, clear_color, clear_depth, clear_flags, plan.partial());
+        plan.finish(self, pass_id);
         
         // Deleting a texture does not detach it from an unbound FBO. A live
         // pass may replace or discard its attachments without rendering again.
@@ -1456,10 +1447,36 @@ pub struct CxOsDrawCall {
     #[cfg(use_gles_3)]
     pub user_uniforms: GlUniformBuffer,
     pub inst_vb: OpenglBuffer,
+    instance_capacity: usize,
     pub vao: Option<CxOsDrawCallVao>,
 }
 
 impl CxOsDrawCall {
+    fn update_instances(&mut self, gl: &LibGl, data: &[f32], changes: InstanceChanges) {
+        if self.inst_vb.gl_buffer.is_none() {
+            self.inst_vb.alloc_gl_buffer(gl);
+            self.instance_capacity = 0;
+        }
+        let (range, capacity) = changes.for_buffer(data.len(), self.instance_capacity);
+        let offset = range.start * mem::size_of::<f32>();
+        let src = &data[range];
+        unsafe {
+            (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, self.inst_vb.gl_buffer.unwrap());
+            if self.instance_capacity != capacity {
+                (gl.glBufferData)(
+                    gl_sys::ARRAY_BUFFER, (capacity * mem::size_of::<f32>()) as gl_sys::GLsizeiptr,
+                    ptr::null(), gl_sys::DYNAMIC_DRAW,
+                );
+                self.instance_capacity = capacity;
+            }
+            (gl.glBufferSubData)(
+                gl_sys::ARRAY_BUFFER, offset as gl_sys::GLintptr,
+                mem::size_of_val(src) as gl_sys::GLsizeiptr, src.as_ptr().cast(),
+            );
+            (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
+        }
+    }
+
     pub fn free_resources(&mut self, gl:&LibGl){
         self.inst_vb.free_resources(gl);
         #[cfg(use_gles_3)]

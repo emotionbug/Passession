@@ -14,6 +14,7 @@ use {
         draw_vars::DRAW_CALL_TEXTURE_SLOTS,
         cx::Cx,
         draw_list::DrawListId,
+        damage::DamageCursor,
         texture::{CxTexture, TextureFormat, TexturePixel},
         pass::{PassId, PassClearColor, PassClearDepth},
     },
@@ -28,18 +29,25 @@ impl Cx {
         zbias: &mut f32,
         zbias_step: f32
     ) {
+        self.render_web_region(pass_id, draw_list_id, zbias, zbias_step, &mut None);
+    }
+
+    fn render_web_region(
+        &mut self,
+        pass_id: PassId,
+        draw_list_id: DrawListId,
+        zbias: &mut f32,
+        zbias_step: f32,
+        damage: &mut Option<DamageCursor<'_>>,
+    ) {
+        if damage.as_mut().is_some_and(|d| d.skip_list(draw_list_id, zbias)) { return; }
         // tad ugly otherwise the borrow checker locks 'self' and we can't recur
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
         let draw_items_len = list.draw_items.len();
 
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].sub_list() {
-                self.render_view(
-                    pass_id,
-                    sub_list_id,
-                    zbias,
-                    zbias_step,
-                );
+                self.render_web_region(pass_id, sub_list_id, zbias, zbias_step, damage);
             }
             else {
                 let draw_list = &mut self.draw_lists[draw_list_id];
@@ -50,6 +58,7 @@ impl Cx {
                     continue;
                 };
                 
+                let cull = damage.as_mut().is_some_and(DamageCursor::cull_next);
                 let sh = &self.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 if sh.os_shader_id.is_none() { // shader didnt compile somehow
                     continue;
@@ -59,20 +68,31 @@ impl Cx {
                     self.demo_time_repaint = true;
                 }
                 
-                if draw_call.instance_dirty || draw_item.os.inst_vb_id.is_none() {
-                    if draw_item.os.inst_vb_id.is_none() {
-                        draw_item.os.inst_vb_id = Some(self.os.vertex_buffers);
-                        self.os.vertex_buffers += 1;
-                    }
-                    
-                    self.os.from_wasm(FromWasmAllocArrayBuffer {
-                        buffer_id: draw_item.os.inst_vb_id.unwrap(),
-                        data: WasmPtrF32::new(draw_item.instances.as_ref().unwrap())
-                    });
-                    draw_call.instance_dirty = false;
-                }
                 draw_call.draw_call_uniforms.set_zbias(*zbias);
                 *zbias += zbias_step;
+                if cull { continue; }
+                let Some(geometry_id) = draw_call.geometry_id else { continue };
+                let instance_data = draw_item.instances.as_mut().unwrap();
+                if instance_data.is_empty() { continue; }
+                let os = &mut draw_item.os;
+                draw_call.upload_instances(instance_data, os.inst_vb_id.is_some(), |data, changes| {
+                    let buffer_id = *os.inst_vb_id.get_or_insert_with(|| {
+                        let id = self.os.vertex_buffers;
+                        self.os.vertex_buffers += 1;
+                        id
+                    });
+                    let (range, capacity) = changes.for_buffer(data.len(), os.instance_capacity);
+                    // Pass a pointer, not a copy. JS can initialize a missing
+                    // buffer in full even when Rust only changed a few slots.
+                    self.os.from_wasm(FromWasmUploadInstanceBuffer {
+                        buffer_id,
+                        data: WasmPtrF32::new(data),
+                        start: range.start,
+                        end: range.end,
+                        capacity,
+                    });
+                    os.instance_capacity = capacity;
+                });
                 
                 let mut textures = [None;DRAW_CALL_TEXTURE_SLOTS];
                 for i in 0..sh.mapping.textures.len() {
@@ -87,11 +107,6 @@ impl Cx {
                     textures[i] = Some(texture_id.0);
                 }
 
-                let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {geometry_id}
-                else {
-                    continue;
-                };
-                
                 let geometry = &mut self.geometries[geometry_id];
                 
                 if geometry.dirty || geometry.os.vb_id.is_none() || geometry.os.ib_id.is_none() {
@@ -241,10 +256,13 @@ impl Cx {
             return;
         }
         assert!(pass.color_textures.len() <= 1, "WebGL supports one color attachment");
+        let plan = self.begin_texture_repair(pass_id, [width as i32, height as i32], true);
+        let pass = &self.passes[pass_id];
         let color_target = pass.color_textures.first().map(|color| {
             let id = color.texture.texture_id();
             let texture = &mut self.textures[id];
             texture.alloc_render(width, height);
+            texture.mark_content_changed();
             let initial = texture.take_initial();
             let alloc = texture.alloc.as_ref().unwrap();
             let (init_only, clear_color) = match color.clear_color {
@@ -284,21 +302,55 @@ impl Cx {
             }
         });
 
-        self.os.from_wasm(FromWasmBeginRenderTexture { width, height, color_target, depth_target });
+        let repair = plan.partial();
+        let scissor = repair.map(|(_, r)| WScissor {
+            x: r.x0 as usize, y: r.y0 as usize,
+            width: (r.x1 - r.x0) as usize, height: (r.y1 - r.y0) as usize,
+        });
+        self.os.from_wasm(FromWasmBeginRenderTexture { width, height, color_target, depth_target, scissor });
         
         // set the default depth and blendmode
         self.os.from_wasm(FromWasmSetDefaultDepthAndBlendMode {});
         let mut zbias = 0.0;
         let zbias_step = self.passes[pass_id].zbias_step;
         
-        self.render_view(
-            pass_id,
-            draw_list_id,
-            &mut zbias,
-            zbias_step
-        );
+        self.render_web_region(pass_id, draw_list_id, &mut zbias, zbias_step, &mut repair.map(DamageCursor::new));
+        plan.finish(self, pass_id);
     }
     
+    pub(crate) fn webgl_context_restored(&mut self) {
+        self.os.vertex_buffers = 0;
+        self.os.index_buffers = 0;
+        self.os.vaos = 0;
+        self.draw_lists.invalidate_gl_resources();
+        for geometry in &mut self.geometries.0.pool {
+            geometry.os = Default::default();
+        }
+        self.flush_retired_web_textures();
+        for texture in &mut self.textures.0.pool {
+            texture.alloc = None;
+            if texture.format.is_vec() {
+                texture.set_updated(crate::texture::TextureUpdated::Full);
+            }
+        }
+        for pass in &mut self.passes.0.pool {
+            pass.texture_history = None;
+            pass.paint_dirty |= pass.main_draw_list_id.is_some();
+        }
+
+        // The CPU still has the generated sources. Recreate each linked
+        // program once, preserving IDs shared by multiple shader mappings.
+        let shaders = &mut self.draw_shaders;
+        for program in &mut shaders.os_shaders {
+            program.linked = false;
+        }
+        for shader in &shaders.shaders {
+            if let Some(id) = shader.os_shader_id {
+                shaders.os_shaders[id].ensure_linked(&mut self.os, id, &shader.mapping);
+            }
+        }
+    }
+
     pub fn webgl_compile_shaders(&mut self) {
         for draw_shader_ptr in &self.draw_shaders.compile_set {
             if let Some(item) = self.draw_shaders.ptr_to_item.get(&draw_shader_ptr) {
@@ -327,28 +379,16 @@ impl Cx {
                 if cx_shader.mapping.flags.debug {
                    crate::log!("{}\n{}", vertex,pixel);
                 }
-                // lets see if we have the shader already
-                for (index, ds) in self.draw_shaders.os_shaders.iter().enumerate() {
-                    
-                    if ds.in_vertex == vertex && ds.in_pixel == pixel {
-                        cx_shader.os_shader_id = Some(index);
-                        break;
-                    }
-                }
-                if cx_shader.os_shader_id.is_none() {
-                    let shp = CxOsDrawShader::new(vertex.clone(), pixel.clone());
-                    cx_shader.os_shader_id = Some(self.draw_shaders.os_shaders.len());
-                    self.os.from_wasm(FromWasmCompileWebGLShader{
-                        shader_id:  cx_shader.os_shader_id.unwrap(),
-                        vertex: shp.vertex.clone(), 
-                        pixel: shp.pixel.clone(),
-                        geometry_slots: cx_shader.mapping.geometries.total_slots,
-                        instance_slots: cx_shader.mapping.instances.total_slots,
-                        textures:cx_shader.mapping.textures.iter().map(|v| v.to_from_wasm_texture_input()).collect()
+                // A source cached before live reload might not have had an
+                // active mapping when the context was restored.
+                let programs = &mut self.draw_shaders.os_shaders;
+                let id = programs.iter().position(|ds| ds.in_vertex == vertex && ds.in_pixel == pixel)
+                    .unwrap_or_else(|| {
+                        programs.push(CxOsDrawShader::new(vertex, pixel));
+                        programs.len() - 1
                     });
-                    
-                    self.draw_shaders.os_shaders.push(shp);
-                }
+                cx_shader.os_shader_id = Some(id);
+                programs[id].ensure_linked(&mut self.os, id, &cx_shader.mapping);
             }
         }
         self.draw_shaders.compile_set.clear();
@@ -389,6 +429,19 @@ impl CxTexture {
 }
 
 impl CxOsDrawShader{
+    fn ensure_linked(&mut self, os: &mut CxOs, shader_id: usize, mapping: &crate::draw_shader::CxDrawShaderMapping) {
+        if self.linked { return; }
+        os.from_wasm(FromWasmCompileWebGLShader {
+            shader_id,
+            vertex: self.vertex.clone(),
+            pixel: self.pixel.clone(),
+            geometry_slots: mapping.geometries.total_slots,
+            instance_slots: mapping.instances.total_slots,
+            textures: mapping.textures.iter().map(|v| v.to_from_wasm_texture_input()).collect(),
+        });
+        self.linked = true;
+    }
+
     pub fn new(
         in_vertex: String,
         in_pixel: String,
@@ -420,6 +473,7 @@ impl CxOsDrawShader{
             in_pixel,
             vertex,
             pixel,
+            linked: false,
         }
     }
     
@@ -446,6 +500,7 @@ pub struct CxOsDrawCallVao {
 pub struct CxOsDrawCall {
     pub vao: Option<CxOsDrawCallVao>,
     pub inst_vb_id: Option<usize>,
+    instance_capacity: usize,
 }
 
 #[derive(Clone)]
@@ -454,6 +509,7 @@ pub struct CxOsDrawShader {
     pub in_pixel: String,
     pub vertex: String,
     pub pixel: String,
+    linked: bool,
 }
 
 #[derive(Clone, Default)]

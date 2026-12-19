@@ -311,6 +311,7 @@ pub struct CxPass {
     pub parent: CxPassParent,
     pub paint_dirty: bool,
     pub(crate) damage_epoch: u64,
+    pub(crate) texture_history: Option<Box<crate::offscreen::TextureHistory>>,
     pub pass_rect: Option<CxPassRect>,
     pub view_shift: DVec2,
     pub view_scale: DVec2,
@@ -339,6 +340,7 @@ impl Default for CxPass {
             parent: CxPassParent::None,
             paint_dirty: false,
             damage_epoch: 0,
+            texture_history: None,
             pass_rect: None,
             os: CxOsPass::default()
         }

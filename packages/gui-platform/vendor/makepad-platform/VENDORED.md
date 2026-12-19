@@ -904,6 +904,19 @@ Batch lookup preserves paint order and compares actual bindings before reuse.
 Replay, instance-only animation and unchanged field writes do not invalidate
 the material index. Changing a binding or user uniform still does.
 
+Retained instance edits upload the changed range, independently of the last
+presented frame. A rotating Metal buffer must catch up on *every* write since
+that slot was last used. Resizing a buffer or losing a graphics context requires
+a full upload even if the only new edit was an append.
+
+## Offscreen layers
+
+A single, auto-sized BGRA color layer with a known clear color can preserve
+pixels outside the repair bounds. It has no swap-chain age: the previous
+submission must still own the same backing store. Replacement, another
+writer, a pending or failed Metal submission, depth or load-existing semantics
+require a full render. `PSESS_FULL_REDRAW=1` also disables native layer repair.
+
 ## Retained window damage
 
 Instance buffers distinguish exact appends from arbitrary writes. Damage can
@@ -924,6 +937,9 @@ replayed inside the repair scissor.
 For changed batches with known bounds, exact retained inputs separate changed
 instances from stable neighbors. Both old and new positions contribute damage;
 an appended glyph need not invalidate a whole paragraph.
+Unchanged retained lists can bypass comparison of individual draw calls,
+but only with matching transforms, paint order, resource revisions and depth
+bias. A skipped subtree must advance the bias for the following draws.
 
 The history retains up to two disjoint rectangles per presentation. A second
 scissor requires a saving of at least 128×128 pixels and a quarter of the

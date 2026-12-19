@@ -49,6 +49,7 @@ pub type GLboolean = raw::c_uchar;
 pub type GLchar = raw::c_char;
 pub type GLubyte = raw::c_uchar;
 pub type GLsizeiptr = isize; 
+pub type GLintptr = isize;
 
 pub const TRUE: GLboolean = 1;
 pub const ARRAY_BUFFER: GLenum = 0x8892;
@@ -179,6 +180,7 @@ pub type TglGetTexLevelParameteriv = unsafe extern "C" fn(target: GLenum, level:
 pub type TglDeleteTextures = unsafe extern "C" fn(n: GLsizei, textures: *const GLuint) -> () ;
 pub type TglGenBuffers = unsafe extern "C" fn(n: GLsizei, buffers: *mut GLuint) -> () ;
 pub type TglBufferData = unsafe extern "C" fn(target: GLenum, size: GLsizeiptr, data: *const raw::c_void, usage: GLenum) -> () ;
+pub type TglBufferSubData = unsafe extern "C" fn(target: GLenum, offset: GLintptr, size: GLsizeiptr, data: *const raw::c_void);
 pub type TglUniform1i = unsafe extern "C" fn(location: GLint, v0: GLint) -> () ;
 pub type TglGetError = unsafe extern "C" fn() -> GLenum ;
 pub type TglFinish = unsafe extern "C" fn() -> () ;
@@ -278,6 +280,7 @@ pub struct LibGl{
     pub glGetTexLevelParameteriv: TglGetTexLevelParameteriv,
     pub glGenBuffers: TglGenBuffers,
     pub glBufferData: TglBufferData,
+    pub glBufferSubData: TglBufferSubData,
     pub glUniform1i: TglUniform1i,
     pub glGetError: TglGetError,
     pub glFinish: TglFinish,
@@ -401,6 +404,7 @@ impl LibGl{
             glDeleteTextures: load!(loadfn, TglDeleteTextures, "glDeleteTextures")?,
             glGenBuffers: load!(loadfn, TglGenBuffers, "glGenBuffers", "glGenBuffersARB")?,
             glBufferData: load!(loadfn, TglBufferData, "glBufferData", "glBufferDataARB")?,
+            glBufferSubData: load!(loadfn, TglBufferSubData, "glBufferSubData", "glBufferSubDataARB")?,
             glUniform1i: load!(loadfn, TglUniform1i, "glUniform1i", "glUniform1iARB")?,
             glGetError: load!(loadfn, TglGetError, "glGetError")?,
             glFinish: load!(loadfn, TglFinish, "glFinish")?,

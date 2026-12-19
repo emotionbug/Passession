@@ -200,7 +200,7 @@ export class WasmWebBrowser extends WasmBridge {
     }
     
     FromWasmRequestAnimationFrame({delay_ms = 0} = {}) {
-        if (this.xr !== undefined || this.req_anim_frame_id != null) {
+        if (this.webgl_lost || this.xr !== undefined || this.req_anim_frame_id != null) {
             return;
         }
         // Keep one wake ahead of the next eligible display tick. New input
@@ -221,7 +221,7 @@ export class WasmWebBrowser extends WasmBridge {
         }
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
             this.req_anim_frame_id = null;
-            if (this.wasm == null || this.xr !== undefined) {
+            if (this.wasm == null || this.webgl_lost || this.xr !== undefined) {
                 return;
             }
             this.to_wasm.ToWasmAnimationFrame({time: time / 1000.0});

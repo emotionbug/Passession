@@ -223,6 +223,10 @@ impl Cx {
                     }
                 }
                 
+                live_id!(ToWasmWebGlRestored) => {
+                    self.webgl_context_restored();
+                }
+
                 live_id!(ToWasmRedrawAll) => {
                     self.redraw_all();
                 }
@@ -537,6 +541,7 @@ impl CxOsApi for Cx {
             ToWasmTextCopy::to_js_code(),
             ToWasmTimerFired::to_js_code(),
             ToWasmPaintDirty::to_js_code(),
+            ToWasmWebGlRestored::to_js_code(),
             ToWasmRedrawAll::to_js_code(),
             ToWasmAppGotFocus::to_js_code(),
             ToWasmAppLostFocus::to_js_code(),
@@ -578,6 +583,7 @@ impl CxOsApi for Cx {
             
             FromWasmCompileWebGLShader::to_js_code(),
             FromWasmAllocArrayBuffer::to_js_code(),
+            FromWasmUploadInstanceBuffer::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
             FromWasmUploadTextureImage2D::to_js_code(),

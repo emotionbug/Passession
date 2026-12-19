@@ -39,6 +39,7 @@ mod draw_list;
 mod draw_vars;
 
 mod damage;
+mod offscreen;
 mod id_pool;
 pub mod event;
 mod area;

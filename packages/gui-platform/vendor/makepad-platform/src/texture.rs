@@ -12,7 +12,7 @@ use {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture(Rc<PoolId>);
 
-#[derive(Clone, Debug, PartialEq, Copy, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Copy, Hash)]
 pub struct TextureId(pub (crate) usize, u64);
 
 impl Texture {

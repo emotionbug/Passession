@@ -19,7 +19,7 @@ use {
 #[derive(Debug)]
 pub struct Geometry(PoolId);
 
-#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct GeometryId(usize, u64);
 
 impl Geometry{

@@ -172,6 +172,13 @@ struct CompletionState {
 }
 
 impl SurfaceCompletion {
+    /// Don't block the UI thread for an offscreen target. A pending or failed
+    /// submission cannot serve as a source for a partial repair.
+    pub(super) fn take_texture_result(&self) -> Option<(bool, Vec<MetalRwLockGpuReadGuard>)> {
+        let mut state = self.0.lock().unwrap();
+        Some((state.success.take()?, std::mem::take(&mut state.guards)))
+    }
+
     pub(crate) fn complete(&self, success: bool, mut guards: Vec<MetalRwLockGpuReadGuard>, wake: bool) {
         guards.clear(); // Release GPU reads before allowing further work on the UI thread.
         *self.0.lock().unwrap() = CompletionState { success: Some(success), guards };
@@ -347,7 +354,7 @@ impl SurfacePresenter {
             self.history.repair(age, logical).unwrap_or(full)
         };
         if repair != full && self.clear.as_ref().is_none_or(|clear| clear.device != key.device) {
-            self.clear = RepairClear::new(key.device);
+            self.clear = RepairClear::new(key.device, true);
             if self.clear.is_none() {
                 self.disable_partial("Metal scissored clear unavailable");
                 repair = full;
@@ -525,7 +532,7 @@ pub(crate) struct SurfacePaint<'a> {
 pub(crate) struct RepairClear {
     device: ObjcId,
     pipeline: RcObjcId,
-    depth: RcObjcId,
+    depth: Option<RcObjcId>,
 }
 
 #[repr(C)]
@@ -537,7 +544,7 @@ struct Scissor {
 }
 
 impl RepairClear {
-    fn new(device: ObjcId) -> Option<Self> {
+    pub(super) fn new(device: ObjcId, with_depth: bool) -> Option<Self> {
         const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -556,18 +563,21 @@ fragment float4 repair_fragment(constant float4 &color [[buffer(0)]]) { return c
             let desc = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLRenderPipelineDescriptor), new])?);
             let () = msg_send![desc.as_id(), setVertexFunction: vertex.as_id()];
             let () = msg_send![desc.as_id(), setFragmentFunction: fragment.as_id()];
-            let () = msg_send![desc.as_id(), setDepthAttachmentPixelFormat: MTLPixelFormat::Depth32Float];
+            if with_depth {
+                let () = msg_send![desc.as_id(), setDepthAttachmentPixelFormat: MTLPixelFormat::Depth32Float];
+            }
             let colors: ObjcId = msg_send![desc.as_id(), colorAttachments];
             let color: ObjcId = msg_send![colors, objectAtIndexedSubscript: 0usize];
             let () = msg_send![color, setPixelFormat: MTLPixelFormat::BGRA8Unorm];
             let pipeline = RcObjcId::from_owned(NonNull::new(msg_send![
                 device, newRenderPipelineStateWithDescriptor: desc.as_id() error: std::ptr::null_mut::<ObjcId>()
             ])?);
+            if !with_depth { return Some(Self { device, pipeline, depth: None }); }
             let desc = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLDepthStencilDescriptor), new])?);
             let () = msg_send![desc.as_id(), setDepthCompareFunction: MTLCompareFunction::Always];
             let () = msg_send![desc.as_id(), setDepthWriteEnabled: YES];
             let depth = RcObjcId::from_owned(NonNull::new(msg_send![device, newDepthStencilStateWithDescriptor: desc.as_id()])?);
-            Some(Self { device, pipeline, depth })
+            Some(Self { device, pipeline, depth: Some(depth) })
         }
     }
 
@@ -579,7 +589,9 @@ fragment float4 repair_fragment(constant float4 &color [[buffer(0)]]) { return c
         unsafe {
             let () = msg_send![encoder, setScissorRect: scissor];
             let () = msg_send![encoder, setRenderPipelineState: self.pipeline.as_id()];
-            let () = msg_send![encoder, setDepthStencilState: self.depth.as_id()];
+            if let Some(state) = &self.depth {
+                let () = msg_send![encoder, setDepthStencilState: state.as_id()];
+            }
             let () = msg_send![encoder, setVertexBytes: &depth as *const f32 length: 4usize atIndex: 0usize];
             let () = msg_send![encoder, setFragmentBytes: color.as_ptr() length: 16usize atIndex: 0usize];
             let () = msg_send![encoder, drawPrimitives: MTLPrimitiveType::Triangle vertexStart: 0usize vertexCount: 3usize];

@@ -106,7 +106,7 @@ impl CxDrawListPool {
         });
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
     pub(crate) fn invalidate_gl_resources(&mut self) {
         for list in &mut self.pool.pool {
             list.os = Default::default();
@@ -295,6 +295,41 @@ pub enum CxDrawKind{
     Empty
 }
 
+/// One conservative span of f32 slots. Disjoint edits cost one transfer, not
+/// a command per instance or a second CPU copy of the batch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InstanceChanges {
+    start: usize,
+    end: usize,
+}
+
+impl InstanceChanges {
+    fn include(&mut self, start: usize, end: usize) {
+        if start == end { return; }
+        self.start = if self.end == 0 { start } else { self.start.min(start) };
+        self.end = self.end.max(end);
+    }
+
+    /// A rotating buffer missed all writes since its last turn, not just the
+    /// current frame's. A rebuild can also shorten the stream in the meantime.
+    #[cfg(any(target_vendor = "apple", test))]
+    pub(crate) fn for_slot(self, pending: &mut [Self], index: usize) -> Self {
+        for slot in pending.iter_mut() {
+            slot.include(self.start, self.end);
+        }
+        std::mem::take(&mut pending[index])
+    }
+
+    pub(crate) fn for_buffer(self, len: usize, capacity: usize) -> (std::ops::Range<usize>, usize) {
+        if len > capacity {
+            // Reallocation has no valid prefix. Leave room for future appends.
+            (0..len, len.next_power_of_two())
+        } else {
+            (self.start..self.end.min(len), capacity)
+        }
+    }
+}
+
 /// Moving a batch into and out of ManyInstances preserves its prefix. Any
 /// other mutable access (including a rebuild, truncation or area write) breaks
 /// that proof. Never infer it from a Vec address, length or upload dirty bit.
@@ -303,6 +338,10 @@ pub struct InstanceBuffer {
     values: Vec<f32>,
     lineage: std::cell::Cell<u64>,
     observed: std::cell::Cell<usize>,
+    // Uploads and damage observations can happen in either order. The tail
+    // beyond `uploaded` is implicitly dirty, even after a Vec reallocation.
+    uploaded: usize,
+    edits: InstanceChanges,
 }
 
 impl InstanceBuffer {
@@ -313,10 +352,38 @@ impl InstanceBuffer {
     /// Layout can finish clipping or shifting a newly appended area without
     /// touching any instance seen by a presenter (including an in-flight one).
     pub fn suffix_mut(&mut self, start: usize) -> &mut [f32] {
+        self.range_mut(start..self.values.len())
+    }
+
+    pub(crate) fn range_mut(&mut self, range: std::ops::Range<usize>) -> &mut [f32] {
+        if !range.is_empty() {
+            self.record_edit(range.start, range.end);
+        }
+        &mut self.values[range]
+    }
+
+    fn record_edit(&mut self, start: usize, end: usize) {
         if start < self.observed.get() {
             *self.lineage.get_mut() = 0;
         }
-        &mut self.values[start..]
+        if start < self.uploaded {
+            self.edits.include(start, end);
+        }
+    }
+
+    pub(crate) fn update_field(&mut self, start: usize, stride: usize, count: usize, value: &[f32]) -> bool {
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for i in 0..count {
+            let offset = start + i * stride;
+            if crate::area::update_slots(&mut self.values[offset..], value) {
+                first = first.min(offset);
+                end = offset + value.len();
+            }
+        }
+        if end == 0 { return false; }
+        self.record_edit(first, end);
+        true
     }
 
     pub(crate) fn lineage(&self) -> u64 {
@@ -330,6 +397,12 @@ impl InstanceBuffer {
     }
 }
 
+impl<T> Extend<T> for InstanceBuffer where Vec<f32>: Extend<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.values.extend(iter);
+    }
+}
+
 impl std::ops::Deref for InstanceBuffer {
     type Target = Vec<f32>;
     fn deref(&self) -> &Self::Target { &self.values }
@@ -338,6 +411,8 @@ impl std::ops::Deref for InstanceBuffer {
 impl std::ops::DerefMut for InstanceBuffer {
     fn deref_mut(&mut self) -> &mut Self::Target {
         *self.lineage.get_mut() = 0;
+        self.uploaded = 0;
+        self.edits = InstanceChanges::default();
         &mut self.values
     }
 }
@@ -487,6 +562,30 @@ impl CxDrawCall {
         self.visual_revision = self.visual_revision.wrapping_add(1);
     }
 
+    /// Only call after culling. Commit the CPU baseline after the backend
+    /// writes the span; a discarded GPU resource needs the whole stream again.
+    pub(crate) fn upload_instances(
+        &mut self,
+        instances: &mut InstanceBuffer,
+        initialized: bool,
+        write: impl FnOnce(&[f32], InstanceChanges),
+    ) {
+        let len = instances.values.len();
+        if len == 0 { return; }
+        let mut changes = instances.edits;
+        changes.include(if initialized { instances.uploaded } else { 0 }, len);
+        if changes.end == 0 {
+            // Taking and returning a batch without writing any rows still
+            // marks the call, while a raw Vec mutation invalidates the prefix.
+            if self.instance_dirty { self.instance_dirty = false; }
+            return;
+        }
+        write(&instances.values, changes);
+        instances.edits = InstanceChanges::default();
+        instances.uploaded = len;
+        self.instance_dirty = false;
+    }
+
     pub fn mark_uniforms_changed(&mut self) {
         self.uniforms_dirty = true;
         self.visual_revision = self.visual_revision.wrapping_add(1);
@@ -523,8 +622,9 @@ impl CxDrawListUniforms {
 
 #[derive(Default)]
 pub struct CxDrawItems {
-    pub(crate) buffer: Vec<CxDrawItem>,
+    buffer: Vec<CxDrawItem>,
     used: usize,
+    paint_revision: std::cell::Cell<u64>,
     call_heads: HashMap<DrawGroup, usize>,
     // Only groups with multiple calls need an index of their material variants.
     materials: HashMap<u64, SmallVec<[usize; 1]>>,
@@ -540,6 +640,7 @@ impl std::ops::Index<usize> for CxDrawItems {
 
 impl std::ops::IndexMut<usize> for CxDrawItems {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        *self.paint_revision.get_mut() = 0;
         let item = &mut self.buffer[index];
         // Area writes can hand out mutable slices. Recheck after the borrow
         // ends, once per touched call, only if another variant is requested.
@@ -557,6 +658,28 @@ impl CxDrawItems{
     pub fn len(&self)->usize{self.used}
     pub fn clear(&mut self){self.retain_sub_list_prefix(0)}
 
+    // Allocate an identity once per observed paint, not per instance write.
+    // Pass attachment and codeflow ancestry can change even on retained lists.
+    pub(crate) fn paint_revision(&self) -> u64 {
+        thread_local! {
+            static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        if self.paint_revision.get() == 0 {
+            NEXT.with(|next| {
+                next.set(next.get().wrapping_add(1));
+                self.paint_revision.set(next.get());
+            });
+        }
+        self.paint_revision.get()
+    }
+
+    // Field updates that don't affect material lookup, or that reindex via
+    // IndexMut after determining that a uniform actually changed.
+    pub(crate) fn edit_item_mut(&mut self, index: usize) -> &mut CxDrawItem {
+        *self.paint_revision.get_mut() = 0;
+        &mut self.buffer[index]
+    }
+
     // Submission updates per-backend buffers, upload flags and depth bias.
     // None of those belong to the material used to find appendable calls.
     pub(crate) fn render_item_mut(&mut self, index: usize) -> &mut CxDrawItem {
@@ -565,7 +688,7 @@ impl CxDrawItems{
 
     /// Instance-only writers cannot change the indexed material.
     pub fn instance_stream_mut(&mut self, index: usize) -> (&CxDrawCall, &mut Option<InstanceBuffer>) {
-        let item = &mut self.buffer[index];
+        let item = self.edit_item_mut(index);
         let call = item.kind.draw_call_mut().unwrap();
         call.mark_instances_changed();
         (call, &mut item.instances)
@@ -574,6 +697,7 @@ impl CxDrawItems{
     // Overlay composition rewrites the prefix with sublists only. Retire the
     // remaining paint (including texture handles), but keep instance and OS buffers.
     fn retain_sub_list_prefix(&mut self, len: usize) {
+        *self.paint_revision.get_mut() = 0;
         for item in &mut self.buffer[len..self.used] {
             item.kind = CxDrawKind::Empty;
         }
@@ -610,6 +734,7 @@ impl CxDrawItems{
     }
 
     pub fn push_item(&mut self, redraw_id: u64, mut kind:CxDrawKind)->&mut CxDrawItem{
+        *self.paint_revision.get_mut() = 0;
         let draw_item_id = self.used;
         if let Some(call) = kind.draw_call_mut() {
             let group = DrawGroup::new(call.draw_shader, &call.options);
@@ -1017,6 +1142,151 @@ mod tests {
         lists.release_unused();
         assert!(!texture.is_unique());
         assert_eq!(lists.checked_index(fresh.id()).unwrap().draw_items.len(), 1);
+    }
+
+    // Apply just the planned transfers to independent storage. Uninitialized
+    // slots expose a partial first write or a lost prefix after reallocation.
+    fn apply_upload(
+        gpu: &mut Vec<f32>, data: &[f32], changes: InstanceChanges,
+    ) -> std::ops::Range<usize> {
+        let (range, capacity) = changes.for_buffer(data.len(), gpu.len());
+        if capacity != gpu.len() {
+            *gpu = vec![f32::NAN; capacity];
+        }
+        gpu[range.clone()].copy_from_slice(&data[range.clone()]);
+        assert!(gpu.iter().zip(data).all(|(a, b)| a.to_bits() == b.to_bits()));
+        range
+    }
+
+    fn upload(item: &mut CxDrawItem, gpu: &mut Vec<f32>) -> Option<std::ops::Range<usize>> {
+        let mut written = None;
+        let call = item.kind.draw_call_mut().unwrap();
+        call.upload_instances(item.instances.as_mut().unwrap(), !gpu.is_empty(), |data, changes| {
+            written = Some(apply_upload(gpu, data, changes));
+        });
+        written
+    }
+
+    #[test]
+    fn instance_upload_merges_retained_fields_until_submission() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut sh, mut vars) = draw_fixture();
+        let alpha = LiveId(12);
+        sh.mapping.instances.push(alpha, ShaderTy::Float, None);
+        cx.draw_shaders.shaders.push(sh);
+        let pass = crate::pass::Pass::new_with_name(&mut cx, "instances");
+        let list = cx.draw_lists.alloc();
+        let id = list.id();
+        cx.draw_lists[id].pass_id = Some(pass.pass_id());
+        cx.draw_lists[id].clear_draw_items(7);
+        let item = cx.draw_lists[id].append_draw_call(7, &cx.draw_shaders[0], &vars);
+        let mut gpu = Vec::new();
+        for row in 0..5 {
+            let opacity = if row == 2 { 1.0 } else { 0.5 };
+            item.instances.as_mut().unwrap().extend_from_slice(&[3., 4., 10., 20., opacity]);
+        }
+        assert_eq!(upload(item, &mut gpu), Some(0..25));
+        let area = Area::Instance(InstanceArea {
+            draw_list_id: id, draw_item_id: 0, redraw_id: 7, instance_offset: 5, instance_count: 3,
+        });
+        let submit = |cx: &mut Cx, gpu: &mut Vec<f32>| upload(cx.draw_lists[id].draw_items.render_item_mut(0), gpu);
+        assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.5]));
+        assert_eq!(submit(&mut cx, &mut gpu), Some(14..15));
+        let lineage = cx.draw_lists[id].draw_items[0].instances.as_ref().unwrap().lineage();
+        assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.5]));
+        assert_eq!(submit(&mut cx, &mut gpu), None);
+        assert_eq!(cx.draw_lists[id].draw_items[0].instances.as_ref().unwrap().lineage(), lineage);
+
+        // Several samples can be culled before a later repair reaches the call.
+        vars.area = area;
+        let mut rect = area.rect(&cx);
+        rect.pos.x = 9.0;
+        vars.update_rect(&mut cx, rect);
+        let field = area.get_write_ref(&mut cx, alpha, ShaderTy::Float, "test").unwrap();
+        field.buffer[(field.repeat - 1) * field.stride] = 0.75;
+        assert_eq!(submit(&mut cx, &mut gpu), Some(5..20));
+        assert_eq!((gpu[5], gpu[10], gpu[15], gpu[19]), (9.0, 9.0, 9.0, 0.75));
+
+        vars.var_instance_slots = 5;
+        vars.var_instance_start = vars.var_instances.len() - 5;
+        vars.var_instances[vars.var_instance_start + 4] = 0.25;
+        vars.update_instance_area_value(&mut cx, &[alpha]);
+        assert_eq!(submit(&mut cx, &mut gpu), Some(9..20));
+        assert_eq!((gpu[4], gpu[9], gpu[14], gpu[19], gpu[24]), (0.5, 0.25, 0.25, 0.25, 0.5));
+    }
+
+    #[test]
+    fn instance_upload_appends_only_to_a_valid_prefix() {
+        let (sh, vars) = draw_fixture();
+        let mut list = CxDrawList::default();
+        let item = list.append_draw_call(1, &sh, &vars);
+        let mut gpu = Vec::new();
+        item.instances.as_mut().unwrap().extend([1.0; 12]);
+        assert_eq!(upload(item, &mut gpu), Some(0..12));
+
+        let (_, stream) = list.draw_items.instance_stream_mut(0);
+        let mut batch = stream.take().unwrap();
+        batch.extend_from_slice(&[2.0; 4]);
+        batch.suffix_mut(12)[1] = 3.0;
+        let _ = batch.lineage();
+        *stream = Some(batch);
+        assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(12..16));
+        assert_eq!(gpu[13], 3.0);
+
+        // Outgrow the allocation, then lose the resource with a clean CPU stream.
+        let (_, stream) = list.draw_items.instance_stream_mut(0);
+        stream.as_mut().unwrap().extend_from_slice(&[4.0; 4]);
+        let item = list.draw_items.render_item_mut(0);
+        assert_eq!(upload(item, &mut gpu), Some(0..20));
+        gpu.clear();
+        assert_eq!(upload(item, &mut gpu), Some(0..20));
+        item.instances.as_mut().unwrap()[6] = -0.0;
+        assert_eq!(upload(item, &mut gpu), Some(0..20));
+        assert_eq!(gpu[6].to_bits(), (-0.0f32).to_bits());
+
+        let (_, stream) = list.draw_items.instance_stream_mut(0);
+        let batch = stream.as_mut().unwrap();
+        batch.range_mut(6..7)[0] = 7.0;
+        batch.extend_from_slice(&[8.0; 4]);
+        assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(6..24));
+
+        let (_, stream) = list.draw_items.instance_stream_mut(0);
+        let batch = stream.as_mut().unwrap();
+        batch.truncate(8);
+        batch.extend_from_slice(&[5.0; 4]);
+        assert_eq!(upload(list.draw_items.render_item_mut(0), &mut gpu), Some(0..12));
+
+        list.clear_draw_items(2);
+        let item = list.append_draw_call(2, &sh, &vars);
+        item.instances.as_mut().unwrap().extend_from_slice(&[6.0; 12]);
+        assert_eq!(upload(item, &mut gpu), Some(0..12));
+    }
+
+    #[test]
+    fn instance_upload_catches_up_each_rotating_buffer_before_reuse() {
+        let (sh, vars) = draw_fixture();
+        let mut call = CxDrawCall::new(&sh.mapping, &vars);
+        let mut data = InstanceBuffer::default();
+        data.extend_from_slice(&[0.0; 12]);
+        let mut pending = [InstanceChanges::default(); 3];
+        let mut slots = [Vec::new(), Vec::new(), Vec::new()];
+        let mut submit = |call: &mut CxDrawCall, data: &mut InstanceBuffer, index: usize| {
+            let mut written = None;
+            call.upload_instances(data, true, |data, changes| {
+                written = Some(apply_upload(&mut slots[index], data, changes.for_slot(&mut pending, index)));
+            });
+            written
+        };
+        assert_eq!(submit(&mut call, &mut data, 0), Some(0..12));
+        for (index, offset, expected) in [(1, 9, 0..12), (2, 1, 0..12), (0, 4, 1..10), (1, 7, 1..8)] {
+            data.range_mut(offset..offset + 1)[0] = 1.0;
+            call.mark_instances_changed();
+            assert_eq!(submit(&mut call, &mut data, index), Some(expected));
+        }
+        // The stale slot includes pending edits beyond the new end.
+        data.truncate(4);
+        call.mark_instances_changed();
+        assert_eq!(submit(&mut call, &mut data, 2), Some(0..4));
     }
 
     #[test]

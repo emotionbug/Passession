@@ -11,6 +11,40 @@ await module.evaluate();
 
 for (const webgl2 of [false, true]) {
     const version = webgl2 ? 2 : 1;
+    test(`WebGL ${version}: instance subdata preserves the prefix and restores lost storage`, () => {
+        const app = new module.namespace.WasmWebGL();
+        const source = Float32Array.from({length: 20}, (_, i) => i);
+        const writes = [];
+        let bound;
+        Object.assign(app, {webgl2, f32: source, memory: {buffer: source.buffer}});
+        app.gl = {
+            createBuffer() { return {}; },
+            bindBuffer(_, buffer) { bound = buffer; },
+            bufferData(_, size) { bound.values = new Float32Array(size / 4).fill(NaN); },
+            bufferSubData(_, offset, data, start = 0, count = data.length) {
+                assert.equal(data.buffer, source.buffer);
+                bound.values.set(data.subarray(start, start + count), offset / 4);
+                writes.push([offset, count]);
+            }
+        };
+        const upload = (len, start, end, capacity) => {
+            app.FromWasmUploadInstanceBuffer({buffer_id: 2, data: {ptr: 12, len}, start, end, capacity});
+            const buffer = app.array_buffers[2];
+            assert.equal(buffer.length, len);
+            assert.deepEqual(buffer.gl_buf.values.subarray(0, len), source.subarray(3, 3 + len));
+            return buffer.gl_buf;
+        };
+        const first = upload(6, 0, 6, 8);
+        source[5] = -1;
+        assert.equal(upload(6, 2, 3, 8), first);
+        assert.equal(upload(8, 6, 8, 8), first);
+        upload(12, 8, 12, 16);
+        app.reset_webgl_resources();
+        assert.notEqual(upload(12, 4, 6, 16), first);
+        upload(4, 0, 4, 16);
+        assert.deepEqual(writes, [[0, 6], [8, 1], [24, 2], [0, 12], [0, 12], [0, 4]]);
+    });
+
     test(`WebGL ${version}: strided atlas updates preserve neighboring texels and release reused slots`, () => {
         const app = new module.namespace.WasmWebGL();
         const source = Uint8Array.from({length: 128}, (_, i) => i);
@@ -80,6 +114,34 @@ for (const webgl2 of [false, true]) {
         upload(true, 0, 0, 3, 2, 1, 3, 9);
         assert.deepEqual(deleted.slice(-2), [secondFbo, second]);
         assert.deepEqual([...bound.pixels], [9, 10, 11, 12, 13, 14]);
+    });
+
+    test(`WebGL ${version}: offscreen repair bounds both clear and replay and never clips the next pass`, () => {
+        const app = new module.namespace.WasmWebGL();
+        app.webgl2 = webgl2;
+        let scissor, enabled;
+        const clears = [];
+        app.textures[0] = {_component_bits: 8, _width: 64, _height: 64};
+        app.canvas = {width: 64, height: 64};
+        app.gl = {
+            COLOR_BUFFER_BIT: 1, DEPTH_BUFFER_BIT: 2, SCISSOR_TEST: 3,
+            createFramebuffer() { return {}; }, bindFramebuffer() {}, framebufferTexture2D() {},
+            viewport() {}, clearColor() {}, clearDepth() {},
+            scissor(...bounds) { scissor = bounds; },
+            enable(flag) { assert.equal(flag, this.SCISSOR_TEST); enabled = true; },
+            disable(flag) { assert.equal(flag, this.SCISSOR_TEST); enabled = false; },
+            clear() { clears.push(enabled ? scissor : null); },
+        };
+        const target = {width: 64, height: 64, color_target: {
+            texture_id: 0, width: 64, height: 64, component_bits: 8, clear_color: {},
+        }};
+        const patch = {x: 2, y: 3, width: 4, height: 5};
+        app.FromWasmBeginRenderTexture({...target, scissor: patch});
+        assert.ok(enabled);
+        app.FromWasmBeginRenderTexture(target);
+        app.FromWasmBeginRenderTexture({...target, scissor: {...patch, y: 8}});
+        app.FromWasmBeginRenderCanvas({clear_color: {}});
+        assert.deepEqual(clears, [[2, 3, 4, 5], null, [2, 8, 4, 5], null]);
     });
 
     test(`WebGL ${version}: offscreen attachments survive rebinding but not resize, format change or retirement`, () => {
