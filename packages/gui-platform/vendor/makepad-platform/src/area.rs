@@ -97,6 +97,25 @@ impl RectArea {
     }
 }
 
+pub(crate) fn update_slots(dst: &mut [f32], src: &[f32]) -> bool {
+    let dst = &mut dst[..src.len()];
+    if dst.iter().zip(src).all(|(a, b)| a.to_bits() == b.to_bits()) { return false; }
+    dst.copy_from_slice(src);
+    true
+}
+
+pub(crate) fn update_rect_fields(
+    buf: &mut [f32], mapping: &crate::draw_shader::CxDrawShaderMapping, rect: &Rect,
+) -> bool {
+    let mut changed = false;
+    for (slot, xy) in [(mapping.rect_pos, rect.pos), (mapping.rect_size, rect.size)] {
+        if let Some(slot) = slot {
+            changed |= update_slots(&mut buf[slot..], &[xy.x as f32, xy.y as f32]);
+        }
+    }
+    changed
+}
+
 impl Area {
     pub fn area(&self)->Self{
         self.clone()
@@ -314,21 +333,13 @@ impl Area {
     pub fn set_rect(&self, cx: &mut Cx, rect: &Rect) {
         match self {
             Area::Instance(inst) => {
-                if inst.resolve(cx).is_none() { return; }
+                let Some((_, call, _)) = inst.resolve(cx) else { return };
+                let mapping = &cx.draw_shaders[call.draw_shader.draw_shader_id].mapping;
                 let cxview = &mut cx.draw_lists[inst.draw_list_id];
-                let draw_item = &mut cxview.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                let buf = draw_item.instances.as_mut().unwrap();
-                if let Some(rect_pos) = sh.mapping.rect_pos {
-                    buf[inst.instance_offset + rect_pos + 0] = rect.pos.x as f32;
-                    buf[inst.instance_offset + rect_pos + 1] = rect.pos.y as f32;
-                }
-                if let Some(rect_size) = sh.mapping.rect_size {
-                    buf[inst.instance_offset + rect_size + 0] = rect.size.x as f32;
-                    buf[inst.instance_offset + rect_size + 1] = rect.size.y as f32;
-                }
-                draw_call.mark_instances_changed();
+                let item = &mut cxview.draw_items.buffer[inst.draw_item_id];
+                let buf = &mut item.instances.as_mut().unwrap()[inst.instance_offset..];
+                if !update_rect_fields(buf, mapping, rect) { return; }
+                item.kind.draw_call_mut().unwrap().mark_instances_changed();
                 if let Some(pass_id) = cxview.pass_id {
                     cx.passes[pass_id].paint_dirty = true;
                 }
@@ -341,6 +352,35 @@ impl Area {
         }
     }
     
+    /// For animation samples, an unchanged value is a successful write but does
+    /// not require a GPU upload, material reindex or another presentation.
+    pub fn set_shader_field(&self, cx: &mut Cx, id: LiveId, ty: ShaderTy, value: &[f32]) -> bool {
+        let Area::Instance(inst) = self else { return false };
+        let Some((_, call, _)) = inst.resolve(cx) else { return false };
+        let mapping = &cx.draw_shaders[call.draw_shader.draw_shader_id].mapping;
+        let list = &mut cx.draw_lists[inst.draw_list_id];
+        let item = &mut list.draw_items.buffer[inst.draw_item_id];
+        if let Some(input) = mapping.user_uniforms.inputs.iter().find(|input| input.id == id) {
+            assert!(input.ty == ty && input.slots == value.len());
+            let call = item.kind.draw_call_mut().unwrap();
+            if !update_slots(&mut call.user_uniforms[input.offset..], value) { return true; }
+            list.draw_items[inst.draw_item_id].kind.draw_call_mut().unwrap().mark_uniforms_changed();
+        } else {
+            let input = mapping.instances.inputs.iter().find(|input| input.id == id)
+                .expect("instance field not found");
+            assert!(input.ty == ty && input.slots == value.len());
+            let buf = &mut item.instances.as_mut().unwrap()[inst.instance_offset..];
+            let mut changed = false;
+            for row in buf.chunks_exact_mut(mapping.instances.total_slots).take(inst.instance_count) {
+                changed |= update_slots(&mut row[input.offset..], value);
+            }
+            if !changed { return true; }
+            item.kind.draw_call_mut().unwrap().mark_instances_changed();
+        }
+        if let Some(pass) = list.pass_id { cx.passes[pass].paint_dirty = true; }
+        true
+    }
+
     pub fn get_read_ref<'a>(&self, cx: &'a Cx, id: LiveId, ty: ShaderTy) -> Option<DrawReadRef<'a >> {
         match self {
             Area::Instance(inst) => {
@@ -380,11 +420,9 @@ impl Area {
     pub fn get_write_ref<'a>(&self, cx: &'a mut Cx, id: LiveId, ty: ShaderTy, name: &str) -> Option<DrawWriteRef<'a >> {
         match self {
             Area::Instance(inst) => {
-                inst.resolve(cx)?;
+                let shader = inst.resolve(cx)?.1.draw_shader.draw_shader_id;
+                let sh = &cx.draw_shaders[shader];
                 let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                let sh = &cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
                 
                 if let Some(input) = sh.mapping.user_uniforms.inputs.iter().find( | input | input.id == id) {
                     if input.ty != ty {
@@ -392,6 +430,7 @@ impl Area {
                     }
                     
                     cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
+                    let draw_call = draw_list.draw_items[inst.draw_item_id].kind.draw_call_mut().unwrap();
                     draw_call.mark_uniforms_changed();
                     
                     return Some(
@@ -408,12 +447,12 @@ impl Area {
                     }
                     
                     cx.passes[draw_list.pass_id.unwrap()].paint_dirty = true;
-                    draw_call.mark_instances_changed();
+                    let (_, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     return Some(
                         DrawWriteRef {
                             repeat: inst.instance_count,
                             stride: sh.mapping.instances.total_slots,
-                            buffer: &mut draw_item.instances.as_mut().unwrap()[(inst.instance_offset + input.offset)..]
+                            buffer: &mut buffer.as_mut().unwrap()[(inst.instance_offset + input.offset)..]
                         }
                     )
                 }

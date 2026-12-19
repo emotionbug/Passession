@@ -172,7 +172,7 @@ impl Cx {
                 let gl = self.os.gl();
                 
                 let draw_list = &mut self.draw_lists[draw_list_id];
-                let draw_item = &mut draw_list.draw_items[draw_item_id];
+                let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
                     draw_call

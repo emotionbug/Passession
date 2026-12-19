@@ -180,7 +180,7 @@ impl Cx {
             }
             else {
                 let draw_list = &mut self.draw_lists[draw_list_id];
-                let draw_item = &mut draw_list.draw_items[draw_item_id];
+                let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
                     draw_call
                 } else {
@@ -279,32 +279,22 @@ impl Cx {
                 }
                 
                 for i in 0..sh.mapping.textures.len() {
-                    
-                    let texture_id = if let Some(texture) = &draw_call.texture_slots[i] {
-                        texture.texture_id()
+                    let view = if let Some(texture) = &draw_call.texture_slots[i] {
+                        let cxtexture = &mut self.textures[texture.texture_id()];
+                        if cxtexture.format.is_shared() {
+                            cxtexture.update_shared_texture(&d3d11_cx.device);
+                        } else if cxtexture.format.is_vec() {
+                            cxtexture.update_vec_texture(d3d11_cx, self.frame_trace.as_deref());
+                        }
+                        &cxtexture.os.shader_resource_view
                     } else {
-                        continue;
+                        &None
                     };
-                    
-                    let cxtexture = &mut self.textures[texture_id];
-                    
-                    if cxtexture.format.is_shared() {
-                        cxtexture.update_shared_texture(
-                            &d3d11_cx.device,
-                        );
-                    }
-                    else if cxtexture.format.is_vec(){
-                        cxtexture.update_vec_texture(d3d11_cx, self.frame_trace.as_deref());
-                    }
+                    // A zero-length binding leaves the previous texture live.
+                    let slot = std::slice::from_ref(view);
                     unsafe {
-                        if let Some(sr) = &cxtexture.os.shader_resource_view {
-                            d3d11_cx.context.PSSetShaderResources(i as u32, Some(&[Some(sr.clone())]));
-                            d3d11_cx.context.VSSetShaderResources(i as u32, Some(&[Some(sr.clone())]));
-                        }
-                        else {
-                            d3d11_cx.context.PSSetShaderResources(i as u32, None);
-                            d3d11_cx.context.VSSetShaderResources(i as u32, None);
-                        }
+                        d3d11_cx.context.PSSetShaderResources(i as u32, Some(slot));
+                        d3d11_cx.context.VSSetShaderResources(i as u32, Some(slot));
                     }
                 }
                 //if self.passes[pass_id].debug{

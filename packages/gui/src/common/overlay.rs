@@ -70,19 +70,8 @@ impl DrawLayerTexture {
 
     /// Updates the composited quad, not the draw list that produced the texture.
     pub fn update(cx: &mut Cx, area: Area, rect: Rect, alpha: f32) {
-        for (field, value) in [
-            (live_id!(rect_pos), rect.pos),
-            (live_id!(rect_size), rect.size),
-        ] {
-            if let Some(write) = area.get_write_ref(cx, field, ShaderTy::Vec2, "layer texture") {
-                write.buffer[..2].copy_from_slice(&[value.x as f32, value.y as f32]);
-            }
-        }
-        if let Some(write) =
-            area.get_write_ref(cx, live_id!(opacity), ShaderTy::Float, "layer texture")
-        {
-            write.buffer[0] = alpha;
-        }
+        area.set_rect(cx, &rect);
+        area.set_shader_field(cx, live_id!(opacity), ShaderTy::Float, &[alpha]);
     }
 }
 
@@ -172,9 +161,7 @@ impl LayerTexture {
 
 /// Updates the color of a retained `DrawColor` scrim without drawing its content.
 pub(crate) fn update_scrim(cx: &mut Cx, area: Area, alpha: f32) {
-    if let Some(write) = area.get_write_ref(cx, live_id!(color), ShaderTy::Vec4, "sheet scrim") {
-        write.buffer[..4].copy_from_slice(&[0.0, 0.0, 0.0, alpha]);
-    }
+    area.set_shader_field(cx, live_id!(color), ShaderTy::Vec4, &[0.0, 0.0, 0.0, alpha]);
 }
 
 /// Discard the texture reference held by a retired quad's retained draw call.
@@ -198,9 +185,6 @@ pub(crate) fn place_layer(cx: &mut Cx, list: &DrawList2d, rect: Rect, scale: f64
     transform.v[12] = rect.pos.x as f32;
     transform.v[13] = rect.pos.y as f32;
     list.set_view_transform(cx, &transform);
-    if let Some(pass) = cx.draw_lists[list.draw_list_id()].pass_id {
-        cx.repaint_pass(pass);
-    }
 }
 
 /// Position a layer in window coordinates and scale around its supplied pivot.

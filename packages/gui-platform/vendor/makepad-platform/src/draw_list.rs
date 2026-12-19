@@ -510,6 +510,20 @@ impl CxDrawItems{
     pub fn len(&self)->usize{self.used}
     pub fn clear(&mut self){self.retain_sub_list_prefix(0)}
 
+    // Submission updates per-backend buffers, upload flags and depth bias.
+    // None of those belong to the material used to find appendable calls.
+    pub(crate) fn render_item_mut(&mut self, index: usize) -> &mut CxDrawItem {
+        &mut self.buffer[index]
+    }
+
+    /// Instance-only writers cannot change the indexed material.
+    pub fn instance_stream_mut(&mut self, index: usize) -> (&CxDrawCall, &mut Option<Vec<f32>>) {
+        let item = &mut self.buffer[index];
+        let call = item.kind.draw_call_mut().unwrap();
+        call.mark_instances_changed();
+        (call, &mut item.instances)
+    }
+
     // Overlay composition rewrites the prefix with sublists only. Retire the
     // remaining paint (including texture handles), but keep instance and OS buffers.
     fn retain_sub_list_prefix(&mut self, len: usize) {
@@ -855,6 +869,27 @@ mod tests {
     }
 
     #[test]
+    fn replay_and_instance_updates_leave_materials_searchable_without_reindexing() {
+        let (sh, mut vars) = draw_fixture();
+        let mut list = CxDrawList::default();
+        list.append_draw_call(1, &sh, &vars);
+        vars.user_uniforms[0] = 1.0;
+        list.append_draw_call(1, &sh, &vars);
+        vars.user_uniforms[0] = 0.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        let call = list.draw_items.render_item_mut(0).kind.draw_call_mut().unwrap();
+        call.draw_call_uniforms.set_zbias(0.1);
+        call.instance_dirty = false;
+        let (call, instances) = list.draw_items.instance_stream_mut(0);
+        instances.as_mut().unwrap().extend([0.0, 1.0, 2.0, 3.0]);
+        assert!(call.instance_dirty);
+        assert!(list.draw_items.pending_materials.is_empty());
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), Some(0));
+        list.draw_items[0].kind.draw_call_mut().unwrap().user_uniforms[0] = 2.0;
+        assert_eq!(list.find_appendable_drawcall(&sh, &vars), None);
+    }
+
+    #[test]
     fn batching_reindexes_materials_without_changing_submission_order() {
         let (sh, mut vars) = draw_fixture();
         let mut list = CxDrawList::default();
@@ -935,6 +970,39 @@ mod tests {
         lists.release_unused();
         assert!(!texture.is_unique());
         assert_eq!(lists.checked_index(fresh.id()).unwrap().draw_items.len(), 1);
+    }
+
+    #[test]
+    fn retained_animation_samples_only_dirty_changed_instances() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut sh, vars) = draw_fixture();
+        let alpha = LiveId(12);
+        sh.mapping.instances.push(alpha, ShaderTy::Float, None);
+        cx.draw_shaders.shaders.push(sh);
+        let list = cx.draw_lists.alloc();
+        let id = list.id();
+        cx.draw_lists[id].clear_draw_items(7);
+        let item = cx.draw_lists[id].append_draw_call(7, &cx.draw_shaders[0], &vars);
+        item.instances.as_mut().unwrap().extend([3., 4., 10., 20., 0.5, 4., 4., 10., 20., 0.5]);
+        item.kind.draw_call_mut().unwrap().instance_dirty = false;
+        let area = Area::Instance(InstanceArea {
+            draw_list_id: id, draw_item_id: 0, redraw_id: 7, instance_offset: 0, instance_count: 2,
+        });
+        let revision = |cx: &Cx| cx.draw_lists[id].draw_items[0].kind.draw_call().unwrap().visual_revision;
+        let before = revision(&cx);
+        let mut rect = area.rect(&cx);
+        area.set_rect(&mut cx, &rect);
+        assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.5]));
+        assert_eq!(revision(&cx), before);
+        assert!(!cx.draw_lists[id].draw_items[0].kind.draw_call().unwrap().instance_dirty);
+        assert!(area.set_shader_field(&mut cx, alpha, ShaderTy::Float, &[0.25]));
+        assert_ne!(revision(&cx), before);
+        let values = area.get_read_ref(&cx, alpha, ShaderTy::Float).unwrap();
+        assert_eq!((values.buffer[0], values.buffer[values.stride]), (0.25, 0.25));
+        rect.pos.x += 5.0;
+        area.set_rect(&mut cx, &rect);
+        assert_eq!(area.rect(&cx), rect);
+        assert!(cx.draw_lists[id].draw_items[0].kind.draw_call().unwrap().instance_dirty);
     }
 
     #[test]

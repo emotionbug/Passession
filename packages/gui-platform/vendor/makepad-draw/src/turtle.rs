@@ -732,11 +732,9 @@ impl<'a,'b> Cx2d<'a,'b> {
             match align_item {
                 AlignEntry::Area(Area::Instance(inst)) => {
                     let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
-                    let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                    let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                    draw_call.mark_instances_changed();
+                    let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                    let inst_buf = draw_item.instances.as_mut().unwrap();
+                    let inst_buf = buffer.as_mut().unwrap();
                     for i in 0..inst.instance_count {
                         if let Some(rect_pos) = sh.mapping.rect_pos {
                             inst_buf[inst.instance_offset + rect_pos + 0 + i * sh.mapping.instances.total_slots] += dx as f32;
@@ -835,11 +833,9 @@ impl<'a,'b> Cx2d<'a,'b> {
                 }
                 AlignEntry::Area(Area::Instance(inst)) => if let Some((clip0, clip1)) = self.turtle_clips.last(){
                     let draw_list = &mut self.cx.cx.draw_lists[inst.draw_list_id];
-                    let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                    let draw_call = draw_item.kind.draw_call_mut().unwrap();
-                    draw_call.mark_instances_changed();
+                    let (draw_call, buffer) = draw_list.draw_items.instance_stream_mut(inst.draw_item_id);
                     let sh = &self.cx.cx.draw_shaders[draw_call.draw_shader.draw_shader_id];
-                    let inst_buf = draw_item.instances.as_mut().unwrap();
+                    let inst_buf = buffer.as_mut().unwrap();
                     for i in 0..inst.instance_count {
                         if let Some(draw_clip) = sh.mapping.draw_clip {
                             inst_buf[inst.instance_offset + draw_clip + 0 + i * sh.mapping.instances.total_slots] = clip0.x as f32;

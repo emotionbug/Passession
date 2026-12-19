@@ -31,12 +31,16 @@ impl DrawListExt for DrawList{
     fn set_view_transform(&self, cx: &mut Cx, mat: &Mat4) {
                 
         fn set_view_transform_recur(draw_list_id: DrawListId, cx: &mut Cx, mat: &Mat4) {
-            if cx.draw_lists.checked_index(draw_list_id).is_none() { return; }
-            cx.draw_lists[draw_list_id].draw_list_uniforms.view_transform = *mat;
-            if let Some(pass_id) = cx.draw_lists[draw_list_id].pass_id {
-                cx.passes[pass_id].paint_dirty = true;
+            let Some(list) = cx.draw_lists.checked_index(draw_list_id) else { return };
+            let draw_items_len = list.draw_items.len();
+            if list.draw_list_uniforms.view_transform.v != mat.v {
+                let pass = list.pass_id;
+                cx.draw_lists[draw_list_id].draw_list_uniforms.view_transform = *mat;
+                if let Some(pass) = pass {
+                    cx.repaint_pass(pass);
+                }
             }
-            let draw_items_len = cx.draw_lists[draw_list_id].draw_items.len();
+            // A rebuilt child can still have a different transform.
             for draw_item_id in 0..draw_items_len {
                 if let Some(sub_list_id) = cx.draw_lists[draw_list_id].draw_items[draw_item_id].sub_list() {
                     set_view_transform_recur(sub_list_id, cx, mat);
@@ -261,6 +265,11 @@ impl<'a> CxDraw<'a> {
     }
     
     pub fn get_draw_call(&mut self, append: bool, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
+        let (list, slot) = self.draw_call_slot(append, draw_vars)?;
+        Some(&mut self.draw_lists[list].draw_items[slot])
+    }
+
+    fn draw_call_slot(&mut self, append: bool, draw_vars: &DrawVars) -> Option<(DrawListId, usize)> {
         
         if draw_vars.draw_shader.is_none() {
             return None
@@ -278,129 +287,83 @@ impl<'a> CxDraw<'a> {
         
         if append && !sh.mapping.flags.draw_call_always {
             if let Some(index) = draw_list.find_appendable_drawcall(sh, draw_vars) {
-                return Some(&mut draw_list.draw_items[index]);
+                return Some((current_draw_list_id, index));
             }
         }
         
-        Some(draw_list.append_draw_call(self.cx.redraw_id, sh, draw_vars))
+        let slot = draw_list.append_draw_call(self.cx.redraw_id, sh, draw_vars).draw_item_id;
+        Some((current_draw_list_id, slot))
     }
     
-    pub fn begin_many_instances(&mut self, draw_vars: &DrawVars) -> Option<ManyInstances> {
-        
-        let draw_list_id = self.get_current_draw_list_id().unwrap();
-        let draw_item = self.append_to_draw_call(draw_vars);
-        if draw_item.is_none() {
-            return None
-        }
-        let draw_item = draw_item.unwrap();
-        //let draw_call = draw_item.kind.draw_call().unwrap();
-        let mut instances = None;
-        
-        std::mem::swap(&mut instances, &mut draw_item.instances);
-        Some(ManyInstances {
-            instance_area: InstanceArea {
-                draw_list_id,
-                draw_item_id: draw_item.draw_item_id,
-                instance_count: 0,
-                instance_offset: instances.as_ref().unwrap().len(),
-                redraw_id: draw_item.redraw_id
-            },
-            aligned: None,
-            instances: instances.unwrap()
-        })
+    fn instance_stream(&mut self, draw_vars: &DrawVars) -> Option<(InstanceArea, usize, &mut Option<Vec<f32>>)> {
+        let (draw_list_id, draw_item_id) = self.draw_call_slot(true, draw_vars)?;
+        let items = &mut self.draw_lists[draw_list_id].draw_items;
+        let redraw_id = items[draw_item_id].redraw_id;
+        let (call, instances) = items.instance_stream_mut(draw_item_id);
+        let area = InstanceArea {
+            draw_list_id, draw_item_id, redraw_id, instance_count: 0,
+            instance_offset: instances.as_ref().unwrap().len(),
+        };
+        Some((area, call.total_instance_slots, instances))
     }
-        
+
+    pub fn begin_many_instances(&mut self, draw_vars: &DrawVars) -> Option<ManyInstances> {
+        let (instance_area, _, buffer) = self.instance_stream(draw_vars)?;
+        Some(ManyInstances { instance_area, aligned: None, instances: buffer.take().unwrap() })
+    }
+
     pub fn end_many_instances(&mut self, many_instances: ManyInstances) -> Area {
         let mut ia = many_instances.instance_area;
-        let draw_list = &mut self.draw_lists[ia.draw_list_id];
-        let draw_item = &mut draw_list.draw_items[ia.draw_item_id];
-        let draw_call = draw_item.kind.draw_call().unwrap();
-                
-        let mut instances = Some(many_instances.instances);
-        std::mem::swap(&mut instances, &mut draw_item.instances);
-        ia.instance_count = (draw_item.instances.as_ref().unwrap().len() - ia.instance_offset) / draw_call.total_instance_slots;
+        let items = &mut self.draw_lists[ia.draw_list_id].draw_items;
+        let (call, buffer) = items.instance_stream_mut(ia.draw_item_id);
+        ia.instance_count = (many_instances.instances.len() - ia.instance_offset) / call.total_instance_slots;
+        *buffer = Some(many_instances.instances);
         ia.into()
     }
-        
+
     pub fn add_instance(&mut self, draw_vars: &DrawVars) -> Area {
-        let data = draw_vars.as_slice();
-        let draw_list_id = self.get_current_draw_list_id().unwrap();
-        let draw_item = self.append_to_draw_call(draw_vars);
-        if draw_item.is_none() {
-            return Area::Empty
-        }
-        let draw_item = draw_item.unwrap();
-        let draw_call = draw_item.draw_call().unwrap();
-        let instance_count = data.len() / draw_call.total_instance_slots;
-        let check = data.len() % draw_call.total_instance_slots;
-        if check > 0 {
-            panic!("Data not multiple of total slots");
-        }
-        let ia = InstanceArea {
-            draw_list_id,
-            draw_item_id: draw_item.draw_item_id,
-            instance_count: instance_count,
-            instance_offset: draw_item.instances.as_ref().unwrap().len(),
-            redraw_id: draw_item.redraw_id
+        self.try_add_instance(draw_vars).expect("Data not multiple of total slots")
+    }
+
+    fn try_add_instance(&mut self, draw_vars: &DrawVars) -> Result<Area, ()> {
+        let Some((mut area, stride, buffer)) = self.instance_stream(draw_vars) else {
+            return Ok(Area::Empty);
         };
-        draw_item.instances.as_mut().unwrap().extend_from_slice(data);
-        ia.into()
+        let data = draw_vars.as_slice();
+        if data.len() % stride != 0 { return Err(()); }
+        area.instance_count = data.len() / stride;
+        buffer.as_mut().unwrap().extend_from_slice(data);
+        Ok(area.into())
     }
         
 }
 
 impl<'a,'b> Cx2d<'a,'b> {
     pub fn begin_many_aligned_instances(&mut self, draw_vars: &DrawVars) -> Option<ManyInstances> {
-        let mut li = self.begin_many_instances(draw_vars);
-        if li.is_none() {
-            return None;
-        }
-        li.as_mut().unwrap().aligned = Some(self.align_list.len());
+        let mut batch = self.begin_many_instances(draw_vars)?;
+        batch.aligned = Some(self.align_list.len());
         self.align_list.push(AlignEntry::Unset);
-        li
+        Some(batch)
     }
-    
+
     pub fn end_many_instances(&mut self, many_instances: ManyInstances) -> Area {
-        let mut ia = many_instances.instance_area;
-        let draw_list = &mut self.draw_lists[ia.draw_list_id];
-        let draw_item = &mut draw_list.draw_items[ia.draw_item_id];
-        let draw_call = draw_item.kind.draw_call().unwrap();
-                        
-        let mut instances = Some(many_instances.instances);
-        std::mem::swap(&mut instances, &mut draw_item.instances);
-        ia.instance_count = (draw_item.instances.as_ref().unwrap().len() - ia.instance_offset) / draw_call.total_instance_slots;
-        if let Some(aligned) = many_instances.aligned {
-            self.align_list[aligned] = AlignEntry::Area(ia.clone().into());
+        let aligned = many_instances.aligned;
+        let area = self.cx.end_many_instances(many_instances);
+        if let Some(aligned) = aligned {
+            self.align_list[aligned] = AlignEntry::Area(area);
         }
-        ia.into()
+        area
     }
-    
-    
+
     pub fn add_aligned_instance(&mut self, draw_vars: &DrawVars) -> Area {
-        let data = draw_vars.as_slice();
-        let draw_list_id = self.get_current_draw_list_id().unwrap();
-        let draw_item = self.append_to_draw_call(draw_vars);
-        if draw_item.is_none() {
-            return Area::Empty
-        }
-        let draw_item = draw_item.unwrap();
-        let draw_call = draw_item.draw_call().unwrap();
-        let instance_count = data.len() / draw_call.total_instance_slots;
-        let check = data.len() % draw_call.total_instance_slots;
-        if check > 0 {
+        let Ok(area) = self.cx.try_add_instance(draw_vars) else {
             error!("Data not multiple of total slots");
-            return Area::Empty
+            return Area::Empty;
+        };
+        if area != Area::Empty {
+            self.align_list.push(AlignEntry::Area(area));
         }
-        let ia: Area = (InstanceArea {
-            draw_list_id,
-            draw_item_id: draw_item.draw_item_id,
-            instance_count: instance_count,
-            instance_offset: draw_item.instances.as_ref().unwrap().len(),
-            redraw_id: draw_item.redraw_id
-        }).into();
-        draw_item.instances.as_mut().unwrap().extend_from_slice(data);
-        self.align_list.push(AlignEntry::Area(ia.clone()));
-        ia
+        area
     }
     
     pub fn add_aligned_rect_area(&mut self, area: &mut Area, rect: Rect) {
@@ -422,6 +385,31 @@ impl<'a,'b> Cx2d<'a,'b> {
         self.update_area_refs(*area, new_area);
         *area = new_area;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_parent_transform_is_reapplied_to_rebuilt_children_without_repainting_idle_frames() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let pass = Pass::new(&mut cx);
+    let parent = DrawList::new(&mut cx);
+    let child = DrawList::new(&mut cx);
+    for id in [parent.id(), child.id()] {
+        cx.draw_lists[id].pass_id = Some(pass.pass_id());
+    }
+    cx.draw_lists[parent.id()].append_sub_list(7, child.id());
+    let mut moved = Mat4::identity();
+    moved.v[12] = 24.0;
+    parent.set_view_transform(&mut cx, &moved);
+    assert_eq!(child.get_view_transform(&cx).v, moved.v);
+    cx.passes[pass.pass_id()].paint_dirty = false;
+    parent.set_view_transform(&mut cx, &moved);
+    assert!(!cx.passes[pass.pass_id()].paint_dirty);
+    child.set_view_transform(&mut cx, &Mat4::identity());
+    cx.passes[pass.pass_id()].paint_dirty = false;
+    parent.set_view_transform(&mut cx, &moved);
+    assert!(cx.passes[pass.pass_id()].paint_dirty);
+    assert_eq!(child.get_view_transform(&cx).v, moved.v);
 }
 
 #[derive(Debug)]

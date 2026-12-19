@@ -31,7 +31,6 @@ impl Cx {
         // tad ugly otherwise the borrow checker locks 'self' and we can't recur
         let Some(list) = self.draw_lists.checked_index(draw_list_id) else { return };
         let draw_items_len = list.draw_items.len();
-        self.draw_lists[draw_list_id].draw_list_uniforms.view_transform = Mat4::identity();
 
         for draw_item_id in 0..draw_items_len {
             if let Some(sub_list_id) = self.draw_lists[draw_list_id].draw_items[draw_item_id].sub_list() {
@@ -44,8 +43,7 @@ impl Cx {
             }
             else {
                 let draw_list = &mut self.draw_lists[draw_list_id];
-                //view.platform.uni_vw.update_with_f32_data(device, &view.uniforms);
-                let draw_item = &mut draw_list.draw_items[draw_item_id];
+                let draw_item = draw_list.draw_items.render_item_mut(draw_item_id);
                 let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut(){
                     draw_call
                 }else{
@@ -62,7 +60,6 @@ impl Cx {
                 }
                 
                 if draw_call.instance_dirty || draw_item.os.inst_vb_id.is_none() {
-                    draw_call.instance_dirty = false;
                     if draw_item.os.inst_vb_id.is_none() {
                         draw_item.os.inst_vb_id = Some(self.os.vertex_buffers);
                         self.os.vertex_buffers += 1;
@@ -397,26 +394,25 @@ impl CxOsDrawShader{
         in_pixel: String,
     ) -> Self {
         
-        let vertex = format!("
+        const COMMON: &str = "
             precision highp float;
             precision highp int;
-            vec4 sample2d(sampler2D sampler, vec2 pos){{return texture2D(sampler, vec2(pos.x, pos.y)).zyxw;}} 
-            vec4 sample2d_rt(sampler2D sampler, vec2 pos){{return texture2D(sampler, vec2(pos.x, 1.0 - pos.y));}}             mat4 transpose(mat4 m){{return mat4(m[0][0],m[1][0],m[2][0],m[3][0],m[0][1],m[1][1],m[2][1],m[3][1],m[0][2],m[1][2],m[2][2],m[3][3], m[3][0], m[3][1], m[3][2], m[3][3]);}}
-            mat3 transpose(mat3 m){{return mat3(m[0][0],m[1][0],m[2][0],m[0][1],m[1][1],m[2][1],m[0][2],m[1][2],m[2][2]);}}
-            mat2 transpose(mat2 m){{return mat2(m[0][0],m[1][0],m[0][1],m[1][1]);}}
-            {}", in_vertex);
-            
+            vec4 sample2d(sampler2D sampler, vec2 pos){return texture2D(sampler, pos).zyxw;}
+            vec4 sample2d_rt(sampler2D sampler, vec2 pos){return texture2D(sampler, vec2(pos.x, 1.0 - pos.y));}
+            mat4 transpose(mat4 m){return mat4(
+                m[0][0],m[1][0],m[2][0],m[3][0],
+                m[0][1],m[1][1],m[2][1],m[3][1],
+                m[0][2],m[1][2],m[2][2],m[3][2],
+                m[0][3],m[1][3],m[2][3],m[3][3]);}
+            mat3 transpose(mat3 m){return mat3(m[0][0],m[1][0],m[2][0],m[0][1],m[1][1],m[2][1],m[0][2],m[1][2],m[2][2]);}
+            mat2 transpose(mat2 m){return mat2(m[0][0],m[1][0],m[0][1],m[1][1]);}
+        ";
+        let vertex = format!("{COMMON}{in_vertex}");
         let pixel = format!("
             #extension GL_OES_standard_derivatives : enable
-            precision highp float;
-            precision highp int;
-            vec4 sample2d(sampler2D sampler, vec2 pos){{return texture2D(sampler, vec2(pos.x, pos.y)).zyxw;}}
-            vec4 sample2d_rt(sampler2D sampler, vec2 pos){{return texture2D(sampler, vec2(pos.x, 1.0 - pos.y));}}
+            {COMMON}
             vec4 depth_clip(vec4 w, vec4 c, float clip){{return c;}}
-            mat4 transpose(mat4 m){{return mat4(m[0][0],m[1][0],m[2][0],m[3][0],m[0][1],m[1][1],m[2][1],m[3][1],m[0][2],m[1][2],m[2][2],m[3][3], m[3][0], m[3][1], m[3][2], m[3][3]);}}
-            mat3 transpose(mat3 m){{return mat3(m[0][0],m[1][0],m[2][0],m[0][1],m[1][1],m[2][1],m[0][2],m[1][2],m[2][2]);}}
-            mat2 transpose(mat2 m){{return mat2(m[0][0],m[1][0],m[0][1],m[1][1]);}}
-            {}", in_pixel);
+            {in_pixel}");
         
         
         Self{

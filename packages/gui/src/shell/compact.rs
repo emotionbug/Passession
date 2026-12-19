@@ -283,11 +283,7 @@ fn draw_scrim(shell: &mut PsessShell, cx: &mut Cx2d, rect: Rect, opacity: f64) -
 }
 
 fn update_scrim(cx: &mut Cx, area: Area, rect: Rect, opacity: f64) {
-    if let Some(write) =
-        area.get_write_ref(cx, live_id!(rect_pos), ShaderTy::Vec2, "navigation shade")
-    {
-        write.buffer[..2].copy_from_slice(&[rect.pos.x as f32, rect.pos.y as f32]);
-    }
+    area.set_rect(cx, &rect);
     crate::common::overlay::update_scrim(cx, area, opacity as f32);
 }
 

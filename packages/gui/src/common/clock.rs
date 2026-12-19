@@ -450,13 +450,7 @@ pub fn sample(cx: &mut Cx, area: Area, period: Duration, update: fn(&mut Cx, Are
 }
 
 pub fn write_instance(cx: &mut Cx, area: Area, field: LiveId, value: f32) -> bool {
-    let Some(field) = area.get_write_ref(cx, field, ShaderTy::Float, "indicator clock") else {
-        return false;
-    };
-    for i in 0..field.repeat {
-        field.buffer[i * field.stride] = value;
-    }
-    true
+    area.set_shader_field(cx, field, ShaderTy::Float, &[value])
 }
 
 pub fn loop_phase(token: Loop) -> f64 {

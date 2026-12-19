@@ -230,16 +230,9 @@ impl ModalLayer {
                     vec3(offset.x as f32, offset.y as f32, 0.0),
                 ),
             );
-            if let Some(pass) = cx.draw_lists[list.id()].pass_id {
-                cx.repaint_pass(pass);
-            }
         }
-        if let Some(write) =
-            self.scrim
-                .get_write_ref(cx, live_id!(opacity), ShaderTy::Float, "scrim")
-        {
-            write.buffer[0] = scrim;
-        }
+        self.scrim
+            .set_shader_field(cx, live_id!(opacity), ShaderTy::Float, &[scrim]);
     }
 }
 
