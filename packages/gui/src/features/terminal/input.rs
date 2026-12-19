@@ -332,7 +332,8 @@ impl ImeBridge {
         let reset = composing.is_none()
             && (text.is_empty()
                 || inserted.contains('\n')
-                || (self.base.len() > IME_RESET_AFTER && self.base.chars().count() > IME_RESET_AFTER));
+                || (self.base.len() > IME_RESET_AFTER
+                    && self.base.chars().count() > IME_RESET_AFTER));
         ImeEdit {
             preedit,
             removed,
@@ -570,11 +571,17 @@ mod tests {
         let s = IME_SENTINEL;
         assert_eq!(
             ime.apply(&format!("{s}ㅎ"), Some((1, 2))),
-            ImeEdit { preedit: "ㅎ", ..Default::default() }
+            ImeEdit {
+                preedit: "ㅎ",
+                ..Default::default()
+            }
         );
         assert_eq!(
             ime.apply(&format!("{s}한"), Some((1, 2))),
-            ImeEdit { preedit: "한", ..Default::default() }
+            ImeEdit {
+                preedit: "한",
+                ..Default::default()
+            }
         );
         assert_eq!(
             ime.apply(&format!("{s}한ㄱ"), Some((2, 3))),
@@ -654,11 +661,19 @@ mod tests {
         assert_eq!(ime.apply(&format!("{s}😀ab"), None).inserted, "😀ab");
         assert_eq!(
             ime.apply(&format!("{s}😀한ab"), Some((3, 4))),
-            ImeEdit { preedit: "한", ..Default::default() }
+            ImeEdit {
+                preedit: "한",
+                ..Default::default()
+            }
         );
         assert_eq!(
             ime.apply(&format!("{s}😀하ac"), Some((3, 4))),
-            ImeEdit { preedit: "하", removed: 1, inserted: "c".into(), reset: false }
+            ImeEdit {
+                preedit: "하",
+                removed: 1,
+                inserted: "c".into(),
+                reset: false
+            }
         );
     }
 

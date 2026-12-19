@@ -2749,6 +2749,7 @@ mod caret_blink_tests {
 #[cfg(test)]
 mod clipping_tests {
     use super::*;
+    use super::keyboard_edit_tests::{editor, native_key};
     use crate::makepad_draw::text::{
         font::FontId,
         fonts::Fonts,
@@ -3077,7 +3078,7 @@ mod keyboard_edit_tests {
         text::{font::FontId, fonts::Fonts, loader::{FontDefinition, FontFamilyDefinition}},
     };
 
-    fn editor() -> (Cx, TextInput) {
+    pub(super) fn editor() -> (Cx, TextInput) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut fonts = Fonts::new(&mut cx, Default::default());
         let font = FontId::from("keyboard-edit-test");
@@ -3380,7 +3381,7 @@ mod keyboard_edit_tests {
         assert_eq!(input.text, "WWWW iiiii");
     }
 
-    fn native_key(cx: &mut Cx, input: &mut TextInput, key: KeyCode, modifiers: KeyModifiers, apple: bool) {
+    pub(super) fn native_key(cx: &mut Cx, input: &mut TextInput, key: KeyCode, modifiers: KeyModifiers, apple: bool) {
         if let Some(command) = TextInputKeyCommand::resolve(key, modifiers, apple) {
             input.handle_edit_key(cx, command, modifiers.shift, &Scope::empty());
         }

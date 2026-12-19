@@ -738,7 +738,13 @@ mod tests {
             ("ASCII paste 😀", 14, 14, false),
         ] {
             buffer.apply_ime(
-                &TextImeEvent::new(1, 1, text.into(), (start, end), composing.then_some((0, end))),
+                &TextImeEvent::new(
+                    1,
+                    1,
+                    text.into(),
+                    (start, end),
+                    composing.then_some((0, end)),
+                ),
                 false,
             );
             assert_eq!(buffer.text(), text);

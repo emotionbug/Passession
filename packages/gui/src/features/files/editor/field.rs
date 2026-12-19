@@ -647,7 +647,13 @@ pub(super) mod touch_tests {
             let event = field.handle_hit(
                 &mut cx,
                 &mut kit,
-                &Hit::TextIme(TextImeEvent::new(1, revision, text.into(), (7, 7), composing)),
+                &Hit::TextIme(TextImeEvent::new(
+                    1,
+                    revision,
+                    text.into(),
+                    (7, 7),
+                    composing,
+                )),
             );
             assert_ne!(event, FieldEvent::Submitted { shift: false });
         }

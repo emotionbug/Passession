@@ -1967,6 +1967,7 @@ mod input_measurement_tests {
         panel.input.set_text(&mut cx, text);
         for scale in [1.0, 1.3, 2.0] {
             panel.input.apply_over(&mut cx, live! {
+                is_multiline: true
                 flow: RightWrap
                 draw_text: { font_scale: (scale), text_style: { font_size: 15.0, line_spacing: 1.6 } }
             });
