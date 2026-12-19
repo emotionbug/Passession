@@ -4,7 +4,8 @@ use {
         ops::Deref,
         ops::DerefMut,
     },
-    crate::live_id::LiveId
+    crate::live_id::LiveId,
+    makepad_micro_serde::{DeBin, DeBinErr, SerBin},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +127,7 @@ impl FullToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SerBin, DeBin)]
 pub enum Delim {
     Paren,
     Bracket,

@@ -12,6 +12,9 @@ repository = "https://github.com/makepad/makepad/"
 [lib]
 proc-macro = true
 
+[dependencies.makepad-live-compiler]
+path = "../makepad-live-compiler"
+
 [dependencies.makepad-live-id]
 path = "../makepad-live-id"
 

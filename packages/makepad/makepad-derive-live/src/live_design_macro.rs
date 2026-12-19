@@ -16,23 +16,26 @@ pub fn live_design_impl(input: TokenStream) -> TokenStream {
     let mut tb = TokenBuilder::new();
     if let Some(span) = parser.span() {
         let (s, live_types) = token_parser_to_whitespace_matching_string(&mut parser, span);
-        //tb.ident(&cx);
+        let compiled = match makepad_live_compiler::compiled::compile(&s, live_types.len()) {
+            Ok(bytes) => bytes,
+            Err(error) => return makepad_micro_proc_macro::error_span(&error.message, span),
+        };
         tb.add("pub fn live_design(cx:&mut Cx) {");
         tb.add("    let live_body = LiveBody {");
-        tb.add("        cargo_manifest_path: env!(").string("CARGO_MANIFEST_DIR").add(").trim_start_matches(").string("\\\\?\\").add(").to_string(),");
-        tb.add("        module_path :").ident_with_span("module_path", span).add("!().to_string(),");
-        tb.add("        file:").ident_with_span("file", span).add("!().to_string().replace(").string("\\").add(",").string("/").add("),");
-        tb.add("        line:line!() as usize,");
-        tb.add("        column:column!() as usize,");
+        tb.add("        cargo_manifest_path: env!(").string("CARGO_MANIFEST_DIR").add(").trim_start_matches(").string("\\\\?\\").add("),");
+        tb.add("        module_path:").ident_with_span("module_path", span).add("!(),");
+        tb.add("        file:").ident_with_span("file", span).add("!(),");
+        tb.add("        line:").suf_u32((span.start().line() - 1) as u32).add(",");
+        tb.add("        column:").suf_u32((span.start().column() - 1) as u32).add(",");
         tb.add("        live_type_infos:{");
-        tb.add("            let mut v = Vec::new();");
+        tb.add("            let mut v = Vec::with_capacity(").unsuf_usize(live_types.len()).add(");");
         for live_type in &live_types {
             tb.stream(Some(live_type.clone())).add("::live_design_with(cx);");
             tb.add("        v.push(").stream(Some(live_type.clone())).add("::live_type_info(cx));");
         }
         tb.add("            v");
         tb.add("        },");
-        tb.add("        code:").string(&s).add(".to_string()");
+        tb.add("        compiled:").extend(proc_macro::Literal::byte_string(&compiled).into());
         tb.add("    };");
         tb.add("    cx.register_live_body(live_body);");
         tb.add("}");

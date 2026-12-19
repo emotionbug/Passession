@@ -9,9 +9,6 @@ homepage = "https://github.com/makepad/makepad/"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 
-[dependencies.makepad-derive-live]
-path = "../makepad-derive-live"
-
 [dependencies.makepad-live-tokenizer]
 path = "../makepad-live-tokenizer"
 

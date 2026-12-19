@@ -12,6 +12,9 @@ repository = "https://github.com/makepad/makepad/"
 [dependencies.bitflags]
 version = "2"
 
+[dependencies.makepad-derive-live]
+path = "../makepad-derive-live"
+
 [dependencies.makepad-futures]
 path = "../makepad-futures"
 

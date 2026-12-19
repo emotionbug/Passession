@@ -1,16 +1,14 @@
 use {
     std::{
-        any::TypeId,
+        any::{Any, TypeId},
         cell::RefCell,
         rc::Rc,
         collections::{
             BTreeSet,
             HashMap,
-            hash_map::Entry
         }
     },
     crate::{
-        makepad_derive_live::*,
         makepad_live_tokenizer::{LiveId},
         LiveType,
         live_ptr::LiveModuleId,
@@ -23,8 +21,7 @@ pub struct LiveComponentInfo {
     pub module_id: LiveModuleId,
 }
 
-pub trait LiveComponentRegistry {
-    fn ref_cast_type_id(&self) -> LiveType;
+pub trait LiveComponentRegistry: Any {
     fn get_component_info(&self, name: LiveId) -> Option<LiveComponentInfo>;
     fn component_type(&self) -> LiveId;
     fn get_module_set(&self, set: &mut BTreeSet<LiveModuleId>);
@@ -33,7 +30,6 @@ pub trait LiveComponentRegistry {
 #[derive(Default, Clone)]
 pub struct LiveComponentRegistries(pub Rc<RefCell<HashMap<LiveType, Box<dyn LiveComponentRegistry >> >>);
 
-generate_any_trait_api!(LiveComponentRegistry);
 
 impl LiveComponentRegistries {
     pub fn find_component(&self, ty: LiveId, name: LiveId) -> Option<LiveComponentInfo> {
@@ -53,9 +49,10 @@ impl LiveComponentRegistries {
     pub fn get<T: 'static + LiveComponentRegistry >(&self) -> std::cell::Ref<'_, T> {
         std::cell::Ref::map(
             self.0.borrow(),
-            | v | v
-                .get(&TypeId::of::<T>()).unwrap()
-                .downcast_ref::<T>().unwrap()
+            |registries| {
+                let registry: &dyn Any = registries[&TypeId::of::<T>()].as_ref();
+                registry.downcast_ref().unwrap()
+            }
         )
     }
     
@@ -64,12 +61,11 @@ impl LiveComponentRegistries {
         let reg = self.0.borrow_mut();
         std::cell::RefMut::map(
             reg,
-            | v |
-            match v.entry(TypeId::of::<T>()) {
-                Entry::Occupied(o) => o.into_mut(),
-                Entry::Vacant(v) => v.insert(Box::<T>::default())
+            |registries| {
+                let entry = registries.entry(TypeId::of::<T>()).or_insert_with(|| Box::<T>::default());
+                let registry: &mut dyn Any = entry.as_mut();
+                registry.downcast_mut().unwrap()
             }
-            .downcast_mut::<T>().unwrap()
         )
     }
 }

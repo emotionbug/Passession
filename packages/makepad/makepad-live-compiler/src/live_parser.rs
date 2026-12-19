@@ -18,15 +18,15 @@ use {
         span::{TextSpan, TextPos},
         live_error::{LiveError},
         live_document::LiveOriginal,
-        live_node::{LiveFont, LiveImport, LivePropType, LiveNode, LiveValue, LiveTypeInfo, LiveBinOp, LiveUnOp, LiveNodeOrigin, LiveEditInfo},
+        live_node::{LiveFont, LiveImport, LivePropType, LiveNode, LiveValue, LiveType, LiveBinOp, LiveUnOp, LiveNodeOrigin, LiveEditInfo},
     }
 };
 
 pub struct LiveParser<'a> {
     pub token_index: usize,
     pub file_id: LiveFileId,
-    pub live_type_info_counter: usize,
-    pub live_type_infos: &'a [LiveTypeInfo],
+    type_count: usize,
+    class_nodes: Vec<u32>,
     pub tokens_with_span: Cloned<Iter<'a, TokenWithSpan >>,
     pub token_with_span: TokenWithSpan,
     pub ld: LiveOriginal,
@@ -552,43 +552,26 @@ impl<'a> LiveParser<'a> {
                 if self.peek_token() == LiveToken::Open(Delim::Brace) {
                     self.skip_token();
                     
-                    let val = self.live_type_info_counter;
-                    self.live_type_info_counter += 1;
-                    
+                    let val = self.class_nodes.len();
                     self.accept_ident();
-                    
-                    if val >= self.live_type_infos.len() {
+                    if val >= self.type_count {
                         return Err(self.error(format!("live_type index out of range {}", val), live_error_origin!()));
                     }
                     
                     self.expect_token(LiveToken::Close(Delim::Brace)) ?;
                     self.expect_token(LiveToken::Close(Delim::Brace)) ?;
                     
-                    // lets see
-                    if self.peek_token() == LiveToken::Punct(live_id!(<)) {
-                        self.skip_token();
-                        let ident = self.expect_ident()?;
-                        self.expect_token(LiveToken::Punct(live_id!(>))) ?;
-                        self.ld.nodes.push(LiveNode {
-                            origin,
-                            id: prop_id,
-                            value: LiveValue::Deref{
-                                live_type: self.live_type_infos[val].live_type,
-                                clone: ident,
-                            }
-                        });
-                    }
-                    else{
-                        self.ld.nodes.push(LiveNode {
-                            origin,
-                            id: prop_id,
-                            value: LiveValue::Class {
-                                live_type: self.live_type_infos[val].live_type,
-                                class_parent: LivePtr::invalid(),
-                            }
-                        });
-                    }
-                    
+                    // The macro host cannot know target TypeIds. Record which
+                    // object/clone nodes need a Rust type at registration time.
+                    self.class_nodes.push(self.ld.nodes.len() as u32);
+                    let value = if self.accept_token(LiveToken::Punct(live_id!(<))) {
+                        let clone = self.expect_ident()?;
+                        self.expect_token(LiveToken::Punct(live_id!(>)))?;
+                        LiveValue::Clone { clone }
+                    } else {
+                        LiveValue::Object
+                    };
+                    self.ld.nodes.push(LiveNode { origin, id: prop_id, value });
                     self.expect_token(LiveToken::Open(Delim::Brace)) ?;
                     self.expect_live_class(false, prop_id) ?;
                     
@@ -1005,15 +988,33 @@ impl<'a> LiveParser<'a> {
         }
     }
     
-    pub fn parse_live_document(tokens: &'a [TokenWithSpan], live_type_infos: &'a [LiveTypeInfo], file_id: LiveFileId) -> Result<LiveOriginal, LiveError> {
+    pub fn parse_live_document(tokens: &'a [TokenWithSpan], types: &[LiveType], file_id: LiveFileId) -> Result<LiveOriginal, LiveError> {
+        let (mut doc, classes) = Self::parse_unbound(tokens, types.len(), file_id)?;
+        Self::bind_types(&mut doc, &classes, types);
+        Ok(doc)
+    }
+
+    pub(crate) fn bind_types(doc: &mut LiveOriginal, classes: &[u32], types: &[LiveType]) {
+        for (&index, &live_type) in classes.iter().zip(types) {
+            let value = &mut doc.nodes[index as usize].value;
+            *value = match *value {
+                LiveValue::Clone { clone } => LiveValue::Deref { live_type, clone },
+                LiveValue::Object => LiveValue::Class { live_type, class_parent: LivePtr::invalid() },
+                _ => unreachable!("invalid Live class binding"),
+            };
+        }
+    }
+
+    pub(crate) fn parse_unbound(tokens: &'a [TokenWithSpan], type_count: usize, file_id: LiveFileId)
+        -> Result<(LiveOriginal, Vec<u32>), LiveError> {
         let mut tokens_with_span = tokens.iter().cloned();
         let token_with_span = tokens_with_span.next().unwrap();
         let mut lp = LiveParser {
-            live_type_info_counter: 0,
+            type_count,
+            class_nodes: Vec::with_capacity(type_count),
             file_id,
             ld: LiveOriginal::default(),
             tokens_with_span,
-            live_type_infos,
             token_with_span,
             token_index: 0,
             end: TextPos::default(),
@@ -1030,8 +1031,7 @@ impl<'a> LiveParser<'a> {
             id: LiveId::empty(),
             value: LiveValue::Close
         });
-        // we should s
-        Ok(lp.ld)
+        Ok((lp.ld, lp.class_nodes))
     }
     
     

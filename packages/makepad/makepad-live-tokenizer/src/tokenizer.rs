@@ -16,7 +16,7 @@ use {
     std::sync::Arc,
     crate::{
         char_ext::CharExt,
-        live_id::{LiveId,LIVE_ID_SEED},
+        live_id::{LiveId, LiveIdBatch},
         full_token::{TokenWithLen, Delim, FullToken},
         colorhex
     },
@@ -39,10 +39,9 @@ impl Default for State {
 }
 
 impl State {
-    /// Given the current state of the tokenizer and a cursor over a slice of chars, finds the next
-    /// token in in that string, and moves the cursor forward by the number of characters in the
-    /// token. Returns the new state of the tokenizer and the token recognised, or `None` if there
-    /// are no more tokens in the string.
+    /// Advances by one token, reporting its length in Unicode scalar values.
+    /// Identifier names are published when this returns `None`. If stopping early, call
+    /// [`Cursor::flush_identifiers`] before looking up names.
     /// 
     /// # Examples
     /// 
@@ -52,9 +51,8 @@ impl State {
     ///     tokenizer::{Cursor, InitialState, State}
     /// };
     /// 
-    /// let mut state = State::default();
-    /// let mut scratch = String::new();
-    /// let mut cursor = Cursor::new(&['1', '2', '3'], &mut scratch);
+    /// let state = State::default();
+    /// let mut cursor = Cursor::new("123");
     /// assert_eq!(
     ///     state.next(&mut cursor),
     ///     (
@@ -68,6 +66,7 @@ impl State {
     /// ```
     pub fn next(self, cursor: &mut Cursor) -> (State, Option<TokenWithLen>) {
         if cursor.peek(0) == '\0' {
+            cursor.flush_identifiers();
             return (self, None);
         }
         let start = cursor.index;
@@ -100,12 +99,7 @@ impl InitialState {
             ('r', '#', '"') | ('r', '#', '#') => self.raw_string(cursor),
             ('b', 'r', '"') | ('b', 'r', '#') => self.raw_byte_string(cursor),
             ('.', '.', '.') | ('.', '.', '=') | ('<', '<', '=') | ('>', '>', '=') => {
-                let id = cursor.id_from_3();
-                cursor.skip(3);
-                (
-                    State::Initial(InitialState),
-                    FullToken::Punct(id),
-                )
+                (State::Initial(InitialState), cursor.punct(3))
             }
             ('/', '/', _) => self.line_comment(cursor),
             ('/', '*', _) => self.block_comment(cursor),
@@ -132,52 +126,47 @@ impl InitialState {
                 | ('^', '=', _)
                 | ('|', '=', _)
                 | ('|', '|', _) => {
-                let id = cursor.id_from_2();
-                cursor.skip(2);
-                (
-                    State::Initial(InitialState),
-                    FullToken::Punct(id),
-                )
+                (State::Initial(InitialState), cursor.punct(2))
             }
             //('\'', _, _) => self.char_or_lifetime(cursor),
             ('"', _, _) => self.string(cursor),
             ('(', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Open(Delim::Paren),
                 )
             }
             (')', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Close(Delim::Paren),
                 )
             }
             ('[', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Open(Delim::Bracket),
                 )
             }
             (']', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Close(Delim::Bracket),
                 )
             }
             ('{', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Open(Delim::Brace),
                 )
             }
             ('}', _, _) => {
-                cursor.skip(1);
+                cursor.skip_ascii(1);
                 (
                     State::Initial(InitialState),
                     FullToken::Close(Delim::Brace),
@@ -208,18 +197,13 @@ impl InitialState {
                 | ('^', _, _)
                // | ('_', _, _)
                 | ('|', _, _) => {
-                let id = cursor.id_from_1();
-                 cursor.skip(1);
-                (
-                    State::Initial(InitialState),
-                    FullToken::Punct(id),
-                )
+                (State::Initial(InitialState), cursor.punct(1))
             }
             (ch, _, _) if ch.is_identifier_start() => self.identifier_or_bool(cursor),
             (ch, _, _) if ch.is_ascii_digit() => self.number(cursor),
             (ch, _, _) if ch.is_whitespace() => self.whitespace(cursor),
-            _ => {
-                cursor.skip(1);
+            (ch, _, _) => {
+                cursor.advance(ch);
                 (State::Initial(InitialState), FullToken::Unknown)
             }
         }
@@ -227,80 +211,59 @@ impl InitialState {
     
     fn line_comment(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == '/' && cursor.peek(1) == '/');
-        cursor.skip(2);
+        cursor.skip_ascii(2);
         while cursor.skip_if( | ch | ch != '\n' && ch != '\0') {}
         (State::Initial(InitialState), FullToken::Comment)
     }
     
     fn block_comment(self, cursor: &mut Cursor<'_>) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == '/' && cursor.peek(1) == '*');
-        cursor.skip(2);
+        cursor.skip_ascii(2);
         BlockCommentTailState {depth: 0}.next(cursor)
     }
     
     fn identifier_or_bool(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0).is_identifier_start());
-        let start = cursor.index();
-        match cursor.peek(0) {
-            'f' => {
-                cursor.skip(1);
-                if "alse".chars().all( | expected | cursor.skip_if( | actual | actual == expected)) && !cursor.peek(0).is_identifier_continue() {
-                    return (State::Initial(InitialState), FullToken::Bool(false));
-                }
-                self.identifier_tail(start, cursor)
-            }
-            't' => {
-                cursor.skip(1);
-                if "rue".chars().all( | expected | cursor.skip_if( | actual | actual == expected)) && !cursor.peek(0).is_identifier_continue() {
-                    return (State::Initial(InitialState), FullToken::Bool(true));
-                }
-                self.identifier_tail(start, cursor)
-            },
-            _ => self.identifier_tail(start, cursor),
-        }
+        let start = cursor.byte;
+        cursor.skip_identifier();
+        let token = match &cursor.source[start..cursor.byte] {
+            "true" => FullToken::Bool(true),
+            "false" => FullToken::Bool(false),
+            name => FullToken::Ident(cursor.identifiers.intern(name)),
+        };
+        (State::Initial(InitialState), token)
     }
-    
-    fn identifier_tail(self, start: usize, cursor: &mut Cursor) -> (State, FullToken) {
-        while cursor.skip_if( | ch | ch.is_identifier_continue()) {}
-        (State::Initial(InitialState), FullToken::Ident(
-            LiveId::from_str_with_lut(cursor.from_start_to_scratch(start)).unwrap()
-        ))
-    }
-    
+
     fn number(self, cursor: &mut Cursor) -> (State, FullToken) {
         match (cursor.peek(0), cursor.peek(1)) {
             ('0', 'b') => {
-                cursor.skip(2);
+                cursor.skip_ascii(2);
                 if !cursor.skip_digits(2) {
                     return (State::Initial(InitialState), FullToken::Unknown);
                 }
                 (State::Initial(InitialState), FullToken::OtherNumber)
             }
             ('0', 'o') => {
-                cursor.skip(2);
+                cursor.skip_ascii(2);
                 if !cursor.skip_digits(8) {
                     return (State::Initial(InitialState), FullToken::Unknown);
                 }
                 (State::Initial(InitialState), FullToken::OtherNumber)
             }
             ('0', 'x') => {
-                cursor.skip(2);
+                cursor.skip_ascii(2);
                 if !cursor.skip_digits(16) {
                     return (State::Initial(InitialState), FullToken::Unknown);
                 }
                 (State::Initial(InitialState), FullToken::OtherNumber)
             }
             _ => {
-                let start = cursor.index();
-                //if cursor.peek(0) == '-'{
-                //    cursor.skip(1);
-                //}
-                // normal number
+                let start = cursor.byte;
                 cursor.skip_digits(10);
                 
                 match cursor.peek(0) {
                     '.' if cursor.peek(1) != '.' && !cursor.peek(0).is_identifier_start() => {
-                        cursor.skip(1);
+                        cursor.skip_ascii(1);
                         if cursor.skip_digits(10) && (cursor.peek(0) == 'E' || cursor.peek(0) == 'e') && !cursor.skip_exponent() {
                             return (State::Initial(InitialState), FullToken::Unknown);
                         }
@@ -308,7 +271,7 @@ impl InitialState {
                             return (State::Initial(InitialState), FullToken::OtherNumber)
                         }
                         // parse as float
-                        if let Ok(value) = cursor.from_start_to_scratch(start).parse::<f64>() {
+                        if let Ok(value) = cursor.source[start..cursor.byte].parse::<f64>() {
                             (State::Initial(InitialState), FullToken::Float(value))
                         }
                         else {
@@ -323,7 +286,7 @@ impl InitialState {
                             return (State::Initial(InitialState), FullToken::OtherNumber)
                         }
                         // parse as float
-                        if let Ok(value) = cursor.from_start_to_scratch(start).parse::<f64>() {
+                        if let Ok(value) = cursor.source[start..cursor.byte].parse::<f64>() {
                             (State::Initial(InitialState), FullToken::Float(value))
                         }
                         else {
@@ -335,7 +298,7 @@ impl InitialState {
                             return (State::Initial(InitialState), FullToken::OtherNumber)
                         }
                         // normal number
-                        if let Ok(value) = cursor.from_start_to_scratch(start).parse::<i64>() {
+                        if let Ok(value) = cursor.source[start..cursor.byte].parse::<i64>() {
                             (State::Initial(InitialState), FullToken::Int(value))
                         }
                         else {
@@ -348,25 +311,12 @@ impl InitialState {
     }
     
     fn color(self, cursor: &mut Cursor) -> (State, FullToken) {
-        let start = match (cursor.peek(0), cursor.peek(1)) {
-            ('#', 'x') => {
-                cursor.skip(2);
-                let start = cursor.index();
-                if !cursor.skip_digits(16) {
-                    return (State::Initial(InitialState), FullToken::Unknown);
-                }
-                start
-            }
-            _ => {
-                cursor.skip(1);
-                let start = cursor.index();
-                if !cursor.skip_digits(16) {
-                    return (State::Initial(InitialState), FullToken::Unknown);
-                }
-                start
-            }
-        };
-        if let Ok(col) = colorhex::hex_bytes_to_u32(cursor.from_start_to_scratch(start).as_bytes()) {
+        cursor.skip_ascii(if cursor.peek(1) == 'x' { 2 } else { 1 });
+        let start = cursor.byte;
+        if !cursor.skip_digits(16) {
+            return (State::Initial(InitialState), FullToken::Unknown);
+        }
+        if let Ok(col) = colorhex::hex_bytes_to_u32(&cursor.source.as_bytes()[start..cursor.byte]) {
             (State::Initial(InitialState), FullToken::Color(col))
         }
         else {
@@ -410,19 +360,19 @@ impl InitialState {
     
     fn byte_string(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == 'b');
-        cursor.skip(1);
+        cursor.skip_ascii(1);
         self.double_quoted_string(cursor)
     }
     
     fn raw_string(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == 'r');
-        cursor.skip(1);
+        cursor.skip_ascii(1);
         self.raw_double_quoted_string(cursor)
     }
     
     fn raw_byte_string(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == 'b' && cursor.peek(1) == 'r');
-        cursor.skip(2);
+        cursor.skip_ascii(2);
         self.raw_double_quoted_string(cursor)
     }
     /*
@@ -446,7 +396,7 @@ impl InitialState {
     
     fn double_quoted_string(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0) == '"');
-        cursor.skip(1);
+        cursor.skip_ascii(1);
         DoubleQuotedStringTailState.next(cursor)
     }
 /*
@@ -466,8 +416,7 @@ impl InitialState {
     
     fn whitespace(self, cursor: &mut Cursor) -> (State, FullToken) {
         debug_assert!(cursor.peek(0).is_whitespace());
-        cursor.skip(1);
-        while cursor.skip_if( | ch | ch.is_whitespace()) {}
+        while cursor.skip_if(char::is_whitespace) {}
         (State::Initial(InitialState), FullToken::Whitespace)
     }
 }
@@ -483,11 +432,11 @@ impl BlockCommentTailState {
         loop {
             match (cursor.peek(0), cursor.peek(1)) {
                 ('/', '*') => {
-                    cursor.skip(2);
+                    cursor.skip_ascii(2);
                     state.depth += 1;
                 }
                 ('*', '/') => {
-                    cursor.skip(2);
+                    cursor.skip_ascii(2);
                     if state.depth == 0 {
                         break (State::Initial(InitialState), FullToken::Comment);
                     }
@@ -496,7 +445,7 @@ impl BlockCommentTailState {
                 ('\0', _) => {
                     break (State::BlockCommentTail(state), FullToken::Comment);
                 }
-                _ => cursor.skip(1),
+                (ch, _) => cursor.advance(ch),
             }
         }
     }
@@ -517,7 +466,7 @@ impl DoubleQuotedStringTailState {
         loop {
             match (cursor.peek(0), cursor.peek(1)) {
                 ('"', _) => {
-                    cursor.skip(1);
+                    cursor.skip_ascii(1);
                     cursor.skip_suffix();
                     break (State::Initial(InitialState), FullToken::String(Arc::new(s)));
                 }
@@ -532,21 +481,21 @@ impl DoubleQuotedStringTailState {
                         skip = Skip::Found(len);
                     }
                     s.push('\\');
-                    cursor.skip(2);
+                    cursor.skip_ascii(2);
                 },
                 ('\\', '"') => {
                     if let Skip::Scanning(_,_,len) = skip{
                         skip = Skip::Found(len);
                     }
                     s.push('"');
-                    cursor.skip(2);
+                    cursor.skip_ascii(2);
                 },
                 ('\\', 'n') => {
                     if let Skip::Scanning(_,_,len) = skip{
                         skip = Skip::Found(len);
                     }
                     s.push('\n');
-                    cursor.skip(2);
+                    cursor.skip_ascii(2);
                 },
                 ('\n',_)=>{ // first newline sets indent strip
                     s.push('\n');
@@ -556,7 +505,7 @@ impl DoubleQuotedStringTailState {
                     else if let Skip::Found(len) = skip{
                         skip = Skip::Scanning(false, 0, len);
                     }
-                    cursor.skip(1);
+                    cursor.advance('\n');
                 }
                 (' ', _)=>{
                     if let Skip::Scanning(first, count, len) = &mut skip{
@@ -576,14 +525,14 @@ impl DoubleQuotedStringTailState {
                     else{
                         s.push(' ');
                     }
-                    cursor.skip(1);
+                    cursor.skip_ascii(1);
                 }
                 (x,_) => {
                     if let Skip::Scanning(_,_,len) = skip{
                         skip = Skip::Found(len);
                     }
                     s.push(x);
-                    cursor.skip(1);
+                    cursor.advance(x);
                 }
             }
         }
@@ -628,7 +577,7 @@ impl RawDoubleQuotedStringTailState {
         loop {
             match cursor.peek(0) {
                 '"' => {
-                    cursor.skip(1);
+                    cursor.skip_ascii(1);
                     let mut end_hash_count = 0;
                     while end_hash_count < self.start_hash_count && cursor.skip_if( | ch | ch == '#') {
                         end_hash_count += 1;
@@ -643,85 +592,96 @@ impl RawDoubleQuotedStringTailState {
                 }
                 x => {
                     s.push(x);
-                    cursor.skip(1);
+                    cursor.advance(x);
                 }
             }
         }
     }
 }
 
-/// A cursor over a slice of chars.
+/// A UTF-8 cursor. Byte offsets are private; public indices and columns count characters.
 #[derive(Debug)]
 pub struct Cursor<'a> {
-    chars: &'a [char],
-    scratch: &'a mut String,
+    source: &'a str,
+    byte: usize,
     index: usize,
+    line: u32,
+    column: u32,
+    identifiers: LiveIdBatch<'a>,
 }
 
 impl<'a> Cursor<'a> {
-    /// Creates a cursor over a slice of chars. The `scratch` parameter provides scratch storage for
-    /// building a string when necessary.
-    /// 
-    /// # Examples
-    /// 
-    /// ```
-    /// use makepad_live_tokenizer::tokenizer::Cursor;
-    /// 
-    /// let mut scratch = String::new();
-    /// let cursor = Cursor::new(&['1', '2', '3'], &mut scratch);
-    /// ```
-    pub fn new(chars: &'a [char], scratch: &'a mut String) -> Cursor<'a> {
-        Cursor {chars, scratch, index: 0 }
+    pub fn new(source: &'a str) -> Self {
+        Self::with_position(source, 0, 0)
     }
-    
+
+    pub fn with_position(source: &'a str, line: u32, column: u32) -> Self {
+        Self {
+            source,
+            byte: 0,
+            index: 0,
+            line,
+            column,
+            identifiers: LiveIdBatch::default(),
+        }
+    }
+
     pub fn index(&self) -> usize {
         self.index
     }
-    
-    fn from_start_to_scratch(&mut self, start: usize) -> &str {
-        self.scratch.clear();
-        for i in start..self.index {
-            self.scratch.push(self.chars[i]);
+
+    pub fn position(&self) -> (u32, u32) {
+        (self.line, self.column)
+    }
+
+    pub fn flush_identifiers(&mut self) {
+        self.identifiers.flush().expect("LiveId collision");
+    }
+
+    #[inline]
+    fn peek(&self, offset: usize) -> char {
+        let remaining = &self.source[self.byte..];
+        let Some(prefix) = remaining.as_bytes().get(..=offset) else {
+            return '\0';
+        };
+        if prefix.is_ascii() {
+            prefix[offset] as char
+        } else {
+            remaining.chars().nth(offset).unwrap_or('\0')
         }
-        self.scratch
     }
-    
-    
-    fn peek(&self, index: usize) -> char {
-        self.chars.get(self.index + index).cloned().unwrap_or('\0')
+
+    fn punct(&mut self, len: usize) -> FullToken {
+        let start = self.byte;
+        self.skip_ascii(len);
+        FullToken::Punct(LiveId::from_str(&self.source[start..self.byte]))
     }
-    
-    fn id_from_1(&self) -> LiveId {
-        LiveId::from_bytes(LIVE_ID_SEED, &[
-            self.chars[self.index] as u8,
-        ], 0, 1)
+
+    // Only for fixed ASCII syntax and runs known not to include a newline.
+    fn skip_ascii(&mut self, len: usize) {
+        self.byte += len;
+        self.index += len;
+        self.column += len as u32;
     }
-    
-    fn id_from_2(&self) -> LiveId {
-        LiveId::from_bytes(LIVE_ID_SEED, &[
-            self.chars[self.index] as u8,
-            self.chars[self.index + 1] as u8,
-        ], 0, 2)
+
+    fn advance(&mut self, ch: char) {
+        self.byte += ch.len_utf8();
+        self.index += 1;
+        if ch == '\n' {
+            self.line += 1;
+            self.column = 0;
+        } else {
+            self.column += 1;
+        }
     }
-    
-    fn id_from_3(&self) -> LiveId {
-        LiveId::from_bytes(LIVE_ID_SEED, &[
-            self.chars[self.index] as u8,
-            self.chars[self.index + 1] as u8,
-            self.chars[self.index + 2] as u8,
-        ], 0, 3)
-    }
-    
-    fn skip(&mut self, count: usize) {
-        self.index += count;
-    }
-    
+
     fn skip_if<P>(&mut self, predicate: P) -> bool
     where
     P: FnOnce(char) -> bool,
     {
-        if predicate(self.peek(0)) {
-            self.skip(1);
+        let ch = self.peek(0);
+        if predicate(ch) {
+            self.advance(ch);
             true
         } else {
             false
@@ -730,9 +690,9 @@ impl<'a> Cursor<'a> {
     
     fn skip_exponent(&mut self) -> bool {
         debug_assert!(self.peek(0) == 'E' || self.peek(0) == 'e');
-        self.skip(1);
+        self.skip_ascii(1);
         if self.peek(0) == '+' || self.peek(0) == '-' {
-            self.skip(1);
+            self.skip_ascii(1);
         }
         self.skip_digits(10)
     }
@@ -742,10 +702,10 @@ impl<'a> Cursor<'a> {
         loop {
             match self.peek(0) {
                 '_' => {
-                    self.skip(1);
+                    self.skip_ascii(1);
                 }
                 ch if ch.is_digit(radix) => {
-                    self.skip(1);
+                    self.skip_ascii(1);
                     has_skip_digits = true;
                 }
                 _ => break,
@@ -754,13 +714,21 @@ impl<'a> Cursor<'a> {
         has_skip_digits
     }
     
+    fn skip_identifier(&mut self) {
+        // Live identifiers are ASCII. Stop before the first byte of a non-ASCII character.
+        let len = self.source.as_bytes()[self.byte..]
+            .iter()
+            .take_while(|&&byte| (byte as char).is_identifier_continue())
+            .count();
+        self.skip_ascii(len);
+    }
+
     fn skip_suffix(&mut self) -> bool {
-        if self.peek(0).is_identifier_start() {
-            self.skip(1);
-            while self.skip_if( | ch | ch.is_identifier_continue()) {}
-            return true
+        if !self.peek(0).is_identifier_start() {
+            return false;
         }
-        false
+        self.skip_identifier();
+        true
     }
 }
 
@@ -787,5 +755,62 @@ impl TokenRange{
             pos.line > self.start.line && pos.line < self.end.line ||
             pos.line == self.end.line && pos.index < self.end.index
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_multiline_positions_count_source_characters() {
+        let source = "한/*값\n한\u{10437}*/\u{2003}\"á\\n\n\u{10437}\"::42";
+        let mut cursor = Cursor::with_position(source, 4, 7);
+        let mut state = State::default();
+        let expected = [
+            (FullToken::Unknown, 1, (4, 8)),
+            (FullToken::Comment, 8, (5, 4)),
+            (FullToken::Whitespace, 1, (5, 5)),
+            (FullToken::String(Arc::new("á\n\n\u{10437}".into())), 7, (6, 2)),
+            (FullToken::Punct(LiveId::from_str("::")), 2, (6, 4)),
+            (FullToken::Int(42), 2, (6, 6)),
+        ];
+        for (token, len, end) in expected {
+            let (next, actual) = state.next(&mut cursor);
+            assert_eq!(actual, Some(TokenWithLen { token, len }));
+            assert_eq!(cursor.position(), end);
+            state = next;
+        }
+        assert_eq!(cursor.index(), source.chars().count());
+        assert_eq!(state.next(&mut cursor).1, None);
+    }
+
+    #[test]
+    fn utf8_identifier_boundaries_and_interned_names() {
+        let mut tokens = Vec::new();
+        {
+            let source = String::from("true true_field2 false false2 true_field2\u{2003}#xabc .125e1");
+            let mut cursor = Cursor::new(&source);
+            let mut state = State::default();
+            while let (next, Some(full_token)) = state.next(&mut cursor) {
+                state = next;
+                if !full_token.is_whitespace() {
+                    tokens.push(full_token.token);
+                }
+            }
+        }
+        let field = LiveId::from_str("true_field2");
+        let other = LiveId::from_str("false2");
+        assert_eq!(tokens, [
+            FullToken::Bool(true),
+            FullToken::Ident(field),
+            FullToken::Bool(false),
+            FullToken::Ident(other),
+            FullToken::Ident(field),
+            FullToken::Color(0xaabbccff),
+            FullToken::Float(1.25),
+        ]);
+        field.as_string(|name| assert_eq!(name, Some("true_field2")));
+        other.as_string(|name| assert_eq!(name, Some("false2")));
     }
 }

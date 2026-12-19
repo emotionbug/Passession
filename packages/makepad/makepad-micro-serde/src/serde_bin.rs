@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     hash::Hash,
     str,
+    sync::Arc,
 };
 use makepad_live_id::LiveId;
 
@@ -183,6 +184,18 @@ impl DeBin for String {
         let r = std::str::from_utf8(&d[*o..(*o+(len as usize))]).unwrap().to_string();
         *o += len as usize;
         Ok(r)
+    }
+}
+
+impl<T: SerBin> SerBin for Arc<T> {
+    fn ser_bin(&self, out: &mut Vec<u8>) {
+        self.as_ref().ser_bin(out);
+    }
+}
+
+impl<T: DeBin> DeBin for Arc<T> {
+    fn de_bin(offset: &mut usize, data: &[u8]) -> Result<Self, DeBinErr> {
+        T::de_bin(offset, data).map(Arc::new)
     }
 }
 

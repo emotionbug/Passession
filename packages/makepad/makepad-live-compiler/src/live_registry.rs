@@ -21,19 +21,13 @@ use {
 
 #[derive(Default)]
 pub struct LiveFile {
-    pub (crate) reexpand: bool,
     pub module_id: LiveModuleId,
-    pub (crate) start_pos: TextPos,
     pub file_name: String,
-    pub cargo_manifest_path: String,
-    pub (crate) source: String,
-    
+    pub cargo_manifest_path: &'static str,
     pub generation: LiveFileGeneration,
     pub original: LiveOriginal,
-    pub next_original: Option<LiveOriginal>,
     pub expanded: LiveExpanded,
-    
-    pub live_type_infos: Vec<LiveTypeInfo>,
+    live_types: Vec<LiveType>,
 }
 
 #[derive(Default)]
@@ -78,9 +72,16 @@ pub struct LiveDocNodes<'a> {
     pub index: usize
 }*/
 
-#[derive(Default)]
-struct ProcessedImports{
-    set: HashMap<LiveId,LiveFileId>
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    New,
+    Visiting,
+    Done,
+}
+
+struct DependencyOrder {
+    states: Vec<Visit>,
+    files: Vec<(LiveFileId, BTreeMap<LiveId, LiveFileId>)>,
 }
 
 
@@ -125,12 +126,7 @@ impl LiveRegistry {
     }
     
     pub fn file_name_to_file_id(&self, file_name: &str) -> Option<LiveFileId> {
-        for (index, file) in self.live_files.iter().enumerate() {
-            if file.file_name == file_name {
-                return Some(LiveFileId::new(index))
-            }
-        }
-        None
+        self.file_ids.get(file_name).copied()
     }
     
     pub fn file_id_to_file_name(&self, file_id: LiveFileId) -> &str {
@@ -139,7 +135,7 @@ impl LiveRegistry {
     
     pub fn file_id_to_cargo_manifest_path(&self, file_id: LiveFileId) -> String {
         let file = &self.live_files[file_id.to_index()];
-        let manifest_path = &file.cargo_manifest_path;
+        let manifest_path = file.cargo_manifest_path;
         if let Some(package_root) = &self.package_root {
             if file.module_id.0.0 == 0 {
                 return package_root.to_string();
@@ -279,10 +275,7 @@ impl LiveRegistry {
     }
     
     pub fn file_id_to_module_id(&self, file_id: LiveFileId) -> Option<LiveModuleId> {
-        if let Some((k,_v)) = self.module_id_to_file_id.iter().find(|(_k,v)| **v == file_id){
-            return Some(*k)
-        }
-        None
+        self.live_files.get(file_id.to_index()).map(|file| file.module_id)
     }
     
     pub fn main_file_id(&self) -> Option<LiveFileId> {
@@ -480,152 +473,81 @@ impl LiveRegistry {
     }
     
     pub fn tokenize_from_str(source: &str, start_pos: TextPos, file_id: LiveFileId) -> Result<Vec<TokenWithSpan>, LiveError> {
-        let mut chars = Vec::new();
-        chars.extend(source.chars());
+        let mut cursor = Cursor::with_position(source, start_pos.line, start_pos.column);
         let mut state = State::default();
-        let mut scratch = String::new();
         let mut tokens = Vec::new();
-        let mut line_start = start_pos.line;
-        let mut cursor = Cursor::new(&chars, &mut scratch);
-        let mut last_index = 0usize;
-        let mut last_new_line = 0usize;
-        loop {
-            let (next_state, full_token) = state.next(&mut cursor);
-            if let Some(full_token) = full_token {
-                // lets count the newlines 
-                let mut line_end = line_start;
-                let mut next_new_line = last_new_line;
-                for i in 0..full_token.len{
-                    if chars[last_index + i] == '\n'{
-                        line_end += 1;
-                        next_new_line = last_index + i + 1;
-                    }
-                }
-                let span = TextSpan {
-                    file_id,
-                    start: TextPos {column:  (last_index - last_new_line)  as u32, line: line_start},
-                    end: TextPos {column:  (last_index - last_new_line) as u32 + full_token.len  as u32, line: line_end}
-                };
-                match full_token.token {
-                    FullToken::Unknown | FullToken::OtherNumber | FullToken::Lifetime => {
-                        return Err(LiveError {
-                            origin: live_error_origin!(),
-                            span: span.into(),
-                            message: "Error tokenizing".to_string()
-                        })
-                    },
-                    _ => if let Some(live_token) = LiveToken::from_full_token(&full_token.token) {
-                        // lets build up the span info
-                        tokens.push(TokenWithSpan {span, token: live_token})
-                    },
-                }
-                line_start = line_end;
-                last_new_line = next_new_line;
-            }
-            else {
-                break;
-            }
+        let mut end = start_pos;
+        while let (next_state, Some(full_token)) = state.next(&mut cursor) {
             state = next_state;
-            last_index = cursor.index()
+            let start = end;
+            (end.line, end.column) = cursor.position();
+            let span = TextSpan {file_id, start, end};
+            match full_token.token {
+                FullToken::Unknown | FullToken::OtherNumber | FullToken::Lifetime => {
+                    cursor.flush_identifiers();
+                    return Err(LiveError {
+                        origin: live_error_origin!(),
+                        span: span.into(),
+                        message: "Error tokenizing".to_string()
+                    });
+                }
+                _ => if let Some(token) = LiveToken::from_full_token(&full_token.token) {
+                    tokens.push(TokenWithSpan {span, token});
+                },
+            }
         }
         tokens.push(TokenWithSpan {span: TextSpan::default(), token: LiveToken::Eof});
         Ok(tokens)
     }
-    
+
     pub fn tokenize_from_str_live_design(source: &str, start_pos: TextPos, file_id: LiveFileId, mut negative:Option<&mut Vec<TokenWithLen>>) -> Result<Vec<TokenWithSpan>, LiveError> {
-        let mut chars = Vec::new();
-        chars.extend(source.chars());
-        let mut state = State::default();
-        let mut scratch = String::new();
-        let mut tokens = Vec::new();
-        let mut line_start = start_pos.line;
-        #[derive(Debug)]
-        enum Parse{
+        enum Parse {
             Before,
-            After,
             Bang,
             Brace,
             Body(usize),
-        } 
+            After,
+        }
+
         let mut parse = Parse::Before;
-        let mut cursor = Cursor::new(&chars, &mut scratch);
-        let mut last_index = 0usize;
-        let mut last_new_line = 0usize;
-        loop {
-            let (next_state, full_token) = state.next(&mut cursor);
-            if let Some(full_token) = full_token {
-                let mut line_end = line_start;
-                let mut next_new_line = last_new_line;
-                for i in 0..full_token.len{
-                    if chars[last_index + i] == '\n'{
-                        line_end += 1;
-                        next_new_line = last_index + i + 1;
-                    }
-                }
-                //log!("PARSE STATE {:?} {:?}", parse, full_token);
-                match parse{
-                    Parse::Before=>{
-                        if let FullToken::Ident(live_id!(live_design)) = &full_token.token{
-                            parse = Parse::Bang;
-                        }
-                        else if let Some(negative) = &mut negative{
-                            negative.push(full_token);
-                        }
-                    }
-                    Parse::Bang=> if let FullToken::Punct(live_id!(!)) = &full_token.token{
-                        parse = Parse::Brace;
-                    }
-                    else if let FullToken::Whitespace = &full_token.token{
-                    }
-                    else{
-                        parse = Parse::Before;
-                    }
-                    Parse::Brace=> if let FullToken::Open(Delim::Brace) = &full_token.token{
-                        parse = Parse::Body(0);
-                    }
-                    else if let FullToken::Whitespace = &full_token.token{
-                    }
-                    else{
-                        parse = Parse::Before;
-                    }
-                    Parse::Body(depth)=>{
-                        if let FullToken::Open(Delim::Brace) = &full_token.token{
-                                parse = Parse::Body(depth + 1)
-                        }
-                        if let FullToken::Close(Delim::Brace) = &full_token.token{
-                            if depth == 0{
-                                last_index = cursor.index();
-                                parse = Parse::After;
-                                continue;
-                            }
-                            parse = Parse::Body(depth - 1);
-                        }
-                        let span = TextSpan {
-                            file_id,
-                            start: TextPos {column: (last_index - last_new_line)  as u32, line: line_start},
-                            end: TextPos {column: (last_index - last_new_line) as u32 + full_token.len  as u32, line: line_end}
-                        };
-                        if let Some(live_token) = LiveToken::from_full_token(&full_token.token) {
-                            tokens.push(TokenWithSpan {span, token: live_token})
-                        }
-                    }
-                    Parse::After=>{
-                        if let Some(negative) = &mut negative{
-                            negative.push(full_token);
-                        }
-                        else{
-                            break;
-                        }
-                    }
-                }
-                last_new_line = next_new_line;
-                line_start = line_end;
-            }
-            else {
-                break;
-            }
+        let mut cursor = Cursor::with_position(source, start_pos.line, start_pos.column);
+        let mut state = State::default();
+        let mut tokens = Vec::new();
+        let mut end = start_pos;
+        while let (next_state, Some(full_token)) = state.next(&mut cursor) {
             state = next_state;
-            last_index = cursor.index();
+            let start = end;
+            (end.line, end.column) = cursor.position();
+            match (&parse, &full_token.token) {
+                (Parse::Before, FullToken::Ident(live_id!(live_design))) => parse = Parse::Bang,
+                (Parse::Before | Parse::After, _) => {
+                    if let Some(negative) = &mut negative {
+                        negative.push(full_token);
+                    }
+                }
+                (Parse::Bang, FullToken::Punct(live_id!(!))) => parse = Parse::Brace,
+                (Parse::Brace, FullToken::Open(Delim::Brace)) => parse = Parse::Body(0),
+                (Parse::Bang | Parse::Brace, FullToken::Whitespace) => {}
+                (Parse::Bang | Parse::Brace, _) => parse = Parse::Before,
+                (Parse::Body(0), FullToken::Close(Delim::Brace)) => {
+                    if negative.is_none() {
+                        cursor.flush_identifiers();
+                        break;
+                    }
+                    parse = Parse::After;
+                }
+                (Parse::Body(depth), token) => {
+                    match token {
+                        FullToken::Open(Delim::Brace) => parse = Parse::Body(depth + 1),
+                        FullToken::Close(Delim::Brace) => parse = Parse::Body(depth - 1),
+                        _ => {}
+                    }
+                    if let Some(token) = LiveToken::from_full_token(token) {
+                        let span = TextSpan {file_id, start, end};
+                        tokens.push(TokenWithSpan {span, token});
+                    }
+                }
+            }
         }
         tokens.push(TokenWithSpan {span: TextSpan::default(), token: LiveToken::Eof});
         Ok(tokens)
@@ -634,7 +556,6 @@ impl LiveRegistry {
     pub fn re_expand_all_files(&mut self){
         for file in &mut self.live_files{
             
-            file.reexpand = true;
             file.generation.next_gen();
         }
         let mut errors = Vec::new();
@@ -651,17 +572,16 @@ impl LiveRegistry {
                     Ok(new_tokens) => {
                         let live_file = self.file_id_to_file_mut(file_id);
                         
-                        match LiveParser::parse_live_document(&new_tokens, &live_file.live_type_infos, file_id) {
+                        match LiveParser::parse_live_document(&new_tokens, &live_file.live_types, file_id) {
                             Err(msg) => {
                                 errors.push(msg);
                             },
                             Ok(mut ld) => { // only swap it out when it parses
                                 any_changes = true;
                                 ld.tokens = new_tokens;
-                                self.build_imports_and_exports(&mut ld, module_id, &change.file_name);
+                                self.build_imports_and_exports(&mut ld, module_id);
                                 let live_file = self.file_id_to_file_mut(file_id);
                                 live_file.original = ld;
-                                live_file.reexpand = true;
                                 live_file.generation.next_gen();
                             }
                         };
@@ -678,124 +598,78 @@ impl LiveRegistry {
     pub fn register_live_file(
         &mut self,
         file_name: &str,
-        cargo_manifest_path: &str,
-        own_module_id: LiveModuleId,
-        source: String,
+        cargo_manifest_path: &'static str,
+        module_id: LiveModuleId,
+        compiled: &[u8],
         live_type_infos: Vec<LiveTypeInfo>,
         start_pos: TextPos,
-    ) -> Result<LiveFileId, LiveFileError> {
-        // lets register our live_type_infos
-        if self.file_ids.get(file_name).is_some() {
-            panic!("cant register same file twice {}", file_name);
-        }
+    ) -> LiveFileId {
+        let file_name = file_name.replace('\\', "/");
         let file_id = LiveFileId::new(self.live_files.len());
-        
-        let tokens = match Self::tokenize_from_str(&source, start_pos, file_id) {
-            Err(msg) => return Err(msg.into_live_file_error(file_name)), //panic!("Lex error {}", msg),
-            Ok(lex_result) => lex_result
-        };
-        
-        let mut original = match LiveParser::parse_live_document(&tokens, &live_type_infos, file_id) {
-            Err(msg) => return Err(msg.into_live_file_error(file_name)), //panic!("Parse error {}", msg.to_live_file_error(file, &source)),
-            Ok(ld) => ld
-        };
-        original.tokens = tokens;
-        // if we set a link, store it and point to our file_id
-        if let Some(link) = original.link{
-            // lets append our module_id
-            if let Some(lt) = self.link_targets.get_mut(&link){
-                lt.targets.push(file_id);
-            }
-            else{
-                self.link_targets.insert(link, LiveLinkTarget{
-                    targets: vec![file_id],
-                    combined_exports: None
-                });
-            }
+        assert!(self.file_ids.insert(file_name.clone(), file_id).is_none(),
+                "cannot register the same file twice: {file_name}");
+
+        // Reload only needs the type IDs in source order. Keep the recursive
+        // field metadata once per type, not an additional copy in every file.
+        let mut live_types = Vec::with_capacity(live_type_infos.len());
+        for info in live_type_infos {
+            live_types.push(info.live_type);
+            let module = info.module_id;
+            let stored = self.live_type_infos.entry(info.live_type).or_insert(info);
+            assert_eq!(stored.module_id, module);
         }
-        
-        // update our live type info
-        for live_type_info in &live_type_infos {
-            if let Some(info) = self.live_type_infos.get(&live_type_info.live_type) {
-                if info.module_id != live_type_info.module_id
-                    || info.live_type != live_type_info.live_type {
-                    panic!()
-                }
-            };
-            self.live_type_infos.insert(live_type_info.live_type, live_type_info.clone());
+        let mut original = crate::compiled::load(compiled, file_id, start_pos, &live_types);
+        if let Some(link) = original.link {
+            self.link_targets.entry(link).or_default().targets.push(file_id);
         }
-        
-        //let mut deps = BTreeSet::new();
-        // lets populate all our exports on an exports table
-        // lets only walk the root level
-        self.build_imports_and_exports(&mut original, own_module_id, &file_name);
-        
-        let live_file = LiveFile {
-            cargo_manifest_path: cargo_manifest_path.to_string(),
-            reexpand: true,
-            module_id: own_module_id,
-            file_name: file_name.to_string(),
-            start_pos,
-            source,
+        self.build_imports_and_exports(&mut original, module_id);
+        self.module_id_to_file_id.insert(module_id, file_id);
+        self.live_files.push(LiveFile {
+            cargo_manifest_path,
+            module_id,
+            file_name,
             generation: LiveFileGeneration::default(),
-            live_type_infos,
+            live_types,
             original,
-            next_original: None,
-            expanded: LiveExpanded::new()
-        };
-        self.module_id_to_file_id.insert(own_module_id, file_id);
-        
-        self.file_ids.insert(file_name.to_string(), file_id);
-        self.live_files.push(live_file);
-        
-        Ok(file_id)
+            expanded: LiveExpanded::new(),
+        });
+        file_id
     }
-    
-    fn doc_original_raw_imports_to_resolved_recur(&mut self, file_id: LiveFileId, errors: &mut Vec<LiveError>, dep_order: &mut Vec<LiveFileId>){
-        
-        // lets see if we are already in the dep order, and ifso put us at the end
-        if dep_order.iter().find(|v| **v == file_id).is_some(){
-            
-            fn recur_dep_order(file_id:LiveFileId, dep_order: &mut Vec<LiveFileId>, docs:&[LiveFile], recur_block: &mut Vec<LiveFileId>){
-                if recur_block.contains(&file_id){
-                    for recur in recur_block{
-                        println!("Dependency recursion in: {:?}", docs[recur.to_index()].file_name);
-                    }
-                    return
-                }
-                recur_block.push(file_id);
-                let doc = &docs[file_id.to_index()];
-                let imports = &doc.original.resolved_imports.as_ref().unwrap();
-                let pos = if let Some(pos) = dep_order.iter().position(|v| *v == file_id){
-                    pos
-                }
-                else{
-                    println!("Invalid state in dependency list for {}", docs[file_id.to_index()].file_name);
-                    return
-                };
-                dep_order.remove(pos);
-                dep_order.push(file_id);
-                for import in imports.values(){
-                    recur_dep_order(*import, dep_order, docs, recur_block)
-                }
-                for type_file_id in &doc.original.type_imports{
-                    if file_id != *type_file_id{
-                        recur_dep_order(*type_file_id, dep_order, docs, recur_block)
-                    }
-                }
-                recur_block.pop();
+
+    // Postorder makes every imported file available before its first consumer.
+    // Symbols and type fields often lead to the same file, even within one module.
+    fn visit_dependencies(
+        &self,
+        file_id: LiveFileId,
+        order: &mut DependencyOrder,
+        errors: &mut Vec<LiveError>,
+    ) -> Result<(), LiveError> {
+        let index = file_id.to_index();
+        let file = &self.live_files[index];
+        match order.states[index] {
+            Visit::Done => return Ok(()),
+            Visit::Visiting => return Err(LiveError {
+                origin: live_error_origin!(),
+                span: file.original.tokens[0].span.into(),
+                message: format!("Circular live import involving {}", file.file_name),
+            }),
+            Visit::New => order.states[index] = Visit::Visiting,
+        }
+
+        let doc = &file.original;
+        let imports = self.resolve_imports(file_id, errors);
+        for &dependency in doc.type_imports.iter().chain(imports.values()) {
+            if dependency != file_id {
+                self.visit_dependencies(dependency, order, errors)?;
             }
-            let mut recur_block = Vec::new();
-            recur_dep_order(file_id, dep_order, &mut self.live_files, &mut recur_block);
-            return;
         }
-        else{
-            dep_order.push(file_id);
-        }
-        
+        order.states[index] = Visit::Done;
+        order.files.push((file_id, imports));
+        Ok(())
+    }
+
+    fn resolve_imports(&self, file_id: LiveFileId, errors: &mut Vec<LiveError>) -> BTreeMap<LiveId, LiveFileId> {
         let doc = &self.live_files[file_id.to_index()];
-        
-        // per link targets we should collect all exports in one hashtable
         let mut ident_to_file:BTreeMap<LiveId,LiveFileId> = Default::default();
         for (origin,import) in &doc.original.raw_imports{
             // alright so if module id is link, we have to get a list of files
@@ -867,20 +741,10 @@ impl LiveRegistry {
                 }
             }
         }
-        // store an empty one to block recursion
-        let type_imports = doc.original.type_imports.clone();
-        self.live_files[file_id.to_index()].original.resolved_imports = Some(ident_to_file.clone());
-        // recur over all imported files
-        for file_id in type_imports{
-            self.doc_original_raw_imports_to_resolved_recur(file_id, errors, dep_order);
-        }
-        for file_id in ident_to_file.values(){
-            self.doc_original_raw_imports_to_resolved_recur(*file_id, errors, dep_order);
-        }
-        
+        ident_to_file
     }
-    
-    fn build_imports_and_exports(&self, doc:&mut LiveOriginal, own_module_id:LiveModuleId, _name:&str){
+
+    fn build_imports_and_exports(&self, doc:&mut LiveOriginal, own_module_id:LiveModuleId){
         let mut node_iter = doc.nodes.first_child(0);
                                 
         while let Some(node_index) = node_iter {
@@ -899,7 +763,7 @@ impl LiveRegistry {
                         live_import.module_id.0 = own_module_id.0
                     };
                     // ok lets emit the imports to the original
-                    doc.raw_imports.push((node.origin, *live_import.clone()));
+                    doc.raw_imports.push((node.origin, (**live_import).clone()));
                 },
                 LiveValue::Class {live_type, ..} => {
                     // get our direct typed dependencies
@@ -958,43 +822,36 @@ impl LiveRegistry {
         }
         let main_file_id = main_file_id.unwrap();
         
-        let mut dep_order = Vec::new();
-        self.doc_original_raw_imports_to_resolved_recur(main_file_id, errors, &mut dep_order);
-        
-        // FIX dont hardcode this, will fix it up with the icon refactor
-        let fixup_file_id = self.path_end_to_file_id("draw_trapezoid.rs").unwrap();
-        self.doc_original_raw_imports_to_resolved_recur(fixup_file_id, errors, &mut dep_order);
-        
-        /*
-        for dep in &dep_order{
-            let mi = self.file_id_to_module_id(*dep);
-        
-            println!("{:?}", mi);
-        }*/
-                
-        for file_id in dep_order.iter().rev() {
-            /*
-            if !self.live_files[file_id.to_index()].reexpand {
-                continue;
-            }*/
-            let module_id = self.file_id_to_module_id(*file_id).unwrap();
-            let mut out_doc = LiveExpanded::new();
-            std::mem::swap(&mut out_doc, &mut self.live_files[file_id.to_index()].expanded);
-            
+        let mut order = DependencyOrder {
+            states: vec![Visit::New; self.live_files.len()],
+            files: Vec::with_capacity(self.live_files.len()),
+        };
+        // The trapezoid shader is also referenced from native code, outside Live imports.
+        let shader = self.path_end_to_file_id("draw_trapezoid.rs");
+        for root in std::iter::once(main_file_id).chain(shader) {
+            if let Err(err) = self.visit_dependencies(root, &mut order, errors) {
+                errors.push(err);
+                return;
+            }
+        }
+
+        for (file_id, imports) in order.files {
+            let file = &mut self.live_files[file_id.to_index()];
+            file.original.resolved_imports = Some(imports);
+            let mut out_doc = std::mem::take(&mut file.expanded);
             out_doc.nodes.clear();
-            
-            let in_doc = &self.live_files[file_id.to_index()].original;
+            let file = &self.live_files[file_id.to_index()];
+            let module_id = file.module_id;
+            let in_doc = &file.original;
             
             let mut live_document_expander = LiveExpander {
                 live_registry: self,
                 in_crate: module_id.0,
-                in_file_id: *file_id,
+                in_file_id: file_id,
                 errors
             };
-            live_document_expander.expand(in_doc, &mut out_doc, self.live_files[file_id.to_index()].generation);
-            
-            self.live_files[file_id.to_index()].reexpand = false;
-            std::mem::swap(&mut out_doc, &mut self.live_files[file_id.to_index()].expanded);
+            live_document_expander.expand(in_doc, &mut out_doc, file.generation);
+            self.live_files[file_id.to_index()].expanded = out_doc;
         }
     }
 }

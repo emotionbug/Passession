@@ -7,6 +7,7 @@ use {
     },
     crate::{
         makepad_math::Vec4,
+        makepad_micro_serde::{DeBin, DeBinErr, SerBin},
         makepad_live_tokenizer::{
             LiveId,
             Delim,
@@ -38,7 +39,7 @@ impl fmt::Display for TokenWithSpan {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, SerBin, DeBin)]
 pub enum LiveToken {
     Punct(LiveId),
     Ident(LiveId),

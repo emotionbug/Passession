@@ -57,13 +57,13 @@ fn watch_sources<'a>(
 }
 
 pub struct LiveBody {
-    pub file: String,
-    pub cargo_manifest_path: String,
-    pub module_path: String,
-    pub line: usize,
-    pub column: usize,
-    pub code: String,
-    pub live_type_infos: Vec<LiveTypeInfo>
+    pub file: &'static str,
+    pub cargo_manifest_path: &'static str,
+    pub module_path: &'static str,
+    pub line: u32,
+    pub column: u32,
+    pub compiled: &'static [u8],
+    pub live_type_infos: Vec<LiveTypeInfo>,
 }
 
 
@@ -460,34 +460,14 @@ impl Cx {
     }
 
     pub fn register_live_body(&mut self, live_body: LiveBody) {
-        //println!("START");
-        let result = self.live_registry.borrow_mut().register_live_file(
-            &live_body.file,
-            &live_body.cargo_manifest_path,
-            LiveModuleId::from_str(&live_body.module_path).unwrap(),
-            live_body.code,
+        self.live_registry.borrow_mut().register_live_file(
+            live_body.file,
+            live_body.cargo_manifest_path,
+            LiveModuleId::from_str(live_body.module_path).unwrap(),
+            live_body.compiled,
             live_body.live_type_infos,
-            TextPos {line: live_body.line as u32, column: live_body.column as u32}
+            TextPos {line: live_body.line, column: live_body.column},
         );
-        //println!("END");
-        if let Err(err) = result {
-            #[cfg(not(lines))]
-            line_nr_error_once();
-            if std::env::args().find(|v| v == "--message-format=json").is_some(){
-                crate::log::log_with_level(
-                    &err.file,
-                    err.span.start.line,
-                    err.span.start.column,
-                    err.span.end.line,
-                    err.span.end.column,
-                    err.message,
-                    crate::log::LogLevel::Error
-                );
-            }
-            else{
-                error!("Error parsing live file {}", err);
-            }
-        }
     }
     /*
     fn update_buffer_from_live_value(slots: usize, output: &mut [f32], offset: usize, v: &LiveValue) {

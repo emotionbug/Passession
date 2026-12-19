@@ -5,6 +5,7 @@ pub mod span;
 pub mod live_token;
 pub mod live_error;
 pub mod live_parser;
+pub mod compiled;
 pub mod live_node;
 pub mod live_node_vec;
 pub mod live_document;
@@ -18,7 +19,6 @@ pub mod live_node_cbor;
 pub mod live_node_reader;
 
 pub use makepad_math;
-pub use makepad_derive_live;
 pub use makepad_live_tokenizer;
 pub use makepad_live_tokenizer::makepad_micro_serde;
 pub use makepad_live_tokenizer::makepad_live_id;

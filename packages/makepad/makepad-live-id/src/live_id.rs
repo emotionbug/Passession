@@ -4,7 +4,7 @@ use {
     std::{
         sync::atomic::{AtomicU64, Ordering},
         ops::{Index, IndexMut, Deref, DerefMut},
-        collections::{HashMap},
+        collections::{hash_map::Entry, HashMap},
         sync::Once,
         sync::Mutex,
         fmt,
@@ -13,6 +13,23 @@ use {
 
 
 impl LiveIdInterner {
+    pub fn intern(&mut self, name: &str) -> Result<LiveId, String> {
+        let id = LiveId::from_str(name);
+        self.intern_id(id, name)?;
+        Ok(id)
+    }
+
+    fn intern_id(&mut self, id: LiveId, name: &str) -> Result<(), String> {
+        match self.id_to_string.entry(id) {
+            Entry::Occupied(entry) if entry.get() != name => return Err(entry.get().clone()),
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                entry.insert(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     pub fn add(&mut self, val: &str) {
         self.id_to_string.insert(LiveId::from_str(val), val.to_string());
     }
@@ -102,6 +119,30 @@ impl LiveIdInterner {
         });
         let mut idmap = IDMAP.lock().unwrap();
         f(idmap.as_mut().unwrap())
+    }
+}
+
+/// Collect distinct names borrowed from one source before taking the global interner lock.
+#[derive(Debug, Default)]
+pub struct LiveIdBatch<'a> {
+    names: LiveIdMap<LiveId, &'a str>,
+}
+
+impl<'a> LiveIdBatch<'a> {
+    pub fn intern(&mut self, name: &'a str) -> LiveId {
+        let id = LiveId::from_str(name);
+        let stored = self.names.entry(id).or_insert(name);
+        assert_eq!(*stored, name, "LiveId collision");
+        id
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        LiveIdInterner::with(|map| {
+            self.names.drain().try_for_each(|(id, name)| map.intern_id(id, name))
+        })
     }
 }
 
@@ -231,20 +272,10 @@ impl LiveId {
         Self::from_bytes(seed, &num.to_be_bytes(), 0, 8)
     }
     
-    pub fn from_str_with_lut(id_str: &str) -> Result<Self,
-    String> {
+    pub fn from_str_with_lut(id_str: &str) -> Result<Self, String> {
         let id = Self::from_str(id_str);
-        LiveIdInterner::with( | idmap | {
-            if let Some(stored) = idmap.id_to_string.get(&id) {
-                if stored != id_str {
-                    return Err(stored.clone())
-                }
-            }
-            else {
-                idmap.id_to_string.insert(id, id_str.to_string());
-            }
-            Ok(id)
-        })
+        LiveIdInterner::with(|map| map.intern_id(id, id_str))?;
+        Ok(id)
     }
     
     pub fn from_str_with_intern(id_str: &str, intern:InternLiveId) -> Self{
@@ -495,5 +526,19 @@ where K: std::cmp::Eq + std::hash::Hash + Copy + From<LiveId>
 {
     fn index_mut(&mut self, index: K) -> &mut Self::Output {
         self.map.get_mut(&index).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interner_rejects_collisions_without_replacing_the_stored_name() {
+        let mut map = LiveIdInterner { id_to_string: HashMap::new() };
+        let id = LiveId::from_str("conflicting");
+        map.intern_id(id, "original").unwrap();
+        assert_eq!(map.intern("conflicting"), Err("original".into()));
+        assert_eq!(map.id_to_string[&id], "original");
     }
 }

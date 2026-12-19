@@ -3001,6 +3001,7 @@ dependencies = [
 name = "makepad-derive-live"
 version = "1.0.0"
 dependencies = [
+ "makepad-live-compiler",
  "makepad-live-id",
  "makepad-micro-proc-macro",
 ]
@@ -3098,7 +3099,6 @@ version = "0.4.0"
 name = "makepad-live-compiler"
 version = "1.0.0"
 dependencies = [
- "makepad-derive-live",
  "makepad-live-tokenizer",
  "makepad-math",
 ]
@@ -3163,6 +3163,7 @@ dependencies = [
  "bitflags 2.13.2",
  "hilog-sys",
  "makepad-android-state",
+ "makepad-derive-live",
  "makepad-futures",
  "makepad-futures-legacy",
  "makepad-http",

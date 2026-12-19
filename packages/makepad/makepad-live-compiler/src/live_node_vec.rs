@@ -6,10 +6,6 @@ use {
         iter
     },
     crate::{
-        //makepad_error_log::*,
-        makepad_derive_live::{
-            live_object
-        },
         makepad_math::{
             Vec2,
             Vec3,
@@ -904,9 +900,10 @@ impl LiveNodeVecApi for LiveNodeVec {
                         return
                     }
                     else { // insert an empty object
-                        self.splice(append_index..append_index, live_object!{
-                            [path[depth].0]: {}
-                        }.iter().cloned());
+                        self.splice(append_index..append_index, [
+                            LiveNode::from_id_value(path[depth].0, LiveValue::Object),
+                            LiveNode::from_id_value(path[depth].0, LiveValue::Close),
+                        ]);
                         self[append_index].origin.set_prop_type(path[depth].1);
                     }
                 }
@@ -940,9 +937,10 @@ impl LiveNodeVecApi for LiveNodeVec {
                         return
                     }
                     else { // insert an empty object
-                        self.splice(index..index, live_object!{
-                            [path[depth].0]: {}
-                        }.iter().cloned());
+                        self.splice(index..index, [
+                            LiveNode::from_id_value(path[depth].0, LiveValue::Object),
+                            LiveNode::from_id_value(path[depth].0, LiveValue::Close),
+                        ]);
                         self[index].origin = LiveNodeOrigin::empty().with_prop_type(path[depth].1);
                     }
                 }

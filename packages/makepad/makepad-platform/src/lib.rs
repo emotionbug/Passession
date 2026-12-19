@@ -88,7 +88,7 @@ pub use makepad_futures;
  
 pub use {
     makepad_shader_compiler,
-    makepad_shader_compiler::makepad_derive_live,
+    makepad_derive_live,
     makepad_shader_compiler::makepad_math,
     makepad_shader_compiler::makepad_live_tokenizer,
     makepad_shader_compiler::makepad_micro_serde,

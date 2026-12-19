@@ -12,6 +12,7 @@ use {
             Vec4
         },
         live_registry::LiveScopeTarget,
+        makepad_micro_serde::{DeBin, DeBinErr, SerBin},
         makepad_live_tokenizer::{LiveId},
         live_ptr::{LiveModuleId, LivePtr},
         live_token::{LiveToken, LiveTokenId},
@@ -267,6 +268,22 @@ pub enum LivePropType {
 }
 
 impl LiveNodeOrigin {
+    // Before expansion both origin slots refer to the same token. Keep the
+    // token index and property flags only; file IDs depend on registration order.
+    pub(crate) fn relative(self) -> u32 {
+        debug_assert_eq!(self.token_id(), self.first_def());
+        let Some(token) = self.token_id() else { return u32::MAX };
+        token.token_index() as u32 | ((self.0 >> 56) as u32) << 24
+    }
+
+    pub(crate) fn from_relative(value: u32, file: crate::LiveFileId) -> Self {
+        if value == u32::MAX {
+            return Self::empty();
+        }
+        let origin = Self::from_token_id(LiveTokenId::new(file, (value & 0x00ff_ffff) as usize));
+        Self(origin.0 | ((value >> 24) as u64) << 56)
+    }
+
     pub fn empty() -> Self {
         Self (0)
     }
@@ -429,7 +446,7 @@ pub enum LiveFieldKind {
     LiveOption
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, SerBin, DeBin)]
 pub enum LiveBinOp {
     Or,
     And,
@@ -445,7 +462,7 @@ pub enum LiveBinOp {
     Div,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, SerBin, DeBin)]
 pub enum LiveUnOp {
     Not,
     Neg,
