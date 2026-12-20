@@ -1761,6 +1761,14 @@ impl ChatRowRef {
     }
 
     #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn image_point(&self, cx: &Cx, index: usize) -> Option<DVec2> {
+        let row = self.borrow()?;
+        row.canvas.hits.iter().find_map(|(rect, hit)| {
+            (*hit == HitTarget::UserImage { index }).then(|| row.area.rect(cx).pos + rect.center())
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn link_point(&self, cx: &Cx, url: &str) -> Option<DVec2> {
         let row = self.borrow()?;
         row.canvas.hits.iter().find_map(|(rect, hit)| {

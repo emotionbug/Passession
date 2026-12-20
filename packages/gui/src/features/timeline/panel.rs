@@ -22,6 +22,7 @@ use super::i18n::{t, ta};
 use super::images::{self, ImageState};
 use super::json::*;
 use super::layout::*;
+use super::lightbox;
 use super::links::{self, InlinePathTarget, Resolution};
 use super::outline::{self, Rail, RailEvent};
 use super::paint::{Draw, Look, MOBILE, RowState, now_seconds};
@@ -626,8 +627,7 @@ enum Modal {
         file_route: Option<HostRoute>,
         export_available: bool,
         export: LightboxExport,
-        scale: f64,
-        offset: DVec2,
+        view: Box<lightbox::View>,
     },
     Subagent {
         label: String,
@@ -771,6 +771,8 @@ enum LightboxSource {
     User {
         entry: Rc<Value>,
         index: usize,
+        // The entry is immutable. Avoid hashing its inline payload on every pinch frame.
+        texture: Option<Texture>,
     },
 }
 
@@ -786,7 +788,7 @@ impl LightboxSource {
                 path: url.to_string(),
             }),
             Self::Assistant { url, .. } => Original::assistant(url, cwd),
-            Self::User { entry, index } => Original::user(Self::user_image(entry, *index)?),
+            Self::User { entry, index, .. } => Original::user(Self::user_image(entry, *index)?),
         }
     }
 }
@@ -1193,8 +1195,6 @@ pub struct ChatPanel {
     composer_target_dirty: bool,
     #[rust]
     composer_sig: Option<ComposerSig>,
-    #[rust]
-    lightbox_drag: Option<DVec2>,
     /// A scroll bar thumb drag on the modal (true) or chrome canvas.
     #[rust]
     bar_drag: Option<(super::scrollbar::BarDrag, bool)>,
@@ -1578,7 +1578,9 @@ impl ChatPanel {
         self.modal_pressed.cancel();
         self.modal_touch_scroll.reset();
         self.modal_horizontal_scroll.reset();
-        self.lightbox_drag = None;
+        if let Some(Modal::Lightbox { view, .. }) = &mut self.modal {
+            view.cancel_input();
+        }
         if self.bar_drag.as_ref().is_some_and(|(_, modal)| *modal) {
             self.bar_drag = None;
             self.modal_state.dragging_bar = None;
@@ -4401,7 +4403,14 @@ impl ChatPanel {
                     if let Some(entry) = self.entry_of(&row)
                         && LightboxSource::user_image(&entry, index).is_some()
                     {
-                        self.open_lightbox(ui, LightboxSource::User { entry, index });
+                        self.open_lightbox(
+                            ui,
+                            LightboxSource::User {
+                                entry,
+                                index,
+                                texture: None,
+                            },
+                        );
                     }
                 }
                 HitTarget::FoldTurn(key) => self.toggle_turn(cx, key),
@@ -4650,12 +4659,13 @@ impl ChatPanel {
             "lightbox:save" => self.export_lightbox(ui, ExportMode::Save),
             #[cfg(not(target_arch = "wasm32"))]
             "lightbox:share" => self.export_lightbox(ui, ExportMode::Share),
-            "lightbox:zoom-in" => self.zoom(1.5),
-            "lightbox:zoom-out" => self.zoom(1.0 / 1.5),
-            "lightbox:reset" => {
-                if let Some(Modal::Lightbox { scale, offset, .. }) = &mut self.modal {
-                    *scale = 1.0;
-                    *offset = DVec2::default();
+            "lightbox:zoom-in" | "lightbox:zoom-out" | "lightbox:reset" => {
+                if let Some(Modal::Lightbox { view, .. }) = &mut self.modal {
+                    match id {
+                        "lightbox:zoom-in" => view.zoom(1.5, None),
+                        "lightbox:zoom-out" => view.zoom(1.0 / 1.5, None),
+                        _ => view.reset(),
+                    }
                 }
             }
             other => {
@@ -4773,8 +4783,7 @@ impl ChatPanel {
             file_route,
             export_available,
             export: LightboxExport::default(),
-            scale: 1.0,
-            offset: DVec2::default(),
+            view: Box::default(),
         });
     }
 
@@ -4857,17 +4866,6 @@ impl ChatPanel {
         self.providers_request = Some(crate::features::composer::service::with(|svc| {
             svc.request_providers(&ui.core, &target.host_id, target.cwd())
         }));
-    }
-
-    fn zoom(&mut self, factor: f64) {
-        if let Some(Modal::Lightbox { scale, offset, .. }) = &mut self.modal {
-            let next = (*scale * factor).clamp(1.0, 8.0);
-            *offset *= next / *scale;
-            *scale = next;
-            if next == 1.0 {
-                *offset = DVec2::default();
-            }
-        }
     }
 
     // ── attention ───────────────────────────────────────────────────────
@@ -5814,7 +5812,7 @@ impl Widget for ChatPanel {
         };
         // Modal hit testing covers its backdrop; an anchored popover only hits the card.
         // Releasing an outside click can still activate its original press target.
-        let hit = if own_modal {
+        let mut hit = if own_modal {
             let rect = self.modal_rect;
             let child =
                 matches!(self.modal, Some(Modal::Subagent { .. })).then_some(self.sheet_content);
@@ -5833,6 +5831,26 @@ impl Widget for ChatPanel {
         } else {
             Hit::Nothing
         };
+        if own_modal
+            && let Some(Modal::Lightbox { view, .. }) = &mut self.modal
+            && matches!(
+                event,
+                Event::TouchUpdate(_)
+                    | Event::MouseDown(_)
+                    | Event::MouseMove(_)
+                    | Event::MouseUp(_)
+                    | Event::LongPress(_)
+            )
+        {
+            let motion = view.gesture(cx, event, &hit, &self.modal_canvas);
+            if motion.consumed {
+                self.modal_pressed.cancel();
+                hit = Hit::Nothing;
+            }
+            if motion.changed {
+                self.redraw_modal(cx);
+            }
+        }
         if self.modal.is_none()
             || matches!(self.modal, Some(Modal::Lightbox { .. }))
             || self.bar_drag.is_some()
@@ -7035,12 +7053,6 @@ impl ChatPanel {
                     }
                 } else {
                     self.bar_drag = None;
-                    if modal
-                        && matches!(self.modal, Some(Modal::Lightbox { .. }))
-                        && matches!(&target, Some(HitTarget::Chrome(id)) if id == "scrim" || id == "lightbox:image")
-                    {
-                        self.lightbox_drag = Some(e.abs);
-                    }
                     pressed.press(target);
                 }
             }
@@ -7067,15 +7079,6 @@ impl ChatPanel {
                             self.redraw_chrome(cx);
                         }
                     }
-                }
-                if modal
-                    && let (Some(last), Some(Modal::Lightbox { offset, scale, .. })) =
-                        (self.lightbox_drag, &mut self.modal)
-                    && *scale > 1.0
-                {
-                    *offset += e.abs - last;
-                    self.lightbox_drag = Some(e.abs);
-                    self.redraw_modal(cx);
                 }
             }
             Hit::FingerLongPress(e) => {
@@ -7113,13 +7116,8 @@ impl ChatPanel {
                         self.redraw_chrome(cx);
                     }
                 }
-                let dragged = modal
-                    && self.lightbox_drag.take().is_some_and(|start| {
-                        (e.abs - e.abs_start).length() > 4.0 && start != e.abs_start
-                    });
                 let target = self.modal_tap_target(e.abs, modal);
                 let valid = e.is_over
-                    && !dragged
                     && !e.has_long_press_occurred
                     && (!e.device.is_touch() || e.was_tap());
                 let pressed = if modal {
@@ -7141,7 +7139,14 @@ impl ChatPanel {
                                 return Some(format!("outline:{seq}"));
                             }
                         }
-                        "track-panel" | "lightbox:image" | "lightbox:footer" | "sheet:body" => {}
+                        "lightbox:image" => {
+                            if e.was_tap()
+                                && let Some(Modal::Lightbox { view, .. }) = &mut self.modal
+                            {
+                                view.tap(e.abs, e.time);
+                            }
+                        }
+                        "track-panel" | "lightbox:footer" | "sheet:body" => {}
                         _ => return Some(id),
                     },
                     HitTarget::Copy { key, text } => {
@@ -7221,14 +7226,14 @@ impl ChatPanel {
     }
 
     fn modal_scroll(&mut self, cx: &mut Cx, abs: DVec2, delta: DVec2) -> bool {
-        if let Some(Modal::Lightbox { .. }) = &self.modal {
+        if let Some(Modal::Lightbox { view, .. }) = &mut self.modal {
             if delta.y == 0.0
                 || !self.modal_rect.contains(abs)
                 || cx.pointer_shielded(self.modal_area, abs)
             {
                 return false;
             }
-            self.zoom(if delta.y < 0.0 { 1.1 } else { 1.0 / 1.1 });
+            view.zoom(if delta.y < 0.0 { 1.1 } else { 1.0 / 1.1 }, Some(abs));
             self.redraw_modal(cx);
             return true;
         }
@@ -7992,10 +7997,10 @@ impl ChatPanel {
         bottom_inset: f64,
     ) {
         let p = look.palette;
-        let Some(modal) = self.modal.take() else {
+        let Some(mut modal) = self.modal.take() else {
             return;
         };
-        match &modal {
+        match &mut modal {
             Modal::Track(_) => unreachable!("track lists paint in their own retained layer"),
             Modal::Sheet { row, kind } => {
                 let item = self.items.iter().find(|i| i.id == *row).cloned();
@@ -8061,8 +8066,7 @@ impl ChatPanel {
                 source,
                 export_available,
                 export,
-                scale,
-                offset,
+                view,
                 ..
             } => {
                 let texture = match source {
@@ -8091,14 +8095,19 @@ impl ChatPanel {
                             _ => None,
                         }
                     }
-                    LightboxSource::User { entry, index } => {
-                        LightboxSource::user_image(entry, *index)
-                            .and_then(|image| bridge::image_texture(cx, image, false))
-                            .map(|texture| {
-                                let size =
-                                    texture.get_format(cx).vec_width_height().unwrap_or((1, 1));
-                                (texture, size.0 as f64, size.1 as f64)
-                            })
+                    LightboxSource::User {
+                        entry,
+                        index,
+                        texture,
+                    } => {
+                        if texture.is_none() {
+                            *texture = LightboxSource::user_image(entry, *index)
+                                .and_then(|image| bridge::image_texture(cx, image, false));
+                        }
+                        texture.as_ref().map(|texture| {
+                            let size = texture.get_format(cx).vec_width_height().unwrap_or((1, 1));
+                            (texture.clone(), size.0 as f64, size.1 as f64)
+                        })
                     }
                 };
                 let mut d = Draw {
@@ -8116,7 +8125,7 @@ impl ChatPanel {
                     bottom_inset,
                     export: export_available.then_some(export),
                 });
-                lightbox(cx, &mut d, rect, texture, *scale, *offset, footer);
+                lightbox(cx, &mut d, rect, texture, view, footer);
             }
             Modal::Subagent {
                 label, provider, ..
@@ -8491,8 +8500,7 @@ fn lightbox(
     d: &mut Draw,
     rect: Rect,
     image: Option<(Texture, f64, f64)>,
-    scale: f64,
-    offset: DVec2,
+    view: &mut lightbox::View,
     footer: Option<LightboxFooter<'_>>,
 ) {
     let p = d.look.palette;
@@ -8509,14 +8517,9 @@ fn lightbox(
     } else {
         (None, 0.0)
     };
-    let fit_w = (content.size.x - 32.0).clamp(0.0, 960.0);
-    let fit_h = (content.size.y - 32.0).clamp(0.0, 640.0);
     match image {
         Some((texture, w, h)) => {
-            let ratio = (fit_w / w.max(1.0)).min(fit_h / h.max(1.0));
-            let size = dvec2(w * ratio * scale, h * ratio * scale);
-            let pos = content.center() - size * 0.5 + offset;
-            let r = Rect { pos, size };
+            let r = view.layout(cx, content, w, h);
             cx.begin_turtle(
                 Walk {
                     abs_pos: Some(content.pos),
@@ -9795,9 +9798,143 @@ mod reading_hold_tests {
     static IMAGE_EVENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(target_os = "linux")]
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[cfg(target_os = "linux")]
+    fn touch(
+        cx: &mut Cx,
+        panel: &mut ChatPanel,
+        ui: &mut UiContext,
+        time: f64,
+        points: &[(u64, event::TouchState, DVec2)],
+    ) {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+
+        let event = Event::TouchUpdate(TouchUpdateEvent {
+            window_id: WindowId(0, 0),
+            time,
+            cancelled: false,
+            modifiers: Default::default(),
+            touches: points
+                .iter()
+                .map(|&(uid, state, abs)| TouchPoint {
+                    uid,
+                    state,
+                    time,
+                    abs,
+                    radius: DVec2::default(),
+                    force: 1.0,
+                    rotation_angle: 0.0,
+                    handled: Cell::default(),
+                    sweep_lock: Cell::default(),
+                })
+                .collect(),
+        });
+        let mut scope = Scope::with_data(ui);
+        let actions = cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut scope));
+        if !actions.is_empty() {
+            panel.handle_event(cx, &Event::Actions(actions), &mut scope);
+        }
+        if points.iter().all(|(_, s, _)| matches!(s, TouchState::Stop)) {
+            cx.fingers = Default::default();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chat_thumbnail_opens_for_pinch_pan_and_double_tap_without_scrolling_the_chat() {
+        use makepad_widgets::event::TouchState::{Move, Start, Stop};
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "chat-image".into(),
+                ..Default::default()
+            };
+            ui.compact = true;
+            ui.window_id = "image-window".into();
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.timeline = Rc::new(vec![Rc::new(json!({
+                    "seqStart":1, "seqEnd":1, "turnId":"t",
+                    "item":{"type":"user_message","images":[{"mimeType":"image/png","data":PNG}]}
+                }))]);
+                session.touch();
+            });
+            let mut paint = painter(&mut cx);
+            paint(&mut cx, &mut panel, &mut ui);
+            let index = panel.items.iter().position(|r| r.seq() == Some(1)).unwrap();
+            let list = panel.list.as_portal_list();
+            let (_, row) = list.get_item(index).unwrap();
+            let thumb = row.as_chat_row().image_point(&cx, 0).unwrap();
+            touch(&mut cx, &mut panel, &mut ui, 1.0, &[(0, Start, thumb)]);
+            touch(&mut cx, &mut panel, &mut ui, 1.1, &[(0, Stop, thumb)]);
+            assert!(matches!(panel.modal, Some(Modal::Lightbox { .. })));
+            let image_rect = |panel: &ChatPanel| {
+                panel.modal_canvas.hits.iter().find_map(|(rect, hit)| {
+                    matches!(hit, HitTarget::Chrome(id) if id == "lightbox:image").then_some(*rect)
+                })
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let fitted = loop {
+                crate::features::composer::poll_background(&mut cx);
+                paint(&mut cx, &mut panel, &mut ui);
+                if let Some(rect) = image_rect(&panel) {
+                    break rect;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing attachment");
+                std::thread::yield_now();
+            };
+            let start = list.scroll_position();
+            let center = panel.modal_canvas.origin + fitted.center();
+            let mut send = |time, points: &[_]| {
+                touch(&mut cx, &mut panel, &mut ui, time, points);
+                paint(&mut cx, &mut panel, &mut ui);
+                match &panel.modal {
+                    Some(Modal::Lightbox { view, .. }) => (view.scale, view.offset),
+                    _ => panic!("gesture dismissed the viewer"),
+                }
+            };
+            let left = center - dvec2(20.0, 0.0);
+            let right = center + dvec2(60.0, 0.0);
+            send(2.0, &[(0, Start, left)]);
+            send(2.1, &[(0, Move, left), (7, Start, right)]);
+            let a = left - dvec2(40.0, 0.0);
+            let b = right + dvec2(40.0, 0.0);
+            let zoom = send(2.2, &[(7, Move, b), (0, Move, a)]);
+            assert_eq!(zoom, (2.0, dvec2(-20.0, 0.0)));
+            assert_eq!(send(2.3, &[(0, Stop, a), (7, Move, b)]), zoom);
+            let end = b + dvec2(30.0, 0.0);
+            send(2.4, &[(7, Move, end)]);
+            assert_eq!(send(2.5, &[(7, Stop, end)]), (2.0, dvec2(10.0, 0.0)));
+            for time in [3.0, 3.2] {
+                send(time, &[(0, Start, center)]);
+                send(time + 0.05, &[(0, Stop, center)]);
+            }
+            assert_eq!(send(4.0, &[(0, Start, left)]).0, 1.0);
+            send(4.05, &[(0, Stop, left)]);
+            send(4.2, &[(0, Start, left)]);
+            assert_eq!(send(4.25, &[(0, Stop, left)]), (2.0, dvec2(20.0, 0.0)));
+            send(5.0, &[(0, Start, a)]);
+            send(5.1, &[(0, Move, a), (7, Start, b)]);
+            let fit = send(5.2, &[(0, Move, left), (7, Move, right)]);
+            assert_eq!(fit, (1.0, DVec2::default()));
+            send(5.3, &[(0, Move, left), (7, Stop, right)]);
+            assert_eq!(send(5.4, &[(0, Stop, left)]), fit);
+            assert_eq!(image_rect(&panel), Some(fitted));
+            assert_eq!(list.scroll_position(), start);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn grouped_eval_image_returns_to_the_scrolled_sheet_and_closes_with_its_row() {
-        use makepad_widgets::makepad_draw::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::event::TouchState;
 
         fn tap(cx: &mut Cx, panel: &mut ChatPanel, ui: &mut UiContext, target: &HitTarget) {
             let abs = panel
@@ -9809,29 +9946,10 @@ mod reading_hold_tests {
                 .expect("visible control");
             assert_eq!(panel.modal_tap_target(abs, true).as_ref(), Some(target));
             for (state, time) in [(TouchState::Start, 1.0), (TouchState::Stop, 1.1)] {
-                let event = Event::TouchUpdate(TouchUpdateEvent {
-                    window_id: WindowId(0, 0),
-                    time,
-                    cancelled: false,
-                    modifiers: Default::default(),
-                    touches: vec![TouchPoint {
-                        uid: 1,
-                        state,
-                        time,
-                        abs,
-                        radius: DVec2::default(),
-                        force: 1.0,
-                        rotation_angle: 0.0,
-                        handled: Cell::default(),
-                        sweep_lock: Cell::default(),
-                    }],
-                });
-                panel.handle_event(cx, &event, &mut Scope::with_data(ui));
+                touch(cx, panel, ui, time, &[(1, state, abs)]);
             }
-            cx.fingers = Default::default();
         }
 
-        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         with_native_panel(|mut cx, mut panel, mut ui| {
             let target = ChatTarget {
                 host_id: "host".into(),
@@ -9920,7 +10038,7 @@ mod reading_hold_tests {
                 &mut ui,
                 &HitTarget::Chrome("lightbox:zoom-in".into()),
             );
-            assert!(matches!(panel.modal, Some(Modal::Lightbox { scale, .. }) if scale > 1.0));
+            assert!(matches!(&panel.modal, Some(Modal::Lightbox { view, .. }) if view.scale > 1.0));
             let back = Event::BackPressed {
                 handled: Cell::new(false),
             };
@@ -9931,10 +10049,9 @@ mod reading_hold_tests {
             assert!(panel.modal_state.expanded[card]);
             assert_eq!(panel.modal_state.scroll_y["sheet:y"], offset);
             tap(&mut cx, &mut panel, &mut ui, &image);
-            assert!(matches!(
-                panel.modal,
-                Some(Modal::Lightbox { scale: 1.0, .. })
-            ));
+            assert!(
+                matches!(&panel.modal, Some(Modal::Lightbox { view, .. }) if view.scale == 1.0)
+            );
             with_store(|store| {
                 let session = store.sessions.get_mut(&key).unwrap();
                 session.timeline = Rc::default();

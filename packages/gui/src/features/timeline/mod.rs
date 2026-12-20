@@ -27,6 +27,7 @@ pub mod images;
 pub(crate) mod indicator;
 pub mod json;
 pub mod layout;
+mod lightbox;
 pub mod links;
 pub mod markdown;
 pub mod mermaid;
