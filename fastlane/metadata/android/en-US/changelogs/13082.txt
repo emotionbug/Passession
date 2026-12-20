@@ -1,0 +1,6 @@
+Before updating: Relay and Hub connections are no longer supported. If you used them, set up a direct connection to your host first. You can use Tailscale to reach it outside your local network.
+
+Added
+- Tap a chat image or tool preview, pinch to zoom up to 8× and drag to pan. Double-tap a detail to zoom in, then double-tap again to fit the image.
+
+Full notes: https://github.com/emotionbug/Passession/releases

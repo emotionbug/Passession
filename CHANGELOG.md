@@ -1,10 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.13.82 - 2026-12-20
+
+> **Before updating:** Relay and Hub connections are no longer supported. If you used them, set up a direct connection to your host first. You can use Tailscale to reach it outside your local network.
+
+### Added
+
+- Tap a chat image or tool preview, pinch to zoom up to 8× and drag to pan. Double-tap a detail to zoom in, then double-tap again to fit the image.
+- Chat and Files now share Markdown formatting, including footnotes, definition lists, highlights, subscripts, superscripts and HTML tables. Copying a selection keeps formatting in apps that accept rich text.
+- Host owners can edit direct access settings in the app. Internationalized host names are supported.
+
+### Changed
+
+- Linux prefers native Wayland windows when available. Set `PSESS_LINUX_BACKEND=x11` to use X11.
+- Pinned connections require Noise. Older connections that depend on NaCl are no longer supported.
+- Android redraws changes within a scrolling chat pane together while keeping partial updates elsewhere.
 
 ### Fixed
 
 - Returning to a chat could leave Send disabled until another message arrived. The app now explains the wait, keeps your draft, and rechecks the session automatically.
+- Desktop windows restore their size, position and maximized state on restart. Large clipboard transfers work in both directions on X11.
+- Controls scrolled completely out of view no longer intercept taps. Dragging a scrollbar to the end of a filtered list keeps the last row in view.
 
 ## 0.13.81 - 2026-12-19
 
