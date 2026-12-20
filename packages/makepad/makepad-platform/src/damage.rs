@@ -183,6 +183,31 @@ impl DamageRegion {
             else if l <= r { [left, b] } else { [a, right] };
     }
 
+    // Buffer age can split the repair even when the current presentation
+    // changes just one strip. Keep each plan local to its own changed pixels.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn group_scrolling(cx: &Cx, pass: PassId, size: [i32; 2], areas: &[crate::Area],
+        logical: &mut Self, repair: &mut Self,
+    ) {
+        let uniforms = &cx.passes[pass].pass_uniforms;
+        for area in areas {
+            if logical.0[1].is_empty() && repair.0[1].is_empty() { break; }
+            let Some(list) = area.draw_list_id().and_then(|id| cx.draw_lists.checked_index(id)) else { continue };
+            if list.pass_id != Some(pass) { continue; }
+            let view = area.clipped_rect(cx);
+            if view.size.x <= 0.0 || view.size.y <= 0.0 { continue; }
+            let Some(project) = rect_projector(&list.draw_list_uniforms.view_transform, uniforms, DamageRect::full(size)) else { continue };
+            let end = view.pos + view.size;
+            let Some(viewport) = project(view.pos.x as f32, view.pos.y as f32, end.x as f32, end.y as f32) else { continue };
+            for region in [&mut *logical, &mut *repair] {
+                let [a, b] = region.0;
+                if a.intersects(viewport) && b.intersects(viewport) {
+                    *region = Self::single(a.union(b));
+                }
+            }
+        }
+    }
+
     fn compact(self) -> Self {
         if self.0[1].is_empty() { return self; }
         // A second traversal must save at least a 128x128 patch and a
@@ -724,6 +749,51 @@ mod batch_tests {
         scene.stream(950.0);
         assert!(scene.collect().intersects(strip(960)));
         assert_eq!(scene.frame.projected, 1);
+    }
+
+    #[test]
+    fn scrolling_groups_visible_strips_without_joining_the_header_or_damaging_idle_pixels() {
+        use crate::{Area, CxRectArea, Rect, RectArea};
+        let mut scene = Scene::new();
+        let id = scene.root.id();
+        let pass = scene.pass.pass_id();
+        let list = &mut scene.cx.draw_lists[id];
+        list.pass_id = Some(pass);
+        list.draw_list_uniforms.view_transform.v[13] = 128.0;
+        list.rect_areas.push(CxRectArea {
+            rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(512.0, 1024.0) },
+            draw_clip: (dvec2(0.0, 256.0), dvec2(512.0, 768.0)),
+        });
+        let area = Area::Rect(RectArea { draw_list_id: id, rect_id: 0, redraw_id: list.redraw_id });
+        let group = |logical: &mut DamageRegion, repair: &mut DamageRegion| {
+            DamageRegion::group_scrolling(&scene.cx, pass, SIZE, &[area], logical, repair);
+        };
+        // Screen y=384..896 after clipping and translation, GL y=128..640.
+        let line = |y| DamageRect { x0: 16, x1: 480, y0: y, y1: y + 20 };
+        let (top, bottom, header) = (line(600), line(150), line(900));
+        let mut history = DamageHistory::default();
+        history.push(DamageRegion::single(bottom));
+        let mut logical = DamageRegion::single(top);
+        let mut repair = history.repair(2, logical).unwrap();
+        assert_eq!(repair.rects().len(), 2);
+        group(&mut logical, &mut repair);
+        assert_eq!(logical.rects(), &[top]);
+        assert_eq!(repair.rects(), &[top.union(bottom)]);
+
+        let mut logical = DamageRegion([top, bottom]);
+        let mut repair = logical;
+        group(&mut logical, &mut repair);
+        assert_eq!(logical.rects(), &[top.union(bottom)]);
+        assert_eq!(repair, logical);
+        history.push(logical);
+        let mut logical = DamageRegion::single(header);
+        let mut repair = history.repair(2, logical).unwrap();
+        group(&mut logical, &mut repair);
+        assert_eq!(repair.rects(), &[header, top.union(bottom)]);
+        assert_eq!(logical.rects(), &[header]);
+        let mut idle = DamageRegion::default();
+        group(&mut idle, &mut repair);
+        assert!(idle.rects().is_empty());
     }
 
     #[test]
@@ -2276,9 +2346,7 @@ fn item_projector<'a>(mapping: &CxDrawShaderMapping, geometry: &CxGeometry, view
     {
         return None;
     }
-    let matrices = [&view.transform, &pass.camera_view, &pass.camera_projection];
-    if !matrices.iter().all(|matrix| xy_affine(matrix)) { return None; }
-    let axis_aligned = matrices.iter().all(|matrix| matrix.v[1] == 0.0 && matrix.v[4] == 0.0);
+    let project = rect_projector(&view.transform, pass, full)?;
     Some(move |instance: &[f32]| -> Option<DamageRect> {
         let [mut x0, mut y0, mut x1, mut y1] = *<&[f32; 4]>::try_from(instance.get(clip..clip + 4)?).ok()?;
         if ![x0, y0, x1, y1].into_iter().all(f32::is_finite) || x0 > x1 || y0 > y1 {
@@ -2297,6 +2365,17 @@ fn item_projector<'a>(mapping: &CxDrawShaderMapping, geometry: &CxGeometry, view
         let y0 = (y0 + sy).clamp(vy0, vy1);
         let x1 = (x1 + sx).clamp(vx0, vx1);
         let y1 = (y1 + sy).clamp(vy0, vy1);
+        project(x0, y0, x1, y1)
+    })
+}
+
+fn rect_projector<'a>(transform: &'a Mat4, pass: &'a PassUniforms, full: DamageRect)
+    -> Option<impl Fn(f32, f32, f32, f32) -> Option<DamageRect> + 'a>
+{
+    let matrices = [transform, &pass.camera_view, &pass.camera_projection];
+    if !matrices.iter().all(|matrix| xy_affine(matrix)) { return None; }
+    let axis_aligned = matrices.iter().all(|matrix| matrix.v[1] == 0.0 && matrix.v[4] == 0.0);
+    Some(move |x0, y0, x1, y1| {
         // Orthographic UI passes only need opposite corners, even with a
         // reflected axis. Keep the shader's matrix order and intermediate checks.
         let point = |mut x: f32, mut y: f32| {

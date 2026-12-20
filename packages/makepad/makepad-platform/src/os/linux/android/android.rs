@@ -959,6 +959,13 @@ impl Cx {
         }
     }
 
+    /// Keep changes inside a moving viewport in one repair and one EGL damage rect.
+    pub fn keep_scroll_damage_together(&mut self, viewport: crate::Area) {
+        if let Some(display) = &mut self.os.display {
+            display.damage.scrolling.push(viewport);
+        }
+    }
+
     pub fn draw_pass_to_fullscreen(
         &mut self,
         pass_id: PassId,

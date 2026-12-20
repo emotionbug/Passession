@@ -95,6 +95,8 @@ pub struct RowState {
 /// Disposable content ownership, separate from persistent interaction state.
 #[derive(Default)]
 pub struct RowPresentation {
+    #[cfg(any(target_os = "android", test))]
+    painted_scroll: HashMap<(LiveId, bool), f64>,
     pub(super) prompt_links: super::rows::PromptLinks,
     pub markdown_worker: super::markdown::worker::MarkdownWorker,
     pub markdown_presentation: super::markdown::view::MarkdownPresentation,
@@ -124,6 +126,22 @@ impl std::ops::DerefMut for RowState {
 }
 
 impl RowState {
+    // Compare painted offsets, not pointer state: flings and thumb drags also move
+    // the viewport, while a held finger at either edge doesn't.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn scroll_moved(&mut self, key: &str, vertical: bool, offset: f64) -> bool {
+        if offset == 0.0 {
+            return self.presentation.get_mut().is_some_and(|p| {
+                p.painted_scroll
+                    .remove(&(LiveId::from_str(key), vertical))
+                    .is_some()
+            });
+        }
+        self.painted_scroll
+            .insert((LiveId::from_str(key), vertical), offset)
+            != Some(offset)
+    }
+
     pub fn evict_presentation(&mut self) {
         self.presentation.take();
         self.presentation_restoring = true;

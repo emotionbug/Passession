@@ -161,6 +161,21 @@ pub fn draw(
     x: Option<Axis>,
     y: Option<Axis>,
 ) {
+    #[cfg(target_os = "android")]
+    if !d.dry() && !d.canvas.recording {
+        let moved_x = x
+            .as_ref()
+            .is_some_and(|a| d.state.scroll_moved(a.key, false, a.offset));
+        let moved_y = y
+            .as_ref()
+            .is_some_and(|a| d.state.scroll_moved(a.key, true, a.offset));
+        if moved_x || moved_y {
+            // Resolve the outer clips, row alignment and sheet transform at presentation.
+            let mut area = Area::Empty;
+            cx.add_aligned_rect_area(&mut area, view);
+            cx.keep_scroll_damage_together(area);
+        }
+    }
     let x = x.filter(|a| a.max > 0.0);
     let y = y.filter(|a| a.max > 0.0);
     if x.is_none() && y.is_none() {
@@ -302,6 +317,24 @@ fn fade(rects: &mut Vec<(Rect, Vec4, f64)>, r: Rect, bg: Vec4, right: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_damage_follows_drag_and_inertia_until_the_offset_settles() {
+        let mut state = RowState::default();
+        let mut pan = makepad_widgets::scroll_bars::TouchScroll::default();
+        pan.begin(dvec2(0.0, 90.0), 0.0, true);
+        let mut offset = pan.move_to(dvec2(0.0, 50.0), 0.05).unwrap();
+        assert!(state.scroll_moved("code", false, offset));
+        assert!(!state.scroll_moved("code", true, 0.0));
+        assert!(!state.scroll_moved("other", false, 0.0));
+        pan.release(0.05);
+        pan.advance(1.0);
+        offset += pan.advance(1.016).unwrap();
+        assert!(state.scroll_moved("code", false, offset));
+        assert!(!state.scroll_moved("code", false, offset));
+        assert!(state.scroll_moved("code", false, 0.0));
+        assert!(!state.scroll_moved("code", false, 0.0));
+    }
 
     #[test]
     fn thumb_spans_the_track_in_proportion_to_the_view() {

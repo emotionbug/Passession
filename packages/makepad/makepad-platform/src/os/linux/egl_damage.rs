@@ -71,6 +71,8 @@ pub(crate) struct EglWindowDamage {
     caps: Option<Capabilities>,
     scene: DamageFrame,
     history: DamageHistory,
+    #[cfg(target_os = "android")]
+    pub(super) scrolling: crate::SmallVec<[crate::Area; 1]>,
     size: Option<[i32; 2]>,
     disabled: bool,
     oracle: PixelOracle,
@@ -142,6 +144,10 @@ impl EglWindowDamage {
     }
 
     pub fn prepare(&mut self, surface: &Surface<'_>, cx: &Cx, pass: PassId, size: [i32; 2], (color, depth): (Vec4, f32)) -> Option<Frame> {
+        // Consume even on a skipped or full frame. A retained viewport that
+        // stops moving must not prevent distant updates from splitting.
+        #[cfg(target_os = "android")]
+        let scrolling = std::mem::take(&mut self.scrolling);
         let full = DamageRegion::full(size);
         let mut frame = Frame {
             logical: full, repair: full, size, age: 0, tracked: false, partial: false,
@@ -198,6 +204,8 @@ impl EglWindowDamage {
             Some(region) if region != frame.logical => self.scene.replay_region(region),
             _ => repair.unwrap_or(full),
         };
+        #[cfg(target_os = "android")]
+        DamageRegion::group_scrolling(cx, pass, size, &scrolling, &mut frame.logical, &mut frame.repair);
         frame.partial = frame.repair != full;
         if verify && !frame.partial {
             frame.egl_fallback = if !caps.age {
