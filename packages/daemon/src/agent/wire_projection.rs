@@ -11,9 +11,29 @@ pub(super) fn directory_payload(agent: &Value) -> Value {
     project_snapshot(agent, false)
 }
 
+fn stored_snapshot(agent: &Value) -> bool {
+    agent["_live"] == false || (agent.get("lifecycle").is_none() && agent.get("status").is_none())
+}
+
+fn permits_live_jobs(agent: &Value, stored: bool, status: &Value) -> bool {
+    !stored && agent["archivedAt"].is_null() && status != "closed" && agent["internal"] != true
+}
+
+pub(super) fn session_jobs<'a>(
+    agent: &'a Value,
+    listed: &Value,
+) -> (Option<&'a Value>, Option<&'a Value>) {
+    let live = agent.get("liveProviderTasks").filter(|tasks| {
+        tasks.is_array() && permits_live_jobs(agent, stored_snapshot(agent), &listed["status"])
+    });
+    let history = agent
+        .get(crate::agent::job_history::KEY)
+        .filter(|rows| rows.is_array() && agent["internal"] != true);
+    (live, history)
+}
+
 fn project_snapshot(agent: &Value, session: bool) -> Value {
-    let stored = agent["_live"] == false
-        || (agent.get("lifecycle").is_none() && agent.get("status").is_none());
+    let stored = stored_snapshot(agent);
     let config = &agent["config"];
     let attention = agent.get("attention").unwrap_or(agent);
     let requires_attention = attention["requiresAttention"] == true;
@@ -90,8 +110,7 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
         "supportsStreaming":false,"supportsSessionPersistence":true,"supportsDynamicModes":false,"supportsMcpServers":false,
         "supportsReasoningStream":false,"supportsToolInvocations":true,"supportsRewindConversation":false,"supportsRewindFiles":false,"supportsRewindBoth":false
     }));
-    let live_jobs =
-        !stored && agent["archivedAt"].is_null() && status != "closed" && agent["internal"] != true;
+    let live_jobs = permits_live_jobs(agent, stored, &status);
     if !stored {
         out["features"] = agent
             .get("features")
@@ -100,12 +119,6 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
             .unwrap_or_else(|| json!([]));
         if !live && let Some(features) = out["features"].as_array_mut() {
             features.retain(|feature| feature["id"] != "omp_plan_mode");
-        }
-        if session
-            && live_jobs
-            && let Some(tasks) = agent.get("liveProviderTasks").filter(|v| v.is_array())
-        {
-            out["liveProviderTasks"] = tasks.clone();
         }
         if status != "closed"
             && let Some(queued) = agent.get("queuedMessages").filter(|v| v.is_array())
@@ -140,14 +153,19 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
     if !runtime.as_object().unwrap().is_empty() {
         out["runtimeInfo"] = runtime;
     }
-    if agent["internal"] != true {
-        let key = crate::agent::job_history::KEY;
-        if session && let Some(history) = agent.get(key).filter(|history| history.is_array()) {
-            out[key] = history.clone();
+    if session {
+        let (offers, history) = session_jobs(agent, &out);
+        if let Some(offers) = offers {
+            out["liveProviderTasks"] = offers.clone();
         }
-        if let Some(summary) = crate::agent::job_history::summary(agent, live_jobs) {
-            out["backgroundWorkSummary"] = summary;
+        if let Some(history) = history {
+            out[crate::agent::job_history::KEY] = history.clone();
         }
+    }
+    if agent["internal"] != true
+        && let Some(summary) = crate::agent::job_history::summary(agent, live_jobs)
+    {
+        out["backgroundWorkSummary"] = summary;
     }
     let usage_fields = [
         "inputTokens",

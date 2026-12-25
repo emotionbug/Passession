@@ -1654,9 +1654,17 @@ fn draw_badge(
         .as_ref()
         .map_or(0.0, |note| laidout_size(note).x + 12.0);
     let avail = (w - 8.0 - 26.0 - 8.0 - note_w - if show_file { 26.0 } else { 0.0 }).max(1.0);
+    // A long nested recipient must leave room for the message on a phone.
+    let label_width = if badge.secondary.is_some()
+        && badge.image.is_some_and(|(tool, _)| tool.is_agent_write)
+    {
+        (avail * 0.5).max(1.0)
+    } else {
+        avail
+    };
     let label = d
         .kit
-        .layout_clamped(cx, Font::Regular, base, 1.3, &badge.label, avail, 1);
+        .layout_clamped(cx, Font::Regular, base, 1.3, &badge.label, label_width, 1);
     let label_size = laidout_size(&label);
     let secondary_x = lx + label_size.x.min(avail) + 8.0;
     let secondary_w = (lx + avail - secondary_x).max(0.0);

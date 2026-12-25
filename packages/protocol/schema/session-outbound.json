@@ -12393,6 +12393,7 @@
               "features": {
                 "properties": {
                   "providerUpdates": { "const": true },
+                  "ompResetSettings": { "type": "boolean" },
                   "daemonDirectAccess": { "type": "boolean" }
                 }
               },
@@ -30788,6 +30789,38 @@
                 "string",
                 "null"
               ]
+            },
+            "latestTodo": {
+              "type": "object",
+              "properties": {
+                "seqEnd": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "type": { "const": "todo" },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "text": { "type": "string" },
+                          "completed": { "type": "boolean" },
+                          "id": { "type": "string" },
+                          "status": { "enum": ["pending", "in_progress", "completed"] },
+                          "activeForm": { "type": "string" }
+                        },
+                        "required": ["text", "completed"]
+                      }
+                    }
+                  },
+                  "required": ["type", "items"]
+                }
+              },
+              "required": ["seqEnd", "item"]
             },
             "historySource": {
               "type": "string",
@@ -65318,6 +65351,99 @@
         "type",
         "payload"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "usage.omp_resets.get.response" },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "requestId": { "type": "string" },
+            "providers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "providerId": { "type": "string", "minLength": 1 },
+                  "settings": {
+                    "type": "object",
+                    "properties": {
+                      "codexResets.autoRedeem5h": { "enum": ["unset", "yes", "no"] },
+                      "codexResets.autoRedeemWeekly": { "enum": ["unset", "yes", "no"] },
+                      "codexResets.expirySalvage": { "type": "boolean" },
+                      "codexResets.keepCredits": { "type": "integer", "minimum": 0 },
+                      "codexResets.minBlockedMinutes": { "type": "number", "minimum": 0 },
+                      "codexResets.salvageHorizonHours": { "type": "number", "minimum": 0 },
+                      "claudeResets.autoRedeem5h": { "enum": ["unset", "yes", "no"] },
+                      "claudeResets.autoRedeemWeekly": { "enum": ["unset", "yes", "no"] },
+                      "claudeResets.autoRedeemFable": { "enum": ["unset", "yes", "no"] },
+                      "claudeResets.keepCredits": { "type": "integer", "minimum": 0 },
+                      "claudeResets.minBlockedMinutes": { "type": "number", "minimum": 0 },
+                      "claudeResets.salvageHorizonHours": { "type": "number", "minimum": 0 }
+                    },
+                    "additionalProperties": false
+                  },
+                  "error": { "type": "string" }
+                },
+                "required": ["providerId", "settings"],
+                "if": { "required": ["error"] },
+                "then": { "properties": { "settings": { "maxProperties": 0 } } }
+              }
+            }
+          },
+          "required": ["requestId", "providers"]
+        }
+      },
+      "required": ["type", "payload"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "usage.omp_resets.set.response" },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "requestId": { "type": "string" },
+            "providerId": { "type": "string", "minLength": 1 },
+            "overridden": { "type": "boolean" }
+          },
+          "required": ["requestId", "providerId", "key", "value", "overridden"],
+          "oneOf": [
+            {
+              "properties": {
+                "key": { "enum": [
+                  "codexResets.autoRedeem5h", "codexResets.autoRedeemWeekly",
+                  "claudeResets.autoRedeem5h", "claudeResets.autoRedeemWeekly", "claudeResets.autoRedeemFable"
+                ] },
+                "value": { "enum": ["unset", "yes", "no"] }
+              }
+            },
+            {
+              "properties": {
+                "key": { "const": "codexResets.expirySalvage" },
+                "value": { "type": "boolean" }
+              }
+            },
+            {
+              "properties": {
+                "key": { "enum": ["codexResets.keepCredits", "claudeResets.keepCredits"] },
+                "value": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+              }
+            },
+            {
+              "properties": {
+                "key": { "enum": [
+                  "codexResets.minBlockedMinutes", "codexResets.salvageHorizonHours",
+                  "claudeResets.minBlockedMinutes", "claudeResets.salvageHorizonHours"
+                ] },
+                "value": { "type": "number", "minimum": 0, "maximum": 2147483647 }
+              }
+            }
+          ]
+        }
+      },
+      "required": ["type", "payload"]
     },
     {
       "type": "object",

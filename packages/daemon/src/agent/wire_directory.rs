@@ -1,8 +1,13 @@
-use super::super::projection::directory_payload;
+use super::super::projection::{directory_payload, session_jobs};
 use super::*;
+use crate::agent::job_history;
 use crate::directory_sync::{agent_directory_includes, matches_agent_updates_filter};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 #[path = "wire_search.rs"]
 mod search;
@@ -37,6 +42,7 @@ pub(super) async fn handle(
                                 FollowedAgent {
                                     updated_at: text(agent, "updatedAt").to_owned(),
                                     sent: Some(entry.clone()),
+                                    ..Default::default()
                                 },
                             );
                         }
@@ -291,9 +297,44 @@ fn directory_entry(agent: Value, project: Value) -> Value {
 struct FollowedAgent {
     updated_at: String,
     sent: Option<Value>,
+    // Do not retain session output or live stop tokens in the directory cache.
+    history: Option<u64>,
+    offers: Option<u64>,
+}
+
+fn fingerprint(value: &Value) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
 }
 
 impl FollowedAgent {
+    fn upsert(&mut self, entry: &Value, agent: &Value, watching: bool) -> Option<Value> {
+        let (offers, history) = if watching {
+            session_jobs(agent, &entry["agent"])
+        } else {
+            (None, None)
+        };
+        let history_key = history.map(fingerprint);
+        let offers_key = offers.map(fingerprint);
+        let history_changed = self.history != history_key;
+        if !self.remember(entry) && !history_changed && self.offers == offers_key {
+            return None;
+        }
+        self.history = history_key;
+        self.offers = offers_key;
+        let mut payload = json!({"kind":"upsert","agent":entry["agent"],"project":entry["project"]});
+        // Stop offers are authoritative on every live update. History may
+        // contain 48 output tails, so only send it when the contents change.
+        if let Some(tasks) = offers {
+            payload["agent"]["liveProviderTasks"] = tasks.clone();
+        }
+        if history_changed && let Some(rows) = history {
+            payload["agent"][job_history::KEY] = rows.clone();
+        }
+        Some(payload)
+    }
+
     fn remember(&mut self, entry: &Value) -> bool {
         if self.sent.as_ref() == Some(entry) {
             return false;
@@ -312,6 +353,7 @@ fn follow(
 ) -> Result<()> {
     let app = std::sync::Arc::downgrade(&manager.app()?);
     let sync = request.get("sync").is_some();
+    let task_updates = supports(owner.context(), "timeline_task_snapshot");
     let mut filter = request.get("filter").cloned().unwrap_or_else(|| json!({}));
     if request["includeBackground"] == true {
         filter["includeBackground"] = json!(true);
@@ -390,29 +432,30 @@ fn follow(
                 let visible = entry.as_ref().is_none_or(|entry| {
                     provider_visible(owner.context(), text(&entry["agent"], "provider"))
                 });
-                let unchanged = if matches {
-                    visible
-                        && !followed
-                            .get_mut(id)
-                            .unwrap()
-                            .remember(entry.as_ref().unwrap())
+                let payload = if !visible {
+                    None
+                } else if matches {
+                    let agent = &event["agent"];
+                    let watching = task_updates
+                        && (agent["liveProviderTasks"].is_array() || agent[job_history::KEY].is_array())
+                        && owner.context().observes_timeline(id);
+                    followed
+                        .get_mut(id)
+                        .unwrap()
+                        .upsert(entry.as_ref().unwrap(), agent, watching)
                 } else {
                     if let Some(state) = followed.get_mut(id) {
                         state.sent = None;
+                        state.offers = None;
+                        state.history = None;
                     }
-                    false
+                    Some(json!({"kind":"remove","agentId":id}))
                 };
                 let directory = &app.agents.directory_sync;
-                if !visible || unchanged {
+                let Some(payload) = payload else {
                     // Source sequencing is independent of this observer's delivery.
                     directory.record_agent_update(entry, id)?;
                     return Ok(());
-                }
-                let payload = if matches {
-                    let entry = entry.as_ref().unwrap();
-                    json!({"kind":"upsert","agent":entry["agent"],"project":entry["project"]})
-                } else {
-                    json!({"kind":"remove","agentId":id})
                 };
                 let payload =
                     directory.sequence_agent_update(payload, entry, id, sync, background)?;
@@ -674,6 +717,37 @@ mod tests {
             directory_payload(&raw)["backgroundWorkSummary"]["running"],
             0
         );
+    }
+
+    #[test]
+    fn timeline_job_updates_are_scoped_and_notice_same_count_changes() {
+        let mut state = FollowedAgent::default();
+        let mut raw = json!({"id":"a","status":"running","provider":"omp",
+            "liveProviderTasks":[{"background":true,"token":"first"}],
+            "backgroundWorkHistory":[{"status":"completed","output":"one"}]});
+        let mut entry = directory_entry(directory_payload(&raw), Value::Null);
+        let listed = state.upsert(&entry, &raw, false).unwrap();
+        assert!(!listed.to_string().contains("first"));
+        assert!(listed["agent"][job_history::KEY].is_null());
+        let opened = state.upsert(&entry, &raw, true).unwrap();
+        assert_eq!(opened["agent"][job_history::KEY][0]["output"], "one");
+        assert_eq!(opened["agent"]["liveProviderTasks"][0]["token"], "first");
+        assert!(state.upsert(&entry, &raw, true).is_none());
+        entry["agent"]["title"] = json!("renamed");
+        let renamed = state.upsert(&entry, &raw, true).unwrap();
+        assert!(renamed["agent"][job_history::KEY].is_null());
+        assert_eq!(renamed["agent"]["liveProviderTasks"][0]["token"], "first");
+        raw[job_history::KEY][0]["output"] = json!("two");
+        let changed = state.upsert(&entry, &raw, true).unwrap();
+        assert_eq!(changed["agent"][job_history::KEY][0]["output"], "two");
+        raw["liveProviderTasks"][0]["token"] = json!("next");
+        let replaced = state.upsert(&entry, &raw, true).unwrap();
+        assert_eq!(replaced["agent"]["liveProviderTasks"][0]["token"], "next");
+        assert!(replaced["agent"][job_history::KEY].is_null());
+        raw["_live"] = json!(false);
+        let closed = state.upsert(&entry, &raw, true).unwrap();
+        assert!(closed["agent"]["liveProviderTasks"].is_null());
+        assert!(entry["agent"][job_history::KEY].is_null());
     }
 
     #[test]

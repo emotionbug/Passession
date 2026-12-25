@@ -92,6 +92,7 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, v: &View, section: &str) {
 /// Starts the loads the visible section needs (once per connection).
 pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
     system::direct_access::sync(s, env, v);
+    usage::resets::sync(s, env, v);
     let section = s.section.as_deref().unwrap_or_default();
     if let Some(host_section) = section.strip_prefix("host/") {
         let Some(host) = v.active_host(s) else {
@@ -173,6 +174,7 @@ pub fn sheet_head(s: &Settings, v: &View, sheet: &Sheet) -> SheetHead {
         SheetKind::Diagnostic(p) => providers::diagnostic_head(sheet.id, p),
         SheetKind::Profile(p) => profiles::profile_head(sheet.id, p),
         SheetKind::UsageOptions { .. } => SheetHead::new(super::i18n::t("providerUsage.options")),
+        SheetKind::OmpResets(p) => usage::resets::head(sheet.id, p),
         SheetKind::ConfigReload(p) => daemon::config_reload_head(sheet.id, p),
         SheetKind::PluginLogs(p) => plugins::logs_head(sheet.id, p),
         SheetKind::Peer(p) => peers::head(sheet.id, p),
@@ -193,6 +195,7 @@ pub fn sheet_body(ui: &mut Ui, s: &Settings, v: &View, sheet: &Sheet) {
         SheetKind::Diagnostic(p) => providers::diagnostic_body(ui, p),
         SheetKind::Profile(p) => profiles::profile_body(ui, sheet.id, p),
         SheetKind::UsageOptions { host } => usage::options_body(ui, s, v, host),
+        SheetKind::OmpResets(p) => usage::resets::body(ui, sheet.id, p),
         SheetKind::ConfigReload(p) => daemon::config_reload_body(ui, p),
         SheetKind::PluginLogs(p) => plugins::logs_body(ui, p),
         SheetKind::Peer(p) => peers::body(ui, sheet.id, p),
@@ -211,6 +214,7 @@ pub fn sheet_busy(sheet: &Sheet) -> bool {
         SheetKind::Profile(p) => p.form.submitting,
         SheetKind::Peer(p) => p.saving(),
         SheetKind::DaemonAccess(p) => p.saving,
+        SheetKind::OmpResets(p) => p.saving(),
         _ => false,
     }
 }

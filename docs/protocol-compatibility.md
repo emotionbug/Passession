@@ -47,6 +47,16 @@ Remote model tools gate this capability once; they do not fall back to a
 provider-starting read. Existing UI/SDK requests omit the flag and retain their
 history preparation behavior. Older clients still parse the unchanged response.
 
+### OMP saved resets
+
+`server_info.features.ompResetSettings` enables the optional
+`usage.omp_resets.get.request` and `usage.omp_resets.set.request` RPCs.
+Only direct interactive owners with `daemon.manage` may use them.
+The read returns supported reset settings per enabled OMP provider, or a
+provider-specific error. The write changes one global profile key and
+reports the saved value and whether it is overridden. Neither operation
+redeems credits. Older hosts and clients can still use normal usage reports.
+
 ### Terminal snapshots
 
 `subscribe_terminal_request` can set `preferAnsiSnapshot: true` without `restore`.

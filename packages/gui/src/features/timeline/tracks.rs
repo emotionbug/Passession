@@ -53,6 +53,7 @@ pub struct SubagentRow {
     pub id: String,
     pub server_id: String,
     pub provider: String,
+    pub omp_address: Option<String>,
     pub status: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
@@ -115,8 +116,16 @@ impl SubagentRow {
         derive_status_bucket(self.presentation_status(), 0, false, None)
     }
 
-    pub fn label(&self) -> Option<String> {
+    fn subject(&self) -> Option<String> {
         row_label(self.description.as_deref()).or_else(|| row_label(self.title.as_deref()))
+    }
+
+    pub fn label(&self) -> Option<String> {
+        match (&self.omp_address, self.subject()) {
+            (Some(address), Some(subject)) => Some(format!("{address} · {subject}")),
+            (Some(address), None) => Some(address.clone()),
+            (None, subject) => subject,
+        }
     }
 
     pub fn row_subtitle(&self) -> Option<String> {
@@ -252,6 +261,7 @@ pub struct TrackModel<'a> {
     pub tasks: &'a [Value],
     pub provider_tasks: &'a [Value],
     pub job_history: &'a [Value],
+    pub show_all_jobs: bool,
     pub selected_job: Option<&'a str>,
     pub can_rerun_job: bool,
     pub can_acknowledge_job: bool,
@@ -736,10 +746,15 @@ fn panel_rows(
                     8.0,
                 );
                 let text_w = measurement.title.size.x;
-                let label = row.label().unwrap_or_else(|| t("common.states.loading"));
-                let title = d
-                    .kit
-                    .layout_clamped(cx, Font::Regular, base, 1.4, &label, text_w, 1);
+                let mut subject = row.subject();
+                let title = if let Some(address) = &row.omp_address {
+                    d.kit
+                        .layout_clamped(cx, Font::Regular, base, 1.4, address, text_w, 2)
+                } else {
+                    let label = subject.take().unwrap_or_else(|| t("common.states.loading"));
+                    d.kit
+                        .layout_clamped(cx, Font::Regular, base, 1.4, &label, text_w, 1)
+                };
                 let facts = if row.psess {
                     [
                         (row.server_id != model.host_id)
@@ -749,7 +764,7 @@ fn panel_rows(
                         }),
                     ]
                 } else {
-                    [row.row_subtitle(), None]
+                    [subject, row.row_subtitle()]
                 };
                 let facts = facts.each_ref().map(|line| {
                     line.as_ref().map(|line| {

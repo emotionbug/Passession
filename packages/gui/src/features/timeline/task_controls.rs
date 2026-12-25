@@ -17,13 +17,15 @@ pub(super) const COPY: &str = "background-copy:";
 pub(super) const CONTEXT: &str = "background-context:";
 pub(super) const RERUN: &str = "background-rerun:";
 pub(super) const ACK: &str = "background-ack:";
+pub(super) const MORE: &str = "background-more";
+const RECENT_VISIBLE: usize = 5;
+
+fn show_recent(position: usize, job: &Value, selected: Option<&str>) -> bool {
+    position < RECENT_VISIBLE || unreviewed(job) || selected == Some(id(job))
+}
 
 pub(super) fn unreviewed(job: &Value) -> bool {
     job["status"] == "failed" && job["reviewed"] != true
-}
-
-pub(super) fn history(agent: &Value) -> &[Value] {
-    list(get(agent, "backgroundWorkHistory"))
 }
 
 pub(super) fn id(job: &Value) -> &str {
@@ -108,9 +110,10 @@ pub(super) fn draw_background(
     let mut y = rect.pos.y;
     let x = rect.pos.x;
     let w = rect.size.x;
-    for (section, rows) in [
-        ("jobHistory.running", model.provider_tasks),
-        ("jobHistory.recent", model.job_history),
+    let mut hidden = 0;
+    for (section, rows, limit) in [
+        ("jobHistory.running", model.provider_tasks, false),
+        ("jobHistory.recent", model.job_history, !model.show_all_jobs),
     ] {
         if !rows.iter().any(is_background) {
             continue;
@@ -126,9 +129,13 @@ pub(super) fn draw_background(
             w - 8.0,
         );
         y += small * 1.3 + 12.0;
-        for job in rows.iter().filter(|job| is_background(job)) {
+        for (position, job) in rows.iter().filter(|job| is_background(job)).enumerate() {
             let id = id(job);
             if id.is_empty() {
+                continue;
+            }
+            if limit && !show_recent(position, job, model.selected_job) {
+                hidden += 1;
                 continue;
             }
             let expanded = model.selected_job == Some(id);
@@ -327,6 +334,16 @@ pub(super) fn draw_background(
             y += 5.0;
         }
     }
+    if hidden > 0 {
+        button(
+            cx,
+            d,
+            rect_xywh(x + 6.0, y, w - 12.0, h),
+            &ta("jobHistory.more", &[("count", &hidden.to_string())]),
+            Some(MORE.into()),
+        );
+        y += h;
+    }
     y - rect.pos.y
 }
 
@@ -433,6 +450,18 @@ mod tests {
         job["command"] = json!("echo ok");
         job["status"] = json!("running");
         assert_eq!(rerunnable(&job, "/work"), None);
+    }
+
+    #[test]
+    fn recent_jobs_keep_unreviewed_failures_and_open_output_visible() {
+        let mut job = json!({"id":"build","status":"completed"});
+        assert!(show_recent(4, &job, None));
+        assert!(!show_recent(5, &job, None));
+        assert!(show_recent(5, &job, Some("build")));
+        job["status"] = json!("failed");
+        assert!(show_recent(20, &job, Some("other")));
+        job["reviewed"] = json!(true);
+        assert!(!show_recent(20, &job, None));
     }
 
     #[test]

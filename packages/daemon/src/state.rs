@@ -221,6 +221,13 @@ impl AppState {
 
     async fn handle_usage(&self, context: &RequestContext, message: &Value) -> Result<bool> {
         let kind = message["type"].as_str().unwrap_or("");
+        if matches!(
+            kind,
+            "usage.omp_resets.get.request" | "usage.omp_resets.set.request"
+        ) {
+            crate::usage::handle_omp_resets(self, context, message).await?;
+            return Ok(true);
+        }
         if !matches!(
             kind,
             "usage.list_reports.request" | "provider.usage.list.request"

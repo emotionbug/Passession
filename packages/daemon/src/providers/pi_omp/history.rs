@@ -1917,7 +1917,7 @@ impl OmpReplay {
                 transcript.upsert(provider, transcript.status, &title, timestamp)
             })
             .chain(
-                todo_from_phases(&todo_phases)
+                todo_snapshot(&todo_phases)
                     .map(|todo| json!({"type":"timeline","provider":provider,"item":todo})),
             )
     }
@@ -2640,12 +2640,18 @@ fn visit_todo_items(phases: &Value, mut visit: impl FnMut(&str, &str)) -> Option
     Some(())
 }
 
+/// An empty initial runtime state is not evidence that a list was cleared.
 pub(super) fn todo_from_phases(phases: &Value) -> Option<Value> {
+    todo_snapshot(phases).filter(|item| item["items"].as_array().is_some_and(|v| !v.is_empty()))
+}
+
+/// A committed empty list must supersede any retained progress from the checkpoint.
+pub(super) fn todo_snapshot(phases: &Value) -> Option<Value> {
     let mut items = Vec::new();
     visit_todo_items(phases, |text, status| {
         items.push(json!({"text":text,"status":status,"completed":status == "completed"}));
     })?;
-    (!items.is_empty()).then(|| json!({"type":"todo","items":items}))
+    Some(json!({"type":"todo","items":items}))
 }
 
 pub(super) fn limit_child_item(mut item: Value) -> Value {
@@ -3936,7 +3942,10 @@ mod tests {
         let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null, None)
             .await
             .unwrap();
-        assert!(!cleared.timeline().any(|item| item["type"] == "todo"));
+        assert_eq!(
+            cleared.timeline().next_back().unwrap(),
+            &json!({"type":"todo","items":[]})
+        );
     }
 
     #[tokio::test]

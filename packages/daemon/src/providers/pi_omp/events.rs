@@ -286,7 +286,6 @@ pub struct Mapper {
     /// tool call as the last assistant message instead of a provider error.
     cost_refusal: Option<String>,
     usage: Option<Value>,
-    last_todo: Option<Value>,
     assistant_index: usize,
     custom_index: usize,
     users: HashSet<String>,
@@ -333,7 +332,6 @@ impl Mapper {
             terminal: None,
             cost_refusal: None,
             usage: None,
-            last_todo: None,
             assistant_index: 0,
             custom_index: 0,
             users: HashSet::new(),
@@ -691,23 +689,6 @@ impl Mapper {
             .map(|event| json!({"type":"provider_subagent","provider":self.provider,"event":event}))
             .collect()
     }
-    fn todo_event(&mut self, item: Value, replay: bool) -> Option<Value> {
-        if self.family == "omp" && !replay {
-            if let Some(old) = &self.last_todo {
-                let a = array(&old["items"]);
-                let b = array(&item["items"]);
-                if a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(a, b)| a["text"] == b["text"] && a["completed"] == b["completed"])
-                {
-                    return None;
-                }
-            }
-            self.last_todo = Some(item.clone());
-        }
-        Some(self.timeline(item))
-    }
     pub(super) fn has_background_tool(&self, frame: &Value) -> bool {
         if self.family == "omp" && frame["toolName"] == "task" {
             return self.extensions.has_task_update(
@@ -873,12 +854,13 @@ impl Mapper {
             out.push(event);
         }
         out.extend(self.subagents(extension_events));
-        if !(replay && self.family == "omp")
-            && (status == "completed" || (self.family == "omp" && status != "running"))
+        // Only committed results carry the full list. OMP's todo_reminder omits
+        // completed tasks, and replay supplies one snapshot for the active branch.
+        if status == "completed"
+            && !(replay && self.family == "omp")
             && let Some(todo) = extensions::todo(&self.family, name, result)
-            && let Some(event) = self.todo_event(todo, replay)
         {
-            out.push(event);
+            out.push(self.timeline(todo));
         }
         out
     }
@@ -1174,7 +1156,6 @@ impl Mapper {
             "compaction_start"|"compaction_end"=>out.push(self.timeline(json!({"type":"compaction","status":if kind.ends_with("start"){"loading"}else{"completed"},"trigger":if frame["reason"]=="manual"{"manual"}else{"auto"}}))),
             "auto_retry_start" if self.family!="omp"=>out.push(self.timeline(json!({"type":"error","message":format!("Provider retry (attempt {}): {}",frame["attempt"],string(&frame["errorMessage"]))}))),
             "session_stats"=>{let stats=&frame["stats"];let number=|v:&Value|if v.is_number(){v.clone()}else{json!(0)};let mut usage=json!({"inputTokens":number(&stats["tokens"]["input"]),"cachedInputTokens":number(&stats["tokens"]["cacheRead"]),"outputTokens":number(&stats["tokens"]["output"]),"totalCostUsd":number(&stats["cost"])});for (from,to) in [("contextWindow","contextWindowMaxTokens"),("tokens","contextWindowUsedTokens")]{if stats["contextUsage"][from].is_number(){usage[to]=stats["contextUsage"][from].clone();}}let nonzero=usage.as_object().unwrap().iter().any(|(k,v)|k.starts_with("contextWindow")||v.as_f64().unwrap_or(0.)!=0.);if nonzero&&self.usage.as_ref()!=Some(&usage){self.usage=Some(usage.clone());let mut e=json!({"type":"usage_updated","provider":self.provider,"usage":usage});if let Some(id)=frame["turnId"].as_str(){e["turnId"]=json!(id);}out.push(e);}},
-            "todo_reminder" if self.family=="omp"=>{if let Some(item)=extensions::omp_todos(array(&frame["todos"]))&& let Some(mut e)=self.todo_event(item,false){e.as_object_mut().unwrap().remove("turnId");out.push(e);}},
             "subagent_lifecycle"|"subagent_progress" if self.family=="omp"=>{
                 let payload=&frame["payload"];let parent=string(&payload["parentToolCallId"]);let mapped=self.extensions.omp_event(kind,payload);
                 if let Some((name,args))=self.tools.get(parent).cloned(){
@@ -1566,6 +1547,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn omp_todo_changes_keep_completed_tasks_until_a_committed_clear() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let result = |op: &str, phases: Value, failed: bool| {
+            json!({"type":"tool_execution_end","toolCallId":"t","toolName":"todo",
+                "isError":failed,"result":{"details":{"op":op,"phases":phases}}})
+        };
+        for status in ["pending", "in_progress"] {
+            let phases = json!([{"name":"Work","tasks":[
+                {"content":"read","status":"completed"},{"content":"write","status":status}
+            ]}]);
+            let events = mapper.map(&result("start", phases, false));
+            assert_eq!(events[0]["item"]["items"][0]["completed"], true);
+            assert_eq!(events[0]["item"]["items"][1]["status"], status);
+        }
+        for ignored in [
+            json!({"type":"todo_reminder","todos":[{"content":"write","status":"in_progress"}]}),
+            result("view", json!([]), false),
+            result("drop", json!([]), true),
+            result("done", json!([{"name":"Work","tasks":[{}]}]), false),
+        ] {
+            assert!(!mapper.map(&ignored).iter().any(|e| e["item"]["type"] == "todo"));
+        }
+        let cleared = mapper.map(&result("drop", json!([]), false));
+        assert_eq!(cleared[0]["item"], json!({"type":"todo","items":[]}));
+    }
+
+    #[test]
     fn omp_wait_polls_close_on_new_output_and_keep_every_jobs_result() {
         let running = json!({"type":"bash","id":"a","step":"compile","status":"running"});
         let failed = json!({"type":"bash","id":"b","label":"test","status":"failed",
@@ -1795,6 +1803,80 @@ mod tests {
         frame["partialResult"]["details"]["async"]["state"] = json!("cancelled");
         assert_eq!(mapper.map(&frame)[0]["item"]["status"], "canceled");
         assert!(mapper.close_work().is_empty());
+    }
+
+    #[test]
+    fn omp_agent_write_keeps_the_message_during_delivery_and_replay() {
+        let args = json!({"path":"agent://Review.A?progress","content":"첫 줄\n  둘째 줄\n"});
+        let tool = |events: Vec<Value>| {
+            events
+                .into_iter()
+                .find(|event| event["item"]["type"] == "tool_call")
+                .expect("tool timeline item")["item"]
+                .take()
+        };
+        let mut live = Mapper::new("omp", "omp");
+        let start = tool(live.map(&json!({"type":"tool_execution_start",
+            "toolCallId":"send","toolName":"write","args":args})));
+        assert_eq!(start["detail"]["type"], "unknown");
+        assert_eq!(start["detail"]["input"], args);
+        let update = tool(live.map(&json!({"type":"tool_execution_update","toolCallId":"send",
+            "partialResult":{"content":[{"type":"text","text":"Writing..."}]}})));
+        assert_eq!(update["detail"]["input"], args);
+        assert_eq!(update["detail"]["output"]["text"], "Writing...");
+        let result = json!({"content":[{"type":"text","text":"Delivered to Review.A"}],
+            "details":{"touchesNoFiles":true,"message":{"op":"send","to":"Review.A"}}});
+        let done = tool(live.map(&json!({"type":"tool_execution_end",
+            "toolCallId":"send","toolName":"write","result":result})));
+        assert_eq!(done["detail"]["input"], args);
+        assert_eq!(done["detail"]["output"]["recipient"], "Review.A");
+        assert_eq!(done["detail"]["output"]["text"], "Delivered to Review.A");
+
+        let mut replay = Mapper::new("omp", "omp");
+        replay.replay_message(
+            &json!({"role":"assistant","content":[
+                {"type":"toolCall","id":"send","name":"write","arguments":args}
+            ]}),
+            None,
+        );
+        let restored = tool(replay.replay_message(
+            &json!({"role":"toolResult","toolCallId":"send","toolName":"write",
+                "content":result["content"],"details":result["details"]}),
+            None,
+        ));
+        assert_eq!(restored["detail"], done["detail"]);
+    }
+
+    #[test]
+    fn omp_agent_write_preserves_failed_messages_without_reclassifying_files() {
+        let mapper = Mapper::new("omp", "omp");
+        let args = json!({"path":"agent://Main","content":"check the build"});
+        let failure = json!({"content":[{"type":"text","text":"No live recipient"}]});
+        let item = tool_item(
+            &mapper,
+            "send",
+            "write",
+            &args,
+            "failed",
+            &failure,
+            &json!("No live recipient"),
+        );
+        assert_eq!(item["detail"]["input"], args);
+        assert_eq!(item["error"], "No live recipient");
+        assert_eq!(item["detail"]["output"], json!({"recipient":"Main"}));
+        let file = tool_item(
+            &mapper,
+            "save",
+            "write",
+            &json!({"path":"./agent://Main","content":"file body"}),
+            "completed",
+            &json!({"details":{"resolvedPath":"/work/agent:/Main"}}),
+            &Value::Null,
+        );
+        assert_eq!(
+            file["detail"],
+            json!({"type":"write","filePath":"/work/agent:/Main","content":"file body"})
+        );
     }
 
     #[test]

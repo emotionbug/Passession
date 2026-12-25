@@ -5170,6 +5170,55 @@
             {
               "type": "object",
               "properties": {
+                "type": { "const": "usage.omp_resets.get.request" },
+                "requestId": { "type": "string" }
+              },
+              "required": ["type", "requestId"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": { "const": "usage.omp_resets.set.request" },
+                "requestId": { "type": "string" },
+                "providerId": { "type": "string", "minLength": 1 }
+              },
+              "required": ["type", "requestId", "providerId", "key", "value"],
+              "oneOf": [
+                {
+                  "properties": {
+                    "key": { "enum": [
+                      "codexResets.autoRedeem5h", "codexResets.autoRedeemWeekly",
+                      "claudeResets.autoRedeem5h", "claudeResets.autoRedeemWeekly", "claudeResets.autoRedeemFable"
+                    ] },
+                    "value": { "enum": ["unset", "yes", "no"] }
+                  }
+                },
+                {
+                  "properties": {
+                    "key": { "const": "codexResets.expirySalvage" },
+                    "value": { "type": "boolean" }
+                  }
+                },
+                {
+                  "properties": {
+                    "key": { "enum": ["codexResets.keepCredits", "claudeResets.keepCredits"] },
+                    "value": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+                  }
+                },
+                {
+                  "properties": {
+                    "key": { "enum": [
+                      "codexResets.minBlockedMinutes", "codexResets.salvageHorizonHours",
+                      "claudeResets.minBlockedMinutes", "claudeResets.salvageHorizonHours"
+                    ] },
+                    "value": { "type": "number", "minimum": 0, "maximum": 2147483647 }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "resume_agent_request"

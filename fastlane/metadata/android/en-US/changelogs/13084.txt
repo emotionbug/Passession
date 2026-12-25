@@ -1,0 +1,8 @@
+Added
+- In Settings → Usage, choose when OMP can spend Codex or Claude reset credits on a directly connected host. Set a minimum wait and how many credits to keep.
+- OMP messages sent with write show the recipient and message text. Open the message to see the full text and delivery result.
+
+Changed
+- Subagents appear newest first. OMP workers show the agent:// address you can use to message them.
+
+Full notes: https://github.com/emotionbug/Passession/releases

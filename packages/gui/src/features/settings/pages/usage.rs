@@ -2,6 +2,8 @@
 //! streamed usage reports per host, refresh all / per report, pins and the
 //! usage options sheet.
 
+pub mod resets;
+
 use std::time::{Duration, Instant};
 
 use makepad_widgets::*;
@@ -405,6 +407,7 @@ pub fn draw_usage(ui: &mut Ui, s: &Settings, v: &View, host: &HostView) {
         )
     });
     ui.section_title(&t("providerUsage.title"), None, trailing);
+    resets::entry(ui, host);
     match view {
         UsageView::Unavailable => {
             let key = if host.connected() {

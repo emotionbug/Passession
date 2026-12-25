@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.13.84 - 2026-12-26
+
+### Added
+
+- In Settings → Usage, choose when OMP can spend Codex or Claude reset credits on a directly connected host. Set a minimum wait and how many credits to keep.
+- OMP messages sent with `write` show the recipient and message text. Open the message to see the full text and delivery result.
+
+### Changed
+
+- Subagents appear newest first. OMP workers show the `agent://` address you can use to message them.
+- Background work shows running jobs, the five most recent results and any unreviewed failures. Tap Show more to see older results.
+
+### Fixed
+
+- Completed tasks stay on the list when OMP sends a reminder. Reopening a long conversation restores the task list without scrolling back.
+- Refreshing the session list no longer hides background job results or drops live task controls.
+
 ## 0.13.83 - 2026-12-26
 
 ### Added

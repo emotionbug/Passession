@@ -315,6 +315,25 @@ fn permission_arrays_are_alternatives_and_unknown_operations_fail_closed() {
 }
 
 #[test]
+fn omp_reset_settings_require_daemon_management_in_both_directions() {
+    for operation in ["get", "set"] {
+        let request = json!({"type":format!("usage.omp_resets.{operation}.request")});
+        let response = json!({"type":format!("usage.omp_resets.{operation}.response")});
+        for &grant in permissions::OWNER_PERMISSIONS {
+            let allowed = grant == "daemon.manage";
+            assert_eq!(
+                permissions::dispatches_inbound(&request, |p| p == grant),
+                allowed
+            );
+            assert_eq!(
+                permissions::allows_outbound(&response, |p| p == grant),
+                allowed
+            );
+        }
+    }
+}
+
+#[test]
 fn provider_task_stop_requires_workspace_write() {
     let request = json!({"type":"agent.provider_tasks.stop.request"});
     assert!(!permissions::allows_inbound(&request, |p| p == "workspace.read"));
@@ -1854,6 +1873,8 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
     child.activate().await.unwrap();
     parent_membership.activate().await.unwrap();
     old_membership.activate().await.unwrap();
+    assert!(viewer.observes_timeline("parent"));
+    assert!(!viewer.observes_timeline("other-parent"));
     let row = json!({"type":"agent.provider_subagents.update","payload":{
         "kind":"timeline","parentAgentId":"parent","subagentId":"child",
         "provider":"omp","item":{"type":"assistant_message","text":"stored row"},
@@ -1895,6 +1916,8 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
     }
     // Closing the final child does not silently restore broadcast delivery.
     child.release().await.unwrap();
+    assert!(!viewer.observes_timeline("parent"));
+    assert!(parent.observes_timeline("parent"));
     transport.publish_event(row).await.unwrap();
     assert!(viewer_output.try_recv().is_err());
     assert!(parent_output.try_recv().is_err());

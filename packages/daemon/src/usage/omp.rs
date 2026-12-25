@@ -1,6 +1,7 @@
 //! Usage CLI for OMP's own accounts, not the omp-kiro HTTP store.
 mod analytics;
 mod normalize;
+pub(super) mod resets;
 
 use super::{
     DiscoveredAccounts, UsageContext,
@@ -537,14 +538,15 @@ fn resolve_program(program: &str, env: &BTreeMap<String, String>, cwd: &Path) ->
     (program.to_owned(), found)
 }
 
-impl Launch {
-    fn new(
-        prefix: &[String],
-        mut env: BTreeMap<String, String>,
-        cwd: PathBuf,
-        home: &Path,
-        session_file: Option<&str>,
-    ) -> Self {
+struct Standalone<'a> {
+    command: CommandSpec,
+    present: bool,
+    explicit_profile: Option<&'a str>,
+    resume: Option<&'a str>,
+}
+
+impl<'a> Standalone<'a> {
+    fn new(prefix: &'a [String], mut env: BTreeMap<String, String>, cwd: PathBuf) -> Self {
         // Match pi_omp::launch::external_env; none of the runtime control flags
         // should propagate to a standalone OMP command.
         for key in [
@@ -566,35 +568,9 @@ impl Launch {
                 &[][..],
             )
         };
-        let (mut args, explicit_profile, resume) = command_args(prefix_args);
-        // OMP infers a named profile from the resumed file before launching.
-        // usage has no session argument; carry the inferred profile explicitly.
-        let inferred_flag = if explicit_profile.is_none() {
-            session_file
-                .or_else(|| {
-                    resume.filter(|file| file.contains(['/', '\\']) || file.ends_with(".jsonl"))
-                })
-                .and_then(|file| session_profile_flag(file, &env, &cwd, home))
-        } else {
-            None
-        };
+        let (args, explicit_profile, resume) = command_args(prefix_args);
         let (program, present) = resolve_program(program, &env, &cwd);
-        let namespace = if present {
-            let profile = explicit_profile.or_else(|| {
-                inferred_flag
-                    .as_deref()
-                    .and_then(|flag| flag.strip_prefix("--profile="))
-            });
-            store_namespace(profile, &env, &cwd, home)
-        } else {
-            String::new()
-        };
-        args.extend(inferred_flag);
-        let id = hash_account_key(&json!([program, args, cwd, env, namespace]).to_string());
-        args.push("usage".into());
         Self {
-            id,
-            present,
             command: CommandSpec {
                 program,
                 args,
@@ -602,6 +578,61 @@ impl Launch {
                 env,
                 clear_env: true,
             },
+            present,
+            explicit_profile,
+            resume,
+        }
+    }
+}
+
+impl Launch {
+    fn new(
+        prefix: &[String],
+        env: BTreeMap<String, String>,
+        cwd: PathBuf,
+        home: &Path,
+        session_file: Option<&str>,
+    ) -> Self {
+        let Standalone {
+            mut command,
+            present,
+            explicit_profile,
+            resume,
+        } = Standalone::new(prefix, env, cwd);
+        let cwd = command
+            .cwd
+            .as_deref()
+            .expect("standalone OMP working directory");
+        // OMP infers a named profile from the resumed file before launching.
+        // usage has no session argument; carry the inferred profile explicitly.
+        let inferred_flag = if explicit_profile.is_none() {
+            session_file
+                .or_else(|| {
+                    resume.filter(|file| file.contains(['/', '\\']) || file.ends_with(".jsonl"))
+                })
+                .and_then(|file| session_profile_flag(file, &command.env, cwd, home))
+        } else {
+            None
+        };
+        let namespace = if present {
+            let profile = explicit_profile.or_else(|| {
+                inferred_flag
+                    .as_deref()
+                    .and_then(|flag| flag.strip_prefix("--profile="))
+            });
+            store_namespace(profile, &command.env, cwd, home)
+        } else {
+            String::new()
+        };
+        command.args.extend(inferred_flag);
+        let id = hash_account_key(
+            &json!([command.program, command.args, cwd, command.env, namespace]).to_string(),
+        );
+        command.args.push("usage".into());
+        Self {
+            id,
+            present,
+            command,
             batch: OnceCell::new(),
             provider_batches: Mutex::default(),
             namespace,

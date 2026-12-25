@@ -42,7 +42,7 @@ use crate::{CoreError, host_config};
 
 /// Hello capabilities of the Flutter client plus extensions handled by the native UI.
 /// Shared consumers are ported from that client and keep the same message shapes.
-const CAPABILITIES: [&str; 15] = [
+const CAPABILITIES: [&str; 16] = [
     "hello_rejection",
     "owned_subscriptions",
     "selective_agent_timeline",
@@ -52,6 +52,7 @@ const CAPABILITIES: [&str; 15] = [
     "provider_subagents",
     "projected_subagent_timeline",
     "saved_history_reads",
+    "timeline_task_snapshot",
     "timeline_replacement_invalidation",
     "reasoning_merge_enum",
     "timeline_notifications",

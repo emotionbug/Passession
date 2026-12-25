@@ -7,6 +7,7 @@ pub fn features(hoplite: bool) -> Value {
         "hostMultiplexing",
         "usageSources",
         "usageAnalytics",
+        "ompResetSettings",
         "ownedSubscriptions",
         "agentRequestReceipts",
         "agentMessageReceipts",

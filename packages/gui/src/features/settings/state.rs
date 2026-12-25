@@ -31,6 +31,7 @@ pub enum SheetKind {
     UsageOptions {
         host: String,
     },
+    OmpResets(usage::resets::ResetSheet),
     PluginLogs(plugins::LogsSheet),
     ConfigReload(daemon::ConfigReloadSheet),
     Peer(peers::PeerSheet),

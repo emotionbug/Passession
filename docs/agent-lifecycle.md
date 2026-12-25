@@ -323,6 +323,9 @@ parentAgentId === thisAgent.id  AND  !archivedAt
 
 - **Provider subagents** are child executions owned by providers such as Claude, Codex, OpenCode, Pi, and OMP. They are not inserted into `AgentManager` as managed agents. Providers emit a separate descriptor and timeline stream through `agent.provider_subagents.*`; the client keeps that state outside the normal agent store and merges only the presentation rows into the track. A descriptor's optional `parentSubagentId` identifies its direct provider-subagent parent; an absent value identifies a direct child of the managed agent.
 
+The track shows the newest children first. OMP children also show their
+`agent://` address, the destination used to send a message with `write`.
+
 Opening either kind selects its host and actual child identity in the native client. Managed agents retain their normal interactive capabilities; provider-owned child timelines are read-only observations, not independent managed agents with archive/detach/rewind authority. Closing a view changes presentation only.
 
 Provider timelines use the same structural timeline item format but deliberately have a separate lifecycle and transport. A provider thread/session identifier is not a PSESS agent identifier, and closing its tab is always layout-only.
@@ -344,7 +347,7 @@ Claude Code announces subagent lifecycle on its stream (`task_started` / `task_u
 - **On replay, `<session>/subagents/` holds every descendant beside the root.** Resolve the tree one proven generation at a time: the root transcript admits direct children, then each admitted sidechain transcript admits its children by `toolUseId`. `spawnDepth` orders candidates but does not establish ownership. Unresolved sidecars remain excluded as ambient or unrelated work.
 - **Replay `totalTokens` is a context-size reading, not cumulative spend.** Claude Code finalizes a subagent by summing the _last_ assistant message's usage block and shipping that as `usage.total_tokens`. Summing per-entry usage instead multiplies the cached prefix by the turn count and reports a number several times larger than the live path.
 
-**Background work** appears next to **Tasks** and **Subagents**. **Stop** on a job cancels only that run. The session keeps the 24 most recent confirmed outcomes and up to 24 unreviewed failures, including the last 4 KiB of output when available. Mark a failure reviewed to clear its alert. A missing job is not proof it finished. Reopening a transcript cannot revive a stop action.
+**Background work** appears next to **Tasks** and **Subagents**. **Stop** on a job cancels only that run. The panel shows all running jobs, the five most recent outcomes and any unreviewed failures. **Show more** reveals the rest of the retained history. The session keeps the 24 most recent confirmed outcomes and up to 24 unreviewed failures, including the last 4 KiB of output when available. Mark a failure reviewed to clear its alert. A missing job is not proof it finished. Reopening a transcript cannot revive a stop action.
 
 - OMP 19.5+ reports its live background jobs through the Passession extension. Task agents stay in **Subagents**. Launches that disable this extension (`--trusted-extension`, `--no-extensions`, `--no-tools` or `--no-ui`) do not provide this list.
 - Returning control to the model does not finish a background OMP shell or eval job. Its original tool card keeps showing output until the job settles, even during a later turn. A running shell badge shows the latest output line when there is no explicit progress message. Opening the card still shows the command and output.

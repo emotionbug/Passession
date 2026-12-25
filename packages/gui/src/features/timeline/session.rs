@@ -410,6 +410,8 @@ pub struct ChatSession {
     trim_at: usize,
     /// Text-only frames share these inputs with every displaying panel.
     pub agent: Arc<Value>,
+    /// Directory updates carry counts, not necessarily the retained output.
+    pub job_history: Rc<Vec<Value>>,
     /// Pending permission requests by [pending_permission_key], in arrival order.
     pub permissions: Rc<Vec<(String, Value)>>,
     pub subagents: Rc<Vec<Value>>,
@@ -487,6 +489,7 @@ impl ChatSession {
             history_held: false,
             trim_at: TRIM_ENTRIES,
             agent: Arc::new(Value::Object(Default::default())),
+            job_history: Rc::default(),
             permissions: Rc::default(),
             subagents: Rc::default(),
             subagent_load: None,
@@ -1765,7 +1768,18 @@ impl ChatSession {
                 self.rows = incoming.into_iter().map(Rc::new).collect();
                 self.prepended = 0;
                 self.fold = TimelineFold::default();
-                self.tasks = None;
+                // A bounded replacement says nothing about earlier tasks. A rewind or
+                // a different epoch, on the other hand, must never inherit our list.
+                let previous = self.tasks.take().filter(|todo| {
+                    self.epoch.as_deref() == Some(next_epoch.as_str())
+                        && result["hasOlder"] == true
+                        && page_start.is_some_and(|start| int_of(&todo["seqEnd"]) < start)
+                });
+                self.tasks = result
+                    .get_mut("latestTodo")
+                    .filter(|row| row["item"]["type"] == "todo" && row["item"]["items"].is_array())
+                    .map(|row| Rc::new(row.take()))
+                    .or(previous);
                 self.trim_at = TRIM_ENTRIES;
                 if self.epoch.as_deref() != Some(next_epoch.as_str()) {
                     self.turns = Rc::new(HashMap::new());
@@ -2094,12 +2108,22 @@ impl ChatSession {
     /// A live agent snapshot is authoritative for its activity and pending
     /// permissions. A preparing/failed provider has neither, and a
     /// last-persisted observation cannot revoke or grant what live events reported.
-    fn set_agent(&mut self, value: Value) {
+    fn set_agent(&mut self, mut value: Value) {
         if self.snapshot_source == SnapshotSource::Live
             && value["snapshotAvailability"] == "last_persisted"
             && !value["preparation"].is_object()
         {
             return;
+        }
+        if let Some(Value::Array(rows)) = value
+            .as_object_mut()
+            .and_then(|object| object.remove("backgroundWorkHistory"))
+        {
+            self.job_history = Rc::new(rows);
+        } else if !self.job_history.is_empty()
+            && int_of(&value["backgroundWorkSummary"]["recent"]) == 0
+        {
+            self.job_history = Rc::default();
         }
         self.agent = Arc::new(value);
         if get(&self.agent, "preparation").is_object() {
@@ -2309,7 +2333,11 @@ impl ChatSession {
             if refold && !self.timeline.is_empty() {
                 self.keep_unchanged();
             }
-            if let Some(todo) = self.fold.latest_todo() {
+            if let Some(todo) = self.fold.latest_todo()
+                && self.tasks.as_ref().is_none_or(|current| {
+                    int_of(&todo["seqEnd"]) >= int_of(&current["seqEnd"])
+                })
+            {
                 self.tasks = Some(todo.clone());
             }
         }
@@ -3070,6 +3098,36 @@ mod replica_tests {
     }
 
     #[test]
+    fn timeline_job_updates_keep_output_but_never_a_superseded_stop_token() {
+        with_io(|io| {
+            let mut session = open(io);
+            let mut agent = json!({"id":"parent","status":"idle","provider":"omp",
+                "backgroundWorkSummary":{"running":1,"recent":1,"failed":0},
+                "backgroundWorkHistory":[{"id":"first","output":"one"}],
+                "liveProviderTasks":[{"token":"old"}]});
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","agent":agent,"entries":[]}),
+            );
+            agent.as_object_mut().unwrap().remove("backgroundWorkHistory");
+            agent.as_object_mut().unwrap().remove("liveProviderTasks");
+            agent["backgroundWorkSummary"]["running"] = json!(0);
+            session.on_event(io, &update(agent.clone()));
+            assert_eq!(session.job_history[0]["output"], "one");
+            assert!(session.agent["liveProviderTasks"].is_null());
+            agent["backgroundWorkHistory"] = json!([{"id":"next","output":"two"}]);
+            session.on_event(io, &update(agent.clone()));
+            assert_eq!(session.job_history[0]["output"], "two");
+            agent.as_object_mut().unwrap().remove("backgroundWorkHistory");
+            agent.as_object_mut().unwrap().remove("backgroundWorkSummary");
+            session.on_event(io, &update(agent));
+            assert!(session.job_history.is_empty());
+        });
+    }
+
+    #[test]
     fn disconnect_retires_omp_session_controls_until_live_state_returns() {
         with_io(|io| {
             let mut session = open(io);
@@ -3821,6 +3879,36 @@ mod history_retention_tests {
         assert!(Rc::ptr_eq(&session.timeline[1], &before_replay[1]));
         assert!(Rc::ptr_eq(&session.timeline[3], &before_replay[3]));
         assert_eq!(original[1]["item"]["status"], "completed");
+    }
+
+    #[test]
+    fn task_snapshot_outlives_bounded_replacement_but_not_clear_or_rewind() {
+        let mut session = synced();
+        let mut tail = json!({"epoch":"epoch","hasOlder":true,"entries":[
+            {"seq":8,"item":call(8, "completed")}
+        ],"latestTodo":{"seqEnd":3,"item":{"type":"todo","items":[{"text":"retained","completed":false}]}}});
+        session.apply_page("tail", &mut tail, false);
+        session.project();
+        assert_eq!(starts(&session), [8]);
+        assert_eq!(session.latest_tasks()[0]["text"], "retained");
+        let mut newer = json!({"epoch":"epoch","hasOlder":true,"entries":[
+            {"seq":12,"item":call(12, "completed")}
+        ]});
+        session.apply_page("tail", &mut newer, true);
+        session.project();
+        assert_eq!(session.latest_tasks()[0]["text"], "retained");
+        live(&mut session, 13, json!({"type":"todo","items":[]}));
+        session.project();
+        assert!(session.latest_tasks().is_empty());
+        live(&mut session, 14, json!({"type":"todo","items":[{"text":"new"}]}));
+        session.project();
+        assert_eq!(session.latest_tasks()[0]["text"], "new");
+        let mut rewound = json!({"epoch":"rewind","hasOlder":true,"entries":[
+            {"seq":20,"item":call(20, "completed")}
+        ]});
+        session.apply_page("tail", &mut rewound, false);
+        session.project();
+        assert!(session.latest_tasks().is_empty());
     }
 
     #[test]

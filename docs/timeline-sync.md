@@ -191,6 +191,18 @@ Initialization timeouts guard lack of catch-up progress, not the full multi-page
 Opening or resuming an agent fetches one bounded latest tail page. Older history remains
 user-driven by scrolling upward.
 
+Clients advertising `timeline_task_snapshot` receive the latest task list as
+`latestTodo` when it falls outside a bounded tail or reset page. Its sequence
+belongs to the same snapshot and epoch, but not to the page's cursor range.
+An explicit empty list clears progress. OMP reminders report only unfinished
+tasks and cannot replace the list.
+
+For the same clients, an `agent_update` for a subscribed conversation also
+carries its current live task offers and any changed background job history.
+Keep the previous history while `backgroundWorkSummary.recent` is positive
+and no replacement history is supplied. Never keep omitted stop offers.
+Directory snapshots and the shared sync cursor store counts only.
+
 A failed catch-up or subscription reconcile retries on its own, doubling from 1s to a 30s ceiling.
 A fixed 1s retry turned a persistent daemon-side refusal — a Codex thread that already has an active
 writer, say — into a request and a log line every second on an idle app. The delay resets on success,

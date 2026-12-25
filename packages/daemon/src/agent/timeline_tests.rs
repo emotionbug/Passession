@@ -1879,6 +1879,46 @@ fn history_recovery_preserves_notices_without_guessing_user_message_identity() {
 }
 
 #[test]
+fn task_snapshot_restores_only_the_latest_off_page_list_without_moving_cursors() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    for text in ["first", "latest"] {
+        timeline.append(
+            json!({"type":"todo","items":[{"text":text,"completed":false}]}),
+            &options(),
+        );
+    }
+    for index in 0..RESIDENT_ROWS + 1 {
+        timeline.append(json!({"type":"user_message","text":index.to_string()}), &options());
+    }
+    let tail = json!({"limit":1,"includeTaskSnapshot":true});
+    let expected = timeline.page(&json!({"limit":1}))?;
+    let verify = |mut page: Value| {
+        let snapshot = page.as_object_mut().unwrap().remove("latestTodo").unwrap();
+        assert_eq!(snapshot["seqEnd"], 2);
+        assert_eq!(snapshot["item"]["items"][0]["text"], "latest");
+        assert_eq!(page, expected);
+    };
+    verify(timeline.page(&tail)?);
+    timeline.persist(&path, "agent")?;
+    verify(Timeline::fetch_saved(&path, "agent", &tail)?);
+    let mut loaded = Timeline::load(&path, "agent")?;
+    verify(loaded.page(&tail)?);
+    let reset = loaded.page(&json!({"direction":"after","limit":1,"includeTaskSnapshot":true,
+        "cursor":{"epoch":"stale","seq":1}}))?;
+    assert_eq!(reset["reset"], true);
+    assert_eq!(reset["latestTodo"]["item"]["items"][0]["text"], "latest");
+    let older = json!({"direction":"before","limit":1,"includeTaskSnapshot":true});
+    assert!(loaded.page(&older)?.get("latestTodo").is_none());
+    loaded.append(json!({"type":"todo","items":[]}), &options());
+    assert!(loaded.page(&tail)?.get("latestTodo").is_none());
+    loaded.append(json!({"type":"user_message","text":"next"}), &options());
+    assert_eq!(loaded.page(&tail)?["latestTodo"]["item"]["items"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn bounded_agent_timeline_reads_older_rows_from_storage() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("timeline.sqlite3");

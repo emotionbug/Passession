@@ -245,7 +245,9 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "plugin.source.update.apply.request"
         | "restart_server_request"
         | "set_daemon_config_request"
-        | "shutdown_server_request" => Some(&["daemon.manage"]),
+        | "shutdown_server_request"
+        | "usage.omp_resets.get.request"
+        | "usage.omp_resets.set.request" => Some(&["daemon.manage"]),
         "session.events.set_subscription.request" => Some(&["workspace.read", "daemon.read"]),
         "archive_workspace_request"
         | "workspace.recovery.restore.request"
@@ -491,7 +493,9 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "plugin.source.update.response"
         | "plugin.source.update.preview.response"
         | "plugin.source.update.apply.response"
-        | "set_daemon_config_response" => Some(&["daemon.manage"]),
+        | "set_daemon_config_response"
+        | "usage.omp_resets.get.response"
+        | "usage.omp_resets.set.response" => Some(&["daemon.manage"]),
         "agent.timeline.replacement"
         | "agent.timeline.set_subscription.response"
         | "agent_archived"

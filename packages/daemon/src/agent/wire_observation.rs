@@ -126,6 +126,8 @@ pub(super) async fn handle(
         "fetch_agent_timeline_request" | "agent.provider_subagents.timeline.get.request" => {
             let subagent = kind == "agent.provider_subagents.timeline.get.request";
             let mut options = message.clone();
+            options["includeTaskSnapshot"] =
+                json!(!subagent && supports(context, "timeline_task_snapshot"));
             options["direction"] = message
                 .get("direction")
                 .filter(|direction| !direction.is_null())
@@ -378,8 +380,11 @@ fn supports_item(context: &RequestContext, item: &Value) -> bool {
         _ => true,
     }
 }
-fn project_page(context: &RequestContext, timeline: Value, subagent: bool) -> Value {
+fn project_page(context: &RequestContext, mut timeline: Value, subagent: bool) -> Value {
     let mut out = json!({"projection":"projected","error":null});
+    if let Some(todo) = timeline.get_mut("latestTodo") {
+        out["latestTodo"] = todo.take();
+    }
     for key in [
         "epoch",
         "direction",

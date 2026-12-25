@@ -950,15 +950,10 @@ fn output_file(result: &Value) -> Option<String> {
 pub fn todo(family: &str, name: &str, result: &Value) -> Option<Value> {
     let d = &result["details"];
     if family == "omp" {
-        if name != "todo" {
+        if name != "todo" || d["op"] == "view" || result["isError"] == true {
             return None;
         }
-        let phases = d["phases"].as_array()?;
-        let tasks: Vec<Value> = phases
-            .iter()
-            .flat_map(|p| array(&p["tasks"]).iter().cloned())
-            .collect();
-        return omp_todos(&tasks);
+        return super::super::history::todo_snapshot(&d["phases"]);
     }
     if !d["error"].is_null() {
         return None;
@@ -995,12 +990,4 @@ fn goal_tasks(tasks: &[Value], current: &str, out: &mut Vec<Value>) {
         out.push(json!({"id":t["id"],"text":t["title"],"status":if t["status"]!="pending"{"completed"}else if t["id"]==current{"in_progress"}else{"pending"},"completed":t["status"]!="pending"}));
         goal_tasks(array(&t["subtasks"]), current, out);
     }
-}
-pub fn omp_todos(tasks: &[Value]) -> Option<Value> {
-    if tasks.is_empty() {
-        return None;
-    }
-    Some(
-        json!({"type":"todo","items":tasks.iter().filter(|t|t["status"]!="abandoned").map(|t|{let status=string(&t["status"]);let content=string(&t["content"]);json!({"text":if status=="blocked"{format!("{} ({})",content,first(&[&t["blocker"]]).map(|s|format!("blocked: {s}")).unwrap_or_else(||"blocked".into()))}else{content.into()},"status":if matches!(status,"completed"|"in_progress"){status}else{"pending"},"completed":status=="completed"})}).collect::<Vec<_>>()}),
-    )
 }

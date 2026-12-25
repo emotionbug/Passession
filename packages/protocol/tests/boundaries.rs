@@ -95,6 +95,89 @@ fn omp_paste_optional_threshold_and_upload_marker_survive_both_envelopes() {
 }
 
 #[test]
+fn omp_reset_settings_preserve_partial_profiles_without_inserting_defaults() {
+    for features in [json!({}), json!({"ompResetSettings":true})] {
+        let info = json!({"type":"status","payload":{"status":"server_info","features":features}});
+        assert_update_roundtrip(&info, Direction::Outbound, None);
+    }
+    let request = json!({"type":"usage.omp_resets.get.request","requestId":"r"});
+    assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+    let mut response = json!({"type":"usage.omp_resets.get.response","payload":{
+        "requestId":"r","providers":[
+            {"providerId":"work-omp","settings":{
+                "codexResets.autoRedeem5h":"unset","codexResets.expirySalvage":false,
+                "claudeResets.keepCredits":2147483648_u64,"claudeResets.minBlockedMinutes":2147483648.5
+            }},
+            {"providerId":"omp","settings":{},"error":"Unavailable"}
+        ]
+    }});
+    assert_update_roundtrip(&response, Direction::Outbound, Some("r"));
+    for settings in [
+        json!({"claudeResets.expirySalvage":true}),
+        json!({"codexResets.autoRedeem5h":true}),
+        json!({"claudeResets.keepCredits":1.5}),
+        json!({"codexResets.salvageHorizonHours":-1}),
+    ] {
+        response["payload"]["providers"][0]["settings"] = settings;
+        assert_update_rejected(&response, Direction::Outbound);
+    }
+    response["payload"]["providers"][0]["settings"] = json!({});
+    response["payload"]["providers"][1]["settings"] = json!({"claudeResets.autoRedeemFable":"yes"});
+    assert_update_rejected(&response, Direction::Outbound);
+}
+
+#[test]
+fn omp_reset_settings_validate_each_write_and_acknowledgement_by_key() {
+    for (key, value, valid) in [
+        ("codexResets.autoRedeem5h", json!("unset"), true),
+        ("codexResets.autoRedeemWeekly", json!("no"), true),
+        ("claudeResets.autoRedeem5h", json!("yes"), true),
+        ("claudeResets.autoRedeemWeekly", json!("unset"), true),
+        ("claudeResets.autoRedeemFable", json!("no"), true),
+        ("codexResets.expirySalvage", json!(false), true),
+        ("codexResets.keepCredits", json!(0), true),
+        ("claudeResets.keepCredits", json!(2147483647), true),
+        ("codexResets.minBlockedMinutes", json!(0.5), true),
+        ("claudeResets.minBlockedMinutes", json!(0), true),
+        ("codexResets.salvageHorizonHours", json!(1.25), true),
+        ("claudeResets.salvageHorizonHours", json!(2147483647), true),
+        ("codexResets.autoRedeemFable", json!("yes"), false),
+        ("claudeResets.expirySalvage", json!(true), false),
+        ("codexResets.expirySalvage", json!("yes"), false),
+        ("claudeResets.autoRedeemFable", json!(true), false),
+        ("codexResets.autoRedeemWeekly", json!("always"), false),
+        ("codexResets.keepCredits", json!(0.5), false),
+        ("claudeResets.keepCredits", json!(2147483648_u64), false),
+        ("codexResets.minBlockedMinutes", json!(-0.25), false),
+        (
+            "claudeResets.salvageHorizonHours",
+            json!(2147483647.5),
+            false,
+        ),
+    ] {
+        let request = json!({"type":"usage.omp_resets.set.request","requestId":"r",
+            "providerId":"work-omp","key":key,"value":value});
+        let response = json!({"type":"usage.omp_resets.set.response","payload":{
+            "requestId":"r","providerId":"work-omp","key":key,"value":value,"overridden":true
+        }});
+        if valid {
+            assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+            assert_update_roundtrip(&response, Direction::Outbound, Some("r"));
+        } else {
+            assert_update_rejected(&request, Direction::Inbound);
+            assert_update_rejected(&response, Direction::Outbound);
+        }
+    }
+    let invalid = json!({"type":"usage.omp_resets.set.request","requestId":"r",
+        "providerId":"","key":"codexResets.keepCredits","value":1});
+    assert_update_rejected(&invalid, Direction::Inbound);
+    let incomplete = json!({"type":"usage.omp_resets.set.response","payload":{
+        "requestId":"r","providerId":"omp","key":"codexResets.keepCredits","value":1
+    }});
+    assert_update_rejected(&incomplete, Direction::Outbound);
+}
+
+#[test]
 fn peer_file_requests_preserve_attachment_uploads_and_reject_ambiguous_destinations() {
     let check = |message: &Value, direction, valid| {
         assert_eq!(
@@ -1055,6 +1138,24 @@ fn full_schema_catalog_retains_extensions_and_rejects_nested_errors() {
     );
     assert!(parse_envelope(br#"{"type":"pong"}"#, Direction::Inbound).is_err());
     assert!(parse_envelope(br#"{"type":"pong"}"#, Direction::Outbound).is_ok());
+}
+
+#[test]
+fn task_snapshot_is_optional_and_retains_empty_and_active_lists() {
+    let mut page = json!({"type":"fetch_agent_timeline_response","payload":{
+        "requestId":"r","agentId":"a","agent":null,"direction":"tail","projection":"projected",
+        "epoch":"e","reset":false,"staleCursor":false,"gap":false,
+        "window":{"minSeq":1,"maxSeq":20,"nextSeq":21},"startCursor":null,"endCursor":null,
+        "hasOlder":true,"hasNewer":false,"entries":[],"error":null
+    }});
+    assert_update_roundtrip(&page, Direction::Outbound, Some("r"));
+    page["payload"]["latestTodo"] = json!({"seqEnd":2,"item":{"type":"todo","items":[]}});
+    assert_update_roundtrip(&page, Direction::Outbound, Some("r"));
+    page["payload"]["latestTodo"]["item"]["items"] =
+        json!([{"text":"ship","completed":false,"status":"in_progress"}]);
+    assert_update_roundtrip(&page, Direction::Outbound, Some("r"));
+    page["payload"]["latestTodo"]["item"]["items"][0]["completed"] = json!("no");
+    assert_update_rejected(&page, Direction::Outbound);
 }
 
 #[test]

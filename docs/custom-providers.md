@@ -597,6 +597,19 @@ a usage endpoint has no row. Passession no longer reads OMP's credential
 database directly; Claude and Codex rows come only from those tools' own logins.
 `openai/...` API-key models never borrow a ChatGPT subscription's quota.
 
+In **Settings → Usage**, open the saved reset settings for a directly connected
+host to manage Codex and Claude resets. Each enabled OMP provider uses its
+own configured command and profile. Providers sharing a profile also share
+these settings. Only options supported by that installation appear. Opening
+the panel never redeems a reset or changes the policy.
+
+Choose **Ask**, **Automatic** or **Never** per limit. The minimum blocked
+time and number of credits to keep constrain automatic use. For Codex,
+turn off expiry salvage to allow automatic use only when blocked. Claude
+has a salvage horizon but no separate expiry switch. Changes are saved
+one at a time to the profile's global OMP settings, not to an individual
+conversation or login. A project override can still take precedence.
+
 ##### Accounts and controls in OMP agents
 
 For models OMP marks as included in a plan, the picker shows the reported

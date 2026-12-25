@@ -196,6 +196,16 @@ pub(super) fn tool_label(item: &Value) -> (String, String) {
     let detail = &item["detail"];
     if item["agentMessage"].is_object() {
         agent_message_display(&item["agentMessage"])
+    } else if name == "write"
+        && detail["type"] == "unknown"
+        && let Some((scheme, target)) = text(&detail["input"], "path").split_once("://")
+        && scheme.eq_ignore_ascii_case("agent")
+    {
+        let recipient = detail["output"]["recipient"].as_str().unwrap_or(target);
+        (
+            format!("Write → {recipient}"),
+            summary(text(&detail["input"], "content")),
+        )
     } else if let Some(leaf) = psess_protocol::helpers::psess_tool_leaf_name(name) {
         psess_display(
             &leaf,
@@ -285,6 +295,17 @@ pub fn tool_display(item: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_agent_write_curates_the_message_not_the_receipt() {
+        let item = json!({"name":"write","detail":{"type":"unknown",
+            "input":{"path":"agent://42/Reviewer","content":"확인해 주세요.\n감사합니다."},
+            "output":{"recipient":"Review team","text":"Delivered to 42/Reviewer"}}});
+        assert_eq!(
+            tool_display(&item),
+            json!({"displayName":"Write → Review team","summary":"확인해 주세요. 감사합니다."})
+        );
+    }
 
     #[test]
     fn remote_discovery_and_command_rows_show_daemon_not_script() {

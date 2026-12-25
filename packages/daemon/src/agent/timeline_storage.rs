@@ -260,7 +260,7 @@ static PAGE_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Ordinary single-event rows enter neither sparse index. Keep INVALID_ITEM
+// Ordinary text rows don't enter these sparse indexes. Keep INVALID_ITEM
 // aligned with valid_row; range validity is already tracked by the page schema.
 const SPAN: &str = "json_extract(row_json,'$.seqEnd') - json_extract(row_json,'$.seqStart')";
 const INVALID_ITEM: &str = "json_type(row_json,'$.seq') IS NOT 'integer'
@@ -269,7 +269,9 @@ const INVALID_ITEM: &str = "json_type(row_json,'$.seq') IS NOT 'integer'
 static PROJECTION_INDEXES: LazyLock<String> = LazyLock::new(|| {
     format!(
     "CREATE INDEX IF NOT EXISTS timeline_wide_spans ON timeline_rows(({SPAN})) WHERE ({SPAN}) > 0;
-     CREATE INDEX IF NOT EXISTS timeline_invalid_items ON timeline_rows(position) WHERE {INVALID_ITEM};"
+     CREATE INDEX IF NOT EXISTS timeline_invalid_items ON timeline_rows(position) WHERE {INVALID_ITEM};
+     CREATE INDEX IF NOT EXISTS timeline_todos ON timeline_rows(position)
+         WHERE json_extract(row_json, '$.item.type') = 'todo';"
 )
 });
 // Handle up to eight exceptional spans separately so one long-lived tool
@@ -300,8 +302,8 @@ static HAS_INVALID_ITEM: LazyLock<String> = LazyLock::new(|| {
 
 fn has_projection_indexes(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'index'
-         AND name IN ('timeline_wide_spans','timeline_invalid_items')",
+        "SELECT count(*) = 3 FROM sqlite_schema WHERE type = 'index'
+         AND name IN ('timeline_wide_spans','timeline_invalid_items','timeline_todos')",
         [],
         |row| row.get(0),
     )?)
@@ -1092,6 +1094,41 @@ impl Timeline {
     /// Bounded pages use indexed ranges whenever the checkpoint is current.
     /// Other modes select from metadata-only stubs.
     pub fn page(&self, options: &Value) -> Result<Value> {
+        let mut page = self.page_rows(options)?;
+        if options["includeTaskSnapshot"] == true
+            && page["hasOlder"] == true
+            && (page["direction"] == "tail" || page["reset"] == true)
+            && !page["rows"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["item"]["type"] == "todo")
+            })
+            && let Some(todo) = self.latest_todo()?
+        {
+            // Do not insert an older row into the page: it would claim coverage of the gap.
+            page["latestTodo"] = todo;
+        }
+        Ok(page)
+    }
+
+    fn latest_todo(&self) -> Result<Option<Value>> {
+        if let Some(row) = self.rows.iter().rev().find(|row| row["item"]["type"] == "todo") {
+            return Ok(Some(json!({"seqEnd":row["seqEnd"],"item":row["item"]})));
+        }
+        if self.base == 0 {
+            return Ok(None);
+        }
+        let stored = self.store()?.find(
+            "SELECT position, row_json FROM timeline_rows WHERE position < ?1
+             AND json_extract(row_json, '$.item.type') = 'todo' ORDER BY position DESC LIMIT 1",
+            [self.base as i64],
+        )?;
+        Ok(stored.map(|(_, mut row)| {
+            let mut snapshot = json!({"seqEnd":row["seqEnd"]});
+            snapshot["item"] = row["item"].take();
+            snapshot
+        }))
+    }
+
+    fn page_rows(&self, options: &Value) -> Result<Value> {
         if self.base == 0 {
             return Ok(self.fetch_resident(options));
         }

@@ -513,6 +513,37 @@ pub fn build_agent_message_display(message: &Value) -> (String, Option<String>, 
     )
 }
 
+struct AgentWrite<'a> {
+    path: &'a str,
+    recipient: &'a str,
+    content: &'a str,
+    reply: Option<&'a str>,
+}
+
+fn agent_write<'a>(name: Option<&str>, detail: &'a Value) -> Option<AgentWrite<'a>> {
+    let (path, input) = match detail["type"].as_str()? {
+        "unknown" if name?.eq_ignore_ascii_case("write") => {
+            let input = &detail["input"];
+            (input["path"].as_str()?, input)
+        }
+        // COMPAT(ompAgentWrite): added in v0.13.84, remove after 2027-06-26
+        // once hosts no longer project pending/failed sends as file writes.
+        "write" => (detail["filePath"].as_str()?, detail),
+        _ => return None,
+    };
+    let (scheme, target) = path.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("agent") {
+        return None;
+    }
+    let output = &detail["output"];
+    Some(AgentWrite {
+        path,
+        recipient: str_or(&output["recipient"], target),
+        content: str_of(&input["content"]),
+        reply: non_empty_str(&output["text"]),
+    })
+}
+
 // ---- psess-tool-presentation/detail-sections.ts ----
 
 #[derive(Clone, Debug, PartialEq)]
@@ -893,6 +924,9 @@ pub fn resolve_tool_call_icon(
     if agent_message {
         return ToolGlyph::Psess;
     }
+    if detail.is_some_and(|d| agent_write(Some(tool_name), d).is_some()) {
+        return ToolGlyph::Bot;
+    }
     let lower = tool_name.trim().to_lowercase();
     if let Some(detail) = detail
         && get(detail, "type") == "plain_text"
@@ -1083,6 +1117,7 @@ pub struct ToolCallPresentation<'a> {
     pub status: String,
     pub is_loading_details: bool,
     pub can_open_details: bool,
+    pub(super) is_agent_write: bool,
     pub open_file_path: Option<String>,
     /// plan-card.tsx PlanOutcome: pending / approved / rejected / canceled.
     pub plan_outcome: Option<&'static str>,
@@ -1250,12 +1285,18 @@ pub fn build_tool_call_presentation<'a>(
         let display = psess_tool_display(&name, &raw_detail, target_agent_title);
         (display, raw_detail)
     };
-    let (display_name, mut summary) = match psess {
-        Some(p) => p,
+    let message = agent_write(Some(&name), &detail);
+    let is_agent_write = message.is_some();
+    let (display_name, mut summary) = match (message, psess) {
+        (Some(message), _) => (
+            format!("Write → {}", message.recipient),
+            to_summary_text(message.content),
+        ),
+        (_, Some(p)) => p,
         // Operator input already appears in the command receipt above this
         // card. Keep the native heading and do not repeat the question.
-        None if super::layout::side_answer(item) => (name.clone(), None),
-        None => {
+        _ if super::layout::side_answer(item) => (name.clone(), None),
+        _ => {
             let (canonical_name, canonical_summary) = canonical_display(&detail, metadata, cwd);
             let lower = name.trim().to_lowercase();
             let unknown = get(&detail, "type") == "unknown";
@@ -1307,7 +1348,7 @@ pub fn build_tool_call_presentation<'a>(
     if summary.as_deref() == Some("") {
         summary = None;
     }
-    if matches!(status.as_str(), "running" | "executing") {
+    if !is_agent_write && matches!(status.as_str(), "running" | "executing") {
         if let Some(progress) = get(metadata, "progressMessage")
             .as_str()
             .and_then(to_summary_text)
@@ -1348,7 +1389,12 @@ pub fn build_tool_call_presentation<'a>(
     ToolCallPresentation {
         metadata,
         icon: resolve_tool_call_icon(&name, Some(&detail), agent_message.is_object()),
-        open_file_path: extract_tool_call_file_path(&detail, metadata),
+        is_agent_write,
+        open_file_path: if is_agent_write {
+            None
+        } else {
+            extract_tool_call_file_path(&detail, metadata)
+        },
         tool_name: name,
         detail,
         display_name,
@@ -1419,7 +1465,7 @@ pub fn build_overview_summary<'a>(
             continue;
         } else if is_psess_tool_name(name) || normalized.starts_with("psess_") {
             summary.psess_call_count += 1;
-        } else if kind == "edit" || kind == "write" {
+        } else if kind == "edit" || (kind == "write" && agent_write(None, detail).is_none()) {
             if let Some(from) = non_empty_str(&item["metadata"]["ompSourcePath"]) {
                 edited.remove(from);
             }
@@ -1894,6 +1940,30 @@ pub fn detail_blocks<'a>(
     error_text: Option<&str>,
     i18n: &dyn Fn(&str) -> String,
 ) -> Vec<DetailBlock<'a>> {
+    let mut blocks = if let Some(message) = agent_write(tool_name, detail) {
+        let mut blocks = vec![DetailBlock::GroupHeader(message.path.to_owned())];
+        if !message.content.is_empty() {
+            blocks.push(DetailBlock::PlainText(message.content.to_owned()));
+        }
+        if let Some(reply) = message.reply {
+            blocks.push(DetailBlock::GroupHeader(i18n("toolCallDetails.output")));
+            blocks.push(DetailBlock::PlainText(reply.to_owned()));
+        }
+        blocks
+    } else {
+        tool_detail_body(detail, tool_name, i18n)
+    };
+    if let Some(error) = error_text.filter(|e| !e.is_empty()) {
+        blocks.push(DetailBlock::Error(error.to_owned()));
+    }
+    blocks
+}
+
+fn tool_detail_body<'a>(
+    detail: &'a Value,
+    tool_name: Option<&str>,
+    i18n: &dyn Fn(&str) -> String,
+) -> Vec<DetailBlock<'a>> {
     let d = |k: &str| get(detail, k);
     let mut blocks = Vec::new();
     match str_of(d("type")) {
@@ -2053,15 +2123,13 @@ pub fn detail_blocks<'a>(
         }
         _ => {}
     }
-    if let Some(error) = error_text.filter(|e| !e.is_empty()) {
-        blocks.push(DetailBlock::Error(error.to_owned()));
-    }
     blocks
 }
 
 /// Full-bleed detail types sit 8 apart, the rest 16.
 pub fn detail_is_full_bleed(detail: &Value) -> bool {
     matches!(str_of(get(detail, "type")), "edit" | "shell" | "write")
+        && agent_write(None, detail).is_none()
 }
 
 /// The detail blocks as the text they show, for the sheet's copy action.
@@ -2477,6 +2545,73 @@ fn multi_file_edit_names_each_path_and_counts_distinct_files_across_calls() {
     assert_eq!(single.open_file_path.as_deref(), Some("/work/b.txt"));
     let calls = [edit, write].map(|item| std::rc::Rc::new(json!({"item":item})));
     assert_eq!(build_overview_summary(&calls).0.edited_file_count, 2);
+}
+
+#[test]
+fn omp_agent_write_keeps_the_recipient_preview_and_full_message_beside_the_result() {
+    let path = "agent://42/Review.Child?progress";
+    let content = format!("첫 줄\n  둘째 줄\n{}끝", "가".repeat(180));
+    let mut item = json!({"name":"write","status":"running","metadata":{"progressMessage":"Writing..."},
+        "detail":{"type":"unknown","input":{"path":path,"content":content},
+            "output":{"text":"Writing..."}}});
+    let preview = build_tool_call_presentation(&item, None, None);
+    assert_eq!(preview.display_name, "Write → 42/Review.Child?progress");
+    let summary = preview.summary.unwrap();
+    assert!(summary.starts_with("첫 줄 둘째 줄 "));
+    assert!(summary.ends_with('…'));
+
+    let reply = "Delivered to 42/Review.Child";
+    item["status"] = json!("completed");
+    item["detail"]["output"] = json!({"recipient":"Review team","text":reply});
+    let sent = build_tool_call_presentation(&item, None, None);
+    assert_eq!(sent.display_name, "Write → Review team");
+    assert_eq!(sent.summary.as_deref(), Some(summary.as_str()));
+    assert_eq!(sent.icon, ToolGlyph::Bot);
+    assert!(sent.can_open_details);
+    assert!(sent.open_file_path.is_none());
+    let blocks = sent.blocks();
+    assert!(matches!(&blocks[1], DetailBlock::PlainText(text) if text == &content));
+    let copy = detail_copy_text(&blocks).unwrap();
+    assert!(copy.starts_with(&format!("{path}\n\n{content}\n\n")));
+    assert!(copy.ends_with(reply));
+}
+
+#[test]
+fn omp_agent_write_failure_keeps_the_body_and_receipt_instead_of_stale_progress() {
+    let pending = json!({"name":"write","status":"running",
+        "detail":{"type":"unknown","input":{"path":"agent://all","content":"Please review."},
+            "output":{"text":"Writing..."}}});
+    let failure = json!({"name":"write","status":"failed","error":"Reviewer offline",
+        "detail":{"type":"unknown","input":pending["detail"]["input"],
+            "output":{"recipient":"all","text":"Delivered to Builder"}}});
+    let item = super::fold::merge_tool_call_item(&pending, &failure);
+    let view = build_tool_call_presentation(&item, None, None);
+    assert_eq!(view.summary.as_deref(), Some("Please review."));
+    let copy = detail_copy_text(&view.blocks()).unwrap();
+    assert!(copy.contains("Please review."));
+    assert!(copy.ends_with("Delivered to Builder\n\nReviewer offline"));
+    assert!(!copy.contains("Writing..."));
+}
+
+#[test]
+fn omp_agent_write_in_saved_file_shaped_rows_is_not_an_edit() {
+    let failed = json!({"name":"write","status":"failed","error":"No live recipient",
+        "detail":{"type":"write","filePath":"agent://Review.Child","content":"  check\nit"}});
+    let view = build_tool_call_presentation(&failed, None, None);
+    assert_eq!(view.display_name, "Write → Review.Child");
+    assert_eq!(view.summary.as_deref(), Some("check it"));
+    assert!(view.open_file_path.is_none());
+    assert!(!detail_is_full_bleed(&view.detail));
+    assert_eq!(
+        detail_copy_text(&view.blocks()).as_deref(),
+        Some("agent://Review.Child\n\n  check\nit\n\nNo live recipient")
+    );
+    let file = json!({"name":"write","status":"completed",
+        "detail":{"type":"write","filePath":"./agent://Review.Child","content":"file"}});
+    let calls = [failed, file].map(|item| Rc::new(json!({"item":item})));
+    let (summary, _) = build_overview_summary(&calls);
+    assert_eq!(summary.edited_file_count, 1);
+    assert_eq!(summary.other_tool_count, 1);
 }
 
 #[test]

@@ -13,6 +13,7 @@ mod omp;
 mod opencode_go;
 mod report;
 mod zai;
+pub(crate) use omp::resets::handle as handle_omp_resets;
 use report::validate as validate_report;
 #[cfg(test)]
 mod tests;
@@ -232,6 +233,7 @@ struct Inner {
     http: reqwest::Client,
     endpoints: BTreeMap<String, String>,
     omp_batches: Arc<omp::BatchCache>,
+    omp_settings_write: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -261,6 +263,7 @@ impl UsageService {
                 http,
                 endpoints,
                 omp_batches: Arc::default(),
+                omp_settings_write: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State::default()),
             }),
         }

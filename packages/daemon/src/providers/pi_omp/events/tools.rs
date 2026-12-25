@@ -127,21 +127,45 @@ pub(super) fn tool_item(
         }
     }
     let mut metadata = Value::Null;
-    let detail = detail(
-        mapper,
-        name,
-        &display_name,
-        args,
-        result,
-        status == "failed",
-        &mut metadata,
-    );
+    // OMP reports touchesNoFiles only on return. Keep the verbatim message as
+    // input from the start, separate from progress, receipts and failures.
+    let detail = if family == "omp"
+        && name == "write"
+        && let Some(target) = agent_target(&args["path"])
+    {
+        let mut d = json!({"type":"unknown","input":args,"output":null});
+        if !result.is_null() {
+            // Even an error-only result must replace the earlier Writing… update.
+            let message = &result["details"]["message"];
+            let recipient = first(&[&message["toLabel"], &message["to"]]).unwrap_or(target);
+            d["output"] = json!({"recipient":recipient});
+            if let Some(reply) = text(result).filter(|s| error.as_str() != Some(s.trim())) {
+                d["output"]["text"] = Value::String(reply);
+            }
+        }
+        d
+    } else {
+        detail(
+            mapper,
+            name,
+            &display_name,
+            args,
+            result,
+            status == "failed",
+            &mut metadata,
+        )
+    };
     let mut item = json!({"type":"tool_call","callId":call_id,"name":display_name,"status":status,"error":if status == "failed" {error} else {&Value::Null}});
     item["detail"] = detail;
     if !metadata.is_null() {
         item["metadata"] = metadata;
     }
     item
+}
+
+fn agent_target(path: &Value) -> Option<&str> {
+    let (scheme, target) = string(path).split_once("://")?;
+    scheme.eq_ignore_ascii_case("agent").then_some(target)
 }
 
 /// OMP has already paired moves and bounded these previews. Keep them on the
@@ -163,6 +187,9 @@ fn file_changes(details: &Value, metadata: &mut Value) {
                 edit
             }
             "write" => {
+                if agent_target(&args["path"]).is_some() {
+                    continue;
+                }
                 let Some(path) = first(&[&inner["resolvedPath"], &args["path"]]) else {
                     continue;
                 };

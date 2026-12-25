@@ -394,6 +394,7 @@ struct Snap {
     timeline_shape: Rc<TimelineShape>,
     /// The newest task list entry the session showed (it outlives its row).
     tasks: Option<Rc<Value>>,
+    job_history: Rc<Vec<Value>>,
     agent: Arc<Value>,
     permissions: Rc<Vec<(String, Value)>>,
     subagents: Rc<Vec<Value>>,
@@ -511,6 +512,7 @@ impl Snap {
             || self.permissions != next.permissions
             || self.turns != next.turns
             || self.tasks != next.tasks
+            || !Rc::ptr_eq(&self.job_history, &next.job_history)
             || self.epoch != next.epoch
             || self.running != next.running
             || self.loading != next.loading
@@ -527,6 +529,7 @@ impl Snap {
             timeline: s.timeline.clone(),
             timeline_shape: s.timeline_shape.clone(),
             tasks: s.tasks.clone(),
+            job_history: s.job_history.clone(),
             agent: s.agent.clone(),
             permissions: s.permissions.clone(),
             subagents: s.subagents.clone(),
@@ -585,6 +588,7 @@ struct SubagentCache {
     hidden_revision: u64,
     nesting: bool,
     provider: String,
+    omp: bool,
     rows: Rc<Vec<SubagentRow>>,
 }
 
@@ -1148,6 +1152,8 @@ pub struct ChatPanel {
     #[rust]
     selected_job: Option<String>,
     #[rust]
+    show_all_jobs: bool,
+    #[rust]
     pending_background: bool,
     #[rust]
     providers: Vec<Value>,
@@ -1404,6 +1410,7 @@ impl ChatPanel {
         self.subagent_cache = None;
         self.requested_task_stops.clear();
         self.selected_job = None;
+        self.show_all_jobs = false;
         self.pending_background = false;
         self.archiving = false;
         self.unarchiving = false;
@@ -1904,12 +1911,14 @@ impl ChatPanel {
             };
             let nesting = self.feature("providerSubagentNesting");
             let provider = str_of(&snap.agent["provider"]);
+            let omp = snap.provider() == "omp";
             let hidden_revision = store.hidden_subagents_revision;
             if let Some(cache) = &self.subagent_cache
                 && cache.descriptors.as_ptr() == Rc::as_ptr(&snap.subagents)
                 && cache.hidden_revision == hidden_revision
                 && cache.nesting == nesting
                 && cache.provider == provider
+                && cache.omp == omp
             {
                 return cache.rows.clone();
             }
@@ -1919,6 +1928,7 @@ impl ChatPanel {
                 hidden_revision,
                 nesting,
                 provider: provider.to_owned(),
+                omp,
                 rows: rows.clone(),
             });
             rows
@@ -1951,6 +1961,7 @@ impl ChatPanel {
                     id,
                     server_id: server_id.clone(),
                     provider: str_of(get(child, "provider")).to_owned(),
+                    omp_address: None,
                     status: optional(get(child, "status")),
                     title: optional(get(child, "title")),
                     description: None,
@@ -1965,6 +1976,8 @@ impl ChatPanel {
                 });
             }
         }
+        let parent_provider = str_of(&snap.agent["provider"]);
+        let omp = snap.provider() == "omp";
         for child in snap.subagents.iter() {
             let id = str_of(get(child, "id"));
             let parent = get(child, "parentSubagentId");
@@ -1979,13 +1992,15 @@ impl ChatPanel {
             if skip || store.subagent_hidden(&target.host_id, &target.agent_id, id) {
                 continue;
             }
-            let id = id.to_owned();
+            let provider = str_or(get(child, "provider"), parent_provider);
+            let omp_child = provider == "omp" || (omp && provider == parent_provider);
             rows.push(SubagentRow {
                 psess: false,
-                id,
+                id: id.to_owned(),
                 server_id: target.host_id.clone(),
-                provider: str_or(get(child, "provider"), str_of(get(&snap.agent, "provider")))
-                    .to_owned(),
+                provider: provider.to_owned(),
+                // OMP assigns the full dotted name, including any collision suffix.
+                omp_address: omp_child.then(|| format!("agent://{id}")),
                 status: optional(get(child, "status")),
                 title: optional(get(child, "title")),
                 description: optional(get(child, "description")),
@@ -1998,7 +2013,15 @@ impl ChatPanel {
                 directory_row: None,
             });
         }
-        rows.sort_by_key(|r| r.created_ms);
+        // Batch launches can share a millisecond. Neither progress updates nor
+        // the arrival order of a refreshed list should move them around.
+        rows.sort_unstable_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| b.server_id.cmp(&a.server_id))
+                .then_with(|| b.psess.cmp(&a.psess))
+        });
         rows
     }
 
@@ -2019,7 +2042,7 @@ impl ChatPanel {
         let snap = self.snap.as_deref()?;
         self.offered_provider_tasks(Some(snap))
             .iter()
-            .chain(task_controls::history(&snap.agent))
+            .chain(snap.job_history.iter())
             .find(|job| task_controls::is_background(job) && task_controls::id(job) == id)
     }
 
@@ -2144,9 +2167,7 @@ impl ChatPanel {
         let visible = !rows.is_empty()
             || self.delete_status != DeleteFinished::Idle
             || !self.offered_provider_tasks(Some(&snap)).is_empty()
-            || (!subagent
-                && (!task_controls::history(&snap.agent).is_empty()
-                    || !snap.latest_tasks().is_empty()));
+            || (!subagent && (!snap.job_history.is_empty() || !snap.latest_tasks().is_empty()));
         let height = if visible {
             tracks::pill_height(cx, &mut self.kit, look)
         } else {
@@ -4617,6 +4638,10 @@ impl ChatPanel {
                 }
             }
             "track:background" => self.open_track(cx, ui, TrackPanel::Background),
+            task_controls::MORE => {
+                self.show_all_jobs = true;
+                self.redraw_modal(cx);
+            }
             "track:tasks" => self.open_track(cx, ui, TrackPanel::Tasks),
             "track:subagents" => self.open_track(cx, ui, TrackPanel::Subagents),
             "track-close" => self.close_modal(cx, ui),
@@ -4837,6 +4862,10 @@ impl ChatPanel {
             }
         }
         let same_layer = self.track_painted_panel == Some(panel);
+        if panel == TrackPanel::Background {
+            self.show_all_jobs = false;
+            self.selected_job = None;
+        }
         self.track_motion.show(cx, panel, compact);
         self.release_inactive_tracks(cx, panel);
         self.track_hit_rect = None;
@@ -6341,7 +6370,7 @@ impl Widget for ChatPanel {
         let job_history = snap
             .as_deref()
             .filter(|_| !subagent)
-            .map(|snap| task_controls::history(&snap.agent))
+            .map(|snap| snap.job_history.as_slice())
             .unwrap_or_default();
         let toast = self.panel_toast();
         let prompts_active = self.active_prompt;
@@ -6445,6 +6474,7 @@ impl Widget for ChatPanel {
                 tasks,
                 provider_tasks,
                 job_history,
+                show_all_jobs: self.show_all_jobs,
                 selected_job: self.selected_job.as_deref(),
                 can_rerun_job: self.can_rerun_job(),
                 can_acknowledge_job: self.can_acknowledge_job(),
@@ -7778,6 +7808,7 @@ impl ChatPanel {
                     tasks,
                     provider_tasks,
                     job_history,
+                    show_all_jobs: self.show_all_jobs,
                     selected_job: self.selected_job.as_deref(),
                     can_rerun_job,
                     can_acknowledge_job,
@@ -10729,6 +10760,87 @@ mod reading_hold_tests {
             assert_eq!(reply.entry["seqEnd"], 9);
             assert_eq!(reply.usage_facts().unwrap().total, Some(32));
             with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subagent_rows_order_mixed_children_by_creation_not_progress() {
+        let _events = IMAGE_EVENTS.lock().unwrap();
+        with_native_panel(|mut cx, mut panel, _ui| {
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "ordered-parent".into(),
+                    ..Default::default()
+                },
+            );
+            panel.host.managed_children.push((
+                "host".into(),
+                Arc::new(json!({"id":"managed","title":"Managed","provider":"omp",
+                    "createdAt":"2026-01-01T10:00:01Z"})),
+            ));
+            let mut snap = snapshot();
+            snap.agent = Arc::new(json!({"provider":"omp"}));
+            snap.subagents = Rc::new(vec![
+                json!({"id":"old","createdAt":"2026-01-01T10:00:00Z","status":"running"}),
+                json!({"id":"A","createdAt":"2026-01-01T10:00:02Z"}),
+                json!({"id":"B","createdAt":"2026-01-01T10:00:02Z"}),
+            ]);
+            panel.snap = Some(Rc::new(snap.clone()));
+            let rows = panel.subagent_rows();
+            fn ids(rows: &[SubagentRow]) -> Vec<&str> {
+                rows.iter().map(|row| row.id.as_str()).collect()
+            }
+            assert_eq!(ids(&rows), ["B", "A", "managed", "old"]);
+            assert_eq!(rows[0].label().as_deref(), Some("agent://B"));
+            assert_eq!(rows[2].label().as_deref(), Some("Managed"));
+            let children = Rc::make_mut(&mut snap.subagents);
+            children[0]["updatedAt"] = json!("2026-01-01T10:00:03Z");
+            children[0]["status"] = json!("completed");
+            children.reverse();
+            panel.snap = Some(Rc::new(snap));
+            assert_eq!(ids(&panel.subagent_rows()), ids(&rows));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subagent_rows_show_omp_write_address_without_changing_child_identity() {
+        let _events = IMAGE_EVENTS.lock().unwrap();
+        with_native_panel(|mut cx, mut panel, _ui| {
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "write-parent".into(),
+                    subagent_id: Some("Scout".into()),
+                    ..Default::default()
+                },
+            );
+            panel.host.server_info = json!({"features":{"providerSubagentNesting":true}});
+            let mut snap = snapshot();
+            snap.agent = Arc::new(json!({"provider":"work"}));
+            snap.subagents = Rc::new(vec![json!({
+                "provider":"work","id":"Scout.Check-2","parentSubagentId":"Scout",
+                "title":"reviewer · model (host)","description":"코드 검토"
+            })]);
+            panel.snap = Some(Rc::new(snap.clone()));
+            assert_eq!(panel.subagent_rows()[0].label().as_deref(), Some("코드 검토"));
+            Arc::make_mut(&mut snap.agent)["providerFamily"] = json!("omp");
+            panel.snap = Some(Rc::new(snap));
+            let rows = panel.subagent_rows();
+            let child = &rows[0];
+            assert_eq!(child.omp_address.as_deref(), Some("agent://Scout.Check-2"));
+            assert_eq!(
+                child.row_subtitle().as_deref(),
+                Some("reviewer · model (host)")
+            );
+            let tab = panel.subagent_target(child);
+            assert_eq!(tab.title.as_deref(), Some("agent://Scout.Check-2 · 코드 검토"));
+            assert_eq!(tab.id.as_deref(), Some("Scout.Check-2"));
+            assert_eq!(tab.data["parentAgentId"], "write-parent");
         });
     }
 

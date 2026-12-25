@@ -665,6 +665,16 @@ impl RequestContext {
             .map(|s| s.id.clone())
             .collect()
     }
+    pub(crate) fn observes_timeline(&self, agent: &str) -> bool {
+        self.source.subscriptions.lock().unwrap().values().any(|s| {
+            s.family == "timelines"
+                && !s.cancel.is_cancelled()
+                && s.request["agentIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == agent))
+        })
+    }
+
     pub fn subscription_requests(&self, family: &str) -> Vec<Value> {
         self.source
             .subscriptions
