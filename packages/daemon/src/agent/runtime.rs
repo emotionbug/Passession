@@ -2715,6 +2715,153 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn omp_operator_messages_preserve_delegation_until_explicit_interrupt() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let first = manager
+            .send(&owner, &id, json!({"text":"queue fixture"}))
+            .await?;
+        let child = staged_cell(&app, "managed-worker").await;
+        manager.release_event_stage(&child).await?;
+        child.data.lock().await.snapshot["labels"] = json!({"paseo.parent-agent-id":id});
+        let delegation = manager.notifications.delegation_id(&id).await;
+        for input in [
+            json!({"text":"a detail","messageId":"default"}),
+            json!({"text":"another detail","activeTurnBehavior":"steer","messageId":"mobile"}),
+        ] {
+            let sent = manager.send(&owner, &id, input).await?;
+            assert_eq!(sent["disposition"], "steered");
+            assert_eq!(
+                manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"],
+                first["turnId"]
+            );
+            assert!(
+                manager
+                    .notifications
+                    .track_local(&id, "managed-worker", &delegation)
+                    .await
+            );
+            assert_eq!(
+                child.data.lock().await.snapshot["activeTurnId"],
+                "live-turn"
+            );
+        }
+        let rejected = manager
+            .send(&owner, &id, json!({"text":"refuse"}))
+            .await
+            .unwrap_err();
+        assert!(
+            rejected
+                .to_string()
+                .contains("Rejected by the native input handler")
+        );
+        assert_eq!(
+            manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"],
+            first["turnId"]
+        );
+        assert_eq!(
+            child.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        let replaced = manager
+            .send(
+                &owner,
+                &id,
+                json!({
+                    "text":"queue fixture","activeTurnBehavior":"interrupt"
+                }),
+            )
+            .await?;
+        assert_ne!(replaced["turnId"], first["turnId"]);
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        child.cancel.cancel();
+        child.task.lock().await.take().unwrap().await?;
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_operator_builtins_and_rejections_never_replace_the_running_turn() -> Result<()> {
+        let (root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let first = manager
+            .send(&owner, &id, json!({"text":"queue fixture"}))
+            .await?;
+        // The ordered steer ACK fences the fixture's user message.
+        manager
+            .send(&owner, &id, json!({"text":"keep working"}))
+            .await?;
+        std::fs::write(root.path().join("new-builtin"), "")?;
+        for (command, expected) in [
+            ("/mcp reload", Some("MCP runtime reload requested.")),
+            ("/MCP:list", Some("Configured MCP servers")),
+            ("/ft keep  spacing", Some("Future command executed")),
+            ("/future task", None),
+            ("/future agent", None),
+            ("/future silent", None),
+        ] {
+            let sent = manager.send(&owner, &id, json!({
+                "text":command,"messageId":command,"activeTurnBehavior":"interrupt","sessionMode":"write"
+            })).await?;
+            assert_eq!(sent["receipt"]["result"]["disposition"], "out_of_band");
+            let items = manager.timeline_items(&id).await?;
+            if let Some(reply) = expected {
+                assert!(items.iter().any(|item| item["type"] == "notification"
+                    && item["metadata"]["outOfBand"] == true
+                    && item["message"] == reply));
+            }
+            assert!(
+                !items.iter().any(|item| item["level"] == "error"),
+                "{command}"
+            );
+            let snapshot = manager.agent_snapshot(&id).await?.unwrap();
+            assert_eq!(snapshot["activeTurnId"], first["turnId"]);
+            assert_eq!(snapshot["currentModeId"], "ask");
+        }
+        for (command, reason) in [
+            ("/unknown", "did not advertise"),
+            ("/kiro-accounts", "did not advertise"),
+            ("/relocate elsewhere", "working directory"),
+            ("/mcp fail", "MCP runtime refused reload"),
+        ] {
+            manager
+                .send(&owner, &id, json!({"text":command,"messageId":command}))
+                .await?;
+            assert!(
+                manager.timeline_items(&id).await?.iter().any(|item| {
+                    item["metadata"]["clientMessageId"] == command
+                        && item["level"] == "error"
+                        && item["message"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(reason))
+                }),
+                "{command}"
+            );
+        }
+        let sent = manager
+            .send(&owner, &id, json!({"text":"still working?"}))
+            .await?;
+        assert_eq!(sent["disposition"], "steered");
+        assert_eq!(
+            manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"],
+            first["turnId"]
+        );
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn omp_operator_clear_publishes_the_marker_before_acknowledging() -> Result<()> {
         let (_root, app, id) = omp_control_fixture(None).await?;
         let manager = &app.agents;

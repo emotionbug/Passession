@@ -68,9 +68,9 @@ clears or rejects the certificate (SQLite triggers clear it for older writers to
 falls back to full replay and reconciliation. Platforms without file identity always replay. The
 marker is metadata, not a content hash.
 
-Hydration never materializes a provider's whole history. History-only OMP sessions index the native
-session file first (entry id, parent, offset and kind), then parse and emit the active branch one
-entry at a time. The daemon replays those events into a disk-backed staging projection and child
+OMP history reads, imports and interactive resumes index the saved session before launch
+(entry id, parent, offset and kind), then parse and emit the active branch one entry at a time.
+The daemon replays those events into a disk-backed staging projection and child
 envelope spool in the checkpoint database, and the reconciled replacement swaps in with the same
 single transaction as before; a failed replacement rolls the staging back. After hydration and
 runtime teardown, glibc Linux builds return freed heap to the system with a coalesced
@@ -139,8 +139,9 @@ Sends, permissions, mode changes and every other mutation still wait for a live 
 on a saved snapshot. The next saved read retries a failed preparation; a live owner established
 any other way clears the failure. Daemon shutdown cancels outstanding preparation.
 
-An agent without a checkpoint has nothing saved to show, so that read waits for preparation and
-returns its error rather than an empty conversation. An unreadable checkpoint is an error response
+Without a checkpoint, an available OMP journal can supply the first saved page before the
+interactive provider is ready. Otherwise the read waits for preparation and returns its error
+rather than an empty conversation. An unreadable checkpoint is an error response
 and starts nothing. Timeline search and the prompt index read the same projection without starting a
 provider.
 

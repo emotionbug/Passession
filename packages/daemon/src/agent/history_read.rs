@@ -252,9 +252,8 @@ impl AgentManager {
 
     /// A capable client's parent page. A ready runtime answers with its live
     /// projection; otherwise the saved projection answers immediately and
-    /// preparation continues in the background. An agent with no checkpoint
-    /// has nothing saved to show, so that read waits for preparation instead
-    /// of presenting an empty conversation as its history.
+    /// preparation continues in the background. A local OMP journal can seed
+    /// a missing checkpoint without waiting for the RPC process to restore it.
     pub async fn saved_timeline(&self, id: &str, options: &Value) -> Result<Value> {
         if let Some(page) = self.projection_page(id, options).await? {
             if page["historySource"] == "saved" {
@@ -262,7 +261,8 @@ impl AgentManager {
             }
             return Ok(page);
         }
-        self.agent_snapshot(id)
+        let agent = self
+            .agent_snapshot(id)
             .await?
             .ok_or_else(|| anyhow!("Unknown agent '{id}'"))?;
         if let Some(mut page) = self.read_checkpoint(id, options.clone()).await? {
@@ -270,16 +270,24 @@ impl AgentManager {
             page["historySource"] = json!("saved");
             return Ok(page);
         }
-        if let Err(error) = finished(self.prepare(id)?).await {
-            if self
-                .preparations
-                .status(id)
-                .is_some_and(|s| s["recovery"] == "select_model")
-            {
-                return self.recover_omp_page(id, options).await;
+        if agent["archivedAt"].is_null()
+            && let Some(file) = agent["persistence"]["nativeHandle"].as_str()
+            && self
+                .app()?
+                .providers
+                .entry(required(&agent, "provider")?)
+                .is_ok_and(|entry| entry.spec.family == "omp")
+            && tokio::fs::metadata(file)
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            && let Some(page) = self.recover_omp_page(id, options).await?
+        {
+            if page["historySource"] == "saved" {
+                self.prepare(id)?;
             }
-            return Err(error);
+            return Ok(page);
         }
+        finished(self.prepare(id)?).await?;
         self.projection_page(id, options)
             .await?
             .ok_or_else(|| anyhow!("Agent '{id}' closed before its history was read"))
@@ -287,15 +295,14 @@ impl AgentManager {
     /// The native transcript may be the only copy of a conversation. Project
     /// it without a model, tool grants, or an interactive OMP process. Holding
     /// the lifecycle lane fences a simultaneous model selection or second reader.
-    async fn recover_omp_page(&self, id: &str, options: &Value) -> Result<Value> {
-        let lane = self.lane(id).await;
-        let _guard = lane.lock().await;
+    async fn recover_omp_page(&self, id: &str, options: &Value) -> Result<Option<Value>> {
+        let guard = self.lane(id).await.lock_owned().await;
         if let Some(page) = self.projection_page(id, options).await? {
-            return Ok(page);
+            return Ok(Some(page));
         }
         if let Some(mut page) = self.read_checkpoint(id, options.clone()).await? {
             page["historySource"] = json!("saved");
-            return Ok(page);
+            return Ok(Some(page));
         }
         let record = self
             .storage()?
@@ -328,11 +335,13 @@ impl AgentManager {
         let (sink, mut events) = EventSink::channel(128, app.cancel.child_token());
         let stage = tokio::task::spawn_blocking(move || {
             let mut stage = Timeline::history_stage()?;
-            while let Some(event) = events.blocking_recv() {
+            while let Some(mut event) = events.blocking_recv() {
                 if event["type"] == "timeline" {
                     for item in notifications::project_agent_messages(&event["item"]) {
                         stage.append_history_item(item, &event)?;
                     }
+                } else if event["type"] == "history_checkpoint" && event["revision"].is_object() {
+                    stage.set_replay_revision(Some(event["revision"].take()));
                 }
             }
             Ok::<_, anyhow::Error>(stage)
@@ -345,14 +354,18 @@ impl AgentManager {
         let id = id.to_owned();
         let options = options.clone();
         tokio::task::spawn_blocking(move || {
-            // Never cache a partial scan as the only checkpoint. A later
-            // interactive replay will reconcile children and certify revision.
+            // A canceled read must not release the lane mid-commit. Only a
+            // complete, childless, unchanged journal supplies a certificate.
+            let _guard = guard;
             if complete {
                 stage.commit_history(&path, &id)?;
+            } else if stage.checked_len()? == 0 {
+                // An unreadable or missing branch is not an empty conversation.
+                return Ok(None);
             }
             let mut page = stage.page(&options)?;
             page["historySource"] = json!("saved");
-            Ok(page)
+            Ok(Some(page))
         })
         .await?
     }

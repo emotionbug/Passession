@@ -236,7 +236,12 @@ impl AgentManager {
         app.files.retain_uploads(id, uploads).await
     }
 
-    async fn send_immediate_gated(&self, actor: &Value, id: &str, input: Value) -> Result<Value> {
+    async fn send_immediate_gated(
+        &self,
+        actor: &Value,
+        id: &str,
+        mut input: Value,
+    ) -> Result<Value> {
         self.authorize(actor, id).await?;
         let _resident = self.keep_runtime(id).await;
         let prompt = build_prompt(&input)?;
@@ -264,6 +269,22 @@ impl AgentManager {
         let message_id = text(&input, "messageId")
             .or_else(|| text(&input, "clientMessageId"))
             .map(str::to_owned);
+        let snapshot = self
+            .agent_snapshot(id)
+            .await?
+            .ok_or_else(|| anyhow!("Agent '{id}' not found"))?;
+        // Normalize before hashing the receipt: a retry with an explicit
+        // interrupt must not replay an ordinary non-destructive OMP send.
+        if operator
+            && input.get("activeTurnBehavior").is_none()
+            && self
+                .app()?
+                .providers
+                .entry(required(&snapshot, "provider")?)
+                .is_ok_and(|entry| entry.spec.family == "omp")
+        {
+            input["activeTurnBehavior"] = json!("steer");
+        }
         let request = receipt_request(&input, &prompt, source.as_ref());
         let mut run_input = input;
         let (prompt, client_id) =
@@ -273,10 +294,6 @@ impl AgentManager {
         if let Some(client_id) = client_id {
             run_input["clientMessageId"] = json!(client_id);
         }
-        let snapshot = self
-            .agent_snapshot(id)
-            .await?
-            .ok_or_else(|| anyhow!("Agent '{id}' not found"))?;
         if let Some(message_id) = message_id
             .as_deref()
             .filter(|_| snapshot["internal"] != true)
@@ -448,7 +465,6 @@ impl AgentManager {
             }
         }
         let mut options = input.get("runOptions").cloned().unwrap_or(json!({}));
-        object(&mut options).remove("userInterjection");
         for key in ["clientMessageId", "outputSchema", "spokenInput"] {
             if let Some(value) = input.get(key) {
                 options[key] = value.clone();
@@ -488,8 +504,24 @@ impl AgentManager {
         }
         let direct_input =
             operator && input["toolMessage"] != true && input.get("expectedPersistence").is_none();
-        let side_question = operator && session.is_side_question_command(prompt);
-        let memory = if direct_input && !side_question && input["directMemoryOwner"] == true {
+        let busy = is_busy(&before);
+        let command = operator
+            .then(|| session.clone().prepare_out_of_band(prompt))
+            .flatten();
+        let running_command = if operator && busy && command.is_none() {
+            session.clone().prepare_running_command(prompt)
+        } else {
+            None
+        };
+        let ordered = running_command.is_some();
+        let command = command.or(running_command);
+        let auxiliary =
+            operator && ((busy && command.is_some()) || session.is_side_question_command(prompt));
+        let memory = if direct_input
+            && command.is_none()
+            && !auxiliary
+            && input["directMemoryOwner"] == true
+        {
             memory::prompt::for_turn(self, &before, prompt).await
         } else {
             None
@@ -502,7 +534,7 @@ impl AgentManager {
         if let Some(run) = text(input, "decisionRun") {
             self.decisions.admit(run, id).await?;
         }
-        if !side_question {
+        if !auxiliary {
             // Only admitted messages can invalidate the verification. Its own
             // repair message has a one-use exemption revoked by Stop.
             self.verification.prompt(
@@ -515,7 +547,7 @@ impl AgentManager {
                 self.change_mode(cell, session.as_ref(), mode).await?;
             }
         }
-        if operator && let Some(run) = session.clone().prepare_out_of_band(prompt) {
+        if let Some(run) = command {
             self.drain_events(cell).await?;
             let command = crate::providers::prompt::operator_text(prompt)
                 .ok_or_else(|| anyhow::anyhow!("Missing operator command"))?;
@@ -555,7 +587,7 @@ impl AgentManager {
                     }
                 }
             };
-            if session.out_of_band_requires_order(prompt) {
+            if ordered || session.out_of_band_requires_order(prompt) {
                 finish.await;
                 self.drain_events(cell).await?;
             } else {
@@ -563,10 +595,18 @@ impl AgentManager {
             }
             return Ok(json!({"disposition":"out_of_band"}));
         }
-        // An omitted activeTurnBehavior means interrupt, including when the
-        // foreground has settled but its workers are still running.
-        let interjection = direct_input
-            && (is_busy(&before)
+        // OMP owns a live queue and workers that can outlast the foreground.
+        // Sending into that queue is not a takeover, even between turns.
+        let steer = input["activeTurnBehavior"] == "steer";
+        let preserve = steer
+            && self
+                .app()?
+                .providers
+                .entry(session.provider())
+                .is_ok_and(|entry| entry.spec.family == "omp");
+        let takeover = direct_input && !preserve;
+        let interjection = takeover
+            && (busy
                 || input["activeTurnBehavior"] == "interrupt"
                 || before["lastTurnId"].is_string());
         // Identify old work before the provider sees the new instructions,
@@ -577,7 +617,7 @@ impl AgentManager {
             None
         };
         let withdraw = async {
-            if direct_input {
+            if takeover {
                 self.verification.stop_parent(id);
                 self.decisions.stop_parent(id).await;
             }
@@ -586,13 +626,10 @@ impl AgentManager {
                 *slot = Some(tree);
             }
         };
-        if is_busy(&before) && input["activeTurnBehavior"] == "steer" {
+        if busy && steer {
             let expected = text(&before, "activeTurnId").map(str::to_owned);
             let mut steer_options = options.clone();
             steer_options["expectedTurnId"] = json!(expected);
-            if interjection {
-                steer_options["userInterjection"] = json!(true);
-            }
             steer_options["clearPendingPermissions"] =
                 json!(interjection || input["clearPendingPermissions"] == true);
             self.begin_event_stage(cell).await?;
@@ -621,7 +658,7 @@ impl AgentManager {
                     .lock()
                     .await
                     .work
-                    .steered(input, direct_input, expected.as_deref());
+                    .steered(input, takeover, expected.as_deref());
                 withdraw.await;
                 // A provider that records the steer once the agent reads it shows it queued until
                 // then: recorded now, it would land inside the reply still streaming.
@@ -665,9 +702,14 @@ impl AgentManager {
                     "Active turn changed before interruption",
                 ));
             }
+            let busy = is_busy(&data.snapshot);
+            if busy && preserve {
+                return Err(PromptDeliveryError::not_delivered(
+                    "OMP could not accept steering. The current run was left intact.",
+                ));
+            }
             // Hold the agent busy while the interrupted turn settles, so
             // clients never observe an idle frame between the two turns.
-            let busy = is_busy(&data.snapshot);
             data.pending_replacement = busy;
             busy
         };

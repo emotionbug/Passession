@@ -116,6 +116,48 @@ impl JsonlProvider {
         sessions.retain(|s| s.strong_count() > 0);
         sessions.push(Arc::downgrade(session));
     }
+    async fn resume(
+        &self,
+        resume: session::Resume,
+        config: Value,
+        context: LaunchContext,
+        options: Value,
+        sink: EventSink,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let persistence = &resume.persistence;
+        if persistence["nativeHandle"].as_str().is_none() {
+            bail!(
+                "{} resume requires a native session file handle",
+                self.spec.family
+            );
+        }
+        let mut merged = persistence["metadata"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(config) = config.as_object() {
+            merged.extend(config.clone());
+        }
+        if !merged.get("cwd").is_some_and(Value::is_string) {
+            return Err(anyhow!("{} resume requires cwd", self.spec.family));
+        }
+        // Credentials, MCP bindings and tool authority are exclusively in LaunchContext.
+        for key in ["mcpServers", "toolCatalog", "paseoTools", "ompDraft"] {
+            merged.remove(key);
+        }
+        let session = Session::open(
+            self.spec.clone(),
+            self.config(Value::Object(merged)),
+            context,
+            Some(resume),
+            options,
+            sink,
+            &self.command_probes,
+        )
+        .await?;
+        self.remember(&session);
+        Ok(session)
+    }
     fn probe_config(&self, options: &Value) -> Value {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let cwd = if options["scope"] == "global" {
@@ -170,38 +212,17 @@ impl AgentProvider for JsonlProvider {
         options: Value,
         sink: EventSink,
     ) -> Result<Arc<dyn AgentSession>> {
-        if persistence["nativeHandle"].as_str().is_none() {
-            bail!(
-                "{} resume requires a native session file handle",
-                self.spec.family
-            );
-        }
-        let mut merged = persistence["metadata"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if let Some(config) = config.as_object() {
-            merged.extend(config.clone());
-        }
-        if !merged.get("cwd").is_some_and(Value::is_string) {
-            return Err(anyhow!("{} resume requires cwd", self.spec.family));
-        }
-        // Credentials, MCP bindings and tool authority are exclusively in LaunchContext.
-        for key in ["mcpServers", "toolCatalog", "paseoTools", "ompDraft"] {
-            merged.remove(key);
-        }
-        let session = Session::open(
-            self.spec.clone(),
-            self.config(Value::Object(merged)),
+        self.resume(
+            session::Resume {
+                persistence,
+                snapshot: None,
+            },
+            config,
             context,
-            Some(persistence),
             options,
             sink,
-            &self.command_probes,
         )
-        .await?;
-        self.remember(&session);
-        Ok(session)
+        .await
     }
     async fn fetch_catalog(&self, options: Value, cancel: CancellationToken) -> Result<Value> {
         let manual = self.spec.family == "omp" && self.spec.options["catalogDiscovery"] == "manual";
@@ -328,9 +349,18 @@ impl AgentProvider for JsonlProvider {
         )
         .await?
         .ok_or_else(|| anyhow!("Native provider session not found"))?;
-        let descriptor = history::describe(&self.spec.family, &path)
-            .await?
-            .ok_or_else(|| anyhow!("Invalid provider session descriptor"))?;
+        let snapshot;
+        let listing;
+        let descriptor = if self.spec.family == "omp" {
+            snapshot = history::OmpSnapshot::open(&path).await?;
+            snapshot.as_ref().map(|snapshot| &snapshot.descriptor)
+        } else {
+            snapshot = None;
+            listing = history::describe_listing(&self.spec.family, &path).await;
+            listing.as_ref()
+        }
+        .filter(|descriptor| descriptor.is_object())
+        .ok_or_else(|| anyhow!("Invalid provider session descriptor"))?;
         let mut stored = match stored_config {
             Value::Object(stored) => stored,
             _ => serde_json::Map::new(),
@@ -364,8 +394,11 @@ impl AgentProvider for JsonlProvider {
             && descriptor["thinkingOptionId"].is_null()
             && descriptor["modelPreset"].is_null();
         let session = self
-            .resume_session(
-                persistence.clone(),
+            .resume(
+                session::Resume {
+                    persistence: persistence.clone(),
+                    snapshot,
+                },
                 config,
                 context,
                 json!({"inheritForkEffort":inherit_effort}),
@@ -377,13 +410,11 @@ impl AgentProvider for JsonlProvider {
         let collect = tokio::spawn(async move {
             let mut timeline = Vec::new();
             let mut subagents = Vec::new();
-            while let Some(event) = receiver.recv().await {
+            while let Some(mut event) = receiver.recv().await {
                 if event["type"] == "timeline" {
-                    let mut item = json!({"item":event["item"]});
-                    if let Some(timestamp) = event.get("timestamp") {
-                        item["timestamp"] = timestamp.clone();
-                    }
-                    timeline.push(item);
+                    let fields = event.as_object_mut().unwrap();
+                    fields.retain(|key, _| key == "item" || key == "timestamp");
+                    timeline.push(event);
                 } else if event["type"] == "provider_subagent" {
                     subagents.push(event);
                 }

@@ -1163,8 +1163,7 @@ mod tests {
         assert_eq!(first.len(), 36);
         assert_eq!(client_id(home.path()).await.unwrap(), first);
     }
-    #[tokio::test]
-    async fn cancellation_prevents_submission_and_cleans_pending_ownership() {
+    fn routed_client() -> (DaemonClient, tokio::sync::mpsc::Receiver<HostFrame>) {
         let (events, _) = broadcast::channel(4);
         let (binary, _) = broadcast::channel(1);
         let cancel = CancellationToken::new();
@@ -1176,13 +1175,72 @@ mod tests {
             info: RwLock::new(Value::Null),
             cancel: cancel.clone(),
         });
-        let (tx, mut incoming) = tokio::sync::mpsc::channel(1);
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
         let client = DaemonClient {
             sender: ClientSender::Routed(tx, cancel),
-            shared: shared.clone(),
+            shared,
             reader: Mutex::new(None),
             transport: Mutex::new(None),
         };
+        (client, incoming)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_agent_send_and_history_wait_for_resume_but_respect_explicit_deadlines() {
+        let (client, mut outgoing) = routed_client();
+        let server = async {
+            for (kind, id) in [
+                ("send_agent_message_response", "send"),
+                ("fetch_agent_timeline_response", "page"),
+            ] {
+                let Some(HostFrame::Text(_)) = outgoing.recv().await else {
+                    panic!()
+                };
+                tokio::time::sleep(Duration::from_secs(125)).await;
+                dispatch(
+                    &client.shared,
+                    json!({"type":kind,"payload":{"requestId":id,"agentId":"restored"}}),
+                );
+            }
+        };
+        let requests = async {
+            let sent = client
+                .send_agent_message(json!({"requestId":"send","agentId":"restored","text":"go"}))
+                .await
+                .unwrap();
+            assert_eq!(sent["agentId"], "restored");
+            let page = client
+                .fetch_agent_timeline(json!({"requestId":"page","agentId":"restored"}))
+                .await
+                .unwrap();
+            assert_eq!(page["agentId"], "restored");
+        };
+        tokio::join!(server, requests);
+        let before = tokio::time::Instant::now();
+        let error = client
+            .rpc(
+                "send_agent_message_request",
+                "send_agent_message_response",
+                json!({"agentId":"restored","text":"next"}),
+                RequestOptions {
+                    timeout: Duration::from_secs(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ClientError>().unwrap().code,
+            "DAEMON_REQUEST_TIMEOUT"
+        );
+        assert!(before.elapsed() < Duration::from_secs(4));
+        assert!(client.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_prevents_submission_and_cleans_pending_ownership() {
+        let (client, mut incoming) = routed_client();
+        let shared = &client.shared;
         let stop = CancellationToken::new();
         stop.cancel();
         assert!(

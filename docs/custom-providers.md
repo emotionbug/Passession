@@ -549,8 +549,10 @@ the saved conversation and reports that it needs a model. Open that session's
 model picker and select an available replacement to continue the same history.
 Passession does not pick another provider or send a prompt on your behalf.
 
-OMP waits 20 seconds for its initial `ready` frame and 60 seconds for later
-control-plane RPCs by default. `options.rpcTimeoutMs` overrides both deadlines.
+Passession waits up to 20 seconds for a new OMP session to start, or 120 seconds
+when reopening or forking a saved session so OMP can load a long transcript.
+Later control requests have a 60-second deadline. `options.rpcTimeoutMs`
+overrides these defaults.
 Passession negotiates lossless RPC v2 when OMP advertises it.
 
 OMP can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.5.0/docs/tools/ask.md)
@@ -563,6 +565,11 @@ For text and editor questions, **Submit** preserves whitespace and can send
 an empty response when allowed. **Dismiss** cancels the request. A rejected
 answer leaves the question open for another attempt. Enter secrets only in
 standalone OMP; Passession cancels extension requests for secret input.
+
+Sending a message during an OMP turn steers it by default. This keeps its
+workers, pending approvals and queued messages intact. If OMP can't accept the
+message, Passession won't silently interrupt the turn. Choose **Interrupt**
+to replace the work or **Stop** to cancel it.
 
 Stopping a turn also withdraws unread steering and follow-up messages. The
 conversation shows the returned text so you can resend it; reattach any images.
@@ -665,8 +672,15 @@ another agent sends a message that starts with one of them, it is delivered to
 OMP as that agent's message and is not executed. A running `/bash` or sign-in
 does not block other prompts, `/bash-stop` or permission answers.
 
+While a turn is running, you can also send OMP's advertised built-in commands
+and aliases, such as `/mcp reload` or `/mcp list`. Results appear as notices.
+If a command produces a prompt, OMP queues it as a follow-up. Wait until the
+turn finishes for custom commands and skills. An unrecognized command won't
+stop the current turn or be sent to the model in its place.
+
 | Command | What it does |
 | --- | --- |
+| `/pause`, `/resume` | Pause new model and tool calls in this OMP session, or release the pause. Requires the bundled extension and OMP's pause API. In-flight tools, background processes and workers in separate runtimes can keep running. Stop cancels work rather than pausing it. |
 | `/login [provider]` | Without a provider, lists the providers OMP can sign in to; with one, runs OMP's sign-in. Links and questions appear as dialogs. Sign-in steps that OMP does not support over RPC still need OMP's own terminal. |
 | `/logout [provider] [account number]` | Lists stored OMP credentials or removes one. |
 | `/queue`, `/queue remove <n>`, `/queue promote <n>`, `/queue mode <steering\|follow-up> <all\|one>` | Shows OMP's own queue of steering and follow-up messages and changes it. OMP finds queued messages by their text, so a change is refused when two queued messages are identical or the message is already being delivered. |
@@ -680,7 +694,7 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/btw-stop` | Cancel the running side question without interrupting the main agent. Only one side question can run per session. |
 | `/retry-stop`, `/autoretry [on\|off]` | Stops a pending automatic retry, or shows and sets automatic retry for this session. |
 | `/subagents`, `/subagent-steer <id> <message>`, `/subagent-cancel <id>` | Lists OMP's native subagents, sends one guidance, or cancels one. |
-| `/bash <command>`, `/bash-stop` | Runs a shell command through OMP; the output is shown as a shell row and added to OMP's context. `/bash-stop` cancels it. |
+| `/bash <command>`, `/bash-stop` | Runs a shell command through OMP; the output is shown as a shell row and added to OMP's context. When OMP saves truncated output, the row includes its `local://` log reference. `/bash-stop` cancels it. |
 | `/next-model`, `/next-thinking` | Switches to OMP's next model or thinking level before the next prompt runs. **Auto** lets OMP choose the effort for each turn and stays selected when you reopen the agent. |
 | `/todo edit <phase.task> <new text>` | Renames a task in OMP's todo list, keeping its status and notes. OMP's other `/todo` actions work as before. |
 | `/fork` or `/fork <entry-id>` | Copies a saved conversation into a new Passession agent without switching the original. Use the OMP entry ID to copy only through that message, including any paired tool results. The new agent inherits the approval mode and features and restores the model and thinking level from the copied history. Works on Linux, macOS and Windows. |
@@ -700,7 +714,7 @@ answer into your draft for review, without sending it. Consecutive side
 questions share a single line in the conversation. Select it to read the thread.
 
 OMP commands that would replace or delete the session behind an agent
-(`/fresh`, `/resume`, `/new`, `/delete`, `/branch`, `/rewind`, `/tree`, and
+(`/fresh`, `/resume <session>`, `/new`, `/delete`, `/branch`, `/rewind`, `/tree`, and
 `/session` actions other than `info` and `pin`) are refused with a message;
 open or import another Passession agent instead. `/move` (`/cd`) and `/wt`
 (`/worktree`) would move OMP's session without moving the agent's workspace

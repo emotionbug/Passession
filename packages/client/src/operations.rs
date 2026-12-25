@@ -4,6 +4,23 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+/// Opening a saved agent can precede the requested operation. Allow for a
+/// 120s cold start, 60s control RPC and 30s for transfer and admission.
+pub const AGENT_PREPARATION_TIMEOUT: Duration = Duration::from_secs(210);
+
+/// Apply the cold-start allowance only to default deadlines. An explicit
+/// caller timeout (including zero) always wins.
+pub fn default_operation_timeout(request: &str, fallback: Duration) -> Duration {
+    match request {
+        "send_agent_message_request"
+        | "fetch_agent_timeline_request"
+        | "resume_agent_request"
+        | "import_agent_request"
+        | "refresh_agent_request" => AGENT_PREPARATION_TIMEOUT,
+        _ => fallback,
+    }
+}
+
 /// Explicit per-operation lifetime. Cancellation does not roll back a submitted mutation.
 #[derive(Clone)]
 pub struct RequestOptions {
@@ -24,7 +41,9 @@ macro_rules! operations {
         impl DaemonClient { $(
             #[doc = concat!("Invoke `", $request, "` with wire-shaped fields and return its response payload. Use `rpc` for a custom deadline or cancellation.")]
             pub async fn $name(&self, fields: Value) -> Result<Value> {
-                self.rpc($request, $response, fields, RequestOptions::default()).await
+                let mut options = RequestOptions::default();
+                options.timeout = default_operation_timeout($request, options.timeout);
+                self.rpc($request, $response, fields, options).await
             }
         )* }
     }

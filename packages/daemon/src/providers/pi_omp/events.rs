@@ -112,6 +112,24 @@ fn put(v: &mut Value, key: &str, value: Option<&str>) {
     }
 }
 
+/// OMP returns a spill id directly over RPC and nests it in journal entries.
+pub(super) fn bash_output(result: &Value) -> Value {
+    let Some(id) = first(&[
+        &result["artifactId"],
+        &result["meta"]["truncation"]["artifactId"],
+    ]) else {
+        return result["output"].clone();
+    };
+    let mut output = string(&result["output"]).to_owned();
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str("[Full output: local://");
+    output.push_str(id);
+    output.push_str(".log]");
+    Value::String(output)
+}
+
 pub(super) fn command_output(frame: &Value) -> String {
     let ansi = cached_regex!(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))");
     ansi.replace_all(string(&frame["text"]), "")
@@ -1472,7 +1490,13 @@ impl Mapper {
                 }
             }
             "bashExecution" => {
-                out.push(self.timeline(json!({"type":"tool_call","callId":format!("{}-bash-{}",self.family,message["timestamp"].as_str().map(str::to_owned).unwrap_or_else(||message["timestamp"].to_string())),"name":"bash","status":if message["cancelled"]==true{"canceled"}else{"completed"},"detail":{"type":"shell","command":message["command"],"output":message["output"],"exitCode":message["exitCode"]},"error":null})));
+                let mut item = json!({"type":"tool_call","callId":format!("{}-bash-{}",self.family,message["timestamp"].as_str().map(str::to_owned).unwrap_or_else(||message["timestamp"].to_string())),"name":"bash","status":if message["cancelled"]==true{"canceled"}else{"completed"},"detail":{"type":"shell","command":message["command"],"exitCode":message["exitCode"]},"error":null});
+                item["detail"]["output"] = if self.family == "omp" {
+                    bash_output(message)
+                } else {
+                    message["output"].clone()
+                };
+                out.push(self.timeline(item));
             }
             _ => {}
         }
@@ -1972,6 +1996,21 @@ mod tests {
             assert_eq!(restored["detail"], done["detail"]);
             assert_eq!(restored["error"], done["error"]);
         }
+    }
+
+    #[test]
+    fn omp_bash_history_points_to_the_original_spill_only_when_saved() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let mut message = json!({"role":"bashExecution","command":"make","output":"tail\n",
+            "meta":{"truncation":{"artifactId":"12"}}});
+        let rows = mapper.replay_message(&message, None);
+        assert_eq!(
+            rows[0]["item"]["detail"]["output"],
+            "tail\n[Full output: local://12.log]"
+        );
+        message["meta"] = json!({"artifactError":"open"});
+        let rows = mapper.replay_message(&message, None);
+        assert_eq!(rows[0]["item"]["detail"]["output"], "tail\n");
     }
 
     #[test]

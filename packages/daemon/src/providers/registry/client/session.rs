@@ -122,6 +122,12 @@ impl AgentSession for Session {
     ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
         self.inner.clone().prepare_out_of_band(prompt)
     }
+    fn prepare_running_command(
+        self: std::sync::Arc<Self>,
+        prompt: &Value,
+    ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
+        self.inner.clone().prepare_running_command(prompt)
+    }
     fn out_of_band_requires_order(&self, prompt: &Value) -> bool {
         self.inner.out_of_band_requires_order(prompt)
     }

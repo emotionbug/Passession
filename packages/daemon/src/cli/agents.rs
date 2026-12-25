@@ -43,13 +43,12 @@ pub(super) async fn rpc(
     message: Value,
     response: &str,
 ) -> Result<Value> {
+    let timeout = psess_client::default_operation_timeout(
+        message["type"].as_str().unwrap_or_default(),
+        Duration::from_secs(60),
+    );
     let payload = client
-        .request_cancellable(
-            message,
-            response,
-            Duration::from_secs(60),
-            context.cancel.clone(),
-        )
+        .request_cancellable(message, response, timeout, context.cancel.clone())
         .await?;
     if payload["accepted"] == false {
         return Err(error(
@@ -719,7 +718,10 @@ async fn send(m: &ArgMatches, context: &Context, client: &DaemonClient) -> Resul
     let source = std::env::var("PSESS_AGENT_ID")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let mut request = json!({"type":"send_agent_message_request","agentId":id,"text":prompt,"messageId":uuid::Uuid::new_v4().to_string(),"activeTurnBehavior":string(m,"behavior").unwrap_or(if source.is_some(){"steer"}else{"interrupt"})});
+    let mut request = json!({"type":"send_agent_message_request","agentId":id,"text":prompt,"messageId":uuid::Uuid::new_v4().to_string()});
+    if let Some(behavior) = string(m, "behavior") {
+        request["activeTurnBehavior"] = json!(behavior);
+    }
     if let Some(source) = source {
         client.require_feature(
             "agentMessageProvenance",
@@ -732,6 +734,10 @@ async fn send(m: &ArgMatches, context: &Context, client: &DaemonClient) -> Resul
         request["images"] = json!(images);
     }
     let receipt = rpc(client, context, request, "send_agent_message_response").await?;
+    if receipt["receipt"]["result"]["disposition"] == "out_of_band" {
+        return Ok(message_output(json!({"agentId":id,"status":"sent",
+            "message":"Command submitted. See the conversation for its result."})));
+    }
     if flag(m, "no-wait") {
         let queued = receipt["deliveryStatus"] == "queued";
         return Ok(message_output(

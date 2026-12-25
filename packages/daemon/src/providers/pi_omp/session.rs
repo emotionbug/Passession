@@ -86,7 +86,6 @@ impl RpcPoll {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OmpStopScope {
     Session,
-    Interjection,
     LateWorker,
 }
 
@@ -159,7 +158,7 @@ struct State {
     commands: Option<Vec<Value>>,
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
     omp_compaction: Option<oneshot::Sender<Result<()>>>,
-    omp_reload: Option<ReloadOutput>,
+    omp_command: Option<CommandOutput>,
     btw: btw::Btw,
     features: Arc<[Value]>,
     controls: omp_controls::SessionControls,
@@ -222,7 +221,8 @@ impl State {
             || self.settling
             || self.mapper.has_pending_permissions()
             || !self.extension_results.is_empty()
-            || self.omp_reload.is_some()
+            || self.omp_command.is_some()
+            || self.controls.paused == Some(true)
             || self.btw.running()
             || !self.background_jobs.is_empty()
     }
@@ -445,19 +445,19 @@ impl Drop for PendingExtension<'_> {
     }
 }
 
-// OMP's command_output is untagged. Only one local reload owns it, from
-// dispatch through its ordered prompt_result, never through the racing RPC ACK.
-struct ReloadOutput {
+// OMP's command_output is untagged. Keep one command under the operation
+// gate through its ordered local result, not just the racing RPC ACK.
+struct CommandOutput {
     id: String,
     text: String,
     reply: oneshot::Sender<String>,
 }
 
-struct PendingReload<'a>(&'a Mutex<State>);
+struct PendingCommand<'a>(&'a Mutex<State>);
 
-impl Drop for PendingReload<'_> {
+impl Drop for PendingCommand<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().omp_reload = None;
+        self.0.lock().unwrap().omp_command = None;
     }
 }
 
@@ -479,12 +479,22 @@ impl Drop for CompactionGuard<'_> {
         }
     }
 }
+pub(super) struct Resume {
+    pub persistence: Value,
+    pub snapshot: Option<Box<history::OmpSnapshot>>,
+}
+
+enum InitialHistory {
+    Pi(history::History),
+    Omp(Box<history::OmpSnapshot>),
+}
+
 pub struct Session {
     inner: Arc<Inner>,
     capabilities: Value,
     history_only: bool,
     eval_images: Option<super::eval_images::Images>,
-    initial_history: Mutex<Option<(Vec<Value>, bool)>>,
+    initial_history: Mutex<Option<InitialHistory>>,
     original_persistence: Option<Value>,
     persistence_enabled: bool,
     omp_draft: bool,
@@ -572,10 +582,39 @@ impl Inner {
         Ok(name)
     }
 
+    async fn running_builtin(&self, name: &str, args: &str) -> Result<()> {
+        let _gate = self.lock_operation().await?;
+        let runtime = self.runtime()?;
+        // The menu projection drops source and aliases, and may predate a reload.
+        let catalog = runtime
+            .request(json!({"type":"get_available_commands"}))
+            .await?;
+        let canonical = omp_controls::running_builtin(&catalog, name, args)?;
+        let mut message = format!("/{canonical}");
+        if !args.is_empty() {
+            message.push(' ');
+            message.push_str(args);
+        }
+        self.dispatch_builtin(&runtime, &message, true).await?;
+        if omp_controls::refresh_after_command(canonical, args) {
+            self.refresh_control_state().await?;
+        }
+        Ok(())
+    }
+
     async fn reload_omp(&self, reload: omp_controls::Reload) -> Result<()> {
         let _gate = self.lock_operation().await?;
         let runtime = self.runtime()?;
         let message = reload.message(&runtime).await?;
+        self.dispatch_builtin(&runtime, message, false).await
+    }
+
+    async fn dispatch_builtin(
+        &self,
+        runtime: &Transport,
+        message: &str,
+        allow_follow_up: bool,
+    ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let (reply, output) = oneshot::channel();
         let timeout = {
@@ -583,33 +622,48 @@ impl Inner {
             ensure!(
                 state.omp_compaction.is_none()
                     && (state.active.is_none() || state.turn_has_user || state.awaiting_work),
-                "Wait for the current OMP command to finish before reloading."
+                "Wait for the current OMP command to finish."
             );
-            state.omp_reload = Some(ReloadOutput {
+            ensure!(
+                !allow_follow_up || state.active.is_some(),
+                "The OMP turn ended before command dispatch."
+            );
+            state.omp_command = Some(CommandOutput {
                 id: id.clone(),
                 text: String::new(),
                 reply,
             });
             launch::timeout(&self.spec, &state.config)
         };
-        let _pending = PendingReload(&self.state);
+        let _pending = PendingCommand(&self.state);
+        let mut command = json!({"type":"prompt","message":message});
+        if allow_follow_up {
+            // OMP executes builtins first. Only a prompt returned by the
+            // builtin (e.g. /plan <task>) should join the native queue.
+            command["streamingBehavior"] = json!("followUp");
+        }
         let (_, ack) = runtime
-            .request_with_id(
-                id,
-                json!({"type":"prompt","message":message}),
-                Some(timeout),
-                None::<fn()>,
-            )
+            .request_with_id(id, command, Some(timeout), None::<fn()>)
             .await?;
-        ensure!(
-            ack["agentInvoked"] == false,
-            "OMP did not confirm local {message} dispatch"
-        );
+        if ack["agentInvoked"] != false {
+            ensure!(
+                allow_follow_up,
+                "OMP did not confirm local {message} dispatch"
+            );
+            // A queued prompt has no local completion fence. Its eventual
+            // prompt_result cannot own or end the foreground turn.
+            if let Some(pending) = self.state.lock().unwrap().omp_command.take() {
+                let _ = pending.reply.send(pending.text);
+            }
+        }
         let text = tokio::time::timeout(timeout, output)
             .await
-            .context("Timed out waiting for OMP reload output")?
-            .context("OMP exited during reload")?;
-        ensure!(!text.is_empty(), "OMP did not report a reload result");
+            .context("Timed out waiting for OMP command output")?
+            .context("OMP exited during command dispatch")?;
+        if text.is_empty() {
+            ensure!(allow_follow_up, "OMP did not report a reload result");
+            return Ok(());
+        }
         self.out_of_band_message(text).await
     }
 
@@ -1133,25 +1187,37 @@ impl Inner {
         // command runs under the operation gate, and its reply closes the
         // window when the reader reaches it, so the order of frames decides, not timing.
         if self.spec.family == "omp" && frame["type"] == "command_output" {
-            let mut state = self.state.lock().unwrap();
-            if !state.extension_results.is_empty() {
-                return Ok(());
-            }
-            if let Some(reload) = &mut state.omp_reload {
-                let text = super::events::command_output(&frame);
-                if reload.text.is_empty() {
-                    reload.text = text;
-                } else if !text.is_empty() {
-                    reload.text.push('\n');
-                    reload.text.push_str(&text);
+            let background = {
+                let mut state = self.state.lock().unwrap();
+                if !state.extension_results.is_empty() {
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            // A rejected /compact (e.g. invalid focus for a mode) emits
-            // command_output instead of entering the compaction lifecycle.
-            if let Some(reply) = state.omp_compaction.take() {
-                let message = frame["text"].as_str().unwrap_or("OMP refused compaction");
-                let _ = reply.send(Err(anyhow!("{message}")));
+                if let Some(command) = &mut state.omp_command {
+                    let text = super::events::command_output(&frame);
+                    if command.text.is_empty() {
+                        command.text = text;
+                    } else if !text.is_empty() {
+                        command.text.push('\n');
+                        command.text.push_str(&text);
+                    }
+                    return Ok(());
+                }
+                // A rejected /compact (e.g. invalid focus for a mode) emits
+                // command_output instead of entering the compaction lifecycle.
+                if let Some(reply) = state.omp_compaction.take() {
+                    let message = frame["text"].as_str().unwrap_or("OMP refused compaction");
+                    let _ = reply.send(Err(anyhow!("{message}")));
+                    return Ok(());
+                }
+                // A background builtin can finish after its ACK. It is not an
+                // assistant message in a conversation already in progress.
+                state.turn_has_user || state.awaiting_work || state.active.is_none()
+            };
+            if background {
+                let text = super::events::command_output(&frame);
+                if !text.is_empty() {
+                    self.out_of_band_message(text).await?;
+                }
                 return Ok(());
             }
         }
@@ -1176,8 +1242,8 @@ impl Inner {
                 let Some(id) = frame["id"].as_str() else {
                     return Ok(());
                 };
-                if let Some(reload) = state.omp_reload.take_if(|pending| pending.id == id) {
-                    let _ = reload.reply.send(reload.text);
+                if let Some(command) = state.omp_command.take_if(|pending| pending.id == id) {
+                    let _ = command.reply.send(command.text);
                     return Ok(());
                 }
                 if state.active.as_deref() != Some(id) || state.turn_has_user || state.settling {
@@ -1396,7 +1462,7 @@ impl Inner {
                 state.dead = true;
                 state.background_jobs.clear();
                 state.omp_compaction = None;
-                state.omp_reload = None;
+                state.omp_command = None;
                 self.settle_changed.send_replace(());
                 state.native["isStreaming"] = json!(false);
                 state.native["isCompacting"] = json!(false);
@@ -1789,8 +1855,6 @@ impl Inner {
         Ok(children)
     }
 
-    /// Capture before admitting a steer. The answer to the steer may already
-    /// have launched other tasks when its acknowledgement reaches us.
     async fn capture_omp_children(&self, runtime: &Transport) -> Result<OmpChildren> {
         let mut children = self.native_omp_children(runtime).await?;
         if let Some(jobs) = &children.task_jobs {
@@ -1831,11 +1895,13 @@ impl Inner {
         mut children: OmpChildren,
         scope: OmpStopScope,
     ) -> Result<()> {
-        if scope != OmpStopScope::Session && children.owners.is_empty() && children.calls.is_empty()
+        if scope == OmpStopScope::LateWorker
+            && children.owners.is_empty()
+            && children.calls.is_empty()
         {
             return Ok(());
         }
-        if scope != OmpStopScope::LateWorker {
+        if scope == OmpStopScope::Session {
             children.remember_calls();
             self.state
                 .lock()
@@ -1851,7 +1917,7 @@ impl Inner {
             self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors)
                 .await;
         }
-        // Refresh after admission, and after each batch that made progress.
+        // Refresh after canceling jobs and each batch that made progress.
         // OMP's id-only cancel_subagent must never be retried against a
         // replacement, even when it has not sent a lifecycle frame.
         loop {
@@ -2125,8 +2191,12 @@ impl Inner {
             (receiver, ui, jobs)
         });
         let initialized = async {
-            next.negotiate(launch::ready_timeout(&self.spec, config))
-                .await?;
+            let timeout = if path.is_some() {
+                launch::resume_timeout(&self.spec, config)
+            } else {
+                launch::ready_timeout(&self.spec, config)
+            };
+            next.negotiate(timeout).await?;
             let resume = if let Some(file) = path {
                 Some(OmpResume {
                     file,
@@ -2612,11 +2682,11 @@ impl Session {
             )
             .await
     }
-    pub async fn open(
+    pub(super) async fn open(
         spec: ProviderSpec,
         mut config: Value,
         mut context: LaunchContext,
-        persistence: Option<Value>,
+        resume: Option<Resume>,
         options: Value,
         sink: EventSink,
         probes: &launch::CommandProbes,
@@ -2624,12 +2694,16 @@ impl Session {
         launch::validate_options(&spec.family, &config["providerOptions"])?;
         context.cancel = context.cancel.child_token();
         let omp = spec.family == "omp";
+        let (persistence, mut snapshot) = match resume {
+            Some(resume) => (Some(resume.persistence), resume.snapshot),
+            None => (None, None),
+        };
         let path = persistence
             .as_ref()
             .and_then(|p| p["nativeHandle"].as_str().or(p["sessionId"].as_str()))
             .map(str::to_owned);
         let history_only = omp && options["purpose"] == "history";
-        let before = if omp && !history_only {
+        let mut before = if omp && snapshot.is_none() {
             if let Some(path) = path.as_deref() {
                 crate::providers::api::native_file_revision(Path::new(path))
                     .await
@@ -2671,48 +2745,46 @@ impl Session {
                 .is_some_and(|revision| options["historyCheckpoint"] == *revision);
         let eval_images = history::eval_images(&spec, &context, &config, path.as_deref());
         let mut loaded = None;
-        if let Some(path) = path
-            .as_deref()
-            .filter(|_| !checkpoint_matches && !history_only && !draft)
-        {
-            loaded = Some(
-                history::load_with_metadata(
+        if let Some(file) = path.as_deref().filter(|_| !checkpoint_matches && !draft) {
+            if omp {
+                if snapshot.is_none() {
+                    snapshot = history::OmpSnapshot::open(Path::new(file)).await?;
+                }
+                if let Some(snapshot) = &mut snapshot {
+                    snapshot.bridged_tools =
+                        persistence.as_ref().unwrap()["metadata"]["bridgedTools"].clone();
+                }
+            } else {
+                let history = history::load_with_metadata(
                     &spec.family,
                     &spec.id,
-                    Path::new(path),
+                    Path::new(file),
                     None,
-                    persistence
-                        .as_ref()
-                        .map_or(&Value::Null, |p| &p["metadata"]),
+                    &persistence.as_ref().unwrap()["metadata"],
                     eval_images.as_ref(),
                 )
-                .await?,
-            );
+                .await?;
+                loaded = Some(InitialHistory::Pi(history));
+            }
         }
         let history_descriptor = if history_only {
-            let path = path
+            let file = path
                 .as_deref()
-                .ok_or_else(|| anyhow!("OMP history session file is unavailable"))?;
-            history::describe("omp", Path::new(path))
-                .await?
-                .unwrap_or(Value::Null)
+                .context("OMP history session file is unavailable")?;
+            let descriptor = snapshot.as_ref().map_or(&Value::Null, |h| &h.descriptor);
+            if let Some(id) = persistence.as_ref().unwrap()["sessionId"].as_str()
+                && !id.is_empty()
+                && id != file
+                && descriptor["sessionId"].is_string()
+            {
+                ensure!(
+                    descriptor["sessionId"] == id,
+                    "The saved OMP session file belongs to a different session"
+                );
+            }
+            descriptor
         } else {
-            Value::Null
-        };
-        let replay_revision = if loaded
-            .as_ref()
-            .is_some_and(|history| history.complete && history.subagent_events().next().is_none())
-        {
-            let after = if let Some(path) = path.as_deref() {
-                crate::providers::api::native_file_revision(Path::new(path))
-                    .await
-                    .map(omp_revision)
-            } else {
-                None
-            };
-            before.filter(|before| Some(before) == after.as_ref())
-        } else {
-            None
+            &Value::Null
         };
         // If OMP edited or branched the file while we were offline, launching
         // with the old selector would write it back over the active branch.
@@ -2721,7 +2793,7 @@ impl Session {
             && options["resumeModel"]
                 .as_str()
                 .is_none_or(|s| s.trim().is_empty())
-            && let Some(history) = loaded.as_ref().filter(|h| h.complete)
+            && let Some(history) = snapshot.as_ref().filter(|h| h.complete())
         {
             if history.descriptor["modelPreset"].is_string()
                 && history.descriptor["model"].is_null()
@@ -2739,6 +2811,11 @@ impl Session {
                     restored_selection = true;
                 }
             }
+        }
+        // A saved read cannot update the stored launch configuration. If the
+        // branch changed offline the first live resume must restore it too.
+        if history_only && restored_selection {
+            before = None;
         }
         // Only the authenticated manager adds this option. Its value is an intent
         // marker; the adapter must launch the normalized model from config.
@@ -2787,19 +2864,15 @@ impl Session {
             } else {
                 // Imported handles can use the path as sessionId. The native ID
                 // comes from that file, not from the runtime being admitted.
-                let descriptor;
-                let descriptor = match &loaded {
-                    Some(history) => &history.descriptor,
-                    None => {
-                        descriptor = history::describe("omp", Path::new(path)).await?;
-                        descriptor.as_ref().unwrap_or(&Value::Null)
-                    }
-                };
-                descriptor["sessionId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .context("The original OMP session id is unavailable for resume")?
-                    .to_owned()
+                if let Some(history) = &snapshot {
+                    history.descriptor["sessionId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .context("The original OMP session id is unavailable for resume")?
+                        .to_owned()
+                } else {
+                    history::omp_session_id(Path::new(path)).await?
+                }
             };
             Some(OmpResume {
                 file: path,
@@ -2884,10 +2957,10 @@ impl Session {
                 commands: None,
                 extension_results: HashMap::new(),
                 omp_compaction: None,
-                omp_reload: None,
+                omp_command: None,
                 btw: Default::default(),
                 features: Arc::from([]),
-                controls: omp_controls::SessionControls::from_history(&history_descriptor),
+                controls: omp_controls::SessionControls::from_history(history_descriptor),
                 account: None,
                 usage_analytics: None,
                 account_command_available: false,
@@ -2976,7 +3049,12 @@ impl Session {
             };
             let initialize = async {
                 if omp {
-                    runtime.negotiate(launch::ready_timeout(&inner.spec, &config)).await?;
+                    let timeout = if omp_resume.is_some() && !draft {
+                        launch::resume_timeout(&inner.spec, &config)
+                    } else {
+                        launch::ready_timeout(&inner.spec, &config)
+                    };
+                    runtime.negotiate(timeout).await?;
                 }
                 let (mut native, notice) = initialized_state(
                     &runtime,
@@ -3038,23 +3116,11 @@ impl Session {
                     if path.is_some()
                         && let Some(active_ids) = omp_subagent_roster(&runtime, None).await
                     {
-                        if let Some(history) = loaded.as_mut() {
-                            let active: HashSet<&str> = active_ids.iter().map(String::as_str).collect();
-                            for envelope in &mut history.events {
-                                if envelope["type"] == "provider_subagent" {
-                                    let event = &mut envelope["event"];
-                                    if event["type"] == "upsert"
-                                        && event["status"] == "running"
-                                        && event["id"].as_str().is_some_and(|id| !active.contains(id))
-                                    {
-                                        event["status"] = json!("canceled");
-                                        event["runUnobserved"] = json!(true);
-                                    }
-                                }
-                            }
-                        }
                         inner.emit(json!({"type":"provider_subagent","provider":inner.spec.id,
                             "event":{"type":"reconcile","activeIds":active_ids}})).await?;
+                        if let Some(snapshot) = &mut snapshot {
+                            snapshot.active_ids = Some(active_ids.into_iter().collect());
+                        }
                     }
                 }
                 let session_id=inner.state.lock().unwrap().native["sessionId"].clone();
@@ -3110,11 +3176,9 @@ impl Session {
             ),
             history_only,
             eval_images,
-            // This snapshot precedes runtime startup. Reading the file again after
-            // startup would replay messages also waiting in the manager's live stage.
-            initial_history: Mutex::new(loaded.map(|h| (h.events, h.complete))),
+            initial_history: Mutex::new(snapshot.map(InitialHistory::Omp).or(loaded)),
             original_persistence: if history_only { persistence } else { None },
-            replay_revision: Mutex::new(replay_revision),
+            replay_revision: Mutex::new(before),
         }))
     }
     /// Whether a native rewind result can be replayed from a persisted file.
@@ -3531,6 +3595,11 @@ impl AgentSession for Session {
             .as_str()
             .is_some_and(|s| s.trim_start().starts_with('/'))
         {
+            if omp {
+                return Err(PromptDeliveryError::not_delivered(
+                    "OMP cannot steer a slash command. Send it separately.",
+                ));
+            }
             return Ok(json!({"status":"unavailable"}));
         }
         command["type"] = json!("steer");
@@ -3540,17 +3609,7 @@ impl AgentSession for Session {
             .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
         let text = command["message"].as_str().unwrap_or_default().to_owned();
         let client = options["clientMessageId"].as_str();
-        let children = if omp && options["userInterjection"] == true {
-            Some(
-                self.inner
-                    .capture_omp_children(&runtime)
-                    .await
-                    .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?,
-            )
-        } else {
-            None
-        };
-        let permissions = if children.is_some() || options["clearPendingPermissions"] == true {
+        let permissions = if options["clearPendingPermissions"] == true {
             self.pending_permissions()
         } else {
             Vec::new()
@@ -3572,13 +3631,10 @@ impl AgentSession for Session {
                 if refused && state.active.as_deref() == expected {
                     state.mapper.forget_client_message(&text, client);
                 }
-                // "unavailable" tells the manager to interrupt and retry as a
-                // new prompt. An explicit rejection is not permission to do so.
                 if error.is::<CommandError>() {
                     return Err(PromptDeliveryError::rejected(error.to_string()));
                 }
-            }
-            if !omp {
+            } else {
                 let text = error.to_string().to_lowercase();
                 if text.contains("unknown command")
                     || text.contains("not streaming")
@@ -3595,21 +3651,6 @@ impl AgentSession for Session {
                 return Err(PromptDeliveryError::not_delivered(error.to_string()));
             }
             return Err(error);
-        }
-        // Admit first: canceling the last source of work can end a paused
-        // run. After admission a cleanup failure must never resubmit the steer.
-        if let Some(children) = children
-            && let Err(error) = tokio::time::timeout(
-                OMP_CANCEL_TIMEOUT,
-                self.inner
-                    .cancel_omp_children(&runtime, children, OmpStopScope::Interjection),
-            )
-            .await
-            .context("OMP interjection accepted, but stopping earlier subagents timed out")
-            .and_then(|result| result)
-            && let Err(report_error) = self.inner.warn(error.to_string()).await
-        {
-            tracing::error!(%error, %report_error, "Failed to report OMP cancellation failure");
         }
         {
             let mut state = self.inner.state.lock().unwrap();
@@ -3655,90 +3696,70 @@ impl AgentSession for Session {
         Some(omp_revision(native))
     }
     async fn stream_history(&self, sink: EventSink) -> Result<HistoryCoverage> {
+        let initial = self.initial_history.lock().unwrap().take();
         let revision = self.replay_revision.lock().unwrap().take();
-        if let Some(revision) = revision {
-            sink.emit(json!({"type":"history_checkpoint","revision":revision}))
-                .await?;
-        }
-        if self.history_only {
-            let persistence = self
-                .original_persistence
-                .as_ref()
-                .expect("History session persistence");
-            let path = Path::new(
-                persistence["nativeHandle"]
-                    .as_str()
-                    .expect("History session path"),
-            );
-            let before = self.history_revision().await;
-            let (coverage, childless) = history::stream_omp(
-                self.provider(),
-                path,
-                None,
-                &persistence["metadata"],
-                self.eval_images.as_ref(),
-                sink.clone(),
-            )
-            .await?;
+        let replay = match initial {
+            Some(InitialHistory::Pi(history)) => {
+                for event in history.events {
+                    sink.emit(event).await?;
+                }
+                return Ok(if history.complete {
+                    HistoryCoverage::Complete
+                } else {
+                    HistoryCoverage::Unverified
+                });
+            }
+            Some(InitialHistory::Omp(snapshot)) => {
+                let (coverage, childless) = snapshot
+                    .stream(self.provider(), self.eval_images.as_ref(), &sink)
+                    .await?;
+                Some((revision, coverage, childless))
+            }
+            None if self.inner.spec.family == "omp" => {
+                let before = self.history_revision().await;
+                let (path, metadata, phases) = if let Some(handle) = &self.original_persistence {
+                    (
+                        handle["nativeHandle"].as_str().map(str::to_owned),
+                        json!({"bridgedTools":handle["metadata"]["bridgedTools"]}),
+                        Value::Null,
+                    )
+                } else {
+                    let state = self.inner.state.lock().unwrap();
+                    (
+                        state.native["sessionFile"].as_str().map(str::to_owned),
+                        json!({"bridgedTools":state.bridged_tools}),
+                        state.native["todoPhases"].clone(),
+                    )
+                };
+                let (coverage, childless) = if let Some(path) = path {
+                    history::stream_omp(
+                        self.provider(),
+                        Path::new(&path),
+                        None,
+                        &metadata,
+                        self.eval_images.as_ref(),
+                        self.history_only,
+                        sink.clone(),
+                    )
+                    .await?
+                } else {
+                    (HistoryCoverage::Unverified, true)
+                };
+                if let Some(todo) = history::todo_from_phases(&phases) {
+                    sink.emit(json!({"type":"timeline","provider":self.provider(),"item":todo}))
+                        .await?;
+                }
+                Some((before, coverage, childless))
+            }
+            None => None,
+        };
+        if let Some((before, coverage, childless)) = replay {
             if coverage == HistoryCoverage::Complete
                 && childless
                 && before.is_some()
                 && before == self.history_revision().await
             {
                 sink.emit(json!({"type":"history_checkpoint","revision":before}))
-                    .await?;
-            }
-            return Ok(coverage);
-        }
-        let initial = self.initial_history.lock().unwrap().take();
-        if let Some((events, complete)) = initial {
-            for event in events {
-                sink.emit(event).await?;
-            }
-            return Ok(if complete {
-                HistoryCoverage::Complete
-            } else {
-                HistoryCoverage::Unverified
-            });
-        }
-        if self.inner.spec.family == "omp" {
-            let before = self.history_revision().await;
-            let mut coverage = HistoryCoverage::Unverified;
-            let (path, metadata, phases) = {
-                let state = self.inner.state.lock().unwrap();
-                (
-                    state.native["sessionFile"].as_str().map(str::to_owned),
-                    json!({"bridgedTools":state.bridged_tools}),
-                    state.native["todoPhases"].clone(),
-                )
-            };
-            if let Some(path) = path {
-                let history = history::load_live(
-                    "omp",
-                    self.provider(),
-                    Path::new(&path),
-                    None,
-                    &metadata,
-                    self.eval_images.as_ref(),
-                )
-                .await?;
-                if history.complete {
-                    coverage = HistoryCoverage::Complete;
-                    let after = self.history_revision().await;
-                    if before.is_some()
-                        && before == after
-                        && history.subagent_events().next().is_none()
-                    {
-                        sink.emit(json!({"type":"history_checkpoint","revision":before}))
-                            .await?;
-                    }
-                }
-                for event in history.events {
-                    sink.emit(event).await?;
-                }
-            }
-            if let Some(todo) = history::todo_from_phases(&phases) {
-                sink.emit(json!({"type":"timeline","provider":self.provider(),"item":todo}))
                     .await?;
             }
             return Ok(coverage);
@@ -3961,7 +3982,8 @@ impl AgentSession for Session {
         }
         self.inner
             .cancel_omp_children(&runtime, children, OmpStopScope::Session)
-            .await
+            .await?;
+        self.inner.release_omp_pause().await
     }
     fn provider_tasks(&self) -> Vec<Value> {
         if self.inner.closed.load(Ordering::Acquire) {
@@ -4006,7 +4028,7 @@ impl AgentSession for Session {
         }
         {
             let mut state = self.inner.state.lock().unwrap();
-            state.omp_reload = None;
+            state.omp_command = None;
             for (_, sender) in state.extension_results.drain() {
                 let _ = sender.send(Err(anyhow!("Pi session closed")));
             }
@@ -4418,10 +4440,7 @@ impl AgentSession for Session {
                         self.prompt(json!(args), json!({}), Some(behavior)).await?;
                     } else if behavior == "steer" {
                         let result = self
-                            .steer_active_turn(
-                                json!(args),
-                                json!({"expectedTurnId":turn,"userInterjection":true}),
-                            )
+                            .steer_active_turn(json!(args), json!({"expectedTurnId":turn}))
                             .await?;
                         ensure!(
                             result["status"] == "accepted",
@@ -4437,6 +4456,21 @@ impl AgentSession for Session {
                 }
             }
             Ok(())
+        }))
+    }
+    fn prepare_running_command(
+        self: Arc<Self>,
+        prompt: &Value,
+    ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
+        if self.inner.spec.family != "omp" {
+            return None;
+        }
+        let (name, args) = omp_controls::operator_slash(prompt)?;
+        let standalone = omp_controls::standalone(prompt);
+        let (name, args) = (name.to_owned(), args.to_owned());
+        Some(Box::pin(async move {
+            ensure!(standalone, "Use /{name} without attachments.");
+            self.inner.running_builtin(&name, &args).await
         }))
     }
     fn out_of_band_requires_order(&self, prompt: &Value) -> bool {

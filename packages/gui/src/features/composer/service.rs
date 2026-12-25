@@ -1015,7 +1015,7 @@ impl ComposerService {
                 fields,
                 (!images.is_empty()).then_some(images),
                 blob_dir,
-                Some(std::time::Duration::from_secs(30)),
+                Some(psess_client::AGENT_PREPARATION_TIMEOUT),
             )
         });
         self.pending.insert(request, Pending::Send { job });

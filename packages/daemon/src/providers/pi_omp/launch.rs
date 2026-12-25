@@ -526,6 +526,12 @@ pub fn ready_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
     rpc_timeout(spec, config).unwrap_or(Duration::from_secs(20))
 }
 
+// OMP opens the saved journal and restores context before it starts the RPC
+// loop. There is no startup progress frame to reset an inactivity watchdog.
+pub(super) fn resume_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
+    rpc_timeout(spec, config).unwrap_or(Duration::from_secs(120))
+}
+
 fn helper_argv<'a>(key: &str, value: &'a Value) -> Result<(&'a str, &'a [Value])> {
     let (program, args) = value
         .as_array()
@@ -939,6 +945,30 @@ mod tests {
     use psess_client::process::CommandSpec;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::Path};
+
+    #[test]
+    fn omp_resume_allows_native_restore_without_extending_other_rpc_deadlines() {
+        use std::time::Duration;
+
+        let mut spec = ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: vec!["omp".into()],
+            env: BTreeMap::new(),
+            options: Value::Null,
+            defaults: Value::Null,
+            runtime_settings: Value::Null,
+            configured_models: vec![],
+        };
+        assert!(super::resume_timeout(&spec, &Value::Null) > super::timeout(&spec, &Value::Null));
+        assert!(super::timeout(&spec, &Value::Null) > super::ready_timeout(&spec, &Value::Null));
+        spec.options = json!({"rpcTimeoutMs":1234});
+        let config = json!({"providerOptions":{"rpcTimeoutMs":17}});
+        for deadline in [super::resume_timeout, super::ready_timeout, super::timeout] {
+            assert_eq!(deadline(&spec, &Value::Null), Duration::from_millis(1234));
+            assert_eq!(deadline(&spec, &config), Duration::from_millis(17));
+        }
+    }
 
     #[test]
     fn timeout_options_require_positive_u64_integers() {

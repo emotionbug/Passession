@@ -83,6 +83,12 @@ async function guard({ toolName, input }, ctx) {
 const command = "__PSESS_ACCOUNT_COMMAND__";
 const initial = JSON.parse(process.env.PSESS_OMP_INITIAL_CONTROLS ?? "{}");
 
+// OMP maps this literal import to its own agent-loop singleton. Passession
+// runs one RPC process per session, including that session's workers.
+const pauseGate = (await import("@oh-my-pi/pi-agent-core").catch(() => undefined))?.agentPauseGate;
+const canPause = typeof pauseGate?.paused === "boolean" &&
+  typeof pauseGate.pause === "function" && typeof pauseGate.resume === "function";
+
 // Older hosts may lack the registry export or this particular setting. Use
 // the host's own handle so OMP's live tool-call listeners see the override.
 const registry = typeof omp.Settings?.prototype?.onEffectiveChange === "function"
@@ -232,11 +238,29 @@ export default function psessOmp(pi) {
     ctx.ui.setStatus("psess-watchdog", message);
   }
 
+  // A relocation hold can keep the gate closed independently of /pause.
+  // Report only the user pause as resumable, never a background-work wait.
+  let userPaused = false;
+  let pauseStatus;
+  function showPause(ctx, running) {
+    let next;
+    if (userPaused && pauseGate.paused) {
+      const session = ownedSession(ctx);
+      const active = session?.isStreaming && !session.agent.isPaused;
+      next = `New model and tool calls paused · /resume${active ? " · current turn still active" : ""}`;
+      if (running?.length) next += ` · unfinished jobs: ${running.length}`;
+    }
+    if (pauseStatus === next) return;
+    pauseStatus = next;
+    ctx.ui.setStatus("psess-pause", next);
+  }
+
   function sessionControls(ctx, session) {
     const settings = session?.settings ?? omp.settings;
     const preset = settings?.sessionModelPreset?.preset;
     refreshCompaction(ctx, session);
     return {
+      ...(canPause ? { paused: userPaused && pauseGate.paused } : {}),
       ...(supportsPrecise(session) ? { precise_mode: !!session.getPreciseModeState()?.enabled } : {}),
       ...(supportsTextToolCalls(session) ? { text_tool_calls: textToolCalls.get(session) } : {}),
       ...(typeof ctx.sessionManager.getArtifactManager === "function" ? {
@@ -283,6 +307,7 @@ export default function psessOmp(pi) {
   function publish(ctx) {
     if (!ctx.hasUI || ctx.agent.kind !== "main") return;
     const snapshot = ctx.getAsyncJobSnapshot?.();
+    if (userPaused) showPause(ctx, snapshot?.running);
     if (watchdog) quietJobs(ctx, snapshot?.running);
     const running = new Map();
     for (const job of [...(snapshot?.running ?? []), ...(snapshot?.recent ?? [])]) {
@@ -539,7 +564,7 @@ export default function psessOmp(pi) {
     description: "Passession internal session control",
     async handler(args, ctx) {
       const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks,
-        control, enabled, cancelCompaction, pasteRoot } = JSON.parse(
+        control, enabled, pause, cancelCompaction, pasteRoot } = JSON.parse(
         Buffer.from(args, "base64url").toString("utf8"),
       );
       if (typeof requestId !== "string") return;
@@ -581,6 +606,15 @@ export default function psessOmp(pi) {
       }
       if (ctx.agent.kind !== "main" || !sessionId || ctx.sessionManager.getSessionId() !== sessionId) {
         return fail("The current OMP session changed.");
+      }
+      // Extension commands run even during a stream. Never wait for idle:
+      // the active turn itself may be parked here waiting for /resume.
+      if (pause !== undefined) {
+        if (!canPause || typeof pause !== "boolean") return fail("This OMP session cannot pause.");
+        const changed = pause ? pauseGate.pause() : pauseGate.resume() !== undefined;
+        userPaused = pause && pauseGate.paused;
+        showPause(ctx, userPaused ? ctx.getAsyncJobSnapshot?.()?.running : undefined);
+        return reply({ paused: userPaused, changed, held: !pause && pauseGate.paused });
       }
       if (pasteRoot === true) {
         // Ask at delivery, not startup: OMP can move a session's artifacts,
@@ -660,6 +694,7 @@ export default function psessOmp(pi) {
   pi.on("session_compact", clearCompaction);
   pi.on("agent_start", clearCompaction);
   pi.on("session_shutdown", () => {
+    if (userPaused) pauseGate.resume();
     ++accountEpoch;
     ++pendingGeneration;
     unsubscribeChildren?.();

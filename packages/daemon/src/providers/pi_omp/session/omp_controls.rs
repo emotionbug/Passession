@@ -12,6 +12,7 @@ use std::{
 /// A missing bit means unsupported, never "available but switched off".
 #[derive(Default)]
 pub(super) struct SessionControls {
+    pub(super) paused: Option<bool>,
     precise: Option<bool>,
     text_tool_calls: Option<bool>,
     watchdog: Option<bool>,
@@ -32,6 +33,7 @@ impl SessionControls {
     fn from_reply(reply: &Value) -> Self {
         let data = &reply["controls"];
         Self {
+            paused: data["paused"].as_bool(),
             precise: data["precise_mode"].as_bool(),
             text_tool_calls: data["text_tool_calls"].as_bool(),
             watchdog: data["wait_watchdog"].as_bool(),
@@ -50,6 +52,12 @@ impl SessionControls {
     }
 
     pub(super) fn add_commands(&self, commands: &mut Vec<Value>) {
+        if self.paused.is_some() {
+            commands.push(json!({"name":"pause","kind":"command","argumentHint":"",
+                "description":"Pause new model and tool calls in this OMP session"}));
+            commands.push(json!({"name":"resume","kind":"command","argumentHint":"",
+                "description":"Release this session's OMP pause"}));
+        }
         if self.cancel_compaction {
             commands.push(
                 json!({"name":"compact-cancel","kind":"command","argumentHint":"",
@@ -82,6 +90,9 @@ impl SessionControls {
     }
 
     pub(super) fn add_info(&self, info: &mut Value) {
+        if let Some(paused) = self.paused {
+            info["extra"]["ompPaused"] = json!(paused);
+        }
         if let Some(threshold) = self.paste_threshold {
             info["extra"]["ompPasteAutoFileThreshold"] = json!(threshold);
         }
@@ -235,6 +246,7 @@ impl Reload {
 
 pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
+        "resume" if args.is_empty() => None,
         "resume" | "new" | "delete" | "branch" | "rewind" | "tree" => Some(
             "This OMP command can replace the conversation behind this agent. Open or import another Passession agent instead.",
         ),
@@ -280,16 +292,46 @@ pub(super) fn todo_edit(name: &str, args: &str) -> bool {
 
 pub(super) fn side_command(name: &str, args: &str) -> bool {
     local_handoff(name, args)
-        || ["btw", "btw-reply", "btw-history", "btw-stop"]
-            .iter()
-            .any(|cmd| name.eq_ignore_ascii_case(cmd))
+        || [
+            "btw",
+            "btw-reply",
+            "btw-history",
+            "btw-stop",
+            "pause",
+            "resume",
+        ]
+        .iter()
+        .any(|cmd| name.eq_ignore_ascii_case(cmd))
 }
 
 pub(super) fn is_control(name: &str, args: &str) -> bool {
     identity_block(name, args).is_some()
-        || name == "compact-cancel"
+        || matches!(name, "compact-cancel" | "pause" | "resume")
         || COMMANDS.iter().any(|(command, _, _)| *command == name)
         || todo_edit(name, args)
+}
+
+pub(super) fn running_builtin<'a>(catalog: &'a Value, name: &str, args: &str) -> Result<&'a str> {
+    let canonical = rows(catalog, "commands")?.iter().find_map(|entry| {
+        let canonical = entry["name"].as_str()?;
+        (entry["source"] == "builtin"
+            && (canonical.eq_ignore_ascii_case(name)
+                || entry["aliases"].as_array().is_some_and(|aliases| {
+                    aliases.iter().filter_map(Value::as_str).any(|alias| alias.eq_ignore_ascii_case(name))
+                }))).then_some(canonical)
+    }).with_context(|| format!("OMP did not advertise /{name} as a built-in command. Wait for the current turn to finish."))?;
+    // Resolve aliases before applying the same identity and host-control
+    // restrictions as the operator's spelling.
+    if let Some(reason) = identity_block(canonical, args) {
+        bail!("{reason}");
+    }
+    ensure!(
+        !is_control(canonical, args)
+            && reload_name(canonical).is_none()
+            && !matches!(canonical, "compact" | "autocompact" | "steer" | "follow-up"),
+        "Use the standalone /{canonical} control."
+    );
+    Ok(canonical)
 }
 
 pub(super) fn refresh_after_command(name: &str, args: &str) -> bool {
@@ -653,6 +695,60 @@ impl Inner {
             state.update_features();
         }
         Ok(())
+    }
+
+    // Called under the operation gate, including after Stop has unwound the
+    // parked loops. Aborting a run does not release OMP's process-wide pause.
+    pub(super) async fn release_omp_pause(&self) -> Result<()> {
+        if self.state.lock().unwrap().controls.paused == Some(true) {
+            self.set_omp_pause(false).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_omp_pause(&self, pause: bool) -> Result<&'static str> {
+        let session = {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                state.account_command_available && state.controls.paused.is_some(),
+                "This OMP session does not support pause and resume"
+            );
+            state.native["sessionId"].clone()
+        };
+        let command = self
+            .account_command()
+            .context("OMP extension is unavailable")?;
+        let reply = self
+            .extension(&command, json!({"sessionId":session,"pause":pause}))
+            .await?;
+        let result = &reply["result"];
+        let changed = result["changed"]
+            .as_bool()
+            .context("Missing OMP pause result")?;
+        let event = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(
+                state.native["sessionId"] == session && result["paused"] == pause,
+                "OMP did not confirm the requested pause state"
+            );
+            (state.controls.paused.replace(pause) != Some(pause)).then(|| {
+                json!({"type":"model_changed","provider":self.spec.id,"runtimeInfo":state.info(&self.spec.id)})
+            })
+        };
+        if let Some(event) = event {
+            self.emit(event).await?;
+        }
+        Ok(match (pause, changed) {
+            (true, true) => {
+                "OMP paused new model and tool calls in this session. In-flight work can finish. Use /resume to continue."
+            }
+            (true, false) => "OMP is already paused. Use /resume to continue.",
+            (false, _) if result["held"] == true => {
+                "User pause cleared. OMP is still holding new calls."
+            }
+            (false, true) => "OMP resumed this session.",
+            (false, false) => "OMP is not paused.",
+        })
     }
 
     pub(super) async fn set_session_control(&self, name: &str, value: &Value) -> Result<()> {
@@ -1122,11 +1218,13 @@ impl Session {
                 } else {
                     "completed"
                 };
-                return self.inner.emit(json!({"type":"timeline","provider":self.inner.spec.id,"item":{
+                let mut event = json!({"type":"timeline","provider":self.inner.spec.id,"item":{
                     "type":"tool_call","callId":format!("omp-bash-{}",uuid::Uuid::new_v4()),"name":"bash","status":status,
                     "daemonOwned":true,
-                    "detail":{"type":"shell","command":args,"output":result["output"],"exitCode":result["exitCode"]},"error":null
-                }})).await;
+                    "detail":{"type":"shell","command":args,"exitCode":result["exitCode"]},"error":null
+                }});
+                event["item"]["detail"]["output"] = super::super::events::bash_output(&result);
+                return self.inner.emit(event).await;
             }
             ("bash-stop", []) => {
                 let gate = self.inner.lock_operation().await?;
@@ -1174,6 +1272,10 @@ impl Session {
                             .context("OMP did not report the new thinking level")?
                     )
                 }
+            }
+            ("pause" | "resume", []) => {
+                let _gate = self.inner.lock_operation().await?;
+                self.inner.set_omp_pause(name == "pause").await?.into()
             }
             ("compact-cancel", []) => {
                 let _gate = self.inner.lock_operation().await?;
@@ -1401,7 +1503,7 @@ impl Session {
         .await?;
         let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
         let result = async {
-            fork.negotiate(launch::ready_timeout(&self.inner.spec, &config)).await?;
+            fork.negotiate(launch::resume_timeout(&self.inner.spec, &config)).await?;
             let initial = fork.request(json!({"type":"get_state"})).await?;
             let snapshot = ForkJournal::from_state(&initial, stage.path())?;
             ensure!(snapshot.id != source_id, "OMP reused the source session id");

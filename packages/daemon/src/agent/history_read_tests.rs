@@ -420,6 +420,45 @@ async fn clients_without_saved_reads_keep_authoritative_blocking_reads() {
 }
 
 #[tokio::test]
+async fn omp_missing_checkpoint_serves_native_history_before_launch_finishes() -> Result<()> {
+    let (root, app) = fixture().await;
+    app.providers.apply_config(&json!({"providerOverrides":{
+        "saved-omp":{"extends":"omp","enabled":true,"label":"Saved OMP","command":[root.path().join("unused-omp")]}
+    }}), &json!({})).await?;
+    let manager = &app.agents;
+    let path = root.path().join("saved.jsonl");
+    let mut agent = record(PARENT, root.path(), true);
+    agent["provider"] = json!("saved-omp");
+    agent["persistence"]["provider"] = json!("saved-omp");
+    agent["persistence"]["nativeHandle"] = json!(path);
+    manager.storage()?.upsert(agent).await?;
+    tokio::fs::write(&path, format!("{}\n{}\n{}\n",
+        json!({"type":"session","version":3,"id":"native","cwd":root.path()}),
+        json!({"type":"message","id":"a","message":{"role":"user","content":"older"}}),
+        json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"newer"}})
+    )).await?;
+
+    // A joined launch cannot finish until its owner replies. No CLI is started.
+    let Begin::Started { sender, .. } = manager.preparations.begin(PARENT) else {
+        unreachable!()
+    };
+    let page = tokio::time::timeout(
+        Duration::from_secs(3),
+        manager.saved_timeline(PARENT, &json!({"direction":"tail","limit":1})),
+    )
+    .await??;
+    assert_eq!(page["historySource"], "saved");
+    assert_eq!(page["rows"][0]["item"]["text"], "newer");
+    let checkpoint = Timeline::load(&manager.timeline_path(PARENT)?, PARENT)?;
+    assert_eq!(checkpoint.rows()[0]["item"]["text"], "older");
+    #[cfg(any(unix, windows))]
+    assert!(checkpoint.native_revision().is_some());
+    drop(sender);
+    app.providers.catalogs.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_checkpoint_waits_for_preparation_and_returns_its_error() {
     let (root, app) = fixture().await;
     app.agents

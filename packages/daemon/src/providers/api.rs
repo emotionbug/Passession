@@ -587,6 +587,14 @@ pub trait AgentSession: Send + Sync {
     ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
         None
     }
+    /// Fallback for operator commands that normally start a turn, but can be
+    /// dispatched alongside an active one. Ordered with the next prompt.
+    fn prepare_running_command(
+        self: Arc<Self>,
+        _prompt: &Value,
+    ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
+        None
+    }
     /// Whether this recognized command must finish before admitting the next prompt.
     fn out_of_band_requires_order(&self, _prompt: &Value) -> bool {
         false

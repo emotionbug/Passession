@@ -406,12 +406,11 @@ impl CoreHandle {
     /// Sends one correlated request. A string `requestId` in `message` is used verbatim and must
     /// not match an active request or observation.
     pub fn request(&self, host_id: &str, message: Value, response_type: &str) -> RequestId {
-        self.request_with_timeout(
-            host_id,
-            message,
-            response_type,
-            Some(DEFAULT_REQUEST_TIMEOUT),
-        )
+        let timeout = psess_client::default_operation_timeout(
+            message["type"].as_str().unwrap_or_default(),
+            DEFAULT_REQUEST_TIMEOUT,
+        );
+        self.request_with_timeout(host_id, message, response_type, Some(timeout))
     }
 
     /// [`CoreHandle::request`] with an explicit deadline; `None` waits without a deadline.
