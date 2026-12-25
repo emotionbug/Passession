@@ -122,6 +122,7 @@ pub enum Tag {
     AgentConfig {
         kind: String,
     },
+    OmpPause,
     Archive {
         fresh: bool,
         config: Value,
@@ -573,7 +574,8 @@ impl Controller {
                 ui.core.cancel_request(id);
                 return false;
             }
-            !matches!(tag, Tag::AgentConfig { kind } if kind == "oauth_account")
+            !matches!(tag, Tag::OmpPause)
+                && !matches!(tag, Tag::AgentConfig { kind } if kind == "oauth_account")
         });
         self.agent = AgentSnapshot::default();
         self.pending_queue_now = None;
@@ -2014,6 +2016,50 @@ impl Controller {
         out
     }
 
+    /// The live extension reports false when available, not yet paused. An
+    /// idle session paused by command must still offer Resume.
+    pub(super) fn omp_pause_target(&self) -> Option<bool> {
+        if self.target.kind != ComposerKind::Agent || !self.agent.execution_authorized {
+            return None;
+        }
+        let paused = self.agent.agent["runtimeInfo"]["extra"]["ompPaused"].as_bool()?;
+        (self.agent.running || paused).then_some(!paused)
+    }
+
+    pub(super) fn omp_pause_pending(&self) -> bool {
+        self.requests
+            .values()
+            .any(|tag| matches!(tag, Tag::OmpPause))
+    }
+
+    pub(super) fn set_omp_paused(&mut self, ui: &mut UiContext, pause: bool) -> Outputs {
+        // Recheck the action the user pressed, not a toggle of a newer host snapshot.
+        if self.omp_pause_target() != Some(pause)
+            || self.omp_pause_pending()
+            || !self.connected()
+            || self.cancelling()
+        {
+            return Outputs::default();
+        }
+        // Bypass the draft and its send preference. Queueing Resume behind
+        // the paused turn would leave the agent waiting for itself.
+        self.request(
+            ui,
+            json!({
+                "type":"send_agent_message_request", "agentId":self.target.id,
+                "messageId":uuid::Uuid::new_v4().to_string(),
+                "text":if pause { "/pause" } else { "/resume" },
+                "activeTurnBehavior":"steer", "unarchive":false
+            }),
+            "send_agent_message_response",
+            Tag::OmpPause,
+        );
+        Outputs {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
     /// actions.ts cancelComposerAgent.
     pub fn cancel_agent(&mut self, ui: &mut UiContext) -> Outputs {
         let out = Outputs {
@@ -2245,6 +2291,7 @@ impl Controller {
             Tag::AgentConfig { kind } if kind == "oauth_account" => "set_agent_feature_request",
             Tag::AgentConfig { .. } => "agent.config.apply.request",
             Tag::Archive { .. } => "archive_agent_request",
+            Tag::OmpPause => "send_agent_message_request",
             Tag::Upload => "",
             Tag::Usage { .. } => "usage.list_reports.request",
         };
@@ -2259,6 +2306,11 @@ impl Controller {
             Err(error) => Err(error.message),
         };
         match tag {
+            Tag::OmpPause => {
+                if let Err(error) = checked {
+                    ui.toast(error, true);
+                }
+            }
             Tag::DaemonConfig => match checked {
                 Ok(payload) => {
                     self.daemon_config = get(&payload, "config").clone();
@@ -2995,6 +3047,60 @@ mod tests {
             &mut Outputs::default(),
         );
         assert_eq!(composer.error.as_deref(), Some("Access denied"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn omp_pause_follows_live_state_without_submitting_or_replacing_the_draft() {
+        let (dir, core, mut ui) = test_ui();
+        let mut ctl = Controller::new(1);
+        let host = uuid::Uuid::new_v4().to_string();
+        service::with(|svc| svc.hosts.entry(host.clone()).or_default().connected = true);
+        ctl.target.host_id = host;
+        ctl.target.id = "agent".into();
+        ctl.key = ctl.target.draft_key();
+        ctl.initialized = true;
+        ctl.agent.running = true;
+        ctl.agent.execution_authorized = true;
+        assert_eq!(ctl.omp_pause_target(), None);
+        let live = |paused| {
+            Arc::new(json!({"provider":"custom-omp",
+            "runtimeInfo":{"extra":{"ompPaused":paused}}}))
+        };
+        ctl.agent.agent = live(false);
+        ctl.record_editor(Arc::from("keep this draft"));
+        ctl.update_draft(json!({"attachments":[{"fileName":"x.md"}],
+            "queue":[{"messageId":"later","text":"stay queued"}]}));
+        let before = ctl.draft_fields();
+        assert_eq!(ctl.omp_pause_target(), Some(true));
+        assert!(ctl.set_omp_paused(&mut ui, true).redraw);
+        assert!(ctl.omp_pause_pending());
+        assert!(!ctl.set_omp_paused(&mut ui, true).redraw);
+        ctl.requests.clear();
+        ctl.response(
+            &mut ui,
+            Tag::OmpPause,
+            Ok(json!({"accepted":true})),
+            &mut Outputs::default(),
+        );
+        // A delivery receipt isn't a pause confirmation.
+        assert_eq!(ctl.omp_pause_target(), Some(true));
+        ctl.agent.agent = live(true);
+        ctl.agent.running = false;
+        assert_eq!(ctl.omp_pause_target(), Some(false));
+        assert!(!ctl.set_omp_paused(&mut ui, true).redraw);
+        assert!(ctl.set_omp_paused(&mut ui, false).redraw);
+        assert_eq!(before, ctl.draft_fields());
+        assert_eq!(ctl.draft().text(), "keep this draft");
+        ctl.agent.execution_authorized = false;
+        assert_eq!(ctl.omp_pause_target(), None);
+        ctl.agent.execution_authorized = true;
+        ctl.target.kind = ComposerKind::ProviderSubagent;
+        assert_eq!(ctl.omp_pause_target(), None);
+        ctl.target.kind = ComposerKind::Agent;
+        ctl.agent.agent = live(false);
+        assert_eq!(ctl.omp_pause_target(), None);
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

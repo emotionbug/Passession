@@ -542,6 +542,8 @@
       "queueMessage": "Queue message",
       "sendAndInterrupt": "Send and interrupt",
       "sendAndSteer": "Send and steer",
+      "pause": "Pause OMP session",
+      "resume": "Resume OMP session",
       "sendMessage": "Send message",
       "queue": "Queue",
       "send": "Send"

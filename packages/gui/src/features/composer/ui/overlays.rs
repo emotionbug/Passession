@@ -1850,6 +1850,8 @@ impl ComposerPanel {
             for (item, overlay) in [
                 (Item::Send, OItem::FullscreenSend),
                 (Item::Stop, OItem::FullscreenStop),
+                (Item::OmpPause(true), OItem::FullscreenOmpPause(true)),
+                (Item::OmpPause(false), OItem::FullscreenOmpPause(false)),
             ] {
                 if self.accessibility_id(&item) == action.id
                     && self.st.ohits.rect_of(&overlay).is_some()
@@ -1997,6 +1999,10 @@ impl ComposerPanel {
                     self.close_overlay(cx, ui);
                     self.apply(cx, ui, path, uid, out);
                 }
+            }
+            OItem::FullscreenOmpPause(pause) => {
+                let out = self.ctl().set_omp_paused(ui, pause);
+                self.apply(cx, ui, path, uid, out);
             }
             OItem::FullscreenStop => {
                 let out = self.ctl().cancel_agent(ui);

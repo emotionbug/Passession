@@ -522,6 +522,16 @@ pub fn timeout(spec: &ProviderSpec, config: &Value) -> Duration {
     rpc_timeout(spec, config).unwrap_or(Duration::from_secs(60))
 }
 
+// Some OMP providers allow the previous request to settle for up to 120s
+// before acknowledging a steer. Leave room for the RPC reply itself.
+pub(super) fn steer_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
+    if spec.family == "omp" {
+        rpc_timeout(spec, config).unwrap_or(Duration::from_secs(130))
+    } else {
+        timeout(spec, config)
+    }
+}
+
 pub fn ready_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
     rpc_timeout(spec, config).unwrap_or(Duration::from_secs(20))
 }
@@ -962,9 +972,21 @@ mod tests {
         };
         assert!(super::resume_timeout(&spec, &Value::Null) > super::timeout(&spec, &Value::Null));
         assert!(super::timeout(&spec, &Value::Null) > super::ready_timeout(&spec, &Value::Null));
+        assert!(super::steer_timeout(&spec, &Value::Null) > Duration::from_secs(120));
+        spec.family = "pi".into();
+        assert_eq!(
+            super::steer_timeout(&spec, &Value::Null),
+            super::timeout(&spec, &Value::Null)
+        );
+        spec.family = "omp".into();
         spec.options = json!({"rpcTimeoutMs":1234});
         let config = json!({"providerOptions":{"rpcTimeoutMs":17}});
-        for deadline in [super::resume_timeout, super::ready_timeout, super::timeout] {
+        for deadline in [
+            super::resume_timeout,
+            super::steer_timeout,
+            super::ready_timeout,
+            super::timeout,
+        ] {
             assert_eq!(deadline(&spec, &Value::Null), Duration::from_millis(1234));
             assert_eq!(deadline(&spec, &config), Duration::from_millis(17));
         }

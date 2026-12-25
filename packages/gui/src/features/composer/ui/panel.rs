@@ -89,6 +89,7 @@ pub enum Item {
     Meter,
     Send,
     Stop,
+    OmpPause(bool),
     Expand,
     Image(usize),
     ImageRemove(usize),
@@ -131,6 +132,7 @@ pub enum OItem {
     Forge(usize),
     FullscreenSend,
     FullscreenStop,
+    FullscreenOmpPause(bool),
     Markup(MarkupAction),
     UsageRefresh(usize),
     UsageAccount(String),
@@ -1653,6 +1655,7 @@ impl ComposerPanel {
             }
             Item::Send => self.ctl().submit(ui, None, None),
             Item::Stop => self.ctl().cancel_agent(ui),
+            Item::OmpPause(pause) => self.ctl().set_omp_paused(ui, pause),
             Item::Expand => {
                 self.open_fullscreen(cx);
                 Outputs::default()

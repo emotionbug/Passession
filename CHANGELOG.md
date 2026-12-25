@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.83 - 2026-12-26
+
+### Added
+
+- Pause a running OMP session beside Stop in the message editor, then tap Resume to continue. This also works in the fullscreen editor. New model and tool calls wait; work already in progress can finish.
+- Open the full log from a truncated OMP shell result when OMP saved the output.
+
+### Fixed
+
+- Sending a message or running a command such as `/mcp reload` no longer cancels the current OMP turn, its delegated work or pending approvals. Stop still cancels work.
+- Long OMP conversations can show saved history while the session reopens. Restoring history and sending instructions to a busy provider now allow more time before reporting a timeout.
+
 ## 0.13.82 - 2026-12-20
 
 > **Before updating:** Relay and Hub connections are no longer supported. If you used them, set up a direct connection to your host first. You can use Tailscale to reach it outside your local network.

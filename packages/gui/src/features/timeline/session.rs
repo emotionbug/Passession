@@ -995,6 +995,7 @@ impl ChatSession {
             {
                 extra.remove("ompExtensionUi");
                 extra.remove("ompSession");
+                extra.remove("ompPaused");
                 extra.remove("ompPasteAutoFileThreshold");
                 extra.remove("ompThinkingOptions");
             }
@@ -3075,7 +3076,7 @@ mod replica_tests {
             let live = json!({"id":"parent","status":"idle","provider":"omp",
                 "features":[{"id":"omp_plan_mode","value":true},{"id":"fast_mode","value":false}],
                 "runtimeInfo":{"model":"p/m","extra":{"ompSession":{"computerActive":true},
-                    "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000}}});
+                    "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000,"ompPaused":true}}});
             page(
                 &mut session,
                 io,
@@ -3090,6 +3091,7 @@ mod replica_tests {
             );
             session.connection_changed(io, true);
             session.on_event(io, &update(live));
+            assert_eq!(session.agent["runtimeInfo"]["extra"]["ompPaused"], true);
             assert_eq!(
                 session.agent["runtimeInfo"]["extra"]["ompPasteAutoFileThreshold"],
                 2000

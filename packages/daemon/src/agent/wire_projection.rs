@@ -39,6 +39,7 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
     if !live && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut) {
         extra.remove("ompThinkingOptions");
         extra.remove("ompSession");
+        extra.remove("ompPaused");
         extra.remove("ompPasteAutoFileThreshold");
     }
     // Use the existing optional provider extension map. History/saved snapshots
@@ -349,7 +350,7 @@ mod tests {
     fn omp_directory_updates_keep_live_composer_settings_but_not_stored_ones() {
         let mut agent = json!({"lifecycle":"idle", "features":[{"id":"omp_plan_mode","value":true}],
             "runtimeInfo":{"model":"p/m","extra":{"ompSession":{"computerActive":true},
-                "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000}}});
+                "ompThinkingOptions":[{"id":"high"}],"ompPasteAutoFileThreshold":2000,"ompPaused":true}}});
         let updated = directory_payload(&agent);
         assert_eq!(updated["runtimeInfo"], agent["runtimeInfo"]);
         assert_eq!(updated["features"][0]["value"], true);

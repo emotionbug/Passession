@@ -3581,7 +3581,7 @@ impl AgentSession for Session {
             .await
             .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
         let expected = options["expectedTurnId"].as_str();
-        let mut command = {
+        let (mut command, timeout) = {
             let state = self.inner.state.lock().unwrap();
             if self.inner.closed.load(Ordering::Acquire)
                 || state.active.is_none()
@@ -3589,7 +3589,10 @@ impl AgentSession for Session {
             {
                 return Ok(json!({"status":"unavailable"}));
             }
-            super::prompt::convert(&prompt, &state.native["model"])?
+            (
+                super::prompt::convert(&prompt, &state.native["model"])?,
+                launch::steer_timeout(&self.inner.spec, &state.config),
+            )
         };
         if command["message"]
             .as_str()
@@ -3621,7 +3624,7 @@ impl AgentSession for Session {
             }
             state.mapper.queue_client_message(&text, client);
         }
-        if let Err(error) = runtime.request(command).await {
+        if let Err(error) = runtime.request_with_timeout(command, Some(timeout)).await {
             if omp {
                 let mut state = self.inner.state.lock().unwrap();
                 let refused = error.is::<CommandError>()

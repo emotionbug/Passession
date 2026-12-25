@@ -75,7 +75,7 @@ impl ComposerPanel {
     pub(super) fn record_accessible_controls(&self, cx: &mut Cx2d) {
         for hit in self.st.hits.since(0) {
             // The primary controls record their labels and disabled state while they paint.
-            if matches!(hit.item, Item::Send | Item::Stop) {
+            if matches!(hit.item, Item::Send | Item::Stop | Item::OmpPause(_)) {
                 continue;
             }
             let bounds = hit.visible_rect();
@@ -1338,9 +1338,43 @@ impl ComposerPanel {
             _ => ("arrow-up", "composer.input.send"),
         };
         let disabled = !has_message || ctl.submission_blocked(ui, &draft);
+        let pause_target = ctl.omp_pause_target();
+        let mut width = 32.0;
+        if let Some(pause) = pause_target {
+            let pending = ctl.omp_pause_pending();
+            let enabled = connected && !cancelling && !pending;
+            let r = rect(right - if running { 92.0 } else { 60.0 }, y, 28.0, 28.0);
+            let (icon, label, fill, color) = if pause {
+                ("pause", "composer.input.pause", p.surface3, p.foreground)
+            } else {
+                ("play", "composer.input.resume", p.accent, p.on_tertiary)
+            };
+            if pending {
+                self.spinner(cx, rect(r.pos.x + 7.0, y + 7.0, 14.0, 14.0), p.muted);
+            } else {
+                self.circle_button(cx, r, fill, icon, color, enabled);
+            }
+            let item = Item::OmpPause(pause);
+            let label = t(label);
+            if cx.accessibility_enabled() {
+                self.record_accessible_control(cx, &item, r, &label, enabled);
+            }
+            if !fullscreen {
+                self.tip(r, label);
+            }
+            if enabled {
+                if fullscreen {
+                    self.st.ohits.push(r, OItem::FullscreenOmpPause(pause));
+                } else {
+                    self.st.hits.push(r, item);
+                }
+            }
+            width += 32.0;
+        }
         // Never turn a second press on Send into Stop while admission is pending.
         // Keep the two targets distinct even when the editor has just cleared.
         if running {
+            width += 32.0;
             let r = rect(right - 60.0, y, 28.0, 28.0);
             let enabled = connected && !cancelling;
             self.painter.fill(
@@ -1380,7 +1414,7 @@ impl ComposerPanel {
                 self.tip(r, with_combo(label, self.st.interrupt_shortcut.clone()));
             }
         }
-        if !running && !has_message && !loading && !fullscreen {
+        if !running && pause_target.is_none() && !has_message && !loading && !fullscreen {
             return 0.0;
         }
         let r = rect(right - 28.0, y, 28.0, 28.0);
@@ -1419,7 +1453,7 @@ impl ComposerPanel {
         if !fullscreen {
             self.tip(r, with_combo(label, Some("Enter".into())));
         }
-        if running { 64.0 } else { 32.0 }
+        width
     }
 
     /// agent-controls/index.tsx: model trigger, thinking, mode and features.

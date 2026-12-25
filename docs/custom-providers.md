@@ -551,8 +551,9 @@ Passession does not pick another provider or send a prompt on your behalf.
 
 Passession waits up to 20 seconds for a new OMP session to start, or 120 seconds
 when reopening or forking a saved session so OMP can load a long transcript.
-Later control requests have a 60-second deadline. `options.rpcTimeoutMs`
-overrides these defaults.
+Steering allows 130 seconds for providers that wait for the current request
+to settle. Other control requests have a 60-second deadline.
+`options.rpcTimeoutMs` overrides these defaults.
 Passession negotiates lossless RPC v2 when OMP advertises it.
 
 OMP can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.5.0/docs/tools/ask.md)
@@ -680,7 +681,7 @@ stop the current turn or be sent to the model in its place.
 
 | Command | What it does |
 | --- | --- |
-| `/pause`, `/resume` | Pause new model and tool calls in this OMP session, or release the pause. Requires the bundled extension and OMP's pause API. In-flight tools, background processes and workers in separate runtimes can keep running. Stop cancels work rather than pausing it. |
+| `/pause`, `/resume` | Use **Pause** beside Stop in the message editor, then **Resume** to continue. Your draft and attachments stay in place. Requires the bundled extension and OMP's pause API. In-flight tools, background processes and workers in separate runtimes can keep running. Stop cancels work rather than pausing it. |
 | `/login [provider]` | Without a provider, lists the providers OMP can sign in to; with one, runs OMP's sign-in. Links and questions appear as dialogs. Sign-in steps that OMP does not support over RPC still need OMP's own terminal. |
 | `/logout [provider] [account number]` | Lists stored OMP credentials or removes one. |
 | `/queue`, `/queue remove <n>`, `/queue promote <n>`, `/queue mode <steering\|follow-up> <all\|one>` | Shows OMP's own queue of steering and follow-up messages and changes it. OMP finds queued messages by their text, so a change is refused when two queued messages are identical or the message is already being delivered. |

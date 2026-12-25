@@ -541,6 +541,8 @@
       "queueMessage": "메시지 대기열에 추가",
       "sendAndInterrupt": "보내고 중단",
       "sendAndSteer": "보내고 지시 추가",
+      "pause": "OMP 세션 일시정지",
+      "resume": "OMP 세션 재개",
       "sendMessage": "메시지 보내기",
       "queue": "대기열",
       "send": "보내기"
