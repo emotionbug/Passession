@@ -37,7 +37,13 @@ pub(super) async fn handle(
             )
             .await?;
             owner.activate().await?;
+            // The transport routes child rows directly to this membership.
+            // A child-only reader needs no parent event pump or runtime watch.
+            if ids.is_empty() {
+                return Ok(true);
+            }
             let app = std::sync::Arc::downgrade(&manager.app()?);
+            let lazy = supports(context, "lazy_tool_details");
             tokio::spawn(async move {
                 let _viewers = viewers;
                 let cancel = owner.cancellation();
@@ -83,7 +89,7 @@ pub(super) async fn handle(
                             if !owner.context().is_modern() && !supports(owner.context(),"selective_agent_timeline") { return Ok(()); }
                             if event["event"]["type"] == "attention_required" && (owner.context().is_modern() || supports(owner.context(),"selective_agent_timeline")) { return Ok(()); }
                             if event["event"]["type"] == "timeline" && !supports_item(owner.context(),&event["event"]["item"]) { return Ok(()); }
-                            if let Some(message) = stream_message(&event) {
+                            if let Some(message) = projection::project_stream_message(&event, lazy) {
                                 owner.emit(message).await?;
                             }
                         } else if event["type"] == "timeline_replacement" {
@@ -106,7 +112,8 @@ pub(super) async fn handle(
                                 if let Some(rows) = timeline["rows"].as_array() {
                                     for row in rows {
                                         if supports_item(owner.context(),&row["item"]) {
-                                            let mut stream = json!({"type":"timeline","provider":snapshot.as_ref().map(|s|&s["provider"]),"item":row["item"]});
+                                            let mut stream = json!({"type":"timeline","provider":snapshot.as_ref().map(|s|&s["provider"])});
+                                            stream["item"] = crate::agent::tool_details::display_item(&row["item"], lazy);
                                             if let Some(turn) = row.get("turnId") {stream["turnId"] = turn.clone();}
                                             owner.emit(json!({"type":"agent_stream","payload":{"agentId":id,"timestamp":row["timestamp"],"seq":row["seq"],"epoch":timeline["epoch"],"event":stream}})).await?;
                                         }
@@ -128,6 +135,7 @@ pub(super) async fn handle(
             let mut options = message.clone();
             options["includeTaskSnapshot"] =
                 json!(!subagent && supports(context, "timeline_task_snapshot"));
+            options["lazyToolDetails"] = Value::Bool(supports(context, "lazy_tool_details"));
             options["direction"] = message
                 .get("direction")
                 .filter(|direction| !direction.is_null())
@@ -224,6 +232,28 @@ pub(super) async fn handle(
             )
             .await?;
         }
+        "agent.timeline.tool_detail.request" => {
+            let mut payload = json!({"agentId":id,"epoch":message["epoch"],"seq":message["seq"],
+                "callId":message["callId"],"item":null,"error":null});
+            if let Some(child) = message.get("subagentId") {
+                payload["subagentId"] = child.clone();
+            }
+            let result = async {
+                manager.authorize(context.principal(), id).await?;
+                manager.timeline_tool_detail(id, message).await
+            }
+            .await;
+            match result {
+                Ok(item) => payload["item"] = item,
+                Err(error) => payload["error"] = Value::String(error.to_string()),
+            }
+            reply(
+                context,
+                "agent.timeline.tool_detail.response",
+                correlated(message, payload),
+            )
+            .await?;
+        }
         "agent.timeline.search.request" | "agent.timeline.list_prompts.request" => {
             let search = kind == "agent.timeline.search.request";
             let result = if search {
@@ -276,7 +306,13 @@ pub(super) async fn handle(
             .await?;
         }
         "agent.provider_subagents.list.request" => {
-            let payload = match manager.subagents(text(message, "parentAgentId")).await {
+            let payload = match manager
+                .subagents_for_view(
+                    text(message, "parentAgentId"),
+                    message["viewSubagentId"].as_str(),
+                )
+                .await
+            {
                 Ok(subagents) => {
                     json!({"parentAgentId":message["parentAgentId"],"subagents":subagents,"error":null})
                 }
@@ -408,6 +444,7 @@ fn project_page(context: &RequestContext, mut timeline: Value, subagent: bool) -
             Value::Null
         };
     }
+    let lazy = supports(context, "lazy_tool_details");
     let mut rows = Vec::new();
     if let Some(entries) = timeline["rows"].as_array() {
         for row in entries {
@@ -415,7 +452,7 @@ fn project_page(context: &RequestContext, mut timeline: Value, subagent: bool) -
                 continue;
             }
             let mut projected = json!({"timestamp":row["timestamp"],"seqStart":row["seqStart"],"seqEnd":row["seqEnd"],"sourceSeqRanges":row["sourceSeqRanges"]});
-            projected["item"] = crate::activity::fork::display_item(&row["item"]);
+            projected["item"] = crate::agent::tool_details::display_item(&row["item"], lazy);
             if subagent {
                 projected["seq"] = row["seqEnd"].clone();
             } else {

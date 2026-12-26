@@ -224,6 +224,35 @@ impl AgentManager {
     pub async fn timeline_prompts(&self, id: &str) -> Result<Value> {
         self.read_projection(id, Timeline::prompts).await
     }
+    /// A detail tap observes a retained row. It never prepares a provider,
+    /// replays the child's history, or enumerates the parent's other children.
+    pub(super) async fn timeline_tool_detail(&self, id: &str, request: &Value) -> Result<Value> {
+        let epoch = required(request, "epoch")?.to_owned();
+        let call = required(request, "callId")?.to_owned();
+        let seq = request["seq"]
+            .as_i64()
+            .context("Invalid tool detail sequence")?;
+        let read = move |timeline: &Timeline| timeline.tool_detail(&epoch, seq, &call);
+        let item = if let Some(child) = text(request, "subagentId") {
+            let root = self.subagent_root(id).await?;
+            let store = self.subagent_store.clone();
+            let (parent, child) = (id.to_owned(), child.to_owned());
+            tokio::task::spawn_blocking(move || {
+                store
+                    .lock()
+                    .map_err(|_| anyhow!("Subagent lock poisoned"))?
+                    .read_persisted(&root, &parent, &child, read)
+            })
+            .await??
+        } else {
+            self.observe_retained(id, read).await?
+        }
+        .context("The tool call is no longer in this timeline")?;
+        if item["metadata"]["toolDetailDeferred"] == true {
+            bail!("The original tool result is unavailable");
+        }
+        Ok(item)
+    }
     pub async fn append_timeline(&self, id: &str, item: Value) -> Result<Value> {
         let cell = self.ensure_loaded(id).await?;
         let provider = cell.data.lock().await.snapshot["provider"].clone();
@@ -321,14 +350,22 @@ impl AgentManager {
     /// A listing that would omit an unreadable child is an error, never a
     /// shorter success; the child's stored row is left as found.
     pub async fn subagents(&self, id: &str) -> Result<Vec<Value>> {
+        self.subagents_for_view(id, None).await
+    }
+    pub(super) async fn subagents_for_view(
+        &self,
+        id: &str,
+        view: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let root = self.subagent_root(id).await?;
+        let view = view.map(str::to_owned);
         let store = self.subagent_store.clone();
         let id = id.to_owned();
         let listed: Vec<Value> = tokio::task::spawn_blocking(move || {
             let (subagents, unavailable) = store
                 .lock()
                 .map_err(|_| anyhow!("Subagent lock poisoned"))?
-                .list_persisted(&root, &id)?;
+                .list_view(&root, &id, view.as_deref())?;
             match unavailable.into_iter().next() {
                 Some(error) => Err(anyhow::Error::from(error)),
                 None => Ok(subagents),

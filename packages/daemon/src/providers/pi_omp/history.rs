@@ -185,7 +185,7 @@ fn omp_header(mut entry: Value, slot: Option<Value>) -> Option<Value> {
     Some(entry)
 }
 
-fn header(family: &str, chunk: &str) -> Option<Value> {
+pub(super) fn header(family: &str, chunk: &str) -> Option<Value> {
     let mut lines = chunk.lines();
     let first = record(lines.next()?);
     if family != "omp" {
@@ -400,6 +400,25 @@ impl OmpSnapshot {
 
     pub fn complete(&self) -> bool {
         self.journal.complete
+    }
+
+    pub(super) fn result_offsets(&self) -> (u64, HashMap<String, (u64, usize)>) {
+        let mut offsets = HashMap::new();
+        for &i in &self.journal.chain {
+            let location = &self.journal.locations[i];
+            if let Some(result) = &location.result {
+                result.index(&mut offsets, location.offset, location.length);
+            }
+        }
+        // Snapshot metadata probes may have sought backwards within the file.
+        let end = self
+            .journal
+            .locations
+            .last()
+            .map_or(self.journal.position, |last| {
+                last.offset + last.length as u64
+            });
+        (end, offsets)
     }
 
     pub async fn stream(
@@ -1290,7 +1309,7 @@ fn entry_message<'a>(family: &str, entry: &'a Value) -> Option<Cow<'a, Value>> {
 /// constructing a Value for every record, including those on abandoned branches.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JournalRecord<'a> {
+pub(super) struct JournalRecord<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1301,12 +1320,68 @@ struct JournalRecord<'a> {
     active_leaf_id: Option<&'a RawValue>,
     #[serde(borrow)]
     message: Option<JournalMessage<'a>>,
+    #[serde(borrow)]
+    custom_type: Option<&'a RawValue>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+pub(super) struct ResultKey {
+    call_id: String,
+    job: bool,
+}
+
+impl ResultKey {
+    pub(super) fn index(
+        &self,
+        offsets: &mut HashMap<String, (u64, usize)>,
+        offset: u64,
+        length: usize,
+    ) {
+        // A fast background job can finish before its queued handoff is
+        // written. Only the settled job owns the final output in that case.
+        if self.job || !offsets.contains_key(&self.call_id) {
+            offsets.insert(self.call_id.clone(), (offset, length));
+        }
+    }
+}
+
+impl JournalRecord<'_> {
+    pub(super) fn result_key(&self) -> Option<ResultKey> {
+        match raw_string(self.kind?)?.as_ref() {
+            "message" => {
+                let message = self.message.as_ref()?;
+                if raw_string(message.role?)? != "toolResult" {
+                    return None;
+                }
+                Some(ResultKey {
+                    call_id: raw_string(message.tool_call_id?)?.into_owned(),
+                    job: false,
+                })
+            }
+            "custom" if raw_string(self.custom_type?)? == "job_result" => {
+                #[derive(Deserialize)]
+                struct Job {
+                    #[serde(rename = "toolCallId")]
+                    call_id: String,
+                }
+                let job: Job = serde_json::from_str(self.data?.get()).ok()?;
+                Some(ResultKey {
+                    call_id: job.call_id,
+                    job: true,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct JournalMessage<'a> {
     #[serde(borrow)]
     role: Option<&'a RawValue>,
+    #[serde(rename = "toolCallId", borrow)]
+    tool_call_id: Option<&'a RawValue>,
     #[serde(borrow)]
     provider: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1341,6 +1416,7 @@ enum EntryKind {
 
 struct EntryLocation {
     id: String,
+    result: Option<ResultKey>,
     parent: Option<String>,
     // Absent selects the entry itself; null selects no leaf.
     captured_leaf: Option<Option<String>>,
@@ -1446,10 +1522,12 @@ impl OmpJournal {
             });
             complete &= entry.parent_id.is_none() || parent.is_some();
             complete &= entry.active_leaf_id.is_none() || captured_leaf.is_some();
+            let result = entry.result_key();
             let message = entry.message;
             let role = message.as_ref().and_then(|m| m.role).and_then(raw_string);
             locations.push(EntryLocation {
                 id: id.into_owned(),
+                result,
                 parent: parent.map(Cow::into_owned),
                 captured_leaf,
                 offset: start,

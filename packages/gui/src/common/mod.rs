@@ -19,6 +19,7 @@ pub(crate) mod rich_copy;
 pub mod state_delta;
 pub(crate) mod svg;
 pub mod transition;
+pub(crate) mod usage;
 pub(crate) mod wake;
 pub(crate) mod web_links;
 pub mod widgets;
@@ -214,6 +215,7 @@ pub struct UiContext {
     pub layout: Rc<LayoutSnapshot>,
     pub server_infos: Rc<HashMap<String, Value>>,
     pub(crate) terminal_terminations: crate::shell::commands::TerminalTerminations,
+    pub(crate) usage_requests: usage::UsageRequests,
     pub(crate) timer_target: Option<u64>,
     pub(crate) panel_wake: Option<UiSignal>,
     pub(crate) core_recipients: CoreRecipients,
@@ -239,6 +241,7 @@ impl UiContext {
             layout: Rc::new(LayoutSnapshot::default()),
             server_infos: Rc::new(HashMap::new()),
             terminal_terminations: Default::default(),
+            usage_requests: Default::default(),
             timer_target: None,
             panel_wake: None,
             core_recipients: CoreRecipients::default(),

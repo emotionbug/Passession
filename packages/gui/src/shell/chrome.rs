@@ -11,10 +11,7 @@ use serde_json::Value;
 use crate::common::paint::{Font, TextSpec, rect};
 use crate::common::provider_icon::ProviderIcon;
 use crate::common::transition::{Intent, Transition};
-use crate::common::widgets::{
-    StatusBucket, agent_awaiting_background_work, agent_live_status_bucket,
-    paint_static_status_badge, paint_status_badge,
-};
+use crate::common::widgets::{StatusBucket, agent_live_status_bucket};
 use crate::common::{PanelTarget, Route, UiContext, icons, json as j, layer, tr, tr_args};
 use crate::shell::hosts::{self, Host};
 use crate::shell::layout::{Axis, CompactDestination, Layout as WindowLayout, Node};
@@ -1977,26 +1974,16 @@ pub fn tab_icon(
         if !provider.is_empty() {
             // Flutter `_tabIcon` passes no host snapshot SVG: built-in, then catalog, then bot.
             ProviderIcon::paint(ui.painter, ui.draw_icon, cx, r, provider, None, color);
-            let bucket = agent
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some()
-                .then(|| agent_live_status_bucket(agent));
-            let p = ui.p;
-            // A run waiting on background work is not busy: no spinning ring.
-            let paint = if agent_awaiting_background_work(agent) {
-                paint_static_status_badge
-            } else {
-                paint_status_badge
-            };
-            paint(
-                ui.painter,
-                cx,
-                r,
-                bucket.filter(|b| *b != StatusBucket::Done),
-                &p,
-                p.surface0,
-            );
+            if agent["status"].is_string() {
+                sidebar::session_badge(
+                    ui,
+                    cx,
+                    r,
+                    agent,
+                    agent_live_status_bucket(agent),
+                    ui.p.surface0,
+                );
+            }
             return;
         }
     }

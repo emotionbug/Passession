@@ -586,15 +586,19 @@ provider (the built-in `omp` and custom profiles that extend it), the daemon run
 its command with `usage --json` (12 s limit) and `usage accounts --json` (4 s
 limit) once per OMP store. Usage shows the provider first, for example
 `openai-codex (Oh My Pi)`, then the account, plan, windows, resets, balances and the
-time OMP measured them. Results are reused for up to five minutes unless a
-refresh is forced. Manual refresh asks OMP to refresh its own cached quota as
-well. An agent's usage is narrowed to its current model's provider and uses
+time OMP measured them. Windows using the same OMP store and credentials share
+quota readings for up to five minutes. Refreshing a quota also updates matching
+rows in other open conversations and Settings. Each conversation keeps its own
+active account and account switching options. Manual refresh asks OMP to refresh
+its own cached quota as well. An agent's usage is narrowed to its current model's provider and uses
 that agent's OMP command, environment and resumed profile. A login that OMP disabled
 (for example an expired grant) is shown as needing a new sign-in. A host where
 OMP is disabled or not installed has no OMP rows and no usage error. OMP's
 account inventory lists only OAuth logins, so an API key for a provider without
 a usage endpoint has no row. Passession no longer reads OMP's credential
-database directly; Claude and Codex rows come only from those tools' own logins.
+database directly. Disabling Codex or Claude on a host also stops usage checks
+for that tool's login, including previously cached accounts. An enabled OMP,
+Pi or OpenCode provider can still report its own login independently.
 `openai/...` API-key models never borrow a ChatGPT subscription's quota.
 
 In **Settings → Usage**, open the saved reset settings for a directly connected
@@ -694,7 +698,7 @@ stop the current turn or be sent to the model in its place.
 
 | Command | What it does |
 | --- | --- |
-| `/pause`, `/resume` | Use **Pause** beside Stop in the message editor, then **Resume** to continue. Your draft and attachments stay in place. Requires the bundled extension and OMP's pause API. In-flight tools, background processes and workers in separate runtimes can keep running. Stop cancels work rather than pausing it. |
+| `/pause`, `/resume` | Use **Pause** beside Stop in the message editor, then **Resume** to continue. The session list shows **Paused** and the tab shows a pause icon unless a permission request or error takes priority. Your draft and attachments stay in place. Requires the bundled extension and OMP's pause API. In-flight tools, background processes and workers in separate runtimes can keep running. Stop cancels work rather than pausing it. |
 | `/login [provider]` | Without a provider, lists the providers OMP can sign in to; with one, runs OMP's sign-in. Links and questions appear as dialogs. Sign-in steps that OMP does not support over RPC still need OMP's own terminal. |
 | `/logout [provider] [account number]` | Lists stored OMP credentials or removes one. |
 | `/queue`, `/queue remove <n>`, `/queue promote <n>`, `/queue mode <steering\|follow-up> <all\|one>` | Shows OMP's own queue of steering and follow-up messages and changes it. OMP finds queued messages by their text, so a change is refused when two queued messages are identical or the message is already being delivered. |

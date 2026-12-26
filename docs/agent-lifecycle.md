@@ -323,8 +323,9 @@ parentAgentId === thisAgent.id  AND  !archivedAt
 
 - **Provider subagents** are child executions owned by providers such as Claude, Codex, OpenCode, Pi, and OMP. They are not inserted into `AgentManager` as managed agents. Providers emit a separate descriptor and timeline stream through `agent.provider_subagents.*`; the client keeps that state outside the normal agent store and merges only the presentation rows into the track. A descriptor's optional `parentSubagentId` identifies its direct provider-subagent parent; an absent value identifies a direct child of the managed agent.
 
-The track shows the newest children first. OMP children also show their
-`agent://` address, the destination used to send a message with `write`.
+The track shows the newest 20 children first. **Show more** reveals the next 20.
+The status count and **Delete finished subagents** cover the full list. OMP children
+also show their `agent://` address, the destination used to send a message with `write`.
 
 Opening either kind selects its host and actual child identity in the native client. Managed agents retain their normal interactive capabilities; provider-owned child timelines are read-only observations, not independent managed agents with archive/detach/rewind authority. Closing a view changes presentation only.
 

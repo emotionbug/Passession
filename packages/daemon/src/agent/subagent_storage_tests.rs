@@ -245,6 +245,61 @@ fn unavailable_catalog_or_child_is_scoped_and_retains_stored_bytes() {
 }
 
 #[test]
+fn upgrading_a_catalog_without_empty_epochs_preserves_history_and_flags_missing_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut store = SubagentStore::default();
+    for id in ["stored", "lost"] {
+        upsert(&mut store, root, "parent", id);
+        message(&mut store, root, "parent", id, 1);
+    }
+    drop(store);
+    Connection::open(root.join("parent/index.sqlite3"))
+        .unwrap()
+        .execute_batch("ALTER TABLE children DROP COLUMN empty_epoch")
+        .unwrap();
+    fs::remove_file(timeline_path(root, "parent", "lost")).unwrap();
+    let mut store = SubagentStore::default();
+    let saved = page(&mut store, root, "parent", "stored", json!({}));
+    assert_eq!(saved["rows"][0]["item"]["text"], "stored-1");
+    let err = store
+        .fetch_persisted(root, "parent", "lost", &json!({}))
+        .unwrap_err();
+    assert_eq!(scope(&err), ("parent".into(), Some("lost".into())));
+}
+
+#[test]
+fn descriptor_only_children_keep_an_empty_cursor_until_the_first_live_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut store = SubagentStore::default();
+    for id in ["a", "b"] {
+        upsert(&mut store, root, "parent", id);
+    }
+    let first = page(&mut store, root, "parent", "a", json!({"limit":20}));
+    assert!(first["rows"].as_array().unwrap().is_empty());
+    drop(store);
+    let mut store = SubagentStore::default();
+    finished(&mut store, root, "parent", "a", "completed");
+    assert_eq!(listed(&mut store, root, "parent"), 2);
+    assert!(!timeline_path(root, "parent", "a").exists());
+    let live = message(&mut store, root, "parent", "a", 1);
+    assert_eq!(live["epoch"], first["epoch"]);
+    drop(store);
+    let mut store = SubagentStore::default();
+    let after = page(
+        &mut store,
+        root,
+        "parent",
+        "a",
+        json!({"direction":"after","cursor":{"epoch":first["epoch"],"seq":0},"limit":20}),
+    );
+    assert_eq!(after["staleCursor"], false);
+    assert_eq!(after["rows"][0]["item"]["text"], "a-1");
+    assert!(!timeline_path(root, "parent", "b").exists());
+}
+
+#[test]
 fn child_history_hydrates_only_for_writes_under_bounded_residency_with_durable_identity() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

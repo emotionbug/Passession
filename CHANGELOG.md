@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.85 - 2026-12-27
+
+### Changed
+
+- Open Shell, Eval and other tool cards to load their results. Commands, progress and image previews stay visible without downloading the full output.
+- Subagent lists show 20 at a time. Opening a child loads its latest 20 entries without syncing sibling conversations.
+- Paused OMP sessions show a pause indicator in the session list and tabs.
+- When a saved OMP result matches the original session file, Passession can use that file instead of storing a second copy. Keep the original file to reopen those results.
+
+### Fixed
+
+- Usage views share quota updates for the same host and account. Disabling a provider stops its own usage checks and removes cached reports. Accounts used through OMP remain separate.
+
 ## 0.13.84 - 2026-12-26
 
 ### Added

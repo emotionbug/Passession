@@ -2047,7 +2047,7 @@ pub fn agent_live_status_bucket(agent: &Value) -> StatusBucket {
         || j::text(j::object(agent, "turn"), "phase") == "open";
     agent_bucket(
         agent,
-        if open {
+        if open && agent["status"] != "error" {
             Some("running")
         } else {
             agent.get("status").and_then(Value::as_str)

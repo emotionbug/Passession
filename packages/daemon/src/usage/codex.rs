@@ -55,12 +55,20 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Ve
             }
         }
     } else {
-        let mut routes = vec![codex_route(selected_codex.clone())];
-        if selected_codex != default_codex {
-            routes.push(codex_route(default_codex));
+        let mut routes = Vec::new();
+        if !rt.disabled_providers.contains("codex") {
+            let include_default = selected_codex != default_codex;
+            routes.push(codex_route(selected_codex));
+            if include_default {
+                routes.push(codex_route(default_codex));
+            }
         }
-        routes.push(opencode());
-        routes.push(pi());
+        if !rt.disabled_providers.contains("opencode") {
+            routes.push(opencode());
+        }
+        if !rt.disabled_providers.contains("pi") {
+            routes.push(pi());
+        }
         routes
     };
     let mut accounts = Vec::new();

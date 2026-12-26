@@ -270,7 +270,7 @@ fn replayable(event: &Value) -> bool {
 
 /// Estimate retained allocations without reserializing the JSON. Object entries
 /// include an allowance for the map's spare slots and node links.
-fn json_heap_bytes(value: &Value) -> usize {
+pub fn json_heap_bytes(value: &Value) -> usize {
     match value {
         Value::String(text) => text.capacity(),
         Value::Array(items) => {

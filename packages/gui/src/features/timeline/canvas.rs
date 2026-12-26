@@ -804,6 +804,7 @@ pub enum HitTarget {
         format: super::mermaid::ExportFormat,
     },
     OpenSheet(String),
+    RetryToolDetail(u64),
     OpenFile(String),
     RewindMenu,
     ForkMenu {

@@ -381,6 +381,7 @@ impl App {
                 platform.observe_core_event(event);
             }
             crate::features::workspace::host::learn(event);
+            ui.usage_requests.observe(event);
             match event {
                 CoreEvent::Response {
                     request_id, result, ..

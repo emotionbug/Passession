@@ -1030,6 +1030,14 @@ fn normalized_local_target(host: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn sdk_hello_keeps_full_tool_results_even_for_mobile_identity() {
+        for client_type in ["cli", "mobile"] {
+            let frame = hello("client", client_type, None);
+            assert!(frame["capabilities"].get("lazy_tool_details").is_none());
+        }
+    }
+
+    #[test]
     fn selectors_reject_ambiguous_authority() {
         assert!(
             DaemonTarget::select_with_env(None, None, false, Some("/a"), Some("host:6767"))

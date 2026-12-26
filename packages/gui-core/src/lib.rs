@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 pub use error::CoreError;
-pub use events::EventStage;
+pub use events::{EventStage, json_heap_bytes};
 pub use host_config::{HostConfigInfo, inspect_host_config};
 pub use protocol::{response_error, response_type_for};
 #[cfg(not(target_arch = "wasm32"))]

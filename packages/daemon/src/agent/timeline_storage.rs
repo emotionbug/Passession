@@ -1,4 +1,5 @@
 use super::{RESIDENT_BYTES, RESIDENT_ROWS, Timeline};
+use crate::providers::pi_omp::{ToolJournal, ToolRecord};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -17,7 +18,23 @@ use text_tail::TextTail;
 
 const UPSERT_ROW: &str = "INSERT INTO timeline_rows(position, row_json) VALUES (?1, ?2) \
     ON CONFLICT(position) DO UPDATE SET row_json = excluded.row_json";
-const UPDATE_METADATA: &str = "UPDATE timeline_metadata SET epoch = ?1, next_seq = ?2, min_seq = ?3, version = ?4 WHERE id = 1";
+const UPDATE_METADATA: &str =
+    "UPDATE timeline_metadata SET epoch = ?1, next_seq = ?2, min_seq = ?3,
+    version = ?4 + 2 * EXISTS(SELECT 1 FROM timeline_omp_tools) WHERE id = 1";
+// Keep file authority out of row_json. Replacement and individual lifecycle
+// updates retire their old reference in the same transaction as the row.
+const TOOL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS timeline_omp_tools (
+    seq INTEGER NOT NULL, call_id TEXT NOT NULL, agent_id TEXT NOT NULL, epoch TEXT NOT NULL,
+    record TEXT NOT NULL, PRIMARY KEY(seq, call_id)
+);
+CREATE TRIGGER IF NOT EXISTS timeline_omp_update AFTER UPDATE ON timeline_rows
+WHEN json_extract(old.row_json,'$.item.metadata.toolDetailDeferred') = 1
+BEGIN DELETE FROM timeline_omp_tools WHERE seq = json_extract(old.row_json,'$.seqEnd')
+    AND call_id = json_extract(old.row_json,'$.item.callId'); END;
+CREATE TRIGGER IF NOT EXISTS timeline_omp_delete AFTER DELETE ON timeline_rows
+WHEN json_extract(old.row_json,'$.item.metadata.toolDetailDeferred') = 1
+BEGIN DELETE FROM timeline_omp_tools WHERE seq = json_extract(old.row_json,'$.seqEnd')
+    AND call_id = json_extract(old.row_json,'$.item.callId'); END;";
 const READ_METADATA: &str =
     "SELECT version, agent_id, epoch, next_seq, min_seq FROM timeline_metadata WHERE id = 1";
 // Row mutations invalidate native revision certificates in the same transaction.
@@ -153,6 +170,18 @@ static LOOKUP_INDEXES: LazyLock<[(&str, String); 2]> = LazyLock::new(|| {
             ),
         ),
     ]
+});
+/// Use the call index before inspecting ranges. Calls can share an ID across
+/// turns and can skip source sequences when other messages arrive in between.
+static FIND_TOOL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT position, row_json FROM timeline_rows WHERE {IDENTITY_KEY} = ?1
+         AND position < ?2 AND json_extract(row_json, '$.item.type') = 'tool_call'
+         AND EXISTS (SELECT 1 FROM json_each(row_json, '$.sourceSeqRanges') AS r
+                     WHERE ?3 BETWEEN json_extract(r.value, '$.startSeq')
+                                  AND json_extract(r.value, '$.endSeq'))
+         LIMIT 1"
+    )
 });
 /// The latest stored row with an identity: `identities` keeps the latest.
 static FIND_IDENTITY: LazyLock<String> = LazyLock::new(|| {
@@ -379,7 +408,7 @@ fn read_header(connection: &Connection, agent_id: &str) -> Result<Header> {
             ))
         })?;
     ensure!(
-        matches!(version, 1 | 2),
+        matches!(version, 1..=4),
         "Unsupported timeline database version"
     );
     ensure!(
@@ -390,7 +419,7 @@ fn read_header(connection: &Connection, agent_id: &str) -> Result<Header> {
         epoch,
         next_seq,
         min_seq,
-        has_tail: version == 2,
+        has_tail: matches!(version, 2 | 4),
     })
 }
 
@@ -460,6 +489,7 @@ impl Store {
         if !has_page_schema(&connection)? || !has_projection_indexes(&connection)? {
             upgrade_page_schema(&mut connection)?;
         }
+        connection.execute_batch(TOOL_SCHEMA)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         Ok(Self {
@@ -486,7 +516,7 @@ impl Store {
     fn replace(&mut self, timeline: &Timeline) -> Result<Vec<u64>> {
         let transaction = self.connection.transaction()?;
         transaction.execute("DELETE FROM timeline_rows", [])?;
-        let sizes = write_rows(&transaction, &timeline.rows)?;
+        let sizes = write_projection(&transaction, timeline)?;
         write_metadata(&transaction, timeline)?;
         transaction.commit()?;
         self.text_tail = None;
@@ -495,6 +525,18 @@ impl Store {
 
     /// One stored row selected by `sql` with `params`, and its position.
     fn find(&self, sql: &str, params: impl rusqlite::Params) -> Result<Option<(usize, Value)>> {
+        let mut found = self.find_preview(sql, params)?;
+        if let Some((_, row)) = &mut found {
+            restore_tool(&self.connection, row)?;
+        }
+        Ok(found)
+    }
+
+    fn find_preview(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<(usize, Value)>> {
         let mut found = find_row(&self.connection, sql, params)?;
         if let Some((position, row)) = &mut found {
             self.restore_text(*position, row)?;
@@ -522,6 +564,7 @@ impl Store {
         while let Some(row) = rows.next()? {
             let mut value = decode(row.get_ref(1)?.as_str()?)?;
             self.restore_text(usize::try_from(row.get::<_, i64>(0)?)?, &mut value)?;
+            restore_tool(&self.connection, &mut value)?;
             if !visit(Cow::Owned(value))? {
                 return Ok(false);
             }
@@ -701,8 +744,8 @@ fn write_header(
     timeline: &Timeline,
     tail: Option<TextTail>,
 ) -> Result<()> {
-    // Older daemons must reject an unsealed checkpoint, not serve its base
-    // row as the entire answer. Compaction restores the original v1 format.
+    // Older daemons must reject partial rows, not serve them as complete.
+    // Versions 3/4 are the corresponding 1/2 formats with journal references.
     let version = if tail.is_some() { 2 } else { 1 };
     let updated = transaction
         .prepare_cached(UPDATE_METADATA)?
@@ -727,16 +770,71 @@ fn write_revision(transaction: &Transaction<'_>, revision: Option<&Value>) -> Re
     Ok(())
 }
 
-/// Writes every row and returns each one's stored JSON length.
-fn write_rows(transaction: &Transaction<'_>, rows: &[Value]) -> Result<Vec<u64>> {
-    let mut statement = transaction.prepare_cached(UPSERT_ROW)?;
-    let mut sizes = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().enumerate() {
-        let encoded = serde_json::to_string(row)?;
-        statement.execute(params![index as i64, encoded])?;
-        sizes.push(encoded.len() as u64);
+fn restore_tool(connection: &Connection, row: &mut Value) -> Result<()> {
+    if row["item"]["type"] != "tool_call" || row["item"]["metadata"]["toolDetailDeferred"] != true {
+        return Ok(());
     }
-    Ok(sizes)
+    // A preview never grants access. Only an entry written by the local
+    // adapter for this exact checkpoint and sequence can authorize a read.
+    let record: Option<String> = connection
+        .prepare_cached(
+            "SELECT t.record FROM timeline_omp_tools t JOIN timeline_metadata m
+         ON t.agent_id = m.agent_id AND t.epoch = m.epoch
+         WHERE t.seq = ?1 AND t.call_id = ?2 AND m.id = 1",
+        )?
+        .query_row(
+            params![super::num(row, "seqEnd"), row["item"]["callId"].as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(record) = record
+        && let Some(item) = serde_json::from_str::<ToolRecord>(&record)?.restore(&row["item"])
+    {
+        row["item"] = item;
+    }
+    // A moved or damaged source leaves the preview readable and marked, so a
+    // detail request can report unavailability without breaking the page.
+    Ok(())
+}
+
+fn store_row(
+    connection: &Connection,
+    statement: &mut rusqlite::Statement<'_>,
+    timeline: &Timeline,
+    position: usize,
+    row: &Value,
+) -> Result<u64> {
+    let item = &row["item"];
+    // Do not recheckpoint a transiently unavailable tool as if the preview
+    // were its final result. The old transaction still has a usable locator.
+    ensure!(
+        item["type"] != "tool_call" || item["metadata"]["toolDetailDeferred"] != true,
+        "Cannot replace history while a native tool result is unavailable"
+    );
+    if let Some(journal) = &timeline.tool_journal
+        && item["type"] == "tool_call"
+        && let Some(preview) = crate::agent::tool_details::preview(item)
+        && let Some(record) = journal.record(item)
+    {
+        let preview = Timeline::with_item(row, preview);
+        statement.execute(params![position as i64, serde_json::to_string(&preview)?])?;
+        connection
+            .prepare_cached(
+                "INSERT INTO timeline_omp_tools(seq,call_id,agent_id,epoch,record)
+             SELECT ?1,?2,agent_id,?3,?4 FROM timeline_metadata WHERE id = 1",
+            )?
+            .execute(params![
+                super::num(row, "seqEnd"),
+                item["callId"].as_str(),
+                timeline.epoch,
+                serde_json::to_string(&record)?
+            ])?;
+        // The resident copy still owns the whole result.
+        return Ok(encoded_bytes(row));
+    }
+    let encoded = serde_json::to_string(row)?;
+    statement.execute(params![position as i64, encoded])?;
+    Ok(encoded.len() as u64)
 }
 
 /// Copies disk-backed projections one row at a time; sizes describe only the
@@ -746,10 +844,15 @@ fn write_projection(transaction: &Transaction<'_>, timeline: &Timeline) -> Resul
     let mut sizes = Vec::with_capacity(timeline.rows.len());
     let mut position = 0usize;
     timeline.scan(&[], |row| {
-        let encoded = serde_json::to_string(row.as_ref())?;
-        statement.execute(params![position as i64, encoded])?;
+        let size = store_row(
+            transaction,
+            &mut statement,
+            timeline,
+            position,
+            row.as_ref(),
+        )?;
         if position >= timeline.base {
-            sizes.push(encoded.len() as u64);
+            sizes.push(size);
         }
         position += 1;
         Ok(true)
@@ -813,7 +916,9 @@ fn create(path: &Path, agent_id: &str, timeline: &Timeline) -> Result<(Store, Ve
     for (_, sql) in LOOKUP_INDEXES.iter() {
         transaction.execute_batch(sql)?;
     }
+    transaction.execute_batch(TOOL_SCHEMA)?;
     let sizes = write_projection(&transaction, timeline)?;
+    write_header(&transaction, timeline, None)?;
     transaction.execute_batch(&PAGE_SCHEMA)?;
     transaction.execute_batch(&PROJECTION_INDEXES)?;
     transaction.execute_batch(REVISION_SCHEMA)?;
@@ -910,6 +1015,12 @@ fn hydrate(path: &Path, agent_id: &str, bounded: bool) -> Result<(Timeline, u64)
                 break;
             }
             let mut value = decode(encoded)?;
+            if value["item"]["metadata"]["toolDetailDeferred"] == true {
+                if bounded {
+                    break;
+                }
+                restore_tool(&transaction, &mut value)?;
+            }
             let size = if timeline.rows.is_empty()
                 && let Some(tail) = store.text_tail
             {
@@ -1014,6 +1125,10 @@ pub(super) fn fetch_page(path: &Path, agent_id: &str, options: &Value) -> Result
 }
 
 impl Timeline {
+    pub(in crate::agent) fn set_tool_journal(&mut self, journal: Option<ToolJournal>) {
+        self.tool_journal = journal;
+    }
+
     /// A private projection database with the normal bounded resident tail.
     /// Source-event writes are disposable: no WAL or fsync until final commit.
     pub(in crate::agent) fn history_stage() -> Result<Self> {
@@ -1095,12 +1210,19 @@ impl Timeline {
     /// Other modes select from metadata-only stubs.
     pub fn page(&self, options: &Value) -> Result<Value> {
         let mut page = self.page_rows(options)?;
+        if options["lazyToolDetails"] != true
+            && let Some(store) = &self.storage
+        {
+            for row in page["rows"].as_array_mut().expect("page rows") {
+                restore_tool(&store.connection, row)?;
+            }
+        }
         if options["includeTaskSnapshot"] == true
             && page["hasOlder"] == true
             && (page["direction"] == "tail" || page["reset"] == true)
-            && !page["rows"].as_array().is_some_and(|rows| {
-                rows.iter().any(|row| row["item"]["type"] == "todo")
-            })
+            && !page["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["item"]["type"] == "todo"))
             && let Some(todo) = self.latest_todo()?
         {
             // Do not insert an older row into the page: it would claim coverage of the gap.
@@ -1110,7 +1232,12 @@ impl Timeline {
     }
 
     fn latest_todo(&self) -> Result<Option<Value>> {
-        if let Some(row) = self.rows.iter().rev().find(|row| row["item"]["type"] == "todo") {
+        if let Some(row) = self
+            .rows
+            .iter()
+            .rev()
+            .find(|row| row["item"]["type"] == "todo")
+        {
             return Ok(Some(json!({"seqEnd":row["seqEnd"],"item":row["item"]})));
         }
         if self.base == 0 {
@@ -1174,11 +1301,14 @@ impl Timeline {
         for stub in page["rows"].as_array_mut().expect("page rows") {
             let position = stub["position"].as_u64().expect("stub position") as usize;
             if position >= self.base {
-                *stub = self.rows[position - self.base].clone();
+                *stub = Self::page_row(
+                    &self.rows[position - self.base],
+                    options["lazyToolDetails"] == true,
+                );
                 continue;
             }
             let (_, row) = store
-                .find(ROW_AT, [position as i64])?
+                .find_preview(ROW_AT, [position as i64])?
                 .context("Missing timeline row")?;
             for field in ["seqStart", "seqEnd", "sourceSeqRanges"] {
                 ensure!(row[field] == stub[field], "Invalid timeline row metadata");
@@ -1313,7 +1443,7 @@ impl Timeline {
         let mut rows = Vec::with_capacity(selected.len());
         for candidate in selected {
             let (_, row) = store
-                .find(ROW_AT, [candidate.key.1])?
+                .find_preview(ROW_AT, [candidate.key.1])?
                 .context("Missing timeline row")?;
             check_row_metadata(&row, candidate.metadata)?;
             rows.push(row);
@@ -1412,6 +1542,31 @@ impl Timeline {
                 && !visit(row)?
             {
                 break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume needs child logs but must not read every other tool result.
+    pub(super) fn visit_subagent_cards(&self, mut visit: impl FnMut(&Value)) -> Result<()> {
+        if self.base > 0 {
+            let store = self.store()?;
+            let mut statement = store.connection.prepare_cached(
+                "SELECT row_json FROM timeline_rows WHERE position < ?1
+                 AND json_extract(row_json,'$.item.type') = 'tool_call'
+                 AND json_extract(row_json,'$.item.detail.type') = 'sub_agent' ORDER BY position",
+            )?;
+            let mut rows = statement.query([self.base as i64])?;
+            while let Some(row) = rows.next()? {
+                let mut row = decode(row.get_ref(0)?.as_str()?)?;
+                restore_tool(&store.connection, &mut row)?;
+                visit(&row["item"]);
+            }
+        }
+        for row in &self.rows {
+            let item = &row["item"];
+            if item["type"] == "tool_call" && item["detail"]["type"] == "sub_agent" {
+                visit(item);
             }
         }
         Ok(())
@@ -1545,7 +1700,8 @@ impl Timeline {
             statement.query([sealed])?
         };
         while let Some(row) = rows.next()? {
-            let row = decode(row.get_ref(0)?.as_str()?)?;
+            let mut row = decode(row.get_ref(0)?.as_str()?)?;
+            restore_tool(&store.connection, &mut row)?;
             if super::num(&row, "seqEnd") <= end && !visit(&row)? {
                 break;
             }
@@ -1694,6 +1850,33 @@ impl Timeline {
             end = position;
         }
         Ok(None)
+    }
+
+    /// A retained card can predate the incremental sync window. A page reset
+    /// would fetch an unrelated tail, so resolve its exact source instead.
+    pub(in crate::agent) fn tool_detail(
+        &self,
+        epoch: &str,
+        seq: i64,
+        call: &str,
+    ) -> Result<Option<Value>> {
+        if self.epoch != epoch || seq < 1 {
+            return Ok(None);
+        }
+        if let Some(row) = self.rows.iter().rev().find(|row| {
+            row["item"]["type"] == "tool_call"
+                && row["item"]["callId"] == call
+                && super::after_key(&row["sourceSeqRanges"], seq, seq).is_some()
+        }) {
+            return Ok(Some(row["item"].clone()));
+        }
+        if self.base == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .store()?
+            .find(&FIND_TOOL, params![call, self.base as i64, seq])?
+            .map(|(_, mut row)| row["item"].take()))
     }
 
     /// The first user row submitted with client message `id`.
@@ -1966,9 +2149,13 @@ fn commit_flush<T>(
             changed.dedup();
             let mut statement = transaction.prepare_cached(UPSERT_ROW)?;
             for (index, size) in &mut changed {
-                let encoded = serde_json::to_string(&timeline.rows[*index])?;
-                statement.execute(params![(timeline.base + *index) as i64, encoded])?;
-                *size = encoded.len() as u64;
+                *size = store_row(
+                    &transaction,
+                    &mut statement,
+                    timeline,
+                    timeline.base + *index,
+                    &timeline.rows[*index],
+                )?;
             }
         }
         let tail = extension.map(|(tail, _)| tail);
@@ -2035,11 +2222,15 @@ fn project_row(
                 let id = item["id"].as_str().unwrap();
                 (Cow::Owned(format!("{plugin}/{id}")), &item["pluginId"])
             };
-            find_row(
+            let mut found = find_row(
                 connection,
                 &FIND_IDENTITY,
                 params![key, timeline.base as i64, super::kind(item), scope.as_str()],
-            )?
+            )?;
+            if let Some((_, stored)) = &mut found {
+                restore_tool(connection, stored)?;
+            }
+            found
         }
         _ => None,
     };
@@ -2047,16 +2238,12 @@ fn project_row(
         && super::merge_identity(&mut stored, &mut row)
     {
         timeline.next_seq += 1;
-        let committed = serde_json::to_string(&stored)
-            .map_err(anyhow::Error::from)
-            .and_then(|encoded| {
-                write_projected_row(
-                    timeline,
-                    position,
-                    &encoded,
-                    batch.as_ref().map(|(connection, _)| *connection),
-                )
-            });
+        let committed = write_projected_row(
+            timeline,
+            position,
+            &stored,
+            batch.as_ref().map(|(connection, _)| *connection),
+        );
         if let Err(error) = committed {
             timeline.next_seq -= 1;
             return Err(error);
@@ -2128,17 +2315,16 @@ fn project_row(
 fn write_projected_row(
     timeline: &mut Timeline,
     position: usize,
-    encoded: &str,
+    row: &Value,
     batch: Option<&Connection>,
 ) -> Result<()> {
     if let Some(connection) = batch {
-        connection
-            .prepare_cached(UPSERT_ROW)?
-            .execute(params![position as i64, encoded])?;
+        let mut statement = connection.prepare_cached(UPSERT_ROW)?;
+        store_row(connection, &mut statement, timeline, position, row)?;
         timeline.native_revision = None;
         Ok(())
     } else {
-        commit_row(timeline, position, encoded)
+        commit_row(timeline, position, &serde_json::to_string(row)?)
     }
 }
 

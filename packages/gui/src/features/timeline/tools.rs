@@ -1363,7 +1363,8 @@ pub fn build_tool_call_presentation<'a>(
     }
     let changes = file_summary(metadata, cwd);
     let loading_details = changes.is_none() && is_pending_tool_call_detail(&detail, &status, error);
-    let has_details = changes.is_some()
+    let has_details = super::tool_detail::deferred(item)
+        || changes.is_some()
         || non_empty_error(error)
         || has_meaningful_tool_call_detail(&detail)
         || !list(&metadata["ompReadImages"]).is_empty();

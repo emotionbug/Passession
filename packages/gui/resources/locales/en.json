@@ -3064,6 +3064,7 @@
       "failed": "Failed",
       "readyToReview": "Ready to review",
       "working": "Working",
+      "paused": "Paused",
       "awaitingBackgroundWork": "Waiting on background work",
       "done": "Done"
     },
@@ -4738,6 +4739,7 @@
     "title": "Subagents",
     "pillLabelOne": "1 subagent",
     "pillLabelMany": "{{count}} subagents",
+    "showMore": "Show {{count}} more",
     "pillLabelWorking": "{{count}} working",
     "pillLabelFailed": "{{count}} failed",
     "pillLabelNeedsInputOne": "1 needs input",
@@ -4922,6 +4924,10 @@
     }
   },
   "toolCallDetails": {
+    "loading": "Loading tool details…",
+    "offline": "Connect to the host to load tool details.",
+    "updateHost": "Update the host to load tool details.",
+    "unavailable": "Couldn’t load tool details.",
     "image": "Image",
     "moveFile": "Move",
     "deleteFile": "Delete",

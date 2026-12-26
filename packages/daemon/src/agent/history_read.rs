@@ -235,17 +235,24 @@ impl AgentManager {
     /// Reads only retained history. Model observations must not start a provider,
     /// even when no checkpoint exists or the agent's lifecycle lane is busy.
     pub(crate) async fn observe_timeline(&self, id: &str, options: &Value) -> Result<Value> {
+        let options = options.clone();
+        self.observe_retained(id, move |timeline| timeline.page(&options))
+            .await
+    }
+
+    pub(super) async fn observe_retained<T: Send + 'static>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Timeline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let cell = { self.agents.read().await.get(id).cloned() };
         if let Some(cell) = cell {
-            let options = options.clone();
-            return cell
-                .read_timeline(move |timeline| timeline.page(&options))
-                .await;
+            return cell.read_timeline(read).await;
         }
         self.observe_agent_snapshot(id)
             .await?
             .ok_or_else(|| anyhow!("Unknown agent '{id}'"))?;
-        self.read_checkpoint(id, options.clone())
+        self.with_checkpoint(id, read)
             .await?
             .ok_or_else(|| anyhow!("No retained timeline for agent '{id}'; reading activity does not start its provider"))
     }
@@ -347,6 +354,7 @@ impl AgentManager {
             Ok::<_, anyhow::Error>(stage)
         });
         let (coverage, stage) = tokio::join!(session.stream_history(sink), stage);
+        let journal = session.tool_journal();
         session.close().await?;
         let complete = coverage? == HistoryCoverage::Complete;
         let mut stage = stage??;
@@ -358,6 +366,7 @@ impl AgentManager {
             // complete, childless, unchanged journal supplies a certificate.
             let _guard = guard;
             if complete {
+                stage.set_tool_journal(journal);
                 stage.commit_history(&path, &id)?;
             } else if stage.checked_len()? == 0 {
                 // An unreadable or missing branch is not an empty conversation.
@@ -386,13 +395,22 @@ impl AgentManager {
     /// One page of a reusable checkpoint, or `None` when absent or obsolete.
     /// A current-format but unreadable checkpoint remains an error.
     async fn read_checkpoint(&self, id: &str, options: Value) -> Result<Option<Value>> {
+        self.with_checkpoint(id, move |timeline| timeline.page(&options))
+            .await
+    }
+
+    async fn with_checkpoint<T: Send + 'static>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Timeline) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
         let path = self.timeline_path(id)?;
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             if !Timeline::checkpoint_exists(&path, &id)? {
                 return Ok(None);
             }
-            Timeline::fetch_saved(&path, &id, &options).map(Some)
+            read(&Timeline::open_saved(&path, &id)?).map(Some)
         })
         .await?
     }
@@ -455,6 +473,11 @@ impl AgentManager {
         options: &Value,
     ) -> Result<Value> {
         let mut page = self.stored_subagent_page(root, parent, id, options).await?;
+        // Scrolling through a running child must not keep replaying its
+        // native journal and replacing the epoch underneath the reader.
+        if options["direction"] == "before" && options["cursor"].is_object() {
+            return Ok(page);
+        }
         let Some(done) = self.fetch_subagent_body(root, parent, id)? else {
             return Ok(page);
         };
@@ -814,10 +837,8 @@ impl AgentManager {
             let mut store = store
                 .lock()
                 .map_err(|_| anyhow!("Subagent lock poisoned"))?;
-            let (descriptors, _) = store.list_persisted(&root, &owner)?;
-            let finished = descriptors
-                .iter()
-                .find(|descriptor| descriptor["id"] == child.as_str())
+            let finished = store
+                .get(&owner, &child)
                 .is_some_and(|descriptor| finished_status(&descriptor["status"]));
             let outputs = store.replay_history(
                 Some(&root),

@@ -302,7 +302,19 @@ impl SubagentStore {
         }
     }
     pub fn list(&self, parent_id: &str) -> Vec<Value> {
-        let mut result = self.descriptors.get(parent_id).cloned().unwrap_or_default();
+        self.list_for_view(parent_id, None)
+    }
+    fn list_for_view(&self, parent_id: &str, view: Option<&str>) -> Vec<Value> {
+        let mut result: Vec<_> = self
+            .descriptors
+            .get(parent_id)
+            .into_iter()
+            .flatten()
+            .filter(|child| {
+                view.is_none_or(|id| child["id"] == id || child["parentSubagentId"] == id)
+            })
+            .cloned()
+            .collect();
         result.sort_by(|a, b| a["createdAt"].as_str().cmp(&b["createdAt"].as_str()));
         result
     }

@@ -183,6 +183,7 @@ operations! {
     import_agent => ("import_agent_request", "status"),
     refresh_agent => ("refresh_agent_request", "status"),
     fetch_agent_timeline => ("fetch_agent_timeline_request", "fetch_agent_timeline_response"),
+    fetch_agent_timeline_tool_detail => ("agent.timeline.tool_detail.request", "agent.timeline.tool_detail.response"),
     list_agent_timeline_prompts => ("agent.timeline.list_prompts.request", "agent.timeline.list_prompts.response"),
     list_provider_subagents => ("agent.provider_subagents.list.request", "agent.provider_subagents.list.response"),
     delete_provider_subagents => ("agent.provider_subagents.delete.request", "agent.provider_subagents.delete.response"),

@@ -40,8 +40,8 @@ const RESIDENT_BYTES: u64 = 32 << 20;
 /// Open parent catalog connections. Descriptor indexes stay resident without one.
 const OPEN_CATALOGS: usize = 8;
 const INSERT_CHILD: &str =
-    "INSERT INTO children(id, descriptor) VALUES (?1, NULL) ON CONFLICT(id) DO NOTHING";
-const UPSERT_CHILD: &str = "INSERT INTO children(id, descriptor) VALUES (?1, ?2) \
+    "INSERT INTO children(id) VALUES (?1) ON CONFLICT(id) DO UPDATE SET empty_epoch=NULL";
+const UPSERT_CHILD: &str = "INSERT INTO children(id, descriptor, empty_epoch) VALUES (?1, ?2, ?3) \
     ON CONFLICT(id) DO UPDATE SET descriptor=excluded.descriptor";
 
 /// Persisted subagent state that cannot be read or written without replacing or
@@ -83,10 +83,15 @@ fn unavailable(parent: &str, child: Option<&str>, reason: String) -> anyhow::Err
     anyhow::Error::new(SubagentStorageUnavailable::new(parent, child, reason))
 }
 
+enum ChildStorage {
+    Empty(String),
+    Stored,
+    Unavailable(String),
+}
+
 /// Index of one parent's catalog. Children are hydrated separately.
 pub(super) struct Catalog {
-    /// Cataloged child ids; `Some` records why the row's descriptor is unreadable.
-    children: HashMap<String, Option<String>>,
+    children: HashMap<String, ChildStorage>,
     /// Children the user deleted. Replayed history and provider events for
     /// them are dropped so a deletion survives restarts and agent resumes;
     /// only a live `running` upsert (the child runs again) lifts it.
@@ -191,6 +196,11 @@ fn open_catalog(path: &Path, parent: &str) -> Result<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     // Additive: catalogs written before deletions existed gain it on open.
     connection.execute_batch("CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY)")?;
+    // NULL means a database must exist, including every pre-migration child.
+    // A missing durable history must never be mistaken for an unopened child.
+    if !connection.column_exists(None, "children", "empty_epoch")? {
+        connection.execute_batch("ALTER TABLE children ADD COLUMN empty_epoch TEXT")?;
+    }
     Ok(connection)
 }
 /// The child's timeline database and its WAL sidecars; missing files are fine.
@@ -369,9 +379,21 @@ impl SubagentStore {
         root: &Path,
         parent: &str,
     ) -> Result<(Vec<Value>, Vec<SubagentStorageUnavailable>)> {
+        self.list_view(root, parent, None)
+    }
+
+    pub(crate) fn list_view(
+        &mut self,
+        root: &Path,
+        parent: &str,
+        view: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<SubagentStorageUnavailable>)> {
         self.ensure_parent(root, parent, false)?;
         self.release_excess();
-        Ok((self.list(parent), self.unreadable_children(parent)))
+        Ok((
+            self.list_for_view(parent, view),
+            self.unreadable_children(parent),
+        ))
     }
 
     /// Descriptors across persisted parents, plus every parent catalog or child
@@ -424,23 +446,42 @@ impl SubagentStore {
         id: &str,
         options: &Value,
     ) -> Result<Value> {
+        self.read_persisted(root, parent, id, |timeline| timeline.page(options))
+    }
+
+    pub(in crate::agent) fn read_persisted<T>(
+        &mut self,
+        root: &Path,
+        parent: &str,
+        id: &str,
+        read: impl FnOnce(&Timeline) -> Result<T>,
+    ) -> Result<T> {
         if !(self.ensure_parent(root, parent, false)? && self.cataloged(parent, id)?) {
             bail!("Unknown agent '{parent}\0{id}'");
         }
+        if let ChildStorage::Empty(epoch) = &self.catalogs[parent].children[id] {
+            let result = read(&Timeline {
+                epoch: epoch.clone(),
+                ..Timeline::new()
+            });
+            self.release_excess();
+            return result;
+        }
         let key = (parent.to_owned(), id.to_owned());
-        let page = if self.residency.children.contains_key(&key) {
+        let result = if self.residency.children.contains_key(&key) {
             self.residency.touch(&key);
-            self.timelines[&key].fetch(options)
+            read(&self.timelines[&key])
         } else {
-            storage::fetch_page(&timeline_path(root, parent, id), &identity(parent, id), options)
+            storage::open_saved(&timeline_path(root, parent, id), &identity(parent, id))
+                .and_then(|timeline| read(&timeline))
                 .map_err(|error| {
                     let reason = format!("{error:#}");
                     tracing::warn!(parent_id = parent, subagent_id = id, error = %reason, "Subagent history unavailable; stored files retained");
                     unavailable(parent, Some(id), reason)
-                })?
+                })
         };
         self.release_excess();
-        Ok(page)
+        result
     }
 
     /// Inactive release: drop a parent's hydrated children and its catalog
@@ -654,7 +695,7 @@ impl SubagentStore {
         event: &Value,
     ) -> Result<Value> {
         if !self.ensure_child(root, parent, id)? {
-            self.create_child(root, parent, id, None)?;
+            self.create_child(root, parent, id)?;
         }
         let key = (parent.to_owned(), id.to_owned());
         let timeline = self
@@ -682,7 +723,7 @@ impl SubagentStore {
         event: &Value,
     ) -> Result<Value> {
         if !self.ensure_child(root, parent, id)? {
-            self.create_child(root, parent, id, None)?;
+            self.create_child(root, parent, id)?;
         }
         let key = (parent.to_owned(), id.to_owned());
         let timeline = self
@@ -719,12 +760,16 @@ impl SubagentStore {
             return Ok(Value::Null);
         };
         let encoded = serde_json::to_string(&descriptor)?;
-        if cataloged {
-            self.catalog(root, parent)?
-                .prepare_cached(UPSERT_CHILD)?
-                .execute(params![id, encoded])?;
-        } else {
-            self.create_child(root, parent, id, Some(&encoded))?;
+        let empty_epoch = (!cataloged).then(|| uuid::Uuid::new_v4().to_string());
+        self.catalog(root, parent)?
+            .prepare_cached(UPSERT_CHILD)?
+            .execute(params![id, encoded, empty_epoch])?;
+        if let Some(epoch) = empty_epoch {
+            self.catalogs
+                .get_mut(parent)
+                .expect("indexed catalog")
+                .children
+                .insert(id.to_owned(), ChildStorage::Empty(epoch));
         }
         self.store_descriptor(descriptor.clone());
         Ok(json!({"type":"upsert","subagent":descriptor}))
@@ -751,23 +796,17 @@ impl SubagentStore {
         Ok(output)
     }
 
-    /// A child first seen now gets a durable empty database before its catalog row.
-    fn create_child(
-        &mut self,
-        root: &Path,
-        parent: &str,
-        id: &str,
-        descriptor: Option<&str>,
-    ) -> Result<()> {
+    /// The first live row keeps the empty page's epoch so existing readers
+    /// can append it without a reset. Persist before clearing the catalog marker.
+    fn create_child(&mut self, root: &Path, parent: &str, id: &str) -> Result<()> {
         let mut timeline = Timeline::new();
+        if let Some(ChildStorage::Empty(epoch)) = self.catalogs[parent].children.get(id) {
+            timeline.epoch.clone_from(epoch);
+        }
         timeline.persist(&timeline_path(root, parent, id), &identity(parent, id))?;
-        let catalog = self.catalog(root, parent)?;
-        match descriptor {
-            Some(descriptor) => catalog
-                .prepare_cached(UPSERT_CHILD)?
-                .execute(params![id, descriptor])?,
-            None => catalog.prepare_cached(INSERT_CHILD)?.execute([id])?,
-        };
+        self.catalog(root, parent)?
+            .prepare_cached(INSERT_CHILD)?
+            .execute([id])?;
         self.index_child(parent, id);
         let key = (parent.to_owned(), id.to_owned());
         self.timelines.insert(key.clone(), timeline);
@@ -811,7 +850,7 @@ impl SubagentStore {
             let mut connection = Connection::open(file.path())?;
             connection.pragma_update(None, "synchronous", "FULL")?;
             let transaction = connection.transaction()?;
-            transaction.execute_batch("CREATE TABLE identity(version INTEGER NOT NULL, parent_id TEXT NOT NULL); CREATE TABLE children(id TEXT PRIMARY KEY, descriptor TEXT);")?;
+            transaction.execute_batch("CREATE TABLE identity(version INTEGER NOT NULL, parent_id TEXT NOT NULL); CREATE TABLE children(id TEXT PRIMARY KEY, descriptor TEXT, empty_epoch TEXT);")?;
             transaction.execute("INSERT INTO identity VALUES (1, ?1)", [parent])?;
             transaction.commit()?;
             drop(connection);
@@ -825,8 +864,8 @@ impl SubagentStore {
         let mut descriptors = Vec::new();
         let mut children = HashMap::new();
         {
-            let mut statement =
-                connection.prepare("SELECT id, descriptor FROM children ORDER BY rowid")?;
+            let mut statement = connection
+                .prepare("SELECT id, descriptor, empty_epoch FROM children ORDER BY rowid")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
@@ -844,13 +883,17 @@ impl SubagentStore {
                 match descriptor {
                     Ok(descriptor) => {
                         descriptors.extend(descriptor);
-                        children.insert(id, None);
+                        let storage = match row.get::<_, Option<String>>(2)? {
+                            Some(epoch) => ChildStorage::Empty(epoch),
+                            None => ChildStorage::Stored,
+                        };
+                        children.insert(id, storage);
                     }
                     // The row stays as stored; this child alone refuses reads and writes.
                     Err(error) => {
                         let reason = format!("{error:#}");
                         tracing::warn!(parent_id = parent, subagent_id = id, error = %reason, "Subagent descriptor unreadable; catalog row retained");
-                        children.insert(id, Some(reason));
+                        children.insert(id, ChildStorage::Unavailable(reason));
                     }
                 }
             }
@@ -889,8 +932,10 @@ impl SubagentStore {
             .get(id)
         {
             None => Ok(false),
-            Some(Some(reason)) => Err(unavailable(parent, Some(id), reason.clone())),
-            Some(None) => Ok(true),
+            Some(ChildStorage::Unavailable(reason)) => {
+                Err(unavailable(parent, Some(id), reason.clone()))
+            }
+            Some(_) => Ok(true),
         }
     }
 
@@ -900,21 +945,26 @@ impl SubagentStore {
             .get(parent)
             .into_iter()
             .flat_map(|catalog| catalog.children.iter())
-            .filter_map(|(id, reason)| {
-                reason.as_ref().map(|reason| {
-                    SubagentStorageUnavailable::new(parent, Some(id.as_str()), reason.clone())
-                })
+            .filter_map(|(id, storage)| match storage {
+                ChildStorage::Unavailable(reason) => Some(SubagentStorageUnavailable::new(
+                    parent,
+                    Some(id.as_str()),
+                    reason.clone(),
+                )),
+                _ => None,
             })
             .collect();
         unreadable.sort_by(|left, right| left.child.cmp(&right.child));
         unreadable
     }
 
-    /// Hydrate one cataloged child for a write or replay. `Ok(false)`: the
-    /// catalog has no such child. A missing or unreadable database is reported,
+    /// Hydrate one child for a write or replay. `Ok(false)` means the
+    /// child has no body yet. A missing or unreadable database is reported,
     /// never replaced by an empty timeline that a later write would persist.
     fn ensure_child(&mut self, root: &Path, parent: &str, id: &str) -> Result<bool> {
-        if !self.cataloged(parent, id)? {
+        if !self.cataloged(parent, id)?
+            || matches!(self.catalogs[parent].children[id], ChildStorage::Empty(_))
+        {
             return Ok(false);
         }
         let key = (parent.to_owned(), id.to_owned());
@@ -949,7 +999,7 @@ impl SubagentStore {
             .get_mut(parent)
             .expect("indexed subagent catalog")
             .children
-            .insert(id.to_owned(), None);
+            .insert(id.to_owned(), ChildStorage::Stored);
     }
 
     /// The parent's catalog connection, reopened (and re-verified) after release.

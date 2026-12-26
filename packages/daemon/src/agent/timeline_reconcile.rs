@@ -24,6 +24,7 @@ impl Timeline {
             return Ok(None);
         };
         replacement.bounded = self.bounded;
+        replacement.tool_journal = self.tool_journal.clone();
         if let Some((path, agent_id)) = destination {
             replacement.persist(path, agent_id)?;
         }

@@ -499,6 +499,7 @@ pub struct Session {
     persistence_enabled: bool,
     omp_draft: bool,
     replay_revision: Mutex<Option<Value>>,
+    tool_journal: Option<super::ToolJournal>,
 }
 impl Inner {
     async fn publish_job_history(&self, recent: Vec<Value>) -> Result<()> {
@@ -3165,6 +3166,32 @@ impl Session {
                 .command
                 .iter()
                 .any(|arg| arg == "--no-session" || arg.starts_with("--no-session="));
+        let tool_journal = if omp && persistence_enabled {
+            let native = {
+                let state = inner.state.lock().unwrap();
+                state.native["sessionFile"]
+                    .as_str()
+                    .zip(state.native["sessionId"].as_str())
+                    .map(|(file, id)| (file.to_owned(), id.to_owned()))
+            };
+            if let Some((file, id)) = native {
+                let original = path
+                    .as_deref()
+                    .filter(|_| checkpoint_matches || snapshot.is_some());
+                super::ToolJournal::for_session(
+                    &inner.spec,
+                    &file,
+                    &id,
+                    original,
+                    snapshot.as_deref(),
+                )
+                .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             persistence_enabled,
             omp_draft: omp_draft && persistence_enabled,
@@ -3179,6 +3206,7 @@ impl Session {
             initial_history: Mutex::new(snapshot.map(InitialHistory::Omp).or(loaded)),
             original_persistence: if history_only { persistence } else { None },
             replay_revision: Mutex::new(before),
+            tool_journal,
         }))
     }
     /// Whether a native rewind result can be replayed from a persisted file.
@@ -3683,6 +3711,9 @@ impl AgentSession for Session {
         // OMP reads a steer at its next step and then reports it as a user message carrying
         // this client message id; that report is where the message belongs in the timeline.
         Ok(json!({"status":"accepted","recordsOnDelivery":omp}))
+    }
+    fn tool_journal(&self) -> Option<super::ToolJournal> {
+        self.tool_journal.clone()
     }
     async fn history_revision(&self) -> Option<Value> {
         if self.inner.spec.family != "omp" {

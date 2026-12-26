@@ -218,6 +218,10 @@ fn project_fields(source: &Value, keys: &[&str]) -> Value {
 }
 
 pub(crate) fn serialize_stream_event(event: &Value) -> Option<Value> {
+    project_event(event, false)
+}
+
+fn project_event(event: &Value, lazy: bool) -> Option<Value> {
     let fields: &[&str] = match event["type"].as_str()? {
         "thread_started" => &["type", "provider", "sessionId"],
         "turn_started" => &["type", "provider", "turnId"],
@@ -227,7 +231,7 @@ pub(crate) fn serialize_stream_event(event: &Value) -> Option<Value> {
         "timeline" => {
             let mut projected = project_fields(event, &["type", "provider"]);
             if let Some(item) = event.get("item") {
-                projected["item"] = crate::activity::fork::display_item(item);
+                projected["item"] = crate::agent::tool_details::display_item(item, lazy);
             }
             if let Some(turn) = event.get("turnId") {
                 projected["turnId"] = turn.clone();
@@ -254,7 +258,12 @@ pub(crate) fn serialize_stream_event(event: &Value) -> Option<Value> {
 }
 
 pub(in crate::agent) fn stream_message(output: &Value) -> Option<Value> {
-    let event = serialize_stream_event(&output["event"])?;
+    project_stream_message(output, false)
+}
+
+pub(super) fn project_stream_message(output: &Value, lazy: bool) -> Option<Value> {
+    let lazy = lazy && output["seq"].is_number() && output["epoch"].is_string();
+    let event = project_event(&output["event"], lazy)?;
     let mut payload = json!({"agentId":output["agentId"].as_str().unwrap_or_default()});
     payload["event"] = event;
     payload["timestamp"] = output
@@ -300,7 +309,10 @@ pub(crate) fn project_legacy_event(
             if event["type"] == "timeline" && !item_allowed(&event["item"]) {
                 return None;
             }
-            projected["payload"]["event"] = serialize_stream_event(event)?;
+            let lazy = supports("lazy_tool_details")
+                && message["payload"]["seq"].is_number()
+                && message["payload"]["epoch"].is_string();
+            projected["payload"]["event"] = project_event(event, lazy)?;
         }
         "agent.timeline.replacement" if !supports("timeline_replacement_invalidation") => {
             return None;
@@ -428,6 +440,110 @@ mod tests {
         let event = serialize_stream_event(&json!({"type":"turn_completed","provider":"claude","turnId":"turn","timestamp":"internal","usage":{"inputTokens":1}})).unwrap();
         assert!(event.get("timestamp").is_none());
         assert_eq!(event["usage"]["inputTokens"], 1);
+    }
+
+    #[test]
+    fn lazy_tool_details_keep_progress_media_and_inline_messages_but_not_hidden_payloads() {
+        let event = |name: &str, detail: Value| {
+            json!({
+                "agentId":"a","seq":17,"epoch":"epoch","timestamp":"2026-01-01T00:00:00.000Z",
+                "event":{"type":"timeline","provider":"omp","turnId":"turn","item":{
+                    "type":"tool_call","callId":"id","name":name,"status":"running","detail":detail
+                }}
+            })
+        };
+        let shell = event(
+            "bash",
+            json!({"type":"shell","command":"test","output":"hidden\nfirst\r42% complete\n"}),
+        );
+        let lazy = project_stream_message(&shell, true).unwrap();
+        assert_eq!(
+            lazy["payload"]["event"]["item"]["detail"]["output"],
+            "42% complete"
+        );
+        assert_eq!(lazy["payload"]["seq"], 17);
+        assert_eq!(
+            stream_message(&shell).unwrap()["payload"]["event"]["item"],
+            shell["event"]["item"]
+        );
+        let mut eval = event(
+            "eval",
+            json!({"type":"unknown","input":{"title":"Preview","code":"hidden input"},
+            "output":{"content":[{"type":"text","text":"hidden output"},{"type":"image","uri":"file:///preview.png"}]}}),
+        );
+        eval["event"]["item"]["metadata"] = json!({"ompFileChanges":[{"name":"edit",
+            "detail":{"type":"edit","filePath":"lib.rs","unifiedDiff":"hidden diff"}}]});
+        let lazy = project_stream_message(&eval, true).unwrap();
+        let item = &lazy["payload"]["event"]["item"];
+        assert_eq!(item["detail"]["input"], json!({"title":"Preview"}));
+        assert_eq!(
+            item["detail"]["output"]["content"][0]["uri"],
+            "file:///preview.png"
+        );
+        assert_eq!(
+            item["metadata"]["ompFileChanges"][0]["detail"]["filePath"],
+            "lib.rs"
+        );
+        assert_eq!(item["metadata"]["toolDetailDeferred"], true);
+        assert!(!lazy.to_string().contains("hidden"));
+        for (name, detail) in [
+            (
+                "read",
+                json!({"type":"read","filePath":"path","content":"hidden"}),
+            ),
+            (
+                "write",
+                json!({"type":"write","filePath":"path","content":"hidden"}),
+            ),
+            (
+                "task",
+                json!({"type":"sub_agent","description":"summary","log":"hidden"}),
+            ),
+            (
+                "fetch",
+                json!({"type":"fetch","url":"https://example.org","result":"hidden"}),
+            ),
+            (
+                "search",
+                json!({"type":"search","query":"cargo","filePaths":["hidden"]}),
+            ),
+            (
+                "tool",
+                json!({"type":"plain_text","label":"action","text":"hidden"}),
+            ),
+            (
+                "tool",
+                json!({"type":"unknown","input":"hidden","output":{"data":"hidden"}}),
+            ),
+        ] {
+            let source = event(name, detail);
+            let lazy = project_stream_message(&source, true).unwrap();
+            assert!(!lazy.to_string().contains("hidden"), "{lazy}");
+            assert_eq!(
+                lazy["payload"]["event"]["item"]["metadata"]["toolDetailDeferred"],
+                true
+            );
+        }
+        for source in [
+            event(
+                "write",
+                json!({"type":"unknown","input":{"path":"agent://child","content":"message"},"output":{"recipient":"Child"}}),
+            ),
+            event(
+                "speak",
+                json!({"type":"unknown","input":"spoken","output":null}),
+            ),
+            event("plan", json!({"type":"plan","text":"approval"})),
+            event(
+                "TodoWrite",
+                json!({"type":"unknown","input":{"todos":[{"content":"task"}]},"output":null}),
+            ),
+        ] {
+            assert_eq!(
+                project_stream_message(&source, true),
+                stream_message(&source)
+            );
+        }
     }
 
     #[test]

@@ -14,8 +14,11 @@ mod host_tools;
 mod launch;
 mod prompt;
 mod session;
+mod tool_journal;
 #[cfg(all(test, unix))]
 pub(crate) use session::omp_controls::tests::fixture_provider_spec;
+pub use tool_journal::ToolJournal;
+pub(crate) use tool_journal::ToolRecord;
 mod transport;
 pub(crate) use transport::SavedModelUnavailable;
 

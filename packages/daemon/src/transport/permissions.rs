@@ -152,6 +152,7 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "agent.provider_subagents.list.request"
         | "agent.provider_subagents.timeline.get.request"
         | "agent.timeline.search.request"
+        | "agent.timeline.tool_detail.request"
         | "agent.timeline.list_prompts.request"
         | "branch_suggestions_request"
         | "capture_terminal_request"
@@ -349,6 +350,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "agent.provider_subagents.timeline.get.response"
         | "agent.provider_subagents.update"
         | "agent.timeline.search.response"
+        | "agent.timeline.tool_detail.response"
         | "agent.timeline.list_prompts.response"
         | "artifact"
         | "assistant_chunk"
@@ -543,5 +545,22 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "schedule/run-once/response"
         | "schedule/update/response" => Some(&["automation.manage"]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_details_require_workspace_read_in_both_directions() {
+        let request = json!({"type":"agent.timeline.tool_detail.request"});
+        let response = json!({"type":"agent.timeline.tool_detail.response"});
+        for grant in OWNER_PERMISSIONS {
+            let allowed = *grant == "workspace.read";
+            assert_eq!(allows_inbound(&request, |p| p == *grant), allowed);
+            assert_eq!(allows_outbound(&response, |p| p == *grant), allowed);
+        }
     }
 }

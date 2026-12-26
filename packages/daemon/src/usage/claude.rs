@@ -181,7 +181,14 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Ve
             Vec::new()
         }
     } else {
-        vec![claude_route(rt, &home, env).await, pi()]
+        let mut routes = Vec::new();
+        if !rt.disabled_providers.contains("claude") {
+            routes.push(claude_route(rt, &home, env).await);
+        }
+        if !rt.disabled_providers.contains("pi") {
+            routes.push(pi());
+        }
+        routes
     };
     let mut accounts = Vec::new();
     for route in routes {

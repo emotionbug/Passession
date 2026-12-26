@@ -189,9 +189,11 @@ async fn timeline_request_as(
         app_version: None,
         cancel: CancellationToken::new(),
     });
-    let mut message = json!({
-        "type":"fetch_agent_timeline_request","requestId":"history","agentId":id,"projection":"projected"
-    });
+    let mut message = if options["type"] == "agent.timeline.tool_detail.request" {
+        json!({"requestId":"detail","agentId":id})
+    } else {
+        json!({"type":"fetch_agent_timeline_request","requestId":"history","agentId":id,"projection":"projected"})
+    };
     merge(&mut message, &options);
     let request = source.for_request(message.clone());
     assert!(manager.handle(&request, &message).await.unwrap());
@@ -200,9 +202,123 @@ async fn timeline_request_as(
         panic!("expected timeline response");
     };
     let response: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(response["message"]["type"], "fetch_agent_timeline_response");
+    let expected = if message["type"] == "agent.timeline.tool_detail.request" {
+        "agent.timeline.tool_detail.response"
+    } else {
+        "fetch_agent_timeline_response"
+    };
+    assert_eq!(response["message"]["type"], expected);
+    assert_eq!(
+        response["message"]["payload"]["requestId"],
+        message["requestId"]
+    );
     source.detach();
     response["message"]["payload"].clone()
+}
+
+#[tokio::test]
+async fn lazy_tool_details_read_only_the_selected_result_without_preparing_history() {
+    let (root, app) = fixture().await;
+    let manager = &app.agents;
+    let tool = |status, output| {
+        json!({"type":"tool_call","callId":"call","name":"bash","status":status,
+        "detail":{"type":"shell","command":"cargo check","output":output}})
+    };
+    let result = tool("completed", "parent result");
+    let epoch = store_agent(
+        &app,
+        PARENT,
+        root.path(),
+        &[
+            tool("running", "progress"),
+            json!({"type":"assistant_message","text":"interleaved"}),
+            result,
+        ],
+    )
+    .await;
+    let mut caps = saved_reads();
+    caps["lazy_tool_details"] = json!(true);
+    let page = timeline_request(
+        manager,
+        caps.clone(),
+        PARENT,
+        json!({"observationOnly":true}),
+    )
+    .await;
+    assert_eq!(
+        page["entries"][0]["item"]["metadata"]["toolDetailDeferred"],
+        true
+    );
+    assert_eq!(
+        page["entries"][0]["item"]["detail"]["command"],
+        "cargo check"
+    );
+    assert!(!page.to_string().contains("parent result"));
+    let legacy = timeline_request(
+        manager,
+        legacy_reads(),
+        PARENT,
+        json!({"observationOnly":true}),
+    )
+    .await;
+    assert_eq!(
+        legacy["entries"][0]["item"]["detail"]["output"],
+        "parent result"
+    );
+    // An older checkpoint may start its sync window at the first new event
+    // while still displaying older calls. Detail lookup is not a resync.
+    rusqlite::Connection::open(manager.timeline_path(PARENT).unwrap())
+        .unwrap()
+        .execute("UPDATE timeline_metadata SET min_seq = 3 WHERE id = 1", [])
+        .unwrap();
+    let mut request =
+        json!({"type":"agent.timeline.tool_detail.request","epoch":epoch,"callId":"call","seq":3});
+    for seq in [1, 3] {
+        request["seq"] = json!(seq);
+        let reply = timeline_request_as(manager, caps.clone(), true, PARENT, request.clone()).await;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(reply["item"], legacy["entries"][0]["item"]);
+    }
+    for wrong in [
+        json!({"seq":2}),
+        json!({"callId":"someone-else"}),
+        json!({"epoch":"old"}),
+    ] {
+        let mut invalid = request.clone();
+        merge(&mut invalid, &wrong);
+        let reply = timeline_request(manager, caps.clone(), PARENT, invalid).await;
+        assert!(
+            reply["item"].is_null() && reply["error"].is_string(),
+            "{reply}"
+        );
+    }
+    let children = app.home.join("agent-subagents");
+    store_children(&children, PARENT, &[("child", &[])]);
+    let child = SubagentStore::default()
+        .apply_persisted(
+            &children,
+            PARENT,
+            "omp",
+            &child_event(
+                "child",
+                json!({"type":"timeline","item":tool("completed","child result")}),
+            ),
+        )
+        .unwrap();
+    request["epoch"] = child["epoch"].clone();
+    request["seq"] = child["row"]["seq"].clone();
+    request["subagentId"] = json!("child");
+    let reply = timeline_request(manager, caps, PARENT, request).await;
+    assert_eq!(reply["subagentId"], "child");
+    assert_eq!(reply["item"]["detail"]["output"], "child result", "{reply}");
+    assert!(manager.preparations.status(PARENT).is_none());
+    assert!(
+        manager
+            .subagent_reads
+            .status(&subagent_key(PARENT, "child"))
+            .is_none()
+    );
+    assert!(!manager.agents.read().await.contains_key(PARENT));
 }
 
 /// The next published preparation observation for any agent.
@@ -432,11 +548,17 @@ async fn omp_missing_checkpoint_serves_native_history_before_launch_finishes() -
     agent["persistence"]["provider"] = json!("saved-omp");
     agent["persistence"]["nativeHandle"] = json!(path);
     manager.storage()?.upsert(agent).await?;
-    tokio::fs::write(&path, format!("{}\n{}\n{}\n",
+    let output = "journal-only!".repeat(6000);
+    let journal = [
         json!({"type":"session","version":3,"id":"native","cwd":root.path()}),
         json!({"type":"message","id":"a","message":{"role":"user","content":"older"}}),
-        json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"newer"}})
-    )).await?;
+        json!({"type":"message","id":"call","parentId":"a","message":{"role":"assistant",
+            "content":[{"type":"toolCall","id":"shell","name":"bash","arguments":{"command":"pwd"}}]}}),
+        json!({"type":"message","id":"result","parentId":"call","message":{"role":"toolResult",
+            "toolCallId":"shell","toolName":"bash","content":[{"type":"text","text":output}]}}),
+        json!({"type":"message","id":"b","parentId":"result","message":{"role":"user","content":"newer"}}),
+    ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
+    tokio::fs::write(&path, &journal).await?;
 
     // A joined launch cannot finish until its owner replies. No CLI is started.
     let Begin::Started { sender, .. } = manager.preparations.begin(PARENT) else {
@@ -449,10 +571,67 @@ async fn omp_missing_checkpoint_serves_native_history_before_launch_finishes() -
     .await??;
     assert_eq!(page["historySource"], "saved");
     assert_eq!(page["rows"][0]["item"]["text"], "newer");
-    let checkpoint = Timeline::load(&manager.timeline_path(PARENT)?, PARENT)?;
-    assert_eq!(checkpoint.rows()[0]["item"]["text"], "older");
+    let db = manager.timeline_path(PARENT)?;
+    let checkpoint = Timeline::load(&db, PARENT)?;
+    let rows = checkpoint.all_rows()?;
+    assert_eq!(rows[0]["item"]["text"], "older");
+    assert_eq!(rows[1]["item"]["detail"]["output"], &output[..65536]);
     #[cfg(any(unix, windows))]
     assert!(checkpoint.native_revision().is_some());
+    #[cfg(unix)]
+    {
+        let mut checkpoint = checkpoint;
+        let connection = rusqlite::Connection::open(&db)?;
+        let (body, record): (String, String) = connection.query_row(
+            "SELECT row_json, record FROM timeline_rows JOIN timeline_omp_tools
+             ON json_extract(row_json,'$.seqEnd') = seq WHERE call_id = 'shell'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert!(!body.contains("journal-only!") && !record.contains("journal-only!"));
+        let lazy = json!({"lazyToolDetails":true});
+        let page = checkpoint.page(&lazy)?;
+        assert_eq!(
+            page["rows"][1]["item"]["metadata"]["toolDetailDeferred"],
+            true
+        );
+        assert_eq!(page["rows"][1]["item"]["detail"]["command"], "pwd");
+        assert!(!page.to_string().contains("saved.jsonl"));
+        let lookup = json!({"direction":"after","limit":1,
+            "cursor":{"epoch":checkpoint.epoch(),"seq":rows[1]["seqEnd"].as_i64().unwrap() - 1}});
+        assert_eq!(
+            Timeline::fetch_saved(&db, PARENT, &lookup)?["rows"][0],
+            rows[1]
+        );
+        // No admitted session on a cold writer. Even provider metadata that
+        // looks like an internal reference cannot displace its only result.
+        let mut unverified = rows[1]["item"].clone();
+        unverified["callId"] = json!("another");
+        unverified["metadata"] = json!({"toolDetailDeferred":true, "file":path});
+        checkpoint.append_persisted(&db, PARENT, unverified, &Value::Null)?;
+        tokio::fs::remove_file(&path).await?;
+        let unavailable = Timeline::fetch_saved(&db, PARENT, &json!({}))?;
+        assert_eq!(unavailable["rows"][1], page["rows"][1]);
+        assert_eq!(unavailable["rows"][2]["item"]["text"], "newer");
+        assert_eq!(
+            unavailable["rows"][3]["item"]["detail"]["output"],
+            &output[..65536]
+        );
+        assert!(
+            unavailable["rows"][3]["item"]["metadata"]
+                .get("toolDetailDeferred")
+                .is_none()
+        );
+        // A failed read did not destroy the reference.
+        tokio::fs::write(&path, journal).await?;
+        assert_eq!(
+            Timeline::fetch_saved(&db, PARENT, &lookup)?["rows"][0],
+            rows[1]
+        );
+        connection.execute("UPDATE timeline_metadata SET epoch='another-epoch'", [])?;
+        let stale = Timeline::fetch_saved(&db, PARENT, &json!({}))?;
+        assert_eq!(stale["rows"][1], page["rows"][1]);
+    }
     drop(sender);
     app.providers.catalogs.shutdown().await;
     Ok(())
@@ -774,6 +953,48 @@ fn store_children(root: &Path, parent: &str, children: &[(&str, &[&str])]) {
             }))).unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn child_view_lists_just_its_branch_and_pages_back_without_native_replay() {
+    let (root, app) = fixture().await;
+    let manager = &app.agents;
+    manager
+        .storage()
+        .unwrap()
+        .upsert(record(PARENT, root.path(), true))
+        .await
+        .unwrap();
+    let children = app.home.join("agent-subagents");
+    store_children(
+        &children,
+        PARENT,
+        &[("a", &["old", "latest"]), ("sibling", &[])],
+    );
+    let mut store = SubagentStore::default();
+    store
+        .apply_persisted(
+            &children,
+            PARENT,
+            "omp",
+            &json!({"type":"upsert","id":"nested","parentSubagentId":"a"}),
+        )
+        .unwrap();
+    drop(store);
+    let view = manager.subagents_for_view(PARENT, Some("a")).await.unwrap();
+    assert_eq!(view.len(), 2);
+    assert!(view.iter().any(|child| child["id"] == "a"));
+    assert!(view.iter().any(|child| child["id"] == "nested"));
+    assert!(view.iter().all(|child| child.get("source").is_none()));
+    let tail = manager
+        .stored_subagent_page(&children, PARENT, "a", &json!({"limit":1}))
+        .await
+        .unwrap();
+    let before = manager.subagent_timeline(PARENT, "a", &json!({
+        "direction":"before","cursor":{"epoch":tail["epoch"],"seq":tail["startSeq"]},"limit":1
+    })).await.unwrap();
+    assert_eq!(before["rows"][0]["item"]["text"], "old");
+    assert!(manager.subagent_refresh(PARENT, "a").is_none());
 }
 
 #[tokio::test]

@@ -1033,12 +1033,50 @@ pub fn find_terminal(
         .find(|row| row.id == terminal_id)
 }
 
+fn show_pause(agent: &Value, bucket: StatusBucket) -> bool {
+    agent["ompPaused"] == true
+        && !matches!(bucket, StatusBucket::NeedsInput | StatusBucket::Failed)
+        && agent["status"] != "closed"
+}
+
+/// Pausing is not an end-of-turn transition. Change only the label and badge,
+/// leaving the running bucket available to Stop and the session filters.
+pub(super) fn session_badge(
+    ui: &mut Ui,
+    cx: &mut Cx2d,
+    glyph: Rect,
+    agent: &Value,
+    bucket: StatusBucket,
+    backdrop: Vec4,
+) {
+    let p = ui.p;
+    if show_pause(agent, bucket) {
+        let center = glyph.pos + glyph.size - dvec2(2.0, 2.0);
+        ui.painter.dot(cx, center, 13.0, backdrop);
+        ui.painter.icon(
+            cx,
+            rect(center.x - 6.0, center.y - 6.0, 12.0, 12.0),
+            "pause",
+            12.0,
+            p.foreground,
+        );
+    } else if bucket != StatusBucket::Done {
+        let paint = if agent_awaiting_background_work(agent) {
+            paint_static_status_badge
+        } else {
+            paint_status_badge
+        };
+        paint(ui.painter, cx, glyph, Some(bucket), &p, backdrop);
+    }
+}
+
 /// Session row subtitle: what the session needs from the user outranks what it is doing; a
 /// settled session keeps the daemon's own status word.
 pub(super) fn agent_status_label(agent: &Value, bucket: StatusBucket) -> String {
     match bucket {
         StatusBucket::NeedsInput => tr("sidebar.statusBucket.needsInput"),
         StatusBucket::Failed => tr("sidebar.statusBucket.failed"),
+        _ if show_pause(agent, bucket) => tr("sidebar.statusBucket.paused"),
         StatusBucket::Running if agent_awaiting_background_work(agent) => {
             tr("sidebar.statusBucket.awaitingBackgroundWork")
         }
@@ -1916,20 +1954,7 @@ fn draw_tree(
                     14.0,
                     14.0,
                 );
-                // A run waiting on background work is not busy: no spinning ring.
-                let paint = if agent_awaiting_background_work(agent) {
-                    paint_static_status_badge
-                } else {
-                    paint_status_badge
-                };
-                paint(
-                    ui.painter,
-                    cx,
-                    glyph,
-                    Some(bucket).filter(|b| *b != StatusBucket::Done),
-                    &p,
-                    backdrop,
-                );
+                session_badge(&mut ui, cx, glyph, agent, bucket, backdrop);
                 let title_spec = ui.spec(
                     if attention {
                         Font::Medium
@@ -2742,6 +2767,25 @@ mod tests {
             label(json!({"status": "idle"})),
             tr("agentList.status.idle")
         );
+    }
+
+    #[test]
+    fn pause_overrides_activity_but_not_permissions_or_errors() {
+        let label = |agent: &Value| agent_status_label(agent, agent_live_status_bucket(agent));
+        let mut agent = json!({"status":"idle", "ompPaused":true});
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.paused"));
+        agent["activeTurn"] = json!({"turnId":"t","waitingFor":"background_work"});
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.paused"));
+        agent["pendingPermissionCount"] = json!(1);
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.needsInput"));
+        agent["pendingPermissionCount"] = json!(0);
+        agent["status"] = json!("error");
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.failed"));
+        agent["status"] = json!("running");
+        agent["activeTurn"] = json!({"turnId":"t"});
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.paused"));
+        agent.as_object_mut().unwrap().remove("ompPaused");
+        assert_eq!(label(&agent), tr("sidebar.statusBucket.working"));
     }
 
     fn tree_state(navigation: Value) -> psess_gui_core::CoreState {

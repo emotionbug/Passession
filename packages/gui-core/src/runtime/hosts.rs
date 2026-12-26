@@ -300,7 +300,7 @@ impl Host {
             out.extend_from_slice(b",\"workspaces\":");
             write_rows(&mut out, dir.workspaces())?;
             out.extend_from_slice(b",\"agents\":");
-            write_rows(&mut out, dir.agents())?;
+            write_rows(&mut out, dir.replica_agents())?;
             out.push(b'}');
             Ok(())
         })();
@@ -378,9 +378,9 @@ impl Host {
     }
 }
 
-fn write_rows<'a>(
+fn write_rows(
     out: &mut Vec<u8>,
-    rows: impl IntoIterator<Item = &'a std::sync::Arc<Value>>,
+    rows: impl IntoIterator<Item = impl AsRef<Value>>,
 ) -> serde_json::Result<()> {
     out.push(b'[');
     for (index, row) in rows.into_iter().enumerate() {
@@ -740,7 +740,7 @@ pub(crate) fn lost(core: &Rc<Core>, host: &Rc<Host>, generation: u64, error: Cor
         };
         (conn, std::mem::take(&mut link.waiters), link.enabled)
     };
-    directory::cancel_resync(host);
+    directory::connection_lost(host);
     if let Some(conn) = conn {
         conn.fail_all(&error);
         let client = conn.client.clone();
@@ -800,7 +800,7 @@ fn schedule_reconnect(core: &Rc<Core>, host: &Rc<Host>) {
 /// Flutter `close()`: an intentional end of the client; observations stay registered and are
 /// restored by the next admitted connection.
 pub(crate) fn close_link(core: &Rc<Core>, host: &Rc<Host>) {
-    directory::cancel_resync(host);
+    directory::connection_lost(host);
     let (conn, waiters, was_active) = {
         let mut link = host.link.borrow_mut();
         link.socket_cancel.cancel();

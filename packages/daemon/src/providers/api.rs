@@ -534,6 +534,11 @@ pub trait AgentSession: Send + Sync {
     async fn history_revision(&self) -> Option<Value> {
         None
     }
+    /// Native backing for exact tool results. Only the in-process adapter can
+    /// grant this capability; a history or live JSON event cannot supply it.
+    fn tool_journal(&self) -> Option<super::pi_omp::ToolJournal> {
+        None
+    }
     async fn runtime_info(&self) -> Result<Value>;
     /// Ready only when the provider positively knows it owns no running or queued
     /// work (foreground turn, compaction, queued messages, background jobs/tasks/

@@ -292,11 +292,12 @@ impl TimelineStore {
             // in other tracks. That change is not private to the requesting pane.
             Pending::Subagents => return false,
             Pending::Action { replies, .. } if replies.strong_count() == 0 => return true,
-            // Search, outline and file lookup results are private to the panel.
+            // Read results are private to the requesting panel.
             // A host notice, even on a read, is published in the shared snapshot.
             Pending::Action {
                 kind:
                     ActionKind::Search { .. }
+                    | ActionKind::ToolDetail { .. }
                     | ActionKind::OutlineMenu
                     | ActionKind::ListPrompts { .. }
                     | ActionKind::LookupFile { .. }
@@ -349,6 +350,9 @@ impl TimelineStore {
             .is_some_and(|previous| previous.key == *key && previous.holds_history);
         if let Some(previous) = self.views.remove(&view) {
             self.forget_reader(view, &previous.key);
+            if previous.key != *key && previous.key.is_subagent() {
+                self.release_unviewed(cx, &previous.key);
+            }
         }
         self.readers.entry(key.clone()).or_default().push(view);
         self.views.insert(
@@ -447,7 +451,7 @@ impl TimelineStore {
         }
     }
 
-    pub(super) fn cancel_search(&mut self, id: &RequestId) {
+    pub(super) fn cancel_read(&mut self, id: &RequestId) {
         if self.requests.remove(id).is_some()
             && let Some(core) = &self.core
         {
@@ -959,6 +963,14 @@ mod queue_recovery_tests {
         cx.set_timer_owner(Some(sheet));
         store.ensure(&mut cx, &mut ui, &child, 3, true);
         store.ensure(&mut cx, &mut ui, &child, 4, true);
+        let sibling = SessionKey {
+            subagent_id: Some("sibling".into()),
+            ..parent.clone()
+        };
+        store.ensure(&mut cx, &mut ui, &sibling, 3, true);
+        assert!(store.sessions.contains_key(&child));
+        store.ensure(&mut cx, &mut ui, &child, 3, true);
+        assert!(!store.sessions.contains_key(&sibling));
         store.release_view(&mut cx, 3);
         assert!(store.sessions.contains_key(&child));
         let mut issue = |key: &SessionKey, owner| {

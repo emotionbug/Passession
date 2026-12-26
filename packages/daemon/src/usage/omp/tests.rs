@@ -399,6 +399,16 @@ printf '%s\n' "$kind" >> calls
         3
     );
     let request = json!({"agentId":"agent","forceRefresh":true});
+    // A retained session cannot launch the disabled provider's saved command.
+    assert_eq!(
+        service
+            .list_reports(&request, &context, CancellationToken::new())
+            .await
+            .unwrap(),
+        json!([])
+    );
+    assert!(!agent_home.join("calls").exists());
+    context.enabled_provider_ids.insert("custom-omp".into());
     let entries = service
         .list_reports(&request, &context, CancellationToken::new())
         .await
@@ -529,6 +539,7 @@ async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another
         r#"
         set -eu
         [ "$3" = usage ]
+        cd "$HOME"
         case "$4" in
             --history) echo history >> calls; echo '{"entries":[]}' ;;
             accounts) echo '{"accounts":[]}' ;;
@@ -548,10 +559,14 @@ async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another
     fixture_files(home, &payload);
     let mut context = fixture_context(home, vec![spec("omp", &script, [])]);
     for (agent, credential, target) in [("a", 4, "anthropic/4"), ("b", 9, "anthropic/9")] {
+        let cwd = home.join(agent);
+        std::fs::create_dir(&cwd).unwrap();
         context.sessions.push(json!({
             "agentId":agent,"provider":"omp","providerFamily":"omp",
             "model":"anthropic/claude-sonnet","sessionKey":agent,
-            "command":context.provider_specs[0].command,"cwd":home,"env":context.env,
+            "command":context.provider_specs[0].command,"cwd":cwd,
+            "env":{"HOME":home, "PSESS_AGENT_CWD":cwd,"PSESS_AGENT_ID":agent,
+                "PSESS_ROOT_PATH":cwd,"PSESS_OMP_INITIAL_CONTROLS":agent},
             "activeUsageCredential":credential,"oauthTargets":[target],
         }));
     }
@@ -893,6 +908,7 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         r#"
         set -eu
         [ "$1" = --profile ] && [ "$2" = fixture ] && [ "$3" = usage ]
+        cd "$HOME"
         shift 3
         if [ "$1" = invalidate ]; then
             [ "$2" = --no-extensions ]
@@ -913,18 +929,43 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
     )
     .unwrap();
     let mut context = fixture_context(home, vec![spec("omp", &script, [])]);
-    context.sessions.push(json!({"agentId":"agent","provider":"omp","providerFamily":"omp","model":"anthropic/claude-sonnet","sessionKey":"session",
-        "command":context.provider_specs[0].command,"cwd":home,"env":context.env}));
+    for agent in ["agent", "other"] {
+        let cwd = home.join(agent);
+        std::fs::create_dir(&cwd).unwrap();
+        context.sessions.push(
+            json!({"agentId":agent,"provider":"omp","providerFamily":"omp",
+            "model":"anthropic/claude-sonnet","sessionKey":agent,
+            "command":context.provider_specs[0].command,"cwd":cwd,
+            "env":{"HOME":home,"PSESS_AGENT_ID":agent,"PSESS_AGENT_CWD":cwd,
+                "PSESS_WORKTREE_PATH":cwd,"PSESS_BRANCH_NAME":agent}}),
+        );
+    }
     fixture_files(home, &usage());
     std::fs::copy(home.join("usage.json"), home.join("cached-usage.json")).unwrap();
     let service = UsageService::new(home.into());
     let scoped = json!({"agentId":"agent"});
-    let (global, scoped_entries) = tokio::join!(
+    let other = json!({"agentId":"other"});
+    let (global, scoped_entries, other_entries) = tokio::join!(
         only_omp(&service, &context, false),
         service.list_reports(&scoped, &context, CancellationToken::new()),
+        service.list_reports(&other, &context, CancellationToken::new()),
     );
     assert!(global.unavailable_sources.is_empty());
-    assert_eq!(scoped_entries.unwrap().as_array().unwrap().len(), 3);
+    let rows = scoped_entries.unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(other_entries.unwrap(), rows);
+    for row in rows.as_array().unwrap() {
+        let global_row = global
+            .entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|global| global["id"] == row["id"])
+            .unwrap();
+        assert!(row["quotaScope"].is_string());
+        assert_eq!(global_row["quotaScope"], row["quotaScope"]);
+        assert_eq!(global_row["observedAt"], row["observedAt"]);
+    }
     let read_calls = || {
         std::fs::read_to_string(home.join("calls"))
             .unwrap()
@@ -961,14 +1002,13 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
     let mut changed = usage();
     changed["reports"][0]["fetchedAt"] = json!(1750000005000u64);
     fixture_files(home, &changed);
-    let reports = service
-        .list_reports(
-            &json!({"reportIds":ids,"forceRefresh":true}),
-            &context,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let refresh = json!({"reportIds":ids,"forceRefresh":true});
+    let refresh_other = json!({"agentId":"other","forceRefresh":true});
+    let (reports, other_refresh) = tokio::join!(
+        service.list_reports(&refresh, &context, CancellationToken::new()),
+        service.list_reports(&refresh_other, &context, CancellationToken::new()),
+    );
+    let reports = reports.unwrap();
     let changed_at = |entries: &Value| {
         entries
             .as_array()
@@ -979,6 +1019,7 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
             .clone()
     };
     assert_eq!(changed_at(&reports), "2025-06-15T15:06:45.000Z");
+    assert_eq!(changed_at(&other_refresh.unwrap()), changed_at(&reports));
     assert_eq!(read_calls(), 5);
     let scoped_entries = service
         .list_reports(&scoped, &context, CancellationToken::new())
@@ -986,6 +1027,67 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         .unwrap();
     assert_eq!(changed_at(&scoped_entries), changed_at(&reports));
     assert_eq!(read_calls(), 5);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_usage_same_account_in_different_login_environments_stays_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = home.join("quota.sh");
+    std::fs::write(
+        &script,
+        r#"
+        case "$4" in
+            accounts) echo '{"accounts":[]}' ;;
+            --json) /bin/cat "$HOME/$LOGIN/usage.json" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    )
+    .unwrap();
+    let mut context = fixture_context(home, vec![spec("omp", &script, [])]);
+    for (agent, remaining) in [("one", 0.05), ("two", 0.9)] {
+        let mut data = usage();
+        data["reports"][1]["limits"][0]["amount"]["remainingFraction"] = json!(remaining);
+        let cwd = home.join(agent);
+        std::fs::create_dir(&cwd).unwrap();
+        fixture_files(&cwd, &data);
+        context.sessions.push(json!({
+            "agentId":agent,"provider":"omp","providerFamily":"omp","model":"openai-codex/gpt",
+            "sessionKey":agent,"command":context.provider_specs[0].command,"cwd":cwd,
+            "env":{"HOME":home,"LOGIN":agent}
+        }));
+    }
+    let service = UsageService::new(home.into());
+    let mut rows = Vec::new();
+    for agent in ["one", "two"] {
+        let reports = service
+            .list_reports(
+                &json!({"agentId":agent}),
+                &context,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        rows.push(reports[0].clone());
+    }
+    assert_eq!(rows[0]["id"], rows[1]["id"]);
+    assert_ne!(rows[0]["quotaScope"], rows[1]["quotaScope"]);
+    assert_eq!(
+        rows[0]["report"]["windows"][0]["usedPct"]
+            .as_f64()
+            .unwrap()
+            .round(),
+        95.0
+    );
+    assert_eq!(
+        rows[1]["report"]["windows"][0]["usedPct"]
+            .as_f64()
+            .unwrap()
+            .round(),
+        10.0
+    );
 }
 
 #[test]

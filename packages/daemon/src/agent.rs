@@ -59,6 +59,7 @@ pub mod storage;
 mod symbols;
 pub(crate) mod teams;
 pub mod timeline;
+pub(crate) mod tool_details;
 pub(crate) mod upkeep;
 mod verification;
 mod visual;

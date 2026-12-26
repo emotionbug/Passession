@@ -113,19 +113,42 @@ pub fn merge_tool_call_item(existing: &Value, incoming: &Value) -> Value {
         Value::Null
     };
     merged.insert("error".into(), error);
-    merged.insert(
-        "detail".into(),
-        merge_tool_call_detail(get(existing, "detail"), get(incoming, "detail")),
-    );
+    let was_deferred = super::tool_detail::deferred(existing);
+    let deferred = super::tool_detail::deferred(incoming);
+    let next = get(incoming, "detail");
+    let mut detail = merge_tool_call_detail(get(existing, "detail"), next);
+    // The single running line isn't command output. Never promote it to the
+    // result of a terminal update, even when the update has no output.
+    let stale_output = next.get("output").is_none() || (deferred && status != "running");
+    if (was_deferred || deferred)
+        && detail["type"] == "shell"
+        && stale_output
+        && let Some(fields) = detail.as_object_mut()
+    {
+        fields.remove("output");
+    }
+    merged.insert("detail".into(), detail);
     let existing_metadata = get(existing, "metadata");
     let incoming_metadata = get(incoming, "metadata");
-    let metadata = if !incoming_metadata.is_object() {
+    let mut metadata = if !incoming_metadata.is_object() {
         existing_metadata.clone()
     } else if !existing_metadata.is_object() {
         incoming_metadata.clone()
     } else {
         Value::Object(overlay_fields(existing_metadata, incoming_metadata, &[]))
     };
+    if (was_deferred || deferred)
+        && let Some(fields) = metadata.as_object_mut()
+    {
+        // A status-only delta doesn't restore the omitted body. A full detail
+        // from the host does, and must be usable without another request.
+        if !deferred && next.is_object() {
+            fields.remove("toolDetailDeferred");
+        }
+        if status != "running" || incoming_metadata.get("progressMessage").is_none() {
+            fields.remove("progressMessage");
+        }
+    }
     merged.insert("metadata".into(), metadata);
     Value::Object(merged)
 }
@@ -891,6 +914,36 @@ mod streaming_fold_tests {
                 {"startSeq": 3, "endSeq": 5}
             ])
         );
+    }
+
+    #[test]
+    fn deferred_tool_lifecycle_keeps_only_current_progress_and_restores_full_results() {
+        let running = json!({
+            "type":"tool_call","callId":"c","status":"running",
+            "detail":{"type":"shell","command":"build","output":"1/3"},
+            "metadata":{"toolDetailDeferred":true,"progressMessage":"1/3"}
+        });
+        let update = merge_tool_call_item(
+            &running,
+            &json!({
+                "status":"running","detail":{"type":"shell","output":"2/3"},
+                "metadata":{"toolDetailDeferred":true}
+            }),
+        );
+        assert_eq!(update["detail"]["command"], "build");
+        assert_eq!(update["detail"]["output"], "2/3");
+        assert!(update["metadata"]["progressMessage"].is_null());
+        let done = merge_tool_call_item(&update, &json!({"status":"completed"}));
+        assert!(done["detail"]["output"].is_null());
+        assert!(super::super::tool_detail::deferred(&done));
+        let full = merge_tool_call_item(
+            &done,
+            &json!({
+                "status":"completed","detail":{"type":"shell","output":"finished"}
+            }),
+        );
+        assert!(!super::super::tool_detail::deferred(&full));
+        assert_eq!(full["detail"]["output"], "finished");
     }
 
     #[test]

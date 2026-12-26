@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 /// timeline-fetch-policy.ts TIMELINE_FETCH_PAGE_SIZE: projected items per page.
 pub const TIMELINE_FETCH_PAGE_SIZE: i64 = 40;
+const CHILD_PAGE_SIZE: i64 = 20;
 
 /// The most rows one `before` page asks for while paging back to a row to reveal
 /// (chat find, a prompt jump). Large pages limit network round trips for a
@@ -251,6 +252,9 @@ pub enum ActionKind {
     },
     OutlineMenu,
     Search {
+        token: u64,
+    },
+    ToolDetail {
         token: u64,
     },
     ClearAttention,
@@ -805,7 +809,7 @@ impl ChatSession {
             &self.key.host_id,
             json!({
                 "type": "agent.timeline.set_subscription.request",
-                "agentIds": [self.key.agent_id],
+                "agentIds": if self.is_subagent() { &[][..] } else { std::slice::from_ref(&self.key.agent_id) },
                 "subagents": self.key.subagent_id.as_ref().map(|subagent| {
                     vec![json!({"parentAgentId": self.key.agent_id, "subagentId": subagent})]
                 }).unwrap_or_default(),
@@ -1025,6 +1029,7 @@ impl ChatSession {
             self.hidden_timer = Timer::empty();
         }
         match change {
+            VisibilityChange::Grace if self.is_subagent() => self.hide_child(io),
             VisibilityChange::Grace => {
                 self.hidden_timer = io.start_timeout(&self.key, HIDDEN_SUBSCRIPTION_GRACE);
             }
@@ -1049,6 +1054,9 @@ impl ChatSession {
             return;
         }
         self.visibility.update(false);
+        if self.is_subagent() {
+            return self.hide_child(io);
+        }
         io.stop_timer(self.hidden_timer);
         self.hidden_timer = io.start_timeout(&self.key, BACKGROUND_SUBSCRIPTION_GRACE);
     }
@@ -1062,6 +1070,18 @@ impl ChatSession {
             self.request_refresh(io);
             self.notify();
         }
+    }
+
+    // A quick tour through child tabs must not leave a page chain or live
+    // subscription behind for every child. Resume from the last accepted cursor.
+    fn hide_child(&mut self, io: &mut Io) {
+        self.visibility.expire();
+        self.cancel_catch_up(io);
+        self.cancel_loads(io);
+        self.buffer.clear();
+        self.manual_retry = false;
+        self.preparation_retry = false;
+        self.suspend_membership(io);
     }
 
     fn suspend_membership(&mut self, io: &mut Io) {
@@ -1157,19 +1177,22 @@ impl ChatSession {
         }
     }
 
-    /// Refresh the parent list on every subscription, including child views:
-    /// it supplies the viewed child's own status after opening or resuming.
+    /// A child needs its own status and the rows it can open, not its siblings.
     fn refresh_subagents(&mut self, io: &mut Io) {
         if self.disposed || !io.supports("providerSubagents") {
             return;
         }
         self.cancel_subagent_load(io);
+        let mut fields = json!({"parentAgentId": self.key.agent_id});
+        if let Some(id) = &self.key.subagent_id {
+            fields["viewSubagentId"] = json!(id);
+        }
         let request = self.send(
             io,
             Pending::Subagents,
             "agent.provider_subagents.list.request",
             "agent.provider_subagents.list.response",
-            json!({"parentAgentId": self.key.agent_id}),
+            fields,
         );
         self.subagent_load = Some(SubagentLoad {
             request,
@@ -1196,6 +1219,9 @@ impl ChatSession {
             .and_then(Value::as_array_mut)
             .map(std::mem::take)
             .unwrap_or_default();
+        if let Some(id) = self.key.subagent_id.as_deref() {
+            children.retain(|child| child["id"] == id || child["parentSubagentId"] == id);
+        }
         if !load.changed.is_empty() {
             let changed = |child: &Value| load.changed.contains(str_of(&child["id"]));
             children.retain(|child| !changed(child));
@@ -1407,7 +1433,15 @@ impl ChatSession {
     }
 
     fn fetch(&mut self, io: &mut Io, direction: &'static str, force_replace: bool) -> RequestId {
-        self.fetch_page(io, direction, force_replace, TIMELINE_FETCH_PAGE_SIZE)
+        self.fetch_page(io, direction, force_replace, self.page_size())
+    }
+
+    fn page_size(&self) -> i64 {
+        if self.is_subagent() {
+            CHILD_PAGE_SIZE
+        } else {
+            TIMELINE_FETCH_PAGE_SIZE
+        }
     }
 
     /// One `before` page: the usual size, or up to [REVEAL_PAGE_SIZE] rows towards
@@ -1415,10 +1449,8 @@ impl ChatSession {
     fn fetch_older(&mut self, io: &mut Io, reveal: Option<i64>) -> RequestId {
         let limit = match (reveal, &self.start_cursor) {
             // No more rows than sequence numbers lie between the window and the target.
-            (Some(seq), Some(start)) => {
-                (start.seq - seq).clamp(TIMELINE_FETCH_PAGE_SIZE, REVEAL_PAGE_SIZE)
-            }
-            _ => TIMELINE_FETCH_PAGE_SIZE,
+            (Some(seq), Some(start)) => (start.seq - seq).clamp(self.page_size(), REVEAL_PAGE_SIZE),
+            _ => self.page_size(),
         };
         self.fetch_page(io, "before", false, limit)
     }
@@ -1963,8 +1995,8 @@ impl ChatSession {
             if self.is_subagent() || self.visibility.suspended || payload["agentId"] != id {
                 return false;
             }
-            // A queue drain or child pane can have its own subscription to
-            // this parent. Its independent stream may lag ours, even past Stop.
+            // A queue drain can have its own subscription to this parent.
+            // Its independent stream may lag ours, even past Stop.
             if payload["subscriptionId"].is_string() {
                 return self.observation.as_ref().is_some_and(|id| {
                     list(&message["observations"])
@@ -1974,14 +2006,30 @@ impl ChatSession {
             }
             return true;
         }
-        if message["type"] == "agent.provider_subagents.update" && payload["kind"] == "timeline" {
-            return !self.visibility.suspended
-                && payload["parentAgentId"] == id
-                && self
-                    .key
-                    .subagent_id
-                    .as_deref()
-                    .is_some_and(|sub| payload["subagentId"] == sub);
+        if message["type"] == "agent.provider_subagents.update" {
+            if payload["kind"] == "timeline" {
+                return !self.visibility.suspended
+                    && payload["parentAgentId"] == id
+                    && self
+                        .key
+                        .subagent_id
+                        .as_deref()
+                        .is_some_and(|sub| payload["subagentId"] == sub);
+            }
+            if let Some(sub) = self.key.subagent_id.as_deref() {
+                if self.visibility.suspended {
+                    return false;
+                }
+                // Before the snapshot arrives even an unrelated upsert may
+                // supersede a former descendant. Afterwards skip it entirely.
+                if payload["kind"] == "upsert" && self.subagent_load.is_none() {
+                    let child = &payload["subagent"];
+                    return child["parentAgentId"] == id
+                        && (child["id"] == sub
+                            || child["parentSubagentId"] == sub
+                            || self.subagents.iter().any(|row| row["id"] == child["id"]));
+                }
+            }
         }
         get(payload, "agentId") == id
             || get(get(payload, "agent"), "id") == id
@@ -2025,6 +2073,19 @@ impl ChatSession {
                 if get(child, "parentAgentId") == id {
                     if let Some(load) = &mut self.subagent_load {
                         load.changed.insert(str_of(&child["id"]).to_owned());
+                    }
+                    if let Some(sub) = self.key.subagent_id.as_deref()
+                        && child["id"] != sub
+                        && child["parentSubagentId"] != sub
+                    {
+                        // A previously visible descendant may have moved to another parent.
+                        if let Some(index) =
+                            self.subagents.iter().position(|s| s["id"] == child["id"])
+                        {
+                            Rc::make_mut(&mut self.subagents).remove(index);
+                            self.notify();
+                        }
+                        return;
                     }
                     let children = Rc::make_mut(&mut self.subagents);
                     if let Some(current) = children.iter_mut().find(|s| s["id"] == child["id"]) {
@@ -2334,9 +2395,10 @@ impl ChatSession {
                 self.keep_unchanged();
             }
             if let Some(todo) = self.fold.latest_todo()
-                && self.tasks.as_ref().is_none_or(|current| {
-                    int_of(&todo["seqEnd"]) >= int_of(&current["seqEnd"])
-                })
+                && self
+                    .tasks
+                    .as_ref()
+                    .is_none_or(|current| int_of(&todo["seqEnd"]) >= int_of(&current["seqEnd"]))
             {
                 self.tasks = Some(todo.clone());
             }
@@ -2707,6 +2769,92 @@ mod replica_tests {
     }
 
     #[test]
+    fn deferred_tool_detail_rejects_cross_track_and_stale_replies_and_cancels_closed_calls() {
+        use super::super::tool_detail::{Body, Failure, ToolDetails};
+
+        with_io(|io| {
+            let key = SessionKey {
+                host_id: "host".into(),
+                agent_id: "parent".into(),
+                subagent_id: Some("a".into()),
+            };
+            let mut session = ChatSession::new(key.clone(), true);
+            session.epoch = Some("e".into());
+            let mut cache = ToolDetails::default();
+            let mut source = json!({
+                "seqStart":3, "seqEnd":7,
+                "item":{"type":"tool_call","callId":"id","metadata":{"toolDetailDeferred":true}}
+            });
+            let mut result = json!({
+                "agentId":"parent","subagentId":"a","epoch":"e","seq":7,"callId":"id",
+                "item":{"type":"tool_call","callId":"id","detail":{"type":"read","content":"private"}}
+            });
+            let request = |cache: &mut ToolDetails, session: &mut ChatSession, io: &mut Io| {
+                let count = cache.sweep(true, |_| true, |_| {}, |_| unreachable!());
+                cache.pump(count, session, io, Some("e")).unwrap();
+                let (id, route) = io.requests.drain().next().unwrap();
+                io.core.cancel_request(&id);
+                let Pending::Action {
+                    kind: ActionKind::ToolDetail { token },
+                    ..
+                } = route.pending
+                else {
+                    panic!("expected detail request");
+                };
+                token
+            };
+            cache.open(&source, "row", true);
+            assert_eq!(
+                cache.pump(1, &mut session, io, Some("e")),
+                Err(Failure::Unsupported)
+            );
+            let info = json!({"features":{"lazyToolDetails":true}});
+            let mut local = Io {
+                cx: io.cx,
+                core: io.core,
+                server_info: &info,
+                requests: io.requests,
+                timer_sessions: io.timer_sessions,
+                replies: Weak::new(),
+                effects: io.effects,
+                create_handoff: false,
+            };
+            cache.open(&source, "row", true);
+            let first = request(&mut cache, &mut session, &mut local);
+            assert_eq!(cache.sweep(true, |_| true, |_| {}, |_| unreachable!()), 0);
+            let mut wrong = result.clone();
+            wrong["subagentId"] = json!("sibling");
+            cache.complete(first, &key, Some("e"), Some(wrong));
+            assert!(matches!(cache.body(&source), Body::Failed(_, _)));
+            assert_eq!(cache.retry(first), Some("row"));
+            let retry = request(&mut cache, &mut session, &mut local);
+            let mut canceled = false;
+            cache.sweep(false, |_| true, |_| {}, |_| canceled = true);
+            assert!(canceled);
+            cache.open(&source, "row", false);
+            let next = request(&mut cache, &mut session, &mut local);
+            assert!(
+                cache
+                    .complete(retry, &key, Some("e"), Some(result.clone()))
+                    .is_none()
+            );
+            assert!(matches!(cache.body(&source), Body::Loading));
+            cache.complete(next, &key, Some("e"), Some(result.clone()));
+            assert!(matches!(cache.body(&source), Body::Ready(entry)
+                if entry["item"]["detail"]["content"] == "private"));
+            assert!(source["item"]["detail"].is_null());
+            source["seqEnd"] = json!(8);
+            assert!(matches!(cache.body(&source), Body::Loading));
+            cache.begin_row("row");
+            cache.open(&source, "row", false);
+            let current = request(&mut cache, &mut session, &mut local);
+            result["seq"] = json!(8);
+            cache.complete(current, &key, Some("new"), Some(result));
+            assert!(matches!(cache.body(&source), Body::Failed(_, _)));
+        });
+    }
+
+    #[test]
     fn slow_child_list_cannot_reopen_a_finished_turn_or_restore_removed_children() {
         with_io(|io| {
             let mut session = ChatSession::new(
@@ -2740,7 +2888,8 @@ mod replica_tests {
             assert!(session.child_status_pending());
             for (id, status) in [("a", "completed"), ("b", "running")] {
                 session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
-                    "payload":{"kind":"upsert","subagent":{"parentAgentId":"parent","id":id,"status":status}}}));
+                    "payload":{"kind":"upsert","subagent":{"parentAgentId":"parent","id":id,"status":status,
+                        "parentSubagentId":(id == "b").then_some("a")}}}));
             }
             assert!(!session.child_status_pending());
             session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
@@ -2750,9 +2899,9 @@ mod replica_tests {
                 .on_subagents(
                     &current,
                     Ok(json!({"subagents":[
-                        {"id":"a","status":"running"}, {"id":"b","status":"completed"},
-                        {"id":"c","status":"completed"}, {"id":"d","status":"completed"},
-                        {"id":"e","status":"failed"}
+                        {"id":"a","status":"running"}, {"id":"b","parentSubagentId":"a","status":"completed"},
+                        {"id":"c","parentSubagentId":"a","status":"completed"}, {"id":"d","parentSubagentId":"a","status":"completed"},
+                        {"id":"e","parentSubagentId":"a","status":"failed"}, {"id":"sibling","status":"running"}
                     ]})),
                 )
                 .unwrap();
@@ -2765,6 +2914,56 @@ mod replica_tests {
                 statuses,
                 HashMap::from([("a", "completed"), ("b", "running"), ("e", "failed")])
             );
+        });
+    }
+
+    #[test]
+    fn child_fetch_stops_when_hidden_and_reopens_at_the_last_accepted_page() {
+        with_io(|io| {
+            let mut child = ChatSession::new(
+                SessionKey {
+                    host_id: "host".into(),
+                    agent_id: "parent".into(),
+                    subagent_id: Some("a".into()),
+                },
+                false,
+            );
+            child.connection_changed(io, true);
+            assert!(io.requests.is_empty());
+            child.set_visible(io, true);
+            acknowledge(&mut child, io);
+            page(
+                &mut child,
+                io,
+                "tail",
+                json!({
+                    "epoch":"e", "hasOlder":true, "rows":[{"seq":71,"item":{"type":"assistant_message","text":"recent"}}]
+                }),
+            );
+            child.older(io);
+            let pending = child.active.as_ref().unwrap().request.clone().unwrap();
+            child.set_visible(io, false);
+            assert!(!io.requests.contains_key(&pending));
+            assert!(child.observation.is_none());
+            let event = json!({"type":"agent.provider_subagents.update","payload":{
+                "kind":"timeline","parentAgentId":"parent","subagentId":"a","seq":72,"epoch":"e",
+                "item":{"type":"assistant_message","text":"hidden"}}});
+            child.on_event(io, &event);
+            assert_eq!(child.end_cursor.as_ref().unwrap().seq, 71);
+            child.set_visible(io, true);
+            acknowledge(&mut child, io);
+            page(
+                &mut child,
+                io,
+                "after",
+                json!({"epoch":"e","rows":[
+                    {"seq":72,"item":{"type":"assistant_message","text":"resumed"}}
+                ]}),
+            );
+            assert_eq!(child.rows.back().unwrap()["item"]["text"], "resumed");
+            assert_eq!(child.rows.len(), 2);
+            child.enter_background(io);
+            assert!(io.requests.is_empty());
         });
     }
 
@@ -3111,7 +3310,10 @@ mod replica_tests {
                 "tail",
                 json!({"epoch":"e","agent":agent,"entries":[]}),
             );
-            agent.as_object_mut().unwrap().remove("backgroundWorkHistory");
+            agent
+                .as_object_mut()
+                .unwrap()
+                .remove("backgroundWorkHistory");
             agent.as_object_mut().unwrap().remove("liveProviderTasks");
             agent["backgroundWorkSummary"]["running"] = json!(0);
             session.on_event(io, &update(agent.clone()));
@@ -3120,8 +3322,14 @@ mod replica_tests {
             agent["backgroundWorkHistory"] = json!([{"id":"next","output":"two"}]);
             session.on_event(io, &update(agent.clone()));
             assert_eq!(session.job_history[0]["output"], "two");
-            agent.as_object_mut().unwrap().remove("backgroundWorkHistory");
-            agent.as_object_mut().unwrap().remove("backgroundWorkSummary");
+            agent
+                .as_object_mut()
+                .unwrap()
+                .remove("backgroundWorkHistory");
+            agent
+                .as_object_mut()
+                .unwrap()
+                .remove("backgroundWorkSummary");
             session.on_event(io, &update(agent));
             assert!(session.job_history.is_empty());
         });
@@ -3900,7 +4108,11 @@ mod history_retention_tests {
         live(&mut session, 13, json!({"type":"todo","items":[]}));
         session.project();
         assert!(session.latest_tasks().is_empty());
-        live(&mut session, 14, json!({"type":"todo","items":[{"text":"new"}]}));
+        live(
+            &mut session,
+            14,
+            json!({"type":"todo","items":[{"text":"new"}]}),
+        );
         session.project();
         assert_eq!(session.latest_tasks()[0]["text"], "new");
         let mut rewound = json!({"epoch":"rewind","hasOlder":true,"entries":[

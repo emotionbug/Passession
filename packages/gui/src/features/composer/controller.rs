@@ -13,6 +13,7 @@ use super::json::*;
 use super::model_picks::{MODEL_PICKS_KEY, ModelPicks, ModelRef, record_recent, toggle_favorite};
 use super::ops::UploadFile;
 use super::service::{self, PanelNotice, SendJob, SendOrigin};
+use crate::common::usage::UsageQuery;
 use crate::common::{UiContext, UiEffect};
 use makepad_widgets::makepad_draw::text::layouter::EditorChange;
 use psess_gui_core::{CoreError, CoreEvent};
@@ -129,7 +130,6 @@ pub enum Tag {
     },
     Upload,
     Usage {
-        request: String,
         refresh: Option<Value>,
     },
 }
@@ -569,12 +569,9 @@ impl Controller {
             }
             return out;
         }
-        self.requests.retain(|id, tag| {
-            if matches!(tag, Tag::Usage { .. }) {
-                ui.core.cancel_request(id);
-                return false;
-            }
-            !matches!(tag, Tag::OmpPause)
+        // Another window may still be consuming this usage stream.
+        self.requests.retain(|_, tag| {
+            !matches!(tag, Tag::OmpPause | Tag::Usage { .. })
                 && !matches!(tag, Tag::AgentConfig { kind } if kind == "oauth_account")
         });
         self.agent = AgentSnapshot::default();
@@ -2076,60 +2073,44 @@ impl Controller {
 
     /// Agent usage reports for the context window details (usage/queries.ts).
     pub fn load_usage(&mut self, ui: &mut UiContext) {
-        if !(self.connected() && self.supports("usageSources")) {
-            return;
-        }
-        if self
-            .requests
-            .values()
-            .any(|tag| matches!(tag, Tag::Usage { .. }))
-        {
-            return;
-        }
-        let request = format!("rust-agent-usage-{}", uuid::Uuid::new_v4());
-        self.usage_settled = false;
-        self.usage_error = None;
-        self.usage_seen.clear();
-        let mut message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": false});
-        if self.supports("usageAnalytics") {
-            message["analytics"] = json!(true);
-        }
-        let id = ui
-            .core
-            .request(&self.target.host_id, message, "usage.list_reports.response");
-        self.requests.insert(
-            id,
-            Tag::Usage {
-                request,
-                refresh: None,
-            },
-        );
+        self.request_usage(ui, None);
     }
 
     pub fn refresh_usage(&mut self, ui: &mut UiContext, report_id: &Value) {
-        if self
-            .requests
-            .values()
-            .any(|tag| matches!(tag, Tag::Usage { .. }))
+        self.request_usage(ui, Some(report_id));
+    }
+
+    fn request_usage(&mut self, ui: &mut UiContext, refresh: Option<&Value>) {
+        if !self.connected()
+            || !self.supports("usageSources")
+            || self
+                .requests
+                .values()
+                .any(|tag| matches!(tag, Tag::Usage { .. }))
         {
             return;
         }
         self.usage_seen.clear();
-        self.usage_refreshing.push(report_id.clone());
-        self.usage_refresh_failed.retain(|r| r != report_id);
-        let request = format!("rust-agent-usage-refresh-{}", uuid::Uuid::new_v4());
-        let mut message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": true});
-        if self.supports("usageAnalytics") {
-            message["analytics"] = json!(true);
+        if let Some(report_id) = refresh {
+            self.usage_refreshing.push(report_id.clone());
+            self.usage_refresh_failed.retain(|r| r != report_id);
+        } else {
+            self.usage_settled = false;
+            self.usage_error = None;
         }
-        let id = ui
-            .core
-            .request(&self.target.host_id, message, "usage.list_reports.response");
+        let (id, prefix) = ui.request_usage(
+            &self.target.host_id,
+            UsageQuery::Agent(&self.target.id),
+            refresh.is_some(),
+            self.supports("usageAnalytics"),
+        );
+        for report in prefix {
+            self.upsert_report(report);
+        }
         self.requests.insert(
             id,
             Tag::Usage {
-                request,
-                refresh: Some(report_id.clone()),
+                refresh: refresh.cloned(),
             },
         );
     }
@@ -2205,13 +2186,15 @@ impl Controller {
                     if event["type"] == "usage.list_reports.update" {
                         let payload = get(event, "payload");
                         let request = s(get(payload, "requestId"));
-                        if self
-                            .requests
-                            .values()
-                            .any(|tag| matches!(tag, Tag::Usage { request: r, .. } if r == request))
-                        {
-                            self.upsert_report(get(payload, "report").clone());
+                        let report = get(payload, "report");
+                        if matches!(self.requests.get(request), Some(Tag::Usage { .. })) {
+                            self.upsert_report(report.clone());
                             out.redraw = true;
+                        } else {
+                            out.redraw |= crate::features::settings::usage_model::sync_quota(
+                                &mut self.usage_reports,
+                                report,
+                            );
                         }
                     } else if provider_scope(s(&event["payload"]["cwd"]))
                         == provider_scope(&self.target.cwd)
@@ -2507,7 +2490,7 @@ impl Controller {
                     self.upload_errors.clear();
                 }
             }
-            Tag::Usage { refresh, .. } => {
+            Tag::Usage { refresh } => {
                 self.usage_settled = true;
                 self.usage_refreshing.clear();
                 self.usage_error = match checked {
@@ -2722,6 +2705,79 @@ mod tests {
         .unwrap();
         let ui = UiContext::new(core.handle());
         (dir, core, ui)
+    }
+
+    #[test]
+    fn usage_windows_join_streams_and_keep_session_specific_account_controls() {
+        let (dir, core, mut ui) = test_ui();
+        let host = uuid::Uuid::new_v4().to_string();
+        service::with(|svc| {
+            let state = svc.hosts.entry(host.clone()).or_default();
+            state.connected = true;
+            state.server_info = json!({"features":{"usageSources":true,"usageAnalytics":true}});
+        });
+        let panel = |id| {
+            let mut ctl = Controller::new(id);
+            ctl.target.host_id.clone_from(&host);
+            ctl.target.id = "agent".into();
+            ctl
+        };
+        let mut a = panel(1);
+        a.load_usage(&mut ui);
+        let request_id = a.requests.keys().next().unwrap().clone();
+        let update = |request: &str, row: Value| CoreEvent::HostEvent {
+            host_id: host.clone(),
+            event: json!({"type":"usage.list_reports.update","payload":{"requestId":request,"report":row}}),
+        };
+        let mut row = json!({"id":"omp:account","quotaScope":"store",
+            "observedAt":"2026-01-01T00:00:00Z","report":{"status":"available","windows":[{"usedPct":20}]},
+            "analytics":{"active":true,"switchTargets":["codex/1"]}});
+        ui.events = vec![update(&request_id, row.clone())];
+        ui.usage_requests.observe(&ui.events[0]);
+        a.handle_batch(&mut ui);
+        let mut b = panel(2);
+        b.load_usage(&mut ui);
+        assert_eq!(b.usage_reports, a.usage_reports);
+        assert!(b.requests.contains_key(&request_id));
+        let (other, _) = ui.request_usage(&host, UsageQuery::Agent("elsewhere"), false, true);
+        assert_ne!(other, request_id);
+        let (forced, _) = ui.request_usage(&host, UsageQuery::Agent("agent"), true, true);
+        assert_ne!(forced, request_id);
+        let (joined, _) = ui.request_usage(&host, UsageQuery::Agent("agent"), false, true);
+        assert_eq!(joined, forced);
+        let (remote, _) = ui.request_usage("remote", UsageQuery::Agent("agent"), true, true);
+        assert_ne!(remote, forced);
+        row["observedAt"] = json!("2026-01-01T00:01:00Z");
+        row["report"]["windows"][0]["usedPct"] = json!(52);
+        row["analytics"] = json!({"active":false,"switchTargets":["codex/2"]});
+        ui.events = vec![
+            update(&other, row.clone()),
+            CoreEvent::Response {
+                host_id: host.clone(),
+                request_id,
+                result: Ok(json!({"complete":true})),
+            },
+        ];
+        for event in &ui.events {
+            ui.usage_requests.observe(event);
+        }
+        for ctl in [&mut a, &mut b] {
+            ctl.handle_batch(&mut ui);
+            assert!(ctl.usage_settled);
+            let shown = &ctl.usage_reports[0];
+            assert_eq!(shown["report"]["windows"][0]["usedPct"], 52);
+            assert_eq!(shown["analytics"]["active"], true);
+            assert_eq!(shown["analytics"]["switchTargets"], json!(["codex/1"]));
+        }
+        ui.usage_requests.observe(&CoreEvent::Disconnected {
+            host_id: host.clone(),
+            error: None,
+        });
+        let (after, prefix) = ui.request_usage(&host, UsageQuery::Agent("agent"), false, true);
+        assert_ne!(after, forced);
+        assert!(prefix.is_empty());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

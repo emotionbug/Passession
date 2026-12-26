@@ -3062,6 +3062,7 @@
       "failed": "실패",
       "readyToReview": "검토 대기",
       "working": "실행 중",
+      "paused": "일시정지",
       "awaitingBackgroundWork": "백그라운드 작업 대기 중",
       "done": "완료"
     },
@@ -4739,6 +4740,7 @@
     "title": "하위 에이전트",
     "pillLabelOne": "하위 에이전트 1개",
     "pillLabelMany": "하위 에이전트 {{count}}개",
+    "showMore": "{{count}}개 더 보기",
     "pillLabelWorking": "{{count}}개 실행 중",
     "pillLabelFailed": "{{count}}개 실패",
     "pillLabelNeedsInputOne": "1개 입력 필요",
@@ -4923,6 +4925,10 @@
     }
   },
   "toolCallDetails": {
+    "loading": "도구 세부 정보를 불러오는 중…",
+    "offline": "도구 세부 정보를 보려면 호스트에 연결하세요.",
+    "updateHost": "도구 세부 정보를 보려면 호스트를 업데이트하세요.",
+    "unavailable": "도구 세부 정보를 불러오지 못했습니다.",
     "image": "이미지",
     "moveFile": "이동",
     "deleteFile": "삭제",

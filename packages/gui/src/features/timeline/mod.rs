@@ -41,6 +41,7 @@ pub mod scrollbar;
 pub mod session;
 pub mod store;
 mod task_controls;
+mod tool_detail;
 pub mod tool_sheet;
 pub mod tools;
 pub mod tracks;

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::View;
 use super::app::Pick;
+use crate::common::usage::UsageQuery;
 use crate::features::settings::host::HostView;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{arr, get, obj, scalar_text, str_of, str_or};
@@ -22,8 +23,7 @@ use crate::features::settings::model::usage::{
     resolve_view, settle, stale_snapshot, supports_usage, toggle_pin, upsert, usage_label,
     window_notice,
 };
-use crate::features::settings::rpc::check_response;
-use crate::features::settings::rpc::{Env, ReqError, handler};
+use crate::features::settings::rpc::{Env, handler};
 use crate::features::settings::state::Settings;
 use crate::features::settings::ui::draw::{Font, Icon};
 use crate::features::settings::ui::kit::{BSize, Ctl, Ui, Variant, button, row, switch};
@@ -130,14 +130,6 @@ fn schedule_reset(s: &mut Settings, env: &mut Env, host: &str) {
     );
 }
 
-fn new_request_id() -> String {
-    let micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros())
-        .unwrap_or(0);
-    format!("usage-{micros}")
-}
-
 /// Original `fetch`/`_list`: a running fetch is joined.
 fn fetch(s: &mut Settings, env: &mut Env, host: &str, force: bool) {
     let Some(view) = env.host(host) else { return };
@@ -178,41 +170,37 @@ fn fetch(s: &mut Settings, env: &mut Env, host: &str, force: bool) {
         );
         return;
     }
-    let request_id = new_request_id();
-    u.request_id = Some(request_id.clone());
-    u.streamed.clear();
-    let mut message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": force});
-    if view.feature("usageAnalytics") {
-        message["analytics"] = json!(true);
-    }
-    s.request_streamed(
-        env,
+    let (request_id, prefix) = env.ctx.request_usage(
         host,
-        message,
-        "usage.list_reports.response",
-        Some(Duration::from_secs(60)),
-        move |s, env, result| {
-            let result = result.and_then(check_response);
-            let u = s.usage.entry(host_id.clone()).or_default();
-            u.fetching = false;
-            u.request_id = None;
-            let finished = std::mem::take(&mut u.streamed);
-            match result {
-                Ok(r) => {
-                    u.measured = r["measuredUsage"].clone();
-                    if r["complete"] == false {
-                        u.error = Some(t("settingsNative.usageIncomplete"));
-                    } else {
-                        u.data = Some(settle(u.data.as_deref(), finished));
-                        u.updated_at = Some(Instant::now());
-                        u.error = None;
-                    }
-                }
-                Err(error) => u.error = Some(error.text()),
-            }
-            schedule_reset(s, env, &host_id);
-        },
+        UsageQuery::Host,
+        force,
+        view.feature("usageAnalytics"),
     );
+    u.request_id = Some(request_id.clone());
+    for report in &prefix {
+        upsert(u.data.get_or_insert_with(Vec::new), report.clone());
+    }
+    u.streamed = prefix;
+    s.when_ready(request_id, move |s, env, result| {
+        let u = s.usage.entry(host_id.clone()).or_default();
+        u.fetching = false;
+        u.request_id = None;
+        let finished = std::mem::take(&mut u.streamed);
+        match result {
+            Ok(r) => {
+                u.measured = r["measuredUsage"].clone();
+                if r["complete"] == false {
+                    u.error = Some(t("settingsNative.usageIncomplete"));
+                } else {
+                    u.data = Some(settle(u.data.as_deref(), finished));
+                    u.updated_at = Some(Instant::now());
+                    u.error = None;
+                }
+            }
+            Err(error) => u.error = Some(error.text()),
+        }
+        schedule_reset(s, env, &host_id);
+    });
 }
 
 /// Original `useReportRefresh`: one report asked again.
@@ -267,51 +255,45 @@ fn refresh_reports(s: &mut Settings, env: &mut Env, host: &str, ids: Vec<String>
     };
     let host_id = host.to_owned();
     let u = s.usage.entry(host_id.clone()).or_default();
-    let request_id = new_request_id();
+    let (request_id, prefix) = env.ctx.request_usage(
+        host,
+        UsageQuery::Reports(&ids),
+        true,
+        view.feature("usageAnalytics"),
+    );
     for id in &ids {
         u.refreshing.push((request_id.clone(), id.clone()));
         u.refresh_states.insert(id.clone(), "pending");
     }
-    let mut message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": true, "reportIds": ids});
-    if view.feature("usageAnalytics") {
-        message["analytics"] = json!(true);
-    }
-    let rid = request_id.clone();
-    s.request_streamed(
-        env,
-        host,
-        message,
-        "usage.list_reports.response",
-        Some(Duration::from_secs(60)),
-        move |s, env, result: Result<Value, ReqError>| {
-            let result = result.and_then(check_response);
-            let u = s.usage.entry(host_id.clone()).or_default();
-            u.refreshing.retain(|(id, _)| *id != rid);
-            let streamed = u.streamed_for(&rid);
-            match result {
-                Ok(r) if r.get("complete").and_then(Value::as_bool) != Some(false) => {
-                    if let Some(data) = &mut u.data {
-                        data.retain(|row| {
-                            !ids.iter().any(|id| row["id"] == *id)
-                                || streamed.iter().any(|fresh| fresh["id"] == row["id"])
-                        });
-                        for report in streamed {
-                            upsert(data, report);
-                        }
-                    }
-                    for id in ids {
-                        u.refresh_states.remove(&id);
+    u.refresh_streamed
+        .extend(prefix.into_iter().map(|row| (request_id.clone(), row)));
+    s.when_ready(request_id.clone(), move |s, env, result| {
+        let u = s.usage.entry(host_id.clone()).or_default();
+        u.refreshing.retain(|(id, _)| *id != request_id);
+        let streamed = u.streamed_for(&request_id);
+        match result {
+            Ok(r) if r.get("complete").and_then(Value::as_bool) != Some(false) => {
+                if let Some(data) = &mut u.data {
+                    data.retain(|row| {
+                        !ids.iter().any(|id| row["id"] == *id)
+                            || streamed.iter().any(|fresh| fresh["id"] == row["id"])
+                    });
+                    for report in streamed {
+                        upsert(data, report);
                     }
                 }
-                _ => {
-                    for id in ids {
-                        u.refresh_states.insert(id, "failed");
-                    }
+                for id in ids {
+                    u.refresh_states.remove(&id);
                 }
             }
-            schedule_reset(s, env, &host_id);
-        },
-    );
+            _ => {
+                for id in ids {
+                    u.refresh_states.insert(id, "failed");
+                }
+            }
+        }
+        schedule_reset(s, env, &host_id);
+    });
 }
 
 impl UsageState {
@@ -332,6 +314,12 @@ impl UsageState {
 
 /// `usage.list_reports.update` events stream reports in by request id.
 pub fn on_host_event(s: &mut Settings, host: &str, event: &Value) {
+    if event["type"] == "status" && event["payload"]["status"] == "daemon_config_changed" {
+        // Enabling or disabling a provider can change account membership
+        // even when every quota measurement is still fresh.
+        on_status_change(s, host);
+        return;
+    }
     if str_of(event, "type") != "usage.list_reports.update" {
         return;
     }
@@ -340,15 +328,53 @@ pub fn on_host_event(s: &mut Settings, host: &str, event: &Value) {
     let Some(u) = s.usage.get_mut(host) else {
         return;
     };
-    let report = get(payload, "report").clone();
+    let report = get(payload, "report");
     if u.request_id.as_deref() == Some(request_id) {
         u.streamed.push(report.clone());
         let data = u.data.get_or_insert_with(Vec::new);
-        upsert(data, report);
+        upsert(data, report.clone());
         u.updated_at = Some(Instant::now());
     } else if u.refreshing.iter().any(|(id, _)| id == request_id) {
-        u.refresh_streamed.push((request_id.to_string(), report));
+        u.refresh_streamed
+            .push((request_id.to_string(), report.clone()));
+    } else if let Some(data) = &mut u.data {
+        crate::features::settings::usage_model::sync_quota(data, report);
     }
+}
+
+#[test]
+fn usage_settings_only_accept_newer_matching_quota_without_changing_list_membership() {
+    let mut settings = Settings::default();
+    let row = json!({"id":"omp:a","quotaScope":"work","observedAt":"2026-01-01T00:01:00Z",
+            "report":{"status":"available","windows":[{"usedPct":30}]}});
+    settings.usage.entry("host".into()).or_default().data = Some(vec![row.clone()]);
+    let mut send = |host: &str, report: Value| {
+        on_host_event(
+            &mut settings,
+            host,
+            &json!({"type":"usage.list_reports.update",
+                "payload":{"requestId":"composer","report":report}}),
+        );
+    };
+    let mut next = row.clone();
+    next["observedAt"] = json!("2026-01-01T00:02:00Z");
+    next["report"]["windows"][0]["usedPct"] = json!(45);
+    send("host", next.clone());
+    let expected = next.clone();
+    next["observedAt"] = json!("2026-01-01T00:03:00Z");
+    next["report"]["windows"][0]["usedPct"] = json!(90);
+    send("other", next.clone());
+    next["quotaScope"] = json!("personal");
+    send("host", next.clone());
+    next["quotaScope"] = Value::Null;
+    send("host", next.clone());
+    next["quotaScope"] = json!("work");
+    next["id"] = json!("omp:b");
+    send("host", next);
+    send("host", row);
+    let shown = &settings.usage["host"];
+    assert_eq!(shown.data.as_deref().unwrap(), &[expected]);
+    assert!(shown.streamed.is_empty());
 }
 
 fn in_sidebar(prefs: &Value) -> bool {

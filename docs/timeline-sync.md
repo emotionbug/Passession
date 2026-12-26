@@ -87,6 +87,19 @@ to 64 KiB, and the same bounded item is used for runtime timeline rows and live 
 Provider history hydration applies the same rule so reopening an agent cannot restore an oversized
 tool payload.
 
+On hosts advertising `lazyToolDetails`, the GUI opts in with `lazy_tool_details`.
+History pages and live events carry collapsed cards instead of hidden tool results, including for
+subagents. The command or title, running Shell progress, image previews and inline agent messages
+remain visible. Opening a deferred card requests just that result (`agent.timeline.tool_detail.request`)
+by agent, optional child, timeline epoch, source sequence and call ID. It never starts or resumes a
+provider. The app keeps a bounded memory cache, not another on-device transcript of result bodies.
+Clients that do not opt in continue to receive full tool items.
+
+Keep the original OMP session file if you need to reopen tool results. When Passession can
+verify a result against that file, it can save the card and a reference instead of duplicating
+the result. An unavailable or changed original leaves the card visible but may prevent opening
+its result. A result with no verified original still needs a copy in the host's checkpoint.
+
 ## OMP authoritative message repair
 
 An OMP terminal message can contradict text already published live. Repair is
@@ -316,8 +329,14 @@ event feed. Closing a child stops its live rows without deleting history, and re
 through the normal timeline fetch. Older clients that omit `subagents` keep receiving every child's
 rows.
 
-Persistence uses `agent-subagents/{parentId}/index.sqlite3` for descriptors and one
-`{sha256(childId)}.sqlite3` timeline per child. Row/cursor changes use the same WAL/FULL
+Opening a provider child requests its latest 20 projected items. Scrolling back reads
+older checkpoint pages without starting another native refresh. Hiding the last view
+releases its stream immediately. The optional `viewSubagentId` on the descriptor list
+requests just the selected child and its direct children; omitting it lists the full roster.
+
+Persistence uses `agent-subagents/{parentId}/index.sqlite3` for descriptors and empty
+epochs. The first recorded row materializes `{sha256(childId)}.sqlite3`. A missing file
+for a previously materialized child is still an error. Row/cursor changes use the same WAL/FULL
 commit-before-publication contract as parent timelines. Blocking storage work runs outside
 the async executor; ordinary events do not clone/rewrite sibling histories.
 

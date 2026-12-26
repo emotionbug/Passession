@@ -17,6 +17,7 @@ use super::layout::{
 use super::markdown::{self, FindMark, MdOpts};
 use super::paint::{Draw, Look};
 use super::permission::{self, CardField};
+use super::tool_detail::{self, Body, Failure, ToolDetails};
 use super::tools::{
     self, DetailBlock, ToolGlyph, build_tool_call_presentation, detail_is_full_bleed,
 };
@@ -25,7 +26,7 @@ use crate::common::widgets::{InlineMetrics, RowMetrics};
 use makepad_widgets::*;
 use psess_gui_core::CoreHandle;
 use serde_json::Value;
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -62,6 +63,7 @@ pub struct RowContext {
     pub expanded_tools: bool,
     pub auto_expand_reasoning: bool,
     pub core: CoreHandle,
+    pub(super) tool_details: Rc<RefCell<ToolDetails>>,
     pub find: Option<FindTarget>,
     /// Host agents' titles (PSESS tool target agent titles).
     pub agent_titles: Rc<HashMap<String, String>>,
@@ -112,6 +114,8 @@ impl<'a> From<&'a RowContext> for ContextInputs<'a> {
             look: _,
             // The fixed runtime's command dispatcher, not a rendered value.
             core: _,
+            // Fetched bodies invalidate their own row's measurement.
+            tool_details: _,
             host_id,
             agent_id,
             workspace_id,
@@ -182,6 +186,7 @@ impl ContextInputs<'_> {
                         "reasoning" => self.auto_expand_reasoning == other.auto_expand_reasoning,
                         "tool_call" => {
                             self.expanded_tools == other.expanded_tools
+                                && self.epoch == other.epoch
                                 && self.agent_titles == other.agent_titles
                         }
                         _ => true,
@@ -382,6 +387,9 @@ pub fn draw_row(
     y: f64,
     w: f64,
 ) -> (f64, Option<CardField>) {
+    if !d.dry() {
+        ctx.tool_details.borrow_mut().begin_row(&item.id);
+    }
     let look = ctx.look;
     match &item.kind {
         RowKind::Inset(h) => (*h, None),
@@ -689,23 +697,7 @@ fn entry(
                 tap: None,
                 note: presentation.failure_note(),
             };
-            let blocks = std::cell::LazyCell::new(|| presentation.blocks());
-            draw_badge(cx, d, ctx, &badge, cx0, y, cw, |cx, d, x, y, w| {
-                draw_details(
-                    cx,
-                    d,
-                    Some(images),
-                    &blocks,
-                    detail_is_full_bleed(&presentation.detail),
-                    presentation.is_loading_details,
-                    &format!("{id}:detail"),
-                    x,
-                    y,
-                    w,
-                    Some(400.0),
-                    None,
-                )
-            }) + gap_below
+            draw_tool_badge(cx, d, &badge, cx0, y, cw, 400.0, || format!("{id}:detail")) + gap_below
         }
         "todo" => {
             let (cx0, cw) = content_box(&look, x, w, true);
@@ -1511,6 +1503,143 @@ struct Badge<'a> {
     note: Option<String>,
 }
 
+/// The summary never changes when a detail arrives. The separate, borrowed
+/// presentation lives only for this badge's measurement and paint passes.
+#[allow(clippy::too_many_arguments)]
+fn draw_tool_badge(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    badge: &Badge<'_>,
+    x: f64,
+    y: f64,
+    w: f64,
+    cap: f64,
+    key: impl FnOnce() -> String,
+) -> f64 {
+    let (summary, images) = badge.image.expect("tool badge");
+    let body = LazyCell::new(|| tool_body(images));
+    let full = LazyCell::new(|| match &*body {
+        Some(Body::Ready(entry)) => Some(build_tool_call_presentation(
+            &entry["item"],
+            images.ctx.cwd.as_deref(),
+            None,
+        )),
+        _ => None,
+    });
+    let blocks = LazyCell::new(|| full.as_ref().unwrap_or(summary).blocks());
+    let key = LazyCell::new(key);
+    draw_badge(cx, d, images.ctx, badge, x, y, w, |cx, d, x, y, w| {
+        if let Some(height) = load_status(cx, d, body.as_ref(), x, y, w) {
+            let bounds = rect_xywh(x + 12.0, y + height, (w - 24.0).max(1.0), 200.0);
+            let height = height + badge_images(cx, d, images, summary, false, bounds);
+            demand_body(d, images, y, height);
+            return height;
+        }
+        let tool = full.as_ref().unwrap_or(summary);
+        let entry = match &*body {
+            Some(Body::Ready(entry)) => entry,
+            _ => images.entry,
+        };
+        let height = draw_details(
+            cx,
+            d,
+            Some(ImageContext { entry, ..images }),
+            &blocks,
+            detail_is_full_bleed(&tool.detail),
+            tool.is_loading_details,
+            &key,
+            x,
+            y,
+            w,
+            Some(cap),
+            None,
+        );
+        if body.is_some() {
+            demand_body(d, images, y, height);
+        }
+        height
+    })
+}
+
+fn tool_body(images: ImageContext<'_>) -> Option<Body> {
+    tool_detail::deferred(&images.entry["item"])
+        .then(|| images.ctx.tool_details.borrow().body(images.entry))
+}
+
+/// Only an actually painted, expanded body creates demand. In particular,
+/// opening a group shows its summaries without opening every member.
+fn demand_body(d: &Draw, images: ImageContext<'_>, y: f64, height: f64) {
+    let outside = |clip: Rect| y + height <= clip.pos.y || y >= clip.pos.y + clip.size.y;
+    if d.dry()
+        || d.canvas.viewport.is_some_and(outside)
+        || d.canvas
+            .clip_stack
+            .last()
+            .is_some_and(|r| outside(r.translate(d.canvas.origin)))
+    {
+        return;
+    }
+    images
+        .ctx
+        .tool_details
+        .borrow_mut()
+        .open(images.entry, images.row, d.owner.is_none());
+}
+
+fn load_status(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    body: Option<&Body>,
+    x: f64,
+    y: f64,
+    w: f64,
+) -> Option<f64> {
+    let body = body?;
+    let (label, retry) = match body {
+        Body::Ready(_) => return None,
+        Body::Loading => ("toolCallDetails.loading", None),
+        Body::Failed(token, reason) => {
+            let label = match reason {
+                Failure::Offline => "toolCallDetails.offline",
+                Failure::Unsupported => "toolCallDetails.updateHost",
+                Failure::Unavailable => "toolCallDetails.unavailable",
+            };
+            (label, Some(*token))
+        }
+    };
+    let p = d.look.palette;
+    let width = (w - 24.0).max(1.0);
+    let message = d.kit.label(
+        cx,
+        Font::Regular,
+        d.look.ui(13.0),
+        1.4,
+        if retry.is_some() { p.danger } else { p.muted },
+        dvec2(x + 12.0, y + 12.0),
+        &t(label),
+        Some(width),
+    );
+    let mut height = 12.0 + message.y;
+    if let Some(token) = retry {
+        let button = d.kit.label(
+            cx,
+            Font::Semibold,
+            d.look.ui(13.0),
+            1.4,
+            p.accent,
+            dvec2(x + 12.0, y + height + 12.0),
+            &t("common.actions.retry"),
+            Some(width),
+        );
+        let rect = rect_xywh(x, y + height, (button.x + 24.0).min(w), button.y + 24.0);
+        d.canvas.add_hit(rect, HitTarget::RetryToolDetail(token));
+        height += rect.size.y;
+    } else {
+        height += 12.0;
+    }
+    Some(height)
+}
+
 /// Keep all captures visible in a compact grid. An expanded Eval already
 /// shows these images at their original positions between output blocks.
 fn badge_images(
@@ -1655,13 +1784,12 @@ fn draw_badge(
         .map_or(0.0, |note| laidout_size(note).x + 12.0);
     let avail = (w - 8.0 - 26.0 - 8.0 - note_w - if show_file { 26.0 } else { 0.0 }).max(1.0);
     // A long nested recipient must leave room for the message on a phone.
-    let label_width = if badge.secondary.is_some()
-        && badge.image.is_some_and(|(tool, _)| tool.is_agent_write)
-    {
-        (avail * 0.5).max(1.0)
-    } else {
-        avail
-    };
+    let label_width =
+        if badge.secondary.is_some() && badge.image.is_some_and(|(tool, _)| tool.is_agent_write) {
+            (avail * 0.5).max(1.0)
+        } else {
+            avail
+        };
     let label = d
         .kit
         .layout_clamped(cx, Font::Regular, base, 1.3, &badge.label, label_width, 1);
@@ -2076,23 +2204,7 @@ fn embedded_calls(
             tap: None,
             note: presentation.failure_note(),
         };
-        let blocks = std::cell::LazyCell::new(|| presentation.blocks());
-        cy += draw_badge(cx, d, ctx, &badge, x, cy, w, |cx, d, x, y, w| {
-            draw_details(
-                cx,
-                d,
-                Some(images),
-                &blocks,
-                detail_is_full_bleed(&presentation.detail),
-                presentation.is_loading_details,
-                &format!("{id}:{call_id}"),
-                x,
-                y,
-                w,
-                Some(200.0),
-                None,
-            )
-        });
+        cy += draw_tool_badge(cx, d, &badge, x, cy, w, 200.0, || format!("{id}:{call_id}"));
         if row.usage == RowUsage::Each
             && let Some(facts) = item.get("ompRequest")
         {
@@ -2580,7 +2692,18 @@ pub fn sheet_header(ctx: &RowContext, item: &RowItem, kind: &str) -> Option<Shee
                 ctx.cwd.as_deref(),
                 target_title.as_deref(),
             );
-            let copy = tools::detail_copy_text(&presentation.blocks());
+            let copy = if tool_detail::deferred(entry_item) {
+                match ctx.tool_details.borrow().body(&row.entry) {
+                    Body::Ready(entry) => {
+                        let tool =
+                            build_tool_call_presentation(&entry["item"], ctx.cwd.as_deref(), None);
+                        tools::detail_copy_text(&tool.blocks())
+                    }
+                    _ => None,
+                }
+            } else {
+                tools::detail_copy_text(&presentation.blocks())
+            };
             Some(SheetHeader {
                 glyph: presentation.icon,
                 title: presentation.display_name,
@@ -2611,6 +2734,9 @@ pub fn sheet_body(
     };
     let entry_item = get(&row.entry, "item");
     let id = item.id.as_str();
+    if !d.dry() {
+        ctx.tool_details.borrow_mut().begin_sheet();
+    }
     match kind {
         "thinking" => {
             let text = str_of(get(entry_item, "text"));
@@ -2635,15 +2761,28 @@ pub fn sheet_body(
             8.0 + embedded_calls(cx, d, ctx, id, row, x + 13.0, y + 8.0, (w - 26.0).max(1.0)) + 8.0
         }
         _ => {
-            let presentation = build_tool_call_presentation(entry_item, ctx.cwd.as_deref(), None);
+            let images = ImageContext {
+                ctx,
+                row: id,
+                entry: &row.entry,
+            };
+            let body = tool_body(images);
+            if !d.dry() && body.is_some() {
+                ctx.tool_details.borrow_mut().open(&row.entry, id, true);
+            }
+            if let Some(height) = load_status(cx, d, body.as_ref(), x, y, w) {
+                return height;
+            }
+            let entry = match &body {
+                Some(Body::Ready(entry)) => entry,
+                _ => &row.entry,
+            };
+            let presentation =
+                build_tool_call_presentation(&entry["item"], ctx.cwd.as_deref(), None);
             draw_details(
                 cx,
                 d,
-                Some(ImageContext {
-                    ctx,
-                    row: id,
-                    entry: &row.entry,
-                }),
+                Some(ImageContext { entry, ..images }),
                 &presentation.blocks(),
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,

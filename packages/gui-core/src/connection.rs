@@ -42,7 +42,7 @@ use crate::{CoreError, host_config};
 
 /// Hello capabilities of the Flutter client plus extensions handled by the native UI.
 /// Shared consumers are ported from that client and keep the same message shapes.
-const CAPABILITIES: [&str; 16] = [
+const CAPABILITIES: [&str; 17] = [
     "hello_rejection",
     "owned_subscriptions",
     "selective_agent_timeline",
@@ -52,6 +52,7 @@ const CAPABILITIES: [&str; 16] = [
     "provider_subagents",
     "projected_subagent_timeline",
     "saved_history_reads",
+    "lazy_tool_details",
     "timeline_task_snapshot",
     "timeline_replacement_invalidation",
     "reasoning_merge_enum",
@@ -604,6 +605,7 @@ mod tests {
         assert_eq!(rewritten["clientType"], "mobile");
         assert_eq!(rewritten["clientId"], "cid");
         assert_eq!(rewritten["capabilities"]["saved_history_reads"], true);
+        assert_eq!(rewritten["capabilities"]["lazy_tool_details"], true);
         assert!(rewritten["capabilities"].get("project_updates").is_none());
         assert_eq!(rewritten["auth"]["kind"], "password");
         let again = json!({"type":"hello"}).to_string();

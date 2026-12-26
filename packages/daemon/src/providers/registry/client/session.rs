@@ -65,6 +65,9 @@ impl AgentSession for Session {
     ) -> Result<crate::providers::api::HistoryCoverage> {
         events::stream_history(self.inner.as_ref(), &self.provider, sink).await
     }
+    fn tool_journal(&self) -> Option<crate::providers::pi_omp::ToolJournal> {
+        self.inner.tool_journal()
+    }
     async fn runtime_info(&self) -> Result<Value> {
         Ok(with_provider(
             self.inner.runtime_info().await?,

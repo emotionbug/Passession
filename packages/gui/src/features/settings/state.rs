@@ -16,10 +16,7 @@ use super::ui::overlay::{Confirm, Menu};
 
 pub enum SheetKind {
     Form(FormSheet),
-    Report {
-        title: String,
-        text: String,
-    },
+    Report { title: String, text: String },
     Confirm(Confirm),
     SystemPrompt(daemon::SystemPromptSheet),
     TerminalProfile(daemon::TerminalProfileSheet),
@@ -28,9 +25,7 @@ pub enum SheetKind {
     AddModel(providers::AddModelSheet),
     Diagnostic(providers::DiagnosticSheet),
     Profile(Box<profiles::ProfileSheet>),
-    UsageOptions {
-        host: String,
-    },
+    UsageOptions { host: String },
     OmpResets(usage::resets::ResetSheet),
     PluginLogs(plugins::LogsSheet),
     ConfigReload(daemon::ConfigReloadSheet),
@@ -123,6 +118,14 @@ impl Settings {
         then: impl FnOnce(&mut Settings, &mut Env, Result<Value, ReqError>) + 'static,
     ) {
         let id = env.ctx.core.request(host, message(kind, fields), response);
+        self.when_ready(id, then);
+    }
+
+    pub(super) fn when_ready(
+        &mut self,
+        id: String,
+        then: impl FnOnce(&mut Settings, &mut Env, Result<Value, ReqError>) + 'static,
+    ) {
         self.pending.insert(id, Box::new(then));
     }
 

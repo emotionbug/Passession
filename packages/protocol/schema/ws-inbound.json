@@ -165,6 +165,9 @@
             "saved_history_reads": {
               "type": "boolean"
             },
+            "lazy_tool_details": {
+              "type": "boolean"
+            },
             "browser_host": {
               "type": "object",
               "properties": {
@@ -5848,6 +5851,19 @@
             {
               "type": "object",
               "properties": {
+                "type": { "const": "agent.timeline.tool_detail.request" },
+                "agentId": { "type": "string", "minLength": 1 },
+                "subagentId": { "type": "string", "minLength": 1 },
+                "epoch": { "type": "string", "minLength": 1 },
+                "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "callId": { "type": "string", "minLength": 1 },
+                "requestId": { "type": "string", "minLength": 1 }
+              },
+              "required": ["type", "agentId", "epoch", "seq", "callId", "requestId"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "agent.timeline.list_prompts.request"
@@ -5873,6 +5889,9 @@
                   "const": "agent.provider_subagents.list.request"
                 },
                 "parentAgentId": {
+                  "type": "string"
+                },
+                "viewSubagentId": {
                   "type": "string"
                 },
                 "requestId": {

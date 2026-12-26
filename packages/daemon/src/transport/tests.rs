@@ -245,9 +245,19 @@ async fn direct_access_capability_and_requests_require_the_same_physical_owner()
         (SourceProvenance::AuthenticatedOwner, false, true, false),
         (SourceProvenance::HostChannel, false, true, false),
         (SourceProvenance::InteractiveLocalOwner, true, true, false),
-        (SourceProvenance::InteractivePasswordOwner, false, false, false),
+        (
+            SourceProvenance::InteractivePasswordOwner,
+            false,
+            false,
+            false,
+        ),
         (SourceProvenance::InteractiveLocalOwner, false, true, true),
-        (SourceProvenance::InteractivePasswordOwner, false, true, true),
+        (
+            SourceProvenance::InteractivePasswordOwner,
+            false,
+            true,
+            true,
+        ),
     ] {
         let mut config = source_config("owner", true);
         config.routed = routed;
@@ -258,7 +268,10 @@ async fn direct_access_capability_and_requests_require_the_same_physical_owner()
         let info = app.transport.server_info(&source).await.unwrap();
         let payload = &info["payload"];
         assert_eq!(payload["features"]["daemonDirectAccess"], true);
-        assert_eq!(payload["capabilities"]["daemon_direct_access"] == true, allowed);
+        assert_eq!(
+            payload["capabilities"]["daemon_direct_access"] == true,
+            allowed
+        );
         assert_eq!(payload["capabilities"]["provider_setup"] == true, allowed);
 
         for operation in ["get", "set"] {
@@ -266,8 +279,14 @@ async fn direct_access_capability_and_requests_require_the_same_physical_owner()
             let reply = format!("daemon.direct_access.{operation}.response");
             let inbound = json!({"type":kind});
             let outbound = json!({"type":reply});
-            assert_eq!(permissions::allows_inbound(&inbound, |p| source.allows(p)), manage);
-            assert_eq!(permissions::allows_outbound(&outbound, |p| source.allows(p)), manage);
+            assert_eq!(
+                permissions::allows_inbound(&inbound, |p| source.allows(p)),
+                manage
+            );
+            assert_eq!(
+                permissions::allows_outbound(&outbound, |p| source.allows(p)),
+                manage
+            );
             if allowed {
                 continue;
             }
@@ -280,7 +299,10 @@ async fn direct_access_capability_and_requests_require_the_same_physical_owner()
             let frame = json_frame(&output.try_recv().unwrap());
             assert_eq!(frame["message"]["type"], "rpc_error");
             assert_eq!(frame["message"]["payload"]["requestId"], "denied");
-            assert_eq!(frame["message"]["payload"]["code"], "DIRECT_ACCESS_FORBIDDEN");
+            assert_eq!(
+                frame["message"]["payload"]["code"],
+                "DIRECT_ACCESS_FORBIDDEN"
+            );
         }
     }
     assert!(!app.home.join("config.json").exists());
@@ -1805,7 +1827,7 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
             id: id.into(),
             session_id: id.into(),
             client_id: id.into(),
-            capabilities: json!({"owned_subscriptions":true,"provider_subagents":true}),
+            capabilities: json!({"owned_subscriptions":true,"provider_subagents":true,"lazy_tool_details":id=="child-viewer"}),
             principal: json!({"id":"owner","kind":"owner"}),
             permissions: Arc::new(RwLock::new(
                 permissions::OWNER_PERMISSIONS
@@ -1857,6 +1879,9 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
             "agentIds":["parent"]
         });
         if let Some(children) = children {
+            if children.as_array().is_some_and(|ids| !ids.is_empty()) {
+                request["agentIds"] = json!([]);
+            }
             request["subagents"] = children;
         }
         source
@@ -1873,7 +1898,7 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
     child.activate().await.unwrap();
     parent_membership.activate().await.unwrap();
     old_membership.activate().await.unwrap();
-    assert!(viewer.observes_timeline("parent"));
+    assert!(!viewer.observes_timeline("parent"));
     assert!(!viewer.observes_timeline("other-parent"));
     let row = json!({"type":"agent.provider_subagents.update","payload":{
         "kind":"timeline","parentAgentId":"parent","subagentId":"child",
@@ -1904,6 +1929,22 @@ async fn subagent_rows_follow_child_membership_but_parent_status_keeps_its_feed(
             "completed"
         );
     }
+    let mut tool = row.clone();
+    tool["payload"]["item"] = json!({"type":"tool_call","name":"bash","callId":"child-call",
+        "status":"completed","detail":{"type":"shell","command":"ls","output":"child result"}});
+    transport.publish_event(tool).await.unwrap();
+    let preview = json_frame(&viewer_output.recv().await.unwrap());
+    assert_eq!(
+        preview["message"]["payload"]["item"]["metadata"]["toolDetailDeferred"],
+        true
+    );
+    assert!(!preview.to_string().contains("child result"));
+    let full = json_frame(&older_output.recv().await.unwrap());
+    assert_eq!(
+        full["message"]["payload"]["item"]["detail"]["output"],
+        "child result"
+    );
+    assert!(parent_output.try_recv().is_err());
     // Sibling children and identical child IDs under another parent do not match.
     for (parent_id, child_id) in [("parent", "sibling"), ("other-parent", "child")] {
         let mut other_row = row.clone();

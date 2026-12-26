@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const PILL_MIN_HEIGHT: f64 = 32.0;
+pub(super) const SUBAGENT_BATCH: usize = 20;
 
 pub fn pill_height(cx: &mut Cx, kit: &mut ChatKit, look: Look) -> f64 {
     // Include fallback-font metrics, not just the Latin font's authored line box.
@@ -269,6 +270,7 @@ pub struct TrackModel<'a> {
     pub selected_job_context: Option<&'a str>,
     pub requested_task_stops: &'a HashSet<String>,
     pub rows: &'a [SubagentRow],
+    pub subagent_limit: usize,
     pub delete: DeleteFinished,
     pub can_delete_finished: bool,
     pub can_detach: bool,
@@ -725,7 +727,9 @@ fn panel_rows(
                     cy += 9.0;
                 }
             }
-            for row in model.rows {
+            // The sheet measures and paints independently. Bound both passes,
+            // but keep counts and bulk actions based on the entire roster.
+            for row in model.rows.iter().take(model.subagent_limit) {
                 let key = row.key();
                 let open_id = format!("subagent-open:{key}");
                 let hovered_row = d
@@ -870,6 +874,21 @@ fn panel_rows(
                     }
                 }
                 cy += h;
+            }
+            if let Some(remaining) = model.rows.len().checked_sub(model.subagent_limit)
+                && remaining > 0
+            {
+                task_controls::button(
+                    cx,
+                    d,
+                    rect_xywh(x + 12.0, cy, w - 24.0, row_h),
+                    &ta(
+                        "subagents.showMore",
+                        &[("count", &remaining.min(SUBAGENT_BATCH).to_string())],
+                    ),
+                    Some("subagents-more".into()),
+                );
+                cy += row_h;
             }
         }
     }

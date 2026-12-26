@@ -33,6 +33,7 @@ use super::session::{
 };
 use super::store::{TimelineStore, with_store};
 use super::task_controls;
+use super::tool_detail::{Failure as DetailFailure, ToolDetails};
 use super::tool_sheet::SheetMotion;
 use super::tracks::{self, DeleteFinished, SubagentRow, TRACKS_PANELS, TrackModel, TrackPanel};
 use crate::common::file_drop::FileDropZone;
@@ -1028,6 +1029,8 @@ pub struct ChatPanel {
     presentations: RowPresentations,
     #[rust]
     ctx: Option<Rc<RowContext>>,
+    #[rust]
+    tool_details: Rc<RefCell<ToolDetails>>,
     #[rust(true)]
     sticky: bool,
     #[rust(true)]
@@ -1153,6 +1156,8 @@ pub struct ChatPanel {
     selected_job: Option<String>,
     #[rust]
     show_all_jobs: bool,
+    #[rust]
+    subagent_limit: usize,
     #[rust]
     pending_background: bool,
     #[rust]
@@ -1324,6 +1329,9 @@ impl ChatPanel {
         }
         let key = target.key();
         let changed_session = self.target.as_ref().is_none_or(|old| old.key() != key);
+        if changed_session {
+            self.clear_tool_details();
+        }
         let changed_location = self.target.as_ref().is_some_and(|old| {
             old.workspace_id != target.workspace_id
                 || old.cwd != target.cwd
@@ -1443,6 +1451,7 @@ impl ChatPanel {
                 self.asks.retain(|_, ask| !matches!(ask, Ask::Context(_)));
                 self.rail.hide(cx);
                 self.dismiss_modal(cx);
+                self.clear_tool_details();
                 // A sheet is transient; the docked thread returns with the pane.
                 if self.aside.sheet {
                     self.close_aside_now(cx);
@@ -1749,6 +1758,13 @@ impl ChatPanel {
                 self.requested_task_stops.retain(|token| {
                     task_controls::has_offer(task_controls::offered(&snap.agent), token)
                 });
+                if self
+                    .snap
+                    .as_ref()
+                    .is_some_and(|old| old.epoch != snap.epoch)
+                {
+                    self.clear_tool_details();
+                }
                 if self
                     .snap
                     .as_ref()
@@ -2559,6 +2575,7 @@ impl ChatPanel {
             expanded_tools: self.expanded_tools,
             auto_expand_reasoning: self.preference_flag("autoExpandReasoning") == Some(true),
             core: core.clone(),
+            tool_details: self.tool_details.clone(),
             find,
             agent_titles,
             footer: LiveFooter {
@@ -2803,7 +2820,7 @@ impl ChatPanel {
             cx.stop_timer(timer);
         }
         if let Some(id) = self.find_request.take() {
-            with_store(|store| store.cancel_search(&id));
+            with_store(|store| store.cancel_read(&id));
         }
         self.reveals
             .retain(|r| !matches!(r.purpose, RevealFor::Find(_)));
@@ -3675,6 +3692,59 @@ impl ChatPanel {
         self.redraw_modal(cx);
     }
 
+    fn clear_tool_details(&self) {
+        self.tool_details.borrow_mut().clear(|id| {
+            with_store(|store| store.cancel_read(id));
+        });
+        self.replies
+            .borrow_mut()
+            .retain(|reply| !matches!(reply.kind, ActionKind::ToolDetail { .. }));
+    }
+
+    fn invalidate_tool(&self, cx: &mut Cx, row: &str) {
+        if let Some(state) = self.row_states.get(row) {
+            state.borrow_mut().invalidate();
+            self.redraw_timeline(cx);
+        }
+        if matches!(&self.modal, Some(Modal::Sheet { row: id, .. }) if id == row) {
+            self.redraw_modal(cx);
+        }
+    }
+
+    fn retry_tool(&self, cx: &mut Cx, token: u64) {
+        if let Some(row) = self.tool_details.borrow_mut().retry(token) {
+            self.invalidate_tool(cx, row);
+        }
+    }
+
+    fn sync_tool_details(&self, cx: &mut Cx, ui: &mut UiContext) {
+        let mut details = self.tool_details.borrow_mut();
+        let count = details.sweep(
+            self.detail_motion.open && matches!(self.modal, Some(Modal::Sheet { .. })),
+            |row| {
+                self.presentations
+                    .mounted
+                    .iter()
+                    .any(|&index| self.items.get(index).is_some_and(|item| item.id == row))
+            },
+            |row| {
+                if let Some(state) = self.row_states.get(row) {
+                    state.borrow_mut().invalidate();
+                }
+            },
+            |id| with_store(|store| store.cancel_read(id)),
+        );
+        if count > 0 {
+            let epoch = self.snap.as_ref().and_then(|snap| snap.epoch.as_deref());
+            if let Err(reason) = self
+                .with_session(cx, ui, |s, io| details.pump(count, s, io, epoch))
+                .unwrap_or(Err(DetailFailure::Offline))
+            {
+                details.reject_queued(reason, |row| self.invalidate_tool(cx, row));
+            }
+        }
+    }
+
     // ── completions ─────────────────────────────────────────────────────
 
     fn on_completion(&mut self, cx: &mut Cx, ui: &mut UiContext, completion: Completion) {
@@ -3694,6 +3764,18 @@ impl ChatPanel {
             _ => {}
         }
         match kind {
+            ActionKind::ToolDetail { token } => {
+                let Some(target) = &self.target else { return };
+                let epoch = self.snap.as_ref().and_then(|snap| snap.epoch.as_deref());
+                if let Some(row) = self.tool_details.borrow_mut().complete(
+                    token,
+                    &target.key(),
+                    epoch,
+                    result.ok(),
+                ) {
+                    self.invalidate_tool(cx, row);
+                }
+            }
             ActionKind::SideQuestion { .. } | ActionKind::SideQuestionStop => {
                 let failure = match result {
                     Ok(body) => error_text(get(&body, "error")),
@@ -4435,6 +4517,7 @@ impl ChatPanel {
                     }
                 }
                 HitTarget::FoldTurn(key) => self.toggle_turn(cx, key),
+                HitTarget::RetryToolDetail(token) => self.retry_tool(cx, token),
                 HitTarget::OpenSheet(sheet) => {
                     let side = sheet.strip_prefix("aside:");
                     if let Some(call) = side
@@ -4644,6 +4727,10 @@ impl ChatPanel {
             }
             "track:tasks" => self.open_track(cx, ui, TrackPanel::Tasks),
             "track:subagents" => self.open_track(cx, ui, TrackPanel::Subagents),
+            "subagents-more" => {
+                self.subagent_limit += tracks::SUBAGENT_BATCH;
+                self.redraw_modal(cx);
+            }
             "track-close" => self.close_modal(cx, ui),
             "delete-finished" => self.ask_delete_finished(ui),
             "find:next" => {
@@ -4865,6 +4952,9 @@ impl ChatPanel {
         if panel == TrackPanel::Background {
             self.show_all_jobs = false;
             self.selected_job = None;
+        } else if panel == TrackPanel::Subagents {
+            self.subagent_limit = tracks::SUBAGENT_BATCH;
+            self.modal_state.scroll_y.remove("track-panel:y");
         }
         self.track_motion.show(cx, panel, compact);
         self.release_inactive_tracks(cx, panel);
@@ -6482,6 +6572,7 @@ impl Widget for ChatPanel {
                 selected_job_context: None,
                 requested_task_stops: &self.requested_task_stops,
                 rows: &rows,
+                subagent_limit: self.subagent_limit,
                 delete: delete_status,
                 can_delete_finished: !subagent,
                 can_detach,
@@ -6747,6 +6838,11 @@ impl Widget for ChatPanel {
         // ── after layout ────────────────────────────────────────────────
         if timeline_drawn {
             self.after_draw(cx);
+        }
+        if self.visible
+            && let Some(ui) = scope.data.get_mut::<UiContext>()
+        {
+            self.sync_tool_details(cx, ui);
         }
         // A reply must be rebuilt and laid out before deciding whether the
         // reader is still at history start. Old indices can queue every page.
@@ -7186,6 +7282,7 @@ impl ChatPanel {
                             .insert(key, std::time::Instant::now());
                     }
                     HitTarget::Toggle(key) => self.modal_state.toggle(&key),
+                    HitTarget::RetryToolDetail(token) => self.retry_tool(cx, token),
                     HitTarget::Image { key } if modal => {
                         if let (Some(ui), Some(Modal::Sheet { row, kind })) = (ui, &mut self.modal)
                         {
@@ -7816,6 +7913,7 @@ impl ChatPanel {
                     selected_job_context,
                     requested_task_stops: &self.requested_task_stops,
                     rows,
+                    subagent_limit: self.subagent_limit,
                     delete: self.delete_status,
                     can_delete_finished: !target.is_subagent(),
                     can_detach,
@@ -9756,6 +9854,108 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn deferred_tool_details_wait_for_the_open_body_and_offer_retry_without_copying_summaries() {
+        use super::super::tool_detail::Body;
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "detail-host".into(),
+                agent_id: "details".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            panel.refresh_host(&mut cx, &ui);
+            panel.host.preferences = json!({"toolCallDetailLevel":"overview"});
+            let source = |seq: i64| {
+                Rc::new(json!({
+                    "seqStart":seq,"seqEnd":seq,"turnId":"t",
+                    "item":{"type":"tool_call","name":"eval","callId":format!("c{seq}"),
+                        "status":"completed","detail":{"type":"unknown"},
+                        "metadata":{"toolDetailDeferred":true}}
+                }))
+            };
+            let first = source(1);
+            let second = source(2);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.epoch = Some("e".into());
+                session.agent = Arc::new(json!({"provider":"omp","status":"running",
+                    "activeTurn":{"turnId":"t"}}));
+                session.timeline = Rc::new(vec![first.clone(), second.clone()]);
+                session.touch();
+            });
+            let mut paint = resizable_painter(&mut cx);
+            let phone = dvec2(420.0, 760.0);
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            panel.modal = Some(Modal::Sheet {
+                row: "stream:group:c1".into(),
+                kind: "group".into(),
+            });
+            panel.detail_motion = SheetMotion::opened();
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            assert!(matches!(
+                panel.tool_details.borrow().body(&first),
+                Body::Loading
+            ));
+            panel.modal_state.toggle("tool:c1:embedded");
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            let Body::Failed(token, DetailFailure::Offline) =
+                panel.tool_details.borrow().body(&first)
+            else {
+                panic!("the expanded call needs the offline state");
+            };
+            assert!(matches!(
+                panel.tool_details.borrow().body(&second),
+                Body::Loading
+            ));
+            assert!(
+                panel
+                    .modal_canvas
+                    .hits
+                    .iter()
+                    .any(|(_, hit)| { *hit == HitTarget::RetryToolDetail(token) })
+            );
+            panel.dismiss_modal(&mut cx);
+            panel.host.preferences = json!({"toolCallDetailLevel":"detailed"});
+            panel.expanded_tools = true;
+            paint(&mut cx, &mut panel, &mut ui, dvec2(900.0, 760.0));
+            assert!(matches!(
+                panel.tool_details.borrow().body(&second),
+                Body::Failed(_, _)
+            ));
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            panel.modal = Some(Modal::Sheet {
+                row: panel.row_id_of_seq(2).unwrap(),
+                kind: "tool".into(),
+            });
+            panel.detail_motion = SheetMotion::opened();
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            paint(&mut cx, &mut panel, &mut ui, phone);
+            assert!(
+                panel
+                    .modal_canvas
+                    .hits
+                    .iter()
+                    .any(|(_, hit)| matches!(hit, HitTarget::RetryToolDetail(_)))
+            );
+            assert!(
+                !panel
+                    .modal_canvas
+                    .hits
+                    .iter()
+                    .any(|(_, hit)| matches!(hit, HitTarget::Copy { .. }))
+            );
+            panel.set_visible(&mut cx, false);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_running_wait_group_opens_in_the_compact_detail_sheet() {
         with_native_panel(|mut cx, mut panel, mut ui| {
             let target = ChatTarget {
@@ -10827,7 +11027,10 @@ mod reading_hold_tests {
                 "title":"reviewer · model (host)","description":"코드 검토"
             })]);
             panel.snap = Some(Rc::new(snap.clone()));
-            assert_eq!(panel.subagent_rows()[0].label().as_deref(), Some("코드 검토"));
+            assert_eq!(
+                panel.subagent_rows()[0].label().as_deref(),
+                Some("코드 검토")
+            );
             Arc::make_mut(&mut snap.agent)["providerFamily"] = json!("omp");
             panel.snap = Some(Rc::new(snap));
             let rows = panel.subagent_rows();
@@ -10838,7 +11041,10 @@ mod reading_hold_tests {
                 Some("reviewer · model (host)")
             );
             let tab = panel.subagent_target(child);
-            assert_eq!(tab.title.as_deref(), Some("agent://Scout.Check-2 · 코드 검토"));
+            assert_eq!(
+                tab.title.as_deref(),
+                Some("agent://Scout.Check-2 · 코드 검토")
+            );
             assert_eq!(tab.id.as_deref(), Some("Scout.Check-2"));
             assert_eq!(tab.data["parentAgentId"], "write-parent");
         });

@@ -252,7 +252,9 @@ pub(crate) fn project_rows(rows: impl ExactSizeIterator<Item = Value>) -> Vec<Va
 /// answer the live tail, catch-up pages and in-place updates of the current
 /// turn without SQLite. The byte budget caps a tail of rows near the 64 KiB
 /// tool-output limit. Older rows stay in SQLite and are read on demand; the
-/// newest row always stays resident because streamed text extends it.
+/// newest text row always stays resident because streamed text extends it.
+/// A native-backed tool is a residency boundary on restart: its result should
+/// not be opened just to load the recent tail.
 const RESIDENT_ROWS: usize = 256;
 const RESIDENT_BYTES: u64 = 4 << 20;
 
@@ -286,6 +288,7 @@ pub struct Timeline {
     storage_dirty: bool,
     /// Certified native revision for these exact committed rows; never public.
     native_revision: Option<Value>,
+    tool_journal: Option<crate::providers::pi_omp::ToolJournal>,
     /// Agent projections keep only a bounded tail resident once durable.
     bounded: bool,
 }
@@ -309,6 +312,7 @@ impl Timeline {
             storage: None,
             storage_dirty: false,
             native_revision: None,
+            tool_journal: None,
             bounded: false,
         }
     }
@@ -401,7 +405,13 @@ impl Timeline {
         row
     }
     /// The source row for the next sequence number; it is not yet applied.
-    fn source_row(&self, item: Value, options: &Value) -> Value {
+    fn source_row(&self, mut item: Value, options: &Value) -> Value {
+        // The marker is a property of a projection, never of provider input.
+        if item["type"] == "tool_call"
+            && let Some(metadata) = item.get_mut("metadata").and_then(Value::as_object_mut)
+        {
+            metadata.remove("toolDetailDeferred");
+        }
         let mut row = json!({"seq":self.next_seq,"timestamp":options["timestamp"].as_str().map(str::to_owned).unwrap_or_else(now)});
         row["item"] = limit_item_content(item);
         for field in ["turnId", "providerMessageId"] {
@@ -519,6 +529,25 @@ impl Timeline {
             limit,
         }
     }
+    fn page_row(row: &Value, lazy: bool) -> Value {
+        if lazy && let Some(item) = crate::agent::tool_details::preview(&row["item"]) {
+            return Self::with_item(row, item);
+        }
+        row.clone()
+    }
+
+    fn with_item(row: &Value, item: Value) -> Value {
+        let mut fields = row
+            .as_object()
+            .expect("timeline row")
+            .iter()
+            .filter(|(key, _)| key.as_str() != "item")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        fields.insert("item".into(), item);
+        Value::Object(fields)
+    }
+
     fn fetch_resident(&self, options: &Value) -> Value {
         let request = self.page_request(options);
         let max = self.next_seq - 1;
@@ -527,7 +556,9 @@ impl Timeline {
             self.select_page(request.mode, request.cursor, request.limit, min, max);
         self.page_response(
             &request,
-            rows.into_iter().cloned().collect(),
+            rows.into_iter()
+                .map(|row| Self::page_row(row, options["lazyToolDetails"] == true))
+                .collect(),
             start,
             end,
             older,
@@ -701,22 +732,17 @@ impl Timeline {
     )> {
         let mut logs = serde_json::Map::new();
         let mut entries = serde_json::Map::new();
-        self.scan(&["tool_call"], |row| {
-            let item = &row["item"];
-            if item["detail"]["type"] != "sub_agent" {
-                return Ok(true);
-            }
+        self.visit_subagent_cards(|item| {
             let (Some(call), Some(log)) = (
                 item["callId"].as_str(),
                 item["detail"]["log"].as_str().filter(|log| !log.is_empty()),
             ) else {
-                return Ok(true);
+                return;
             };
             logs.insert(call.to_owned(), json!(log));
             if let Some(recorded) = item["metadata"]["subagentLog"].as_array() {
                 entries.insert(call.to_owned(), json!(recorded));
             }
-            Ok(true)
         })?;
         Ok((logs, entries))
     }

@@ -58,6 +58,7 @@ struct Launch {
 }
 
 struct Collected {
+    observed_at: String,
     rows: normalize::Rows,
     inventory_error: Option<&'static str>,
     history: OnceCell<Option<analytics::History>>,
@@ -557,6 +558,14 @@ impl<'a> Standalone<'a> {
             "ELECTRON_NO_ATTACH_CONSOLE",
             "ESBUILD_BINARY_PATH",
             "PSESS_AGENT_ID",
+            "PSESS_AGENT_CWD",
+            "PSESS_OMP_INITIAL_CONTROLS",
+            "PSESS_OMP_CATALOG_COMMAND",
+            "PSESS_SOURCE_CHECKOUT_PATH",
+            "PSESS_ROOT_PATH",
+            "PSESS_WORKTREE_PATH",
+            "PSESS_BRANCH_NAME",
+            "PSESS_WORKTREE_PORT",
         ] {
             env.remove(key);
         }
@@ -625,8 +634,22 @@ impl Launch {
             String::new()
         };
         command.args.extend(inferred_flag);
+        // Store paths and the executable are already resolved against cwd.
+        // Keep directory-sensitive wrappers/configs separate, but don't give
+        // every conversation its own quota cache just because its cwd differs.
+        let mut args = command.args.iter();
+        let mut relative = !present;
+        while let Some(arg) = args.next() {
+            if arg == "--profile" {
+                args.next();
+            } else if !arg.starts_with("--profile=") && !Path::new(arg).is_absolute() {
+                relative = true;
+                break;
+            }
+        }
+        let scope = relative.then_some(cwd);
         let id = hash_account_key(
-            &json!([command.program, command.args, cwd, command.env, namespace]).to_string(),
+            &json!([command.program, command.args, scope, command.env, namespace]).to_string(),
         );
         command.args.push("usage".into());
         Self {
@@ -731,6 +754,7 @@ impl Launch {
     }
 
     async fn collect(&self, refresh: &Refresh, cancel: &CancellationToken) -> Batch {
+        let observed_at = super::now_iso();
         let (usage, accounts) = tokio::join!(
             self.usage(refresh, cancel),
             self.report(
@@ -761,6 +785,7 @@ impl Launch {
             return Err(INVALIDATION_FAILED);
         }
         Ok(Arc::new(Collected {
+            observed_at,
             rows,
             inventory_error,
             history: OnceCell::new(),
@@ -864,6 +889,7 @@ pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
     .map_err(|message| anyhow!(message))?;
     if let Some(row) = rows.rows.get(input.account_key) {
         let mut report = row.report.clone();
+        report["observedAt"] = json!(rows.observed_at);
         if rt.omp.0.analytics {
             let active = rt.omp.0.selected_credential.is_some_and(|credential| {
                 row.credentials.contains(&credential)

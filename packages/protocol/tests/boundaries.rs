@@ -95,6 +95,20 @@ fn omp_paste_optional_threshold_and_upload_marker_survive_both_envelopes() {
 }
 
 #[test]
+fn usage_quota_scope_is_optional_and_preserved_in_both_envelopes() {
+    let mut update = json!({"type":"usage.list_reports.update","payload":{
+        "requestId":"r","report":{"id":"omp:a","account":{},"sourceId":"omp",
+        "sourceLabel":"OMP","fetchedAt":"2026-01-01T00:00:00Z",
+        "report":{"status":"available","windows":[]}}
+    }});
+    assert_update_roundtrip(&update, Direction::Outbound, Some("r"));
+    update["payload"]["report"]["quotaScope"] = json!("shared-store");
+    assert_update_roundtrip(&update, Direction::Outbound, Some("r"));
+    update["payload"]["report"]["quotaScope"] = json!(123);
+    assert_update_rejected(&update, Direction::Outbound);
+}
+
+#[test]
 fn omp_reset_settings_preserve_partial_profiles_without_inserting_defaults() {
     for features in [json!({}), json!({"ompResetSettings":true})] {
         let info = json!({"type":"status","payload":{"status":"server_info","features":features}});
@@ -1138,6 +1152,65 @@ fn full_schema_catalog_retains_extensions_and_rejects_nested_errors() {
     );
     assert!(parse_envelope(br#"{"type":"pong"}"#, Direction::Inbound).is_err());
     assert!(parse_envelope(br#"{"type":"pong"}"#, Direction::Outbound).is_ok());
+}
+
+#[test]
+fn lazy_tool_details_negotiation_is_optional_and_boolean() {
+    let mut hello =
+        json!({"type":"hello","clientId":"c","clientType":"mobile","protocolVersion":1});
+    let mut info = json!({"type":"status","payload":{"status":"server_info","features":{}}});
+    for (value, valid) in [
+        (None, true),
+        (Some(json!(true)), true),
+        (Some(json!(false)), true),
+        (Some(json!("true")), false),
+    ] {
+        if let Some(value) = value {
+            hello["capabilities"] = json!({"lazy_tool_details":value});
+            info["payload"]["features"]["lazyToolDetails"] = value;
+        }
+        let bytes = serde_json::to_vec(&hello).unwrap();
+        assert_eq!(parse_envelope(&bytes, Direction::Inbound).is_ok(), valid);
+        if valid {
+            assert_update_roundtrip(&info, Direction::Outbound, None);
+        } else {
+            assert_update_rejected(&info, Direction::Outbound);
+        }
+    }
+}
+
+#[test]
+fn timeline_tool_detail_preserves_scope_and_rejects_invalid_anchors() {
+    let mut request = json!({"type":"agent.timeline.tool_detail.request","agentId":"a",
+        "requestId":"r","epoch":"e","seq":1,"callId":"c"});
+    assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+    request["subagentId"] = json!("child");
+    assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+    for (field, value) in [
+        ("seq", json!(0)),
+        ("seq", json!(1.5)),
+        ("seq", json!(MAX_SAFE_INTEGER + 1)),
+        ("subagentId", Value::Null),
+        ("epoch", json!("")),
+        ("callId", json!("")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert_update_rejected(&invalid, Direction::Inbound);
+    }
+
+    let mut response = json!({"type":"agent.timeline.tool_detail.response","payload":{
+        "agentId":"a","subagentId":"child","requestId":"r","epoch":"e","seq":1,"callId":"c",
+        "item":{"type":"tool_call","name":"Shell","callId":"c","status":"completed",
+            "detail":{"type":"shell","command":"pwd","output":"/repo"},"error":null},
+        "error":null
+    }});
+    assert_update_roundtrip(&response, Direction::Outbound, Some("r"));
+    response["payload"]["item"] = Value::Null;
+    response["payload"]["error"] = json!("Stale epoch");
+    assert_update_roundtrip(&response, Direction::Outbound, Some("r"));
+    response["payload"]["item"] = json!([]);
+    assert_update_rejected(&response, Direction::Outbound);
 }
 
 #[test]

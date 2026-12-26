@@ -226,6 +226,32 @@ impl Directory {
         self.agents.iter()
     }
 
+    /// Pause is a live display hint, not a saved session state.
+    pub(super) fn replica_agents(&self) -> impl Iterator<Item = Cow<'_, Value>> {
+        self.agents().map(|agent| {
+            if agent["ompPaused"] == true {
+                Cow::Owned(without_pause(agent))
+            } else {
+                Cow::Borrowed(agent.as_ref())
+            }
+        })
+    }
+
+    fn clear_pauses(&mut self) {
+        let paused: Vec<_> = self
+            .agents
+            .indexed()
+            .filter_map(|(slot, agent)| (agent["ompPaused"] == true).then_some(slot))
+            .collect();
+        if !paused.is_empty() {
+            for slot in paused {
+                let row = without_pause(self.agents.row_at(slot));
+                self.agents.replace_at(slot, Arc::new(row));
+            }
+            self.changed();
+        }
+    }
+
     fn replace_agents(&mut self, agents: DirectoryAgents) {
         self.agent_ids.clear();
         self.agent_ids.reserve(agents.len());
@@ -603,6 +629,12 @@ fn take_rows(value: &mut Value) -> Vec<Value> {
     rows
 }
 
+fn without_pause(agent: &Value) -> Value {
+    let mut row = agent.clone();
+    row.as_object_mut().expect("agent row").remove("ompPaused");
+    row
+}
+
 /// Flutter `_agentRow`: the agent object with its project and sync sequence.
 fn agent_row(mut entry: Value) -> Value {
     let mut row = if entry["agent"].is_object() {
@@ -615,11 +647,17 @@ fn agent_row(mut entry: Value) -> Value {
     } else {
         entry
     };
-    // Only a live chat snapshot owns these controls; the offline directory
-    // must not retain provider task tokens or extension UI.
+    // Only a live chat snapshot can authorize Resume. Project the active
+    // pause separately so a directory row cannot offer a composer control.
+    let paused = row["runtimeInfo"]["extra"]["ompPaused"] == true;
     if let Some(object) = row.as_object_mut() {
         object.remove("liveProviderTasks");
         object.remove("backgroundWorkHistory");
+        if paused {
+            object.insert("ompPaused".into(), Value::Bool(true));
+        } else {
+            object.remove("ompPaused");
+        }
     }
     if let Some(runtime) = row.get_mut("runtimeInfo").and_then(Value::as_object_mut)
         && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut)
@@ -1019,8 +1057,10 @@ pub(crate) fn schedule_resync(core: &Rc<Core>, host: &Rc<Host>) {
     dir.resync = Some(handle.abort_handle());
 }
 
-pub(crate) fn cancel_resync(host: &Rc<Host>) {
-    if let Some(timer) = host.dir.borrow_mut().resync.take() {
+pub(super) fn connection_lost(host: &Rc<Host>) {
+    let mut dir = host.dir.borrow_mut();
+    dir.clear_pauses();
+    if let Some(timer) = dir.resync.take() {
         timer.abort();
     }
 }
@@ -1585,6 +1625,28 @@ mod tests {
         );
         assert_eq!(row["syncSeq"], 4);
         assert!(update["agent"]["runtimeInfo"]["extra"]["ompExtensionUi"].is_object());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn pause_is_live_only_and_clears_on_resume_or_disconnect() {
+        let (_core, host) = test_host();
+        let update = |paused| {
+            agent_row(json!({"agent":{"id":"a","status":"running",
+            "runtimeInfo":{"extra":{"ompPaused":paused}}}}))
+        };
+        host.dir.borrow_mut().upsert_agent(update(true));
+        let paused = || host.dir.borrow().agents().next().unwrap()["ompPaused"] == true;
+        assert!(paused());
+        let cached: Value = serde_json::from_str(&host.replica_contents()).unwrap();
+        assert_eq!(cached["agents"][0]["id"], "a");
+        assert!(cached["agents"][0].get("ompPaused").is_none());
+        assert!(cached["agents"][0]["runtimeInfo"]["extra"].is_null());
+        host.dir.borrow_mut().upsert_agent(update(false));
+        assert!(!paused());
+        host.dir.borrow_mut().upsert_agent(update(true));
+        connection_lost(&host);
+        assert!(!paused());
     }
 
     #[test]

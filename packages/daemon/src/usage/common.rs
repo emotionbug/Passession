@@ -2,8 +2,9 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,7 @@ pub(super) struct UsageScope {
 #[derive(Clone)]
 pub(super) struct UsageRuntime {
     pub home: PathBuf,
+    pub disabled_providers: Arc<HashSet<String>>,
     pub env: BTreeMap<String, String>,
     pub http: reqwest::Client,
     pub cancel: CancellationToken,

@@ -427,6 +427,7 @@ mod tests {
     pub(super) fn runtime(home: &Path) -> UsageRuntime {
         UsageRuntime {
             home: home.into(),
+            disabled_providers: Default::default(),
             env: BTreeMap::new(),
             http: reqwest::Client::new(),
             cancel: CancellationToken::new(),

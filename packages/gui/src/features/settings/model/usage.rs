@@ -49,11 +49,43 @@ fn observed_at(entry: &Value) -> &str {
 }
 
 fn later_fetched(shown: &Value, arriving: &Value) -> Value {
-    if is_after(observed_at(shown), observed_at(arriving)) {
+    if shown["quotaScope"] == arriving["quotaScope"]
+        && is_after(observed_at(shown), observed_at(arriving))
+    {
         shown.clone()
     } else {
         arriving.clone()
     }
+}
+
+/// Only the owning query can determine membership and session controls. A
+/// matching quota from another window can advance a row already on screen.
+pub(crate) fn sync_quota(reports: &mut [Value], incoming: &Value) -> bool {
+    let Some(scope) = incoming["quotaScope"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(row) = reports
+        .iter_mut()
+        .find(|row| row["id"] == incoming["id"] && row["quotaScope"] == scope)
+    else {
+        return false;
+    };
+    if incoming["report"]["status"] != "available"
+        || !is_after(observed_at(incoming), observed_at(row))
+    {
+        return false;
+    }
+    let mut next = incoming.clone();
+    if let Some(analytics) = next.get_mut("analytics").and_then(Value::as_object_mut) {
+        for field in ["active", "switchTargets"] {
+            analytics.remove(field);
+            if let Some(value) = row["analytics"].get(field) {
+                analytics.insert(field.into(), value.clone());
+            }
+        }
+    }
+    *row = next;
+    true
 }
 
 /// Original `upsertReport`.

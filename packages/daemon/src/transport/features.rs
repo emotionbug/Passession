@@ -53,6 +53,7 @@ pub fn features(hoplite: bool) -> Value {
         "peerFileTransfer",
         "rewind",
         "agentTimelinePromptIndex",
+        "lazyToolDetails",
         "agentHistorySearch",
         "checkoutRefresh",
         "workspaceMultiplicity",

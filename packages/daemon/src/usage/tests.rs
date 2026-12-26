@@ -185,6 +185,170 @@ fn reloaded_plugin_source_cannot_reuse_previous_worker_cache() {
 }
 
 #[tokio::test]
+async fn disabling_codex_excludes_both_login_paths_and_cached_agent_and_report_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let spec = |id: &str| ProviderSpec {
+        id: id.into(),
+        family: id.into(),
+        command: vec![],
+        env: BTreeMap::new(),
+        options: json!({}),
+        defaults: json!({}),
+        runtime_settings: json!({}),
+        configured_models: vec![],
+    };
+    for name in [".codex", "custom", ".pi/agent"] {
+        std::fs::create_dir_all(home.join(name)).unwrap();
+    }
+    for name in [".codex", "custom"] {
+        std::fs::write(
+            home.join(name).join("auth.json"),
+            json!({"tokens":{"account_id":name,"access_token":"fixture"}}).to_string(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        home.join(".pi/agent/auth.json"),
+        json!({"openai-codex":{"type":"oauth","access":"fixture","accountId":"pi-login"}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut context = UsageContext {
+        env: BTreeMap::from([(
+            "CODEX_HOME".into(),
+            home.join("custom").to_string_lossy().into_owned(),
+        )]),
+        user_home: Some(home.into()),
+        provider_specs: vec![spec("codex"), spec("pi")],
+        enabled_provider_ids: HashSet::from(["codex".into(), "pi".into()]),
+        sessions: vec![json!({"agentId":"a","provider":"codex"})],
+        muse_providers: vec![],
+        plugins: None,
+    };
+    let service = UsageService::with_http_client(
+        home.into(),
+        reqwest::Client::new(),
+        BTreeMap::from([("https://".into(), "http://127.0.0.1:0/".into())]),
+    );
+    let scope = UsageScope {
+        provider: None,
+        model: None,
+        env: BTreeMap::new(),
+    };
+    let discover = |context: &UsageContext| {
+        let rt = service.runtime(context, CancellationToken::new(), None, false);
+        let scope = &scope;
+        async move { codex::discover(&rt, scope).await.unwrap() }
+    };
+    let accounts = discover(&context).await;
+    assert_eq!(
+        accounts.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+        ["custom", ".codex", "pi-login"]
+    );
+    let id = "codex:custom".to_owned();
+    let known = KnownReport {
+        source: Source::Codex,
+        label: None,
+        logins: vec![Login {
+            harness: "Codex".into(),
+            input: accounts[0].input.clone(),
+        }],
+    };
+    {
+        let mut state = service.inner.state.lock().unwrap();
+        state.defaults.push((id.clone(), known.clone()));
+        state.by_agent.push((
+            "a".into(),
+            AgentReports {
+                signature: session_signature(&context.sessions[0]),
+                reports: vec![(id.clone(), known.clone())],
+                complete: true,
+            },
+        ));
+        state.cache.insert(
+            cache_identity(&id, &known),
+            CacheEntry {
+                at: Instant::now(),
+                entry: json!({"id":id}),
+            },
+        );
+    }
+    context.enabled_provider_ids.remove("codex");
+    let remaining = discover(&context).await;
+    assert_eq!(
+        remaining.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+        ["pi-login"]
+    );
+    for query in [
+        json!({"reportIds":[id]}),
+        json!({"agentId":"a"}),
+        json!({"reportIds":[id],"forceRefresh":true}),
+    ] {
+        assert_eq!(
+            service
+                .list_reports(&query, &context, CancellationToken::new())
+                .await
+                .unwrap(),
+            json!([])
+        );
+    }
+    context.enabled_provider_ids.clear();
+    assert!(discover(&context).await.is_empty());
+    context.enabled_provider_ids.insert("codex".into());
+    assert_eq!(discover(&context).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_window_joins_an_active_refresh_instead_of_returning_the_previous_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = UsageContext {
+        env: BTreeMap::new(),
+        user_home: Some(dir.path().into()),
+        provider_specs: Vec::new(),
+        enabled_provider_ids: HashSet::new(),
+        sessions: Vec::new(),
+        muse_providers: Vec::new(),
+        plugins: None,
+    };
+    let service = UsageService::new(dir.path().into());
+    let id = "codex:account".to_owned();
+    let known = KnownReport {
+        source: Source::Codex,
+        label: None,
+        logins: vec![Login {
+            input: json!({"route":{"store":"codex","path":dir.path().join("signed-out.json")}}),
+            harness: "Codex".into(),
+        }],
+    };
+    let key = cache_identity(&id, &known);
+    {
+        let mut state = service.inner.state.lock().unwrap();
+        state.defaults.push((id.clone(), known.clone()));
+        state.cache.insert(
+            key,
+            CacheEntry {
+                at: Instant::now(),
+                entry: json!({"id":id,"report":{"status":"available","windows":[{"usedPct":20}]}}),
+            },
+        );
+    }
+    let read = |force| {
+        service.fetch_id(
+            id.clone(),
+            known.clone(),
+            force,
+            service.runtime(&context, CancellationToken::new(), None, force),
+            CancellationToken::new(),
+        )
+    };
+    let (refresh, viewer) = tokio::join!(biased; read(true), read(false));
+    let refreshed = refresh.unwrap();
+    assert_ne!(refreshed["report"]["status"], "available");
+    assert_eq!(viewer.unwrap(), refreshed);
+}
+
+#[tokio::test]
 async fn builtin_kiro_reports_expiry_without_an_external_plugin_or_auth_writes() {
     let home = tempfile::tempdir().unwrap();
     let auth = home.path().join("auth.sqlite3");

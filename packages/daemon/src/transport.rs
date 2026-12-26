@@ -1438,6 +1438,7 @@ fn validate_hello(hello: &Value) -> std::result::Result<(), &'static str> {
         "timeline_replacement_invalidation",
         "timeline_notifications",
         "saved_history_reads",
+        "lazy_tool_details",
     ] {
         if hello["capabilities"]
             .get(capability)

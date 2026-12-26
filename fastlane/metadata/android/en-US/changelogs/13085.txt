@@ -1,0 +1,6 @@
+Changed
+- Open Shell, Eval and other tool cards to load their results. Commands, progress and image previews stay visible without downloading the full output.
+- Subagent lists show 20 at a time. Opening a child loads its latest 20 entries without syncing sibling conversations.
+- Paused OMP sessions show a pause indicator in the session list and tabs.
+
+Full notes: https://github.com/emotionbug/Passession/releases

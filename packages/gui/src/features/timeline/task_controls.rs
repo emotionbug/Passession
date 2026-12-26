@@ -71,7 +71,7 @@ fn kind_label(task: &Value) -> String {
     })
 }
 
-fn button(cx: &mut Cx2d, d: &mut Draw, rect: Rect, label: &str, hit: Option<String>) {
+pub(super) fn button(cx: &mut Cx2d, d: &mut Draw, rect: Rect, label: &str, hit: Option<String>) {
     let p = d.look.palette;
     let small = d.look.ui(12.0);
     let hover = hit

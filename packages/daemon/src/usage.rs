@@ -29,6 +29,7 @@ use futures_util::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -221,6 +222,9 @@ struct CacheEntry {
 }
 #[derive(Default)]
 struct State {
+    // Expose equality within this daemon, never login locators or a stable
+    // fingerprint of an environment containing credentials.
+    quota_scopes: RandomState,
     defaults: Reports,
     by_agent: Vec<(String, AgentReports)>,
     sessions: HashMap<String, Value>,
@@ -279,6 +283,14 @@ impl UsageService {
         let home = context.user_home.as_ref().unwrap_or(&self.inner.home);
         UsageRuntime {
             home: home.clone(),
+            disabled_providers: Arc::new(
+                context
+                    .provider_specs
+                    .iter()
+                    .filter(|spec| !context.enabled_provider_ids.contains(&spec.id))
+                    .map(|spec| spec.id.clone())
+                    .collect(),
+            ),
             env: context.env.clone(),
             http: self.inner.http.clone(),
             cancel,
@@ -362,9 +374,26 @@ impl UsageService {
         let sources = registered_sources(&rt)?;
         {
             let mut state = self.inner.state.lock().unwrap();
-            state
-                .defaults
-                .retain(|(_, report)| sources.contains(&report.source));
+            // A report can merge the same account from several harnesses.
+            // Remove disabled login routes before even an explicit ID refresh
+            // can reuse the old cache or fall back to an inactive credential.
+            state.defaults.retain_mut(|(_, report)| {
+                if !sources.contains(&report.source) {
+                    return false;
+                }
+                if matches!(report.source, Source::Claude | Source::Codex) {
+                    report.logins.retain(|login| {
+                        let store = &login.input["route"]["store"];
+                        let provider = if store == "keychain" {
+                            "claude"
+                        } else {
+                            store.as_str().unwrap_or_default()
+                        };
+                        !rt.disabled_providers.contains(provider)
+                    });
+                }
+                !report.logins.is_empty()
+            });
             state.by_agent.retain(|(_, mapping)| {
                 mapping
                     .reports
@@ -374,6 +403,11 @@ impl UsageService {
             state.sessions = context
                 .sessions
                 .iter()
+                .filter(|session| {
+                    !session["provider"]
+                        .as_str()
+                        .is_some_and(|id| rt.disabled_providers.contains(id))
+                })
                 .filter_map(|session| {
                     session
                         .get("agentId")
@@ -381,8 +415,10 @@ impl UsageService {
                         .map(|id| (id.to_owned(), session_signature(session)))
                 })
                 .collect();
-            let live: HashSet<_> = state.sessions.keys().cloned().collect();
-            state.by_agent.retain(|(id, _)| live.contains(id));
+            let State {
+                sessions, by_agent, ..
+            } = &mut *state;
+            by_agent.retain(|(id, mapping)| sessions.get(id) == Some(&mapping.signature));
             prune_cache(&mut state);
         }
         let reports = if let Some(agent_id) = agent_id {
@@ -394,7 +430,10 @@ impl UsageService {
             if session["_runtimeUnavailable"] == true {
                 bail!("Agent usage state is temporarily unavailable: {agent_id}");
             }
-            if session.get("provider").and_then(Value::as_str).is_none() {
+            if session["provider"]
+                .as_str()
+                .is_none_or(|id| rt.disabled_providers.contains(id))
+            {
                 let mut state = self.inner.state.lock().unwrap();
                 state.by_agent.retain(|(id, _)| id != agent_id);
                 prune_cache(&mut state);
@@ -680,7 +719,7 @@ impl UsageService {
             let fetched_at = now_iso();
             let outcome = fetch_with_fallback(&rt, &known).await;
             let mut state = self.inner.state.lock().unwrap();
-            let entry = report_entry(&id, &known, outcome, fetched_at, state.successful.get(&key));
+            let entry = report_entry(&id, &known, outcome, fetched_at, &state, &key);
             if active_cache_keys(&state).contains(&key) {
                 remember_success(&mut state, &key, &entry);
             }
@@ -688,16 +727,15 @@ impl UsageService {
         }
         let (mut receiver, owner) = {
             let mut state = self.inner.state.lock().unwrap();
-            if !force
+            if let Some(pending) = state.pending.get(&key) {
+                (pending.subscribe(), false)
+            } else if !force
                 && let Some(cached) = state
                     .cache
                     .get(&key)
                     .filter(|cached| cached.at.elapsed() < Duration::from_secs(300))
             {
                 return Ok(cached.entry.clone());
-            }
-            if let Some(pending) = state.pending.get(&key) {
-                (pending.subscribe(), false)
             } else {
                 let (sender, receiver) = watch::channel(None);
                 state.pending.insert(key.clone(), sender);
@@ -712,8 +750,7 @@ impl UsageService {
                 let fetched_at = now_iso();
                 let outcome = fetch_with_fallback(&rt, &known).await;
                 let mut state = inner.state.lock().unwrap();
-                let entry =
-                    report_entry(&id, &known, outcome, fetched_at, state.successful.get(&key));
+                let entry = report_entry(&id, &known, outcome, fetched_at, &state, &key);
                 if known.source.current(&rt) && active_cache_keys(&state).contains(&key) {
                     remember_success(&mut state, &key, &entry);
                     state
@@ -1020,6 +1057,7 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
     for login in &known.logins {
         attempts.push_back(async move {
             let deadline = if known.source == Source::Omp { 25 } else { 20 };
+            let mut observed_at = None;
             let (report, measured_at, analytics) = match tokio::time::timeout(
                 Duration::from_secs(deadline),
                 known.source.fetch(rt, &login.input),
@@ -1029,6 +1067,9 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                 Ok(Ok(mut report)) => {
                     let (measured_at, analytics) = if known.source == Source::Omp {
                         let at = report["fetchedAt"].as_str().map(str::to_owned);
+                        observed_at = report
+                            .as_object_mut()
+                            .and_then(|report| report.remove("observedAt"));
                         let analytics = report
                             .as_object_mut()
                             .and_then(|report| report.remove("analytics"));
@@ -1055,51 +1096,45 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
                     None,
                 ),
             };
-            (login.harness.clone(), report, measured_at, analytics)
-        });
-    }
-    let mut errors = Vec::new();
-    while let Some((harness, report, measured_at, analytics)) = attempts.next().await {
-        if report["status"] == "available" {
-            return FetchedReport {
+            (
+                login.harness.clone(),
                 report,
                 measured_at,
                 analytics,
-                login_errors: None,
-            };
-        }
-        errors.push((
-            json!({"harness":harness,"report":report}),
+                observed_at,
+            )
+        });
+    }
+    let mut errors = Vec::new();
+    let mut last = None;
+    while let Some((harness, report, measured_at, analytics, observed_at)) = attempts.next().await {
+        let outcome = FetchedReport {
+            report,
             measured_at,
             analytics,
-        ));
+            observed_at,
+            login_errors: None,
+        };
+        if outcome.report["status"] == "available" {
+            return outcome;
+        }
+        errors.push(json!({"harness":harness,"report":outcome.report}));
+        last = Some(outcome);
     }
-    let (report, measured_at, analytics) = errors.last().map_or_else(
-        || {
-            (
-                json!({"status":"error","error":"Usage account has no login"}),
-                None,
-                None,
-            )
-        },
-        |(error, measured_at, analytics)| {
-            (
-                error["report"].clone(),
-                measured_at.clone(),
-                analytics.clone(),
-            )
-        },
-    );
-    FetchedReport {
-        report,
-        measured_at,
-        analytics,
-        login_errors: Some(errors.into_iter().map(|(error, _, _)| error).collect()),
-    }
+    let mut outcome = last.unwrap_or_else(|| FetchedReport {
+        report: json!({"status":"error","error":"Usage account has no login"}),
+        measured_at: None,
+        analytics: None,
+        observed_at: None,
+        login_errors: None,
+    });
+    outcome.login_errors = Some(errors);
+    outcome
 }
 
 struct FetchedReport {
     report: Value,
+    observed_at: Option<Value>,
     measured_at: Option<String>,
     analytics: Option<Value>,
     login_errors: Option<Vec<Value>>,
@@ -1110,13 +1145,21 @@ fn report_entry(
     known: &KnownReport,
     outcome: FetchedReport,
     started_at: String,
-    previous: Option<&Value>,
+    state: &State,
+    key: &str,
 ) -> Value {
     let mut account = json!({});
     if let Some(label) = &known.label {
         account["label"] = json!(label);
     }
-    let fetched_at = outcome.measured_at.as_deref().unwrap_or(&started_at);
+    // A reread of the same OMP batch must not outrank a newer refresh.
+    let observed_at = outcome
+        .observed_at
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or(&started_at);
+    let fetched_at = outcome.measured_at.as_deref().unwrap_or(observed_at);
+    let quota_scope = format!("{:016x}", state.quota_scopes.hash_one(key));
     // Discovery knows the provider even for failed refreshes without analytics.
     let omp_label = (known.source == Source::Omp).then(|| {
         let provider = known
@@ -1128,7 +1171,8 @@ fn report_entry(
     });
     let source_label = omp_label.as_deref().unwrap_or_else(|| known.source.label());
     let mut entry = json!({"id":id,"sourceId":known.source.id(),"sourceLabel":source_label,
-        "account":account,"fetchedAt":fetched_at,"observedAt":started_at,"report":outcome.report});
+        "account":account,"fetchedAt":fetched_at,"observedAt":observed_at,
+        "quotaScope":quota_scope,"report":outcome.report});
     if let Some(analytics) = outcome.analytics {
         entry["analytics"] = analytics;
     }
@@ -1139,8 +1183,12 @@ fn report_entry(
         entry["loginErrors"] = Value::Array(errors);
     }
     if entry["report"]["status"] == "available" {
-        entry["successfulAt"] = json!(outcome.measured_at.unwrap_or_else(now_iso));
-    } else if let Some(previous) = previous {
+        entry["successfulAt"] = if known.source == Source::Omp {
+            json!(fetched_at)
+        } else {
+            json!(now_iso())
+        };
+    } else if let Some(previous) = state.successful.get(key) {
         entry["lastSuccessful"] = previous.clone();
     }
     entry

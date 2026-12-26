@@ -275,6 +275,10 @@ impl AgentManager {
         if self.closing.load(Ordering::Acquire) || cell.cancel.is_cancelled() {
             bail!("Agent manager is shutting down");
         }
+        if restoring || persistence.is_none() {
+            // Imports attach the journal before writing their initial rows.
+            Self::attach_tool_journal(cell, session.as_ref()).await?;
+        }
         self.drain_events(cell).await?;
         let capabilities = session.capabilities().clone();
         if capabilities["supportsMcpServers"] != true
@@ -540,6 +544,20 @@ impl AgentManager {
         }
         result
     }
+    async fn attach_tool_journal(cell: &Arc<AgentCell>, session: &dyn AgentSession) -> Result<()> {
+        let Some(journal) = session.tool_journal() else {
+            return Ok(());
+        };
+        let timeline = cell.timeline.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut timeline = timeline
+                .lock()
+                .map_err(|_| anyhow!("Timeline lock poisoned"))?;
+            timeline.set_tool_journal(Some(journal));
+            Ok(())
+        })
+        .await?
+    }
     pub(super) async fn import_session(&self, input: Value) -> Result<Value> {
         let config = json!({"provider":input["provider"],"cwd":input["cwd"]});
         self.import_session_with_config(input, config).await
@@ -602,6 +620,7 @@ impl AgentManager {
                 }));
                 data.snapshot["config"] = config;
             }
+            Self::attach_tool_journal(&cell, imported.session.as_ref()).await?;
             for entry in imported.timeline {
                 for item in
                     notifications::project_agent_messages(entry.get("item").unwrap_or(&entry))
@@ -771,6 +790,7 @@ impl AgentManager {
         let (result, staged) = tokio::join!(session.stream_history(sink), project);
         let coverage = result?;
         let (mut replacement, children, has_children, revision) = staged??;
+        let journal = session.tool_journal();
         self.drain_events(cell).await?;
         let _commit = cell.commit.lock().await;
         let timeline = cell.timeline.clone();
@@ -791,6 +811,9 @@ impl AgentManager {
             let epoch = if replacement.reconcile_history(&current, coverage, allow_removal)? {
                 if coverage == crate::providers::api::HistoryCoverage::Complete && childless && !has_children {
                     replacement.set_replay_revision(revision);
+                }
+                if coverage == crate::providers::api::HistoryCoverage::Complete {
+                    replacement.set_tool_journal(journal);
                 }
                 replacement.commit_history(&path, &id_owned)?;
                 let epoch = replacement.epoch().to_owned();

@@ -885,6 +885,12 @@ impl RequestContext {
             })
     }
     pub(crate) async fn emit_subagent_timeline(&self, message: &Value) -> Result<()> {
+        let project = || {
+            crate::agent::tool_details::child_message(
+                message,
+                has_capability(self.capabilities(), "lazy_tool_details"),
+            )
+        };
         if self
             .source
             .selective_subagent_timelines
@@ -918,13 +924,13 @@ impl RequestContext {
                     },
                     state,
                 };
-                subscription.emit(message.clone()).await?;
+                subscription.emit(project()).await?;
             }
             Ok(())
         } else {
             // Older apps have no child membership field and retain their
             // existing session-event feed.
-            self.emit_event(message.clone()).await
+            self.emit_event(project()).await
         }
     }
     pub(crate) async fn emit_event(&self, message: Value) -> Result<()> {
